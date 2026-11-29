@@ -36,12 +36,12 @@ Read `server/agent/orchestrator.ts`, `server/agent/toolRegistry.ts`, `server/ski
 5. Maintain automated adversarial tests for prompt injection, privilege escalation, secret exfiltration, and tool abuse.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Map orchestrator, tool registry, skill loader, and sandbox runtime modules.
+- `read_file`: Inspect `orchestrator.ts`, `toolRegistry.ts`, `validator.ts`, and `isolation.ts` boundary logic.
+- `search_files`: Locate prompt assembly sites, tool dispatch branches, and untrusted input delimiters.
+- `write_file`: Create adversarial prompt-injection test fixtures or dedicated delimiter-escaping helpers.
+- `edit_file`: Harden loop step budgets, verification gates, and tool authorization checks.
+- `run_tests`: Execute orchestrator, skill-optional, and adversarial security regression suites.
 
 ## Best Practices
 - Execute consecutive pure read-only tools in parallel while serializing mutating and verification tools.

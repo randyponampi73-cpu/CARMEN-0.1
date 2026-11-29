@@ -36,14 +36,14 @@ Read `go.mod`, `Cargo.toml`, or `pom.xml`/`build.gradle`, main server entrypoint
 5. Compile and run native test suites (`go test -race ./...`, `cargo test`, `mvn test`).
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_command`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
-- `build_project`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Survey service packages/crates/modules, build manifests, and middleware layers.
+- `read_file`: Review context cancellation propagation, connection pools, and typed error handlers.
+- `search_files`: Locate blocking I/O, unchecked errors, or missing request-timeout guards.
+- `write_file`: Create typed service handlers, repository modules, or table-driven unit tests.
+- `edit_file`: Apply structured concurrency, graceful shutdown, and strict input deserialization.
+- `run_command`: Run language-specific linters, formatters, or static checks inside the sandbox.
+- `run_tests`: Execute service unit and handler integration tests.
+- `build_project`: Compile the backend binary/artifact to verify zero compilation errors.
 
 ## Best Practices
 - Run Go tests with `-race` to catch data races early.

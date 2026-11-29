@@ -210,6 +210,28 @@ export function WorkspaceView({
     }
   }, [projectId, t.workspaceLoadFail]);
 
+  // A3: If an agent turn is still running on the server after reload/reconnect, poll until it completes
+  useEffect(() => {
+    if (!data?.agentActive || streaming) return;
+    const timer = window.setInterval(() => {
+      void api
+        .getWorkspace(projectId)
+        .then((ws) => {
+          setData(ws);
+          previewTokenIssuedAtRef.current = Date.now();
+          if (!ws.agentActive) {
+            setReloadKey((k) => k + 1);
+            api
+              .getPreviewHealth(projectId)
+              .then((res) => setPreviewHealth(res.health))
+              .catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [data?.agentActive, streaming, projectId]);
+
   const refreshPreviewTokenIfNeeded = useCallback(async (force = false): Promise<string | null> => {
     if (!force && Date.now() - previewTokenIssuedAtRef.current <= 55 * 60_000) return null;
     try {
@@ -633,6 +655,8 @@ export function WorkspaceView({
                 const payload = JSON.parse(payloadStr);
                 if (currentEvent === 'text_delta' && payload.text) {
                   setStreamingText((prev) => prev + payload.text);
+                } else if (currentEvent === 'text_reset') {
+                  setStreamingText(typeof payload.text === 'string' ? payload.text : '');
                 } else if (currentEvent === 'plan' && payload.steps) {
                   setStreamingPlan(payload as AgentPlanSummary);
                 } else if (currentEvent === 'fallback' && payload.toModel) {

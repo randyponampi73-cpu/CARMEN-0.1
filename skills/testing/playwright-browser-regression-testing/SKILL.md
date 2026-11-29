@@ -36,13 +36,13 @@ Read `scripts/e2e.playwright.test.ts` (or `playwright.config.*`), `package.json`
 5. Ensure browser contexts and processes always close cleanly (`try/finally`).
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_command`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate Playwright E2E scripts, frontend views, and server preview/static routes.
+- `read_file`: Inspect user-journey selectors, viewport assertions, and console/network error traps.
+- `search_files`: Find flaky sleeps, brittle CSS selectors, or untested critical user flows.
+- `write_file`: Author Playwright browser verification scripts covering desktop, tablet, and mobile viewports.
+- `edit_file`: Stabilize locators, assert zero console/5xx errors, and verify real DOM state transitions.
+- `run_tests`: Run automated test suites to verify backend and frontend behavior.
+- `run_command`: Execute headless Chromium Playwright checks against the running dev server.
 
 ## Best Practices
 - Wait for explicit UI/network assertions (`expect(locator).toBeVisible()`) instead of `waitForTimeout`.

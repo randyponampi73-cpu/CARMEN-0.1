@@ -483,3 +483,91 @@ test('terminateProcessTree kills detached grandchildren in separate sessions/PGI
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('Phase 6 (G7): resource budget enforces cgroup v2/v1 CPU & memory caps, process limits, AsyncSemaphore bounds/timeouts, and preview idle/concurrency limits', async () => {
+  const { AsyncSemaphore, computeRuntimeResourceBudget, readContainerCgroupLimits } = await import('./resourceBudget');
+  const { getMaxConcurrentPreviewsPerUser, getPreviewIdleTimeoutMs } = await import('./preview');
+
+  // 1. Cgroup v2 parsing
+  const v2 = readContainerCgroupLimits((p) => {
+    if (p === '/sys/fs/cgroup/memory.max') return String(1024 * 1024 * 1024); // 1 GiB
+    if (p === '/sys/fs/cgroup/cpu.max') return '150000 100000'; // 1.5 cores
+    return null;
+  });
+  assert.equal(v2.memoryBytes, 1024 * 1024 * 1024);
+  assert.equal(v2.cpuCores, 1.5);
+
+  // 2. Cgroup v1 parsing fallback
+  const v1 = readContainerCgroupLimits((p) => {
+    if (p === '/sys/fs/cgroup/memory/memory.limit_in_bytes') return String(512 * 1024 * 1024);
+    if (p === '/sys/fs/cgroup/cpu/cpu.cfs_quota_us') return '200000';
+    if (p === '/sys/fs/cgroup/cpu/cpu.cfs_period_us') return '100000';
+    return null;
+  });
+  assert.equal(v1.memoryBytes, 512 * 1024 * 1024);
+  assert.equal(v1.cpuCores, 2);
+
+  // 3. computeRuntimeResourceBudget respects container cgroup ceilings and bounded env overrides
+  const constrained = computeRuntimeResourceBudget(
+    {
+      SANDBOX_MAX_MEMORY_MB: '256',
+      SANDBOX_MAX_CPU: '1',
+      SANDBOX_MAX_PROCS: '48',
+    },
+    {
+      cpuCount: 16,
+      totalMemoryBytes: 32 * 1024 * 1024 * 1024,
+      freeMemoryBytes: 16 * 1024 * 1024 * 1024,
+      rssBytes: 120 * 1024 * 1024,
+      cgroupLimits: { memoryBytes: 1024 * 1024 * 1024, cpuCores: 2 },
+    }
+  );
+  assert.equal(constrained.containerAware, true);
+  assert.equal(constrained.hostTotalMemoryMb, 1024);
+  assert.equal(constrained.hostCpuCount, 2);
+  assert.equal(constrained.sandboxMemoryPerProcessMb, 256);
+  assert.equal(constrained.sandboxCpuPerProcess, 1);
+  assert.equal(constrained.sandboxMaxProcsPerProcess, 48);
+  assert.ok(constrained.maxConcurrentSandboxes >= 1 && constrained.maxConcurrentSandboxes <= 4);
+  assert.ok(constrained.maxConcurrentAgentSessions >= 1);
+
+  // 4. AsyncSemaphore enforces bounded concurrency, FIFO release, abort, and timeout
+  const sem = new AsyncSemaphore(() => 1);
+  const rel1 = await sem.acquire();
+  assert.deepEqual(sem.getStats(), { active: 1, queued: 0, maxConcurrent: 1 });
+
+  await assert.rejects(
+    () => sem.acquire({ timeoutMs: 40 }),
+    /antrean eksekusi sandbox melebihi batas tunggu/i
+  );
+
+  const ac = new AbortController();
+  const queuedPromise = sem.acquire({ signal: ac.signal });
+  assert.equal(sem.getStats().queued, 1);
+  ac.abort();
+  await assert.rejects(() => queuedPromise, /dibatalkan/i);
+  assert.equal(sem.getStats().queued, 0);
+
+  let acquiredSecond = false;
+  const secondPromise = sem.acquire().then((rel2) => {
+    acquiredSecond = true;
+    return rel2;
+  });
+  assert.equal(acquiredSecond, false);
+  rel1();
+  const rel2 = await secondPromise;
+  assert.equal(acquiredSecond, true);
+  rel2();
+  assert.deepEqual(sem.getStats(), { active: 0, queued: 0, maxConcurrent: 1 });
+
+  // 5. Preview idle timeout and per-user concurrent preview limits stay bounded
+  assert.equal(getPreviewIdleTimeoutMs({}), 900_000);
+  assert.equal(getPreviewIdleTimeoutMs({ PREVIEW_IDLE_TIMEOUT_MS: '120000' }), 120_000);
+  assert.equal(getPreviewIdleTimeoutMs({ PREVIEW_IDLE_TIMEOUT_MS: 'invalid' }), 900_000);
+  assert.equal(getPreviewIdleTimeoutMs({ PREVIEW_IDLE_TIMEOUT_MS: '500' }), 900_000);
+  assert.equal(getMaxConcurrentPreviewsPerUser({}), 3);
+  assert.equal(getMaxConcurrentPreviewsPerUser({ PREVIEW_MAX_CONCURRENT_PER_USER: '5' }), 5);
+  assert.equal(getMaxConcurrentPreviewsPerUser({ PREVIEW_MAX_CONCURRENT_PER_USER: '0' }), 3);
+  assert.equal(getMaxConcurrentPreviewsPerUser({ PREVIEW_MAX_CONCURRENT_PER_USER: '999' }), 3);
+});
+

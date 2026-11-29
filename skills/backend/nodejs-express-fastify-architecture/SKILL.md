@@ -36,13 +36,13 @@ Inspect `server.ts` / entrypoint, middleware order, error handler, DB client, an
 5. Verify with automated API integration tests covering happy paths, 400 validation, 401/403 auth, and 404 boundaries.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
-- `build_project`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Map Express/Fastify routes, middleware chains, service modules, and DB repositories.
+- `read_file`: Inspect async error handling, body-size limits, auth middleware order, and CORS/CSRF rules.
+- `search_files`: Find unguarded async routes, synchronous crypto/FS calls, or missing schema checks.
+- `write_file`: Create modular route/service files and HTTP integration tests.
+- `edit_file`: Separate transport validation from business services and harden error handlers.
+- `run_tests`: Execute backend unit and HTTP integration tests.
+- `build_project`: Run TypeScript/bundle build to verify backend compilation.
 
 ## Best Practices
 - Use `Map` or `Object.create(null)` for dynamic lookup tables to prevent prototype pollution.

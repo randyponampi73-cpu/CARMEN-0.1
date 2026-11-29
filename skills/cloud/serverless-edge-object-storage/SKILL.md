@@ -36,12 +36,12 @@ Inspect runtime constraints (Web Fetch API vs Node.js APIs), storage bucket conf
 5. Minimize cold-start latency by keeping edge bundles lean and avoiding heavy top-level SDK imports.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate edge/serverless handlers, upload routes, and object-storage helper modules.
+- `read_file`: Inspect payload limits, presigned URL expirations, MIME validation, and cache headers.
+- `search_files`: Find Node-only APIs used in edge runtimes or direct unvalidated file-write paths.
+- `write_file`: Implement presigned-upload validators, content-type checks, and storage unit tests.
+- `edit_file`: Enforce short-lived signed URLs, size/type constraints, and immutable cache-control headers.
+- `run_tests`: Verify upload validation, MIME allowlists, and edge handler compatibility via tests.
 
 ## Best Practices
 - Validate uploaded object metadata server-side before marking attachments active in the database.

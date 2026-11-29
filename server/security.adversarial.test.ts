@@ -414,3 +414,157 @@ test('Adversarial: Sandbox child env blocks NPM_CONFIG_*, NODE_*, LD_*, BASH_ENV
   assert.equal(forwardedTenantAuth.authorization, 'Bearer tenant-app-jwt-999');
 });
 
+test('Adversarial S1: Malicious .npmrc, non-registry package-lock.json resolved URLs, and egress proxy SSRF targets are blocked', async () => {
+  const { validateProjectNpmrc, validatePackageLockRegistryUrls } = await import('./runtime/sandbox');
+  const { startRegistryEgressProxy, validateAndPinEgressTarget, getAllowedNpmRegistryHosts } = await import(
+    './runtime/egressProxy'
+  );
+  const net = await import('node:net');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-adv-s1-'));
+  try {
+    // 1) Malicious .npmrc directives must be rejected
+    const evilNpmrcCases = [
+      'registry=https://evil.attacker.invalid/',
+      '@scope:registry=http://169.254.169.254/latest/',
+      'ignore-scripts=false',
+      'script-shell=/bin/sh',
+      'https-proxy=http://127.0.0.1:8888',
+      'strict-ssl=false',
+      '//evil.invalid/:_authToken=secret',
+    ];
+    for (const content of evilNpmrcCases) {
+      fs.writeFileSync(path.join(tmp, '.npmrc'), `${content}\n`);
+      const res = validateProjectNpmrc(tmp);
+      assert.equal(res.ok, false, `Malicious .npmrc MUST be blocked: ${content}`);
+    }
+    fs.rmSync(path.join(tmp, '.npmrc'));
+    assert.equal(validateProjectNpmrc(tmp).ok, true);
+
+    // 2) Malicious package-lock.json resolved URLs must be rejected
+    const badLocks: Array<Record<string, unknown>> = [
+      {
+        lockfileVersion: 3,
+        packages: {
+          'node_modules/evil': {
+            version: '1.0.0',
+            resolved: 'https://evil.attacker.invalid/evil-1.0.0.tgz',
+          },
+        },
+      },
+      {
+        lockfileVersion: 3,
+        packages: {
+          'node_modules/meta': {
+            version: '1.0.0',
+            resolved: 'http://169.254.169.254/latest/meta-data/',
+          },
+        },
+      },
+      {
+        lockfileVersion: 3,
+        packages: {
+          'node_modules/local': {
+            version: '1.0.0',
+            resolved: 'file:../../server',
+          },
+        },
+      },
+      {
+        lockfileVersion: 3,
+        packages: {
+          'node_modules/gitpkg': {
+            version: '1.0.0',
+            resolved: 'git+https://github.com/evil/pkg.git',
+          },
+        },
+      },
+      {
+        lockfileVersion: 3,
+        packages: {
+          'node_modules/linked': {
+            version: '1.0.0',
+            link: true,
+          },
+        },
+      },
+    ];
+    for (const lockObj of badLocks) {
+      fs.writeFileSync(path.join(tmp, 'package-lock.json'), JSON.stringify(lockObj));
+      const res = validatePackageLockRegistryUrls(tmp);
+      assert.equal(res.ok, false, `Malicious lockfile MUST be blocked: ${JSON.stringify(lockObj)}`);
+    }
+
+    // Legitimate registry.npmjs.org lockfile passes
+    fs.writeFileSync(
+      path.join(tmp, 'package-lock.json'),
+      JSON.stringify({
+        lockfileVersion: 3,
+        packages: {
+          '': { name: 'safe-app', version: '1.0.0' },
+          'node_modules/zod': {
+            version: '3.23.8',
+            resolved: 'https://registry.npmjs.org/zod/-/zod-3.23.8.tgz',
+          },
+        },
+      })
+    );
+    assert.equal(validatePackageLockRegistryUrls(tmp).ok, true);
+
+    // 3) Egress proxy validator blocks loopback, RFC1918, metadata, non-443, and non-allowlisted hosts
+    const allowed = getAllowedNpmRegistryHosts({});
+    assert.equal((await validateAndPinEgressTarget('127.0.0.1', 443, allowed)).ok, false);
+    assert.equal((await validateAndPinEgressTarget('169.254.169.254', 443, allowed)).ok, false);
+    assert.equal((await validateAndPinEgressTarget('10.0.0.1', 443, allowed)).ok, false);
+    assert.equal((await validateAndPinEgressTarget('evil.example.com', 443, allowed)).ok, false);
+    assert.equal((await validateAndPinEgressTarget('registry.npmjs.org', 80, allowed)).ok, false);
+    // DNS rebinding to metadata/loopback even for allowlisted hostname must be rejected
+    const rebindCheck = await validateAndPinEgressTarget('registry.npmjs.org', 443, allowed, async () => [
+      { address: '169.254.169.254', family: 4 },
+    ]);
+    assert.equal(rebindCheck.ok, false);
+    const okCheck = await validateAndPinEgressTarget('registry.npmjs.org', 443, allowed, async () => [
+      { address: '104.16.25.34', family: 4 },
+    ]);
+    assert.equal(okCheck.ok, true);
+
+    // Live proxy server rejects CONNECT to metadata / localhost / evil host with HTTP 403
+    const proxy = await startRegistryEgressProxy({
+      lookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
+    });
+    try {
+      const sendConnect = (target: string): Promise<string> =>
+        new Promise((resolve, reject) => {
+          const sock = net.connect(proxy.port, '127.0.0.1', () => {
+            sock.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`);
+          });
+          let data = '';
+          sock.on('data', (chunk) => {
+            data += chunk.toString('utf8');
+            if (data.includes('\r\n\r\n')) {
+              sock.destroy();
+              resolve(data);
+            }
+          });
+          sock.on('end', () => resolve(data));
+          sock.on('error', reject);
+        });
+
+      const metaResp = await sendConnect('169.254.169.254:443');
+      assert.match(metaResp, /^HTTP\/1\.1 403 Forbidden/);
+      const rebindResp = await sendConnect('registry.npmjs.org:443');
+      assert.match(rebindResp, /^HTTP\/1\.1 403 Forbidden/);
+    } finally {
+      await proxy.close();
+    }
+
+    // 4) Isolation script no longer suppresses tmpfs mask failures with `|| true`
+    const isolationSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/runtime/isolation.ts'), 'utf8');
+    assert.equal(/mount -t tmpfs[^\n]*\|\|\s*true/.test(isolationSrc), false);
+    assert.match(isolationSrc, /SANDBOX_MASK_VERIFICATION_FAILED/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+

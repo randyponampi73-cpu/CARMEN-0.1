@@ -35,12 +35,12 @@ Inspect streaming endpoints, reverse proxy config (`Caddyfile`/Nginx), client SS
 4. Handle partial disconnects and client aborts gracefully without uncaught stream write errors.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Discover GraphQL schema/resolver files, SSE streaming routes, and WebSocket handlers.
+- `read_file`: Inspect heartbeat intervals, `AbortController` cleanup, query depth caps, and auth checks.
+- `search_files`: Trace `text/event-stream` flushes, event listener registrations, and disconnect hooks.
+- `write_file`: Add connection-lifecycle tests or DataLoader batching/query-complexity modules.
+- `edit_file`: Enforce depth/rate limits, clean socket teardown, and bounded event buffers.
+- `run_tests`: Execute integration tests covering stream aborts, reconnects, and resource limits.
 
 ## Best Practices
 - Use SSE over WebSockets for unidirectional server-to-client streaming (simpler auth, HTTP/2 multiplexing, proxy compatibility).

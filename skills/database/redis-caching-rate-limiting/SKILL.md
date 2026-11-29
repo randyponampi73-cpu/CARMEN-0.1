@@ -36,12 +36,12 @@ Inspect existing Redis client wrapper, key naming conventions, rate limiter, and
 5. Close Redis connections cleanly during server shutdown.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate Redis config helpers, rate-limiter middleware, and session/cache stores.
+- `read_file`: Audit key namespaces, TTL expirations, fail-open/fail-closed behavior, and TLS settings.
+- `search_files`: Find unbounded in-memory rate-limit maps or unprefixed cache keys.
+- `write_file`: Add rate-limiter unit tests and Redis fallback/health-check helpers.
+- `edit_file`: Enforce deterministic key prefixes, bounded TTLs, and graceful fallback when Redis is absent.
+- `run_tests`: Run rate-limiter, quota, and Redis configuration parsing tests.
 
 ## Best Practices
 - Add ±10% TTL jitter to prevent synchronized cache expiration storms.

@@ -36,12 +36,12 @@ Inspect existing server runtime, Redis/DB availability, job tables or queue libr
 5. Test retry, idempotency, and dead-letter transitions deterministically.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate worker scripts, job schedulers, async semaphores, and cache layers.
+- `read_file`: Inspect concurrency caps, retry/backoff policies, TTLs, and graceful shutdown hooks.
+- `search_files`: Find long-running synchronous work inside HTTP handlers or unbounded in-memory maps.
+- `write_file`: Implement bounded FIFO queues, idempotent job runners, or concurrency regression tests.
+- `edit_file`: Add retry jitter, dead-letter tracking, and cache invalidation on writes.
+- `run_tests`: Run concurrency and reliability tests to verify queue backpressure and recovery.
 
 ## Best Practices
 - Store minimal IDs in queue payloads and load fresh entity state inside the worker.

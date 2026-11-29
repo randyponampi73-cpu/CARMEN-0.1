@@ -36,13 +36,13 @@ Read `prisma/schema.prisma` or `src/db/schema.ts`, `drizzle.config.ts`, and repo
 5. Generate and review SQL migrations before applying them; never run destructive push commands on production.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_command`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate Prisma/Drizzle schema definitions, generated migration folders, and DB clients.
+- `read_file`: Inspect relation definitions, index annotations, transaction wrappers, and select projections.
+- `search_files`: Detect N+1 query loops, `SELECT *` over-fetching, or raw SQL string interpolation.
+- `write_file`: Add typed repository queries, migration files, and database integration tests.
+- `edit_file`: Optimize relational joins, add missing indexes, and enforce typed parameterized queries.
+- `run_command`: Run ORM schema validation or migration diff checks inside the sandbox.
+- `run_tests`: Execute repository and migration tests to confirm schema and query integrity.
 
 ## Best Practices
 - Prefer Drizzle SQL-like joins or Prisma `include`/`select` with bounded `take` limits to prevent unbounded result sets.

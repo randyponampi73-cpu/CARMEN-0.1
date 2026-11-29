@@ -36,12 +36,12 @@ Inspect directory layout, module imports, shared types, database layer, and runt
 5. Document architectural invariants and verify builds/tests remain green after each incremental refactor.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `validate_project`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Survey top-level domain folders, shared contracts, and transport/persistence layers.
+- `read_file`: Inspect module public entry points and repository boundaries for layering leaks.
+- `search_files`: Detect circular imports or direct database calls leaking into HTTP/UI layers.
+- `write_file`: Create clean module interfaces, domain services, or repository adapters.
+- `edit_file`: Refactor tight cross-module dependencies behind explicit boundary interfaces.
+- `validate_project`: Verify project structure, syntax, and configuration remain valid after refactoring.
 
 ## Best Practices
 - Start with a well-structured modular monolith before paying microservices network overhead.

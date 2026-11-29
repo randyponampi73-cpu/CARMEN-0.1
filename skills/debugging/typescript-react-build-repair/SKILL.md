@@ -36,13 +36,13 @@ Read exact compiler/bundler/browser error output, `tsconfig.json`, `vite.config.
 5. Re-run typecheck, lint, and build to confirm zero remaining errors.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `build_project`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_logs`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate `tsconfig.json`, Vite config, and frontend component/type files.
+- `read_file`: Read exact lines reported by `tsc`, Vite/esbuild, or React error boundaries.
+- `search_files`: Find mismatched prop types, stale imports, or duplicate symbol declarations.
+- `edit_file`: Fix strict TypeScript types, broken imports, and React hook/render bugs without `any`.
+- `build_project`: Re-run typecheck and Vite production build to verify zero errors.
+- `run_tests`: Execute affected frontend/shared unit tests to confirm zero regressions.
+- `read_logs`: Inspect build output and preview runtime errors for remaining diagnostics.
 
 ## Best Practices
 - Keep shared frontend/backend utilities strictly runtime-neutral (`shared/` without `node:*` imports).

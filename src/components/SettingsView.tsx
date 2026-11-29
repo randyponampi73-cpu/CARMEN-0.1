@@ -47,7 +47,7 @@ interface SettingsViewProps {
   onSelectAccentColor?: (id: AccentColorId) => void;
   onRefreshKeysAndModels: (forceRefresh?: boolean) => Promise<void>;
   onUpdateProfile: (patch: Partial<UserProfile>) => Promise<void>;
-  onDeleteAccount: () => Promise<void>;
+  onDeleteAccount: (password: string) => Promise<void>;
 }
 
 type SettingsTab = 'providers' | 'models' | 'appearance' | 'account';
@@ -104,6 +104,7 @@ export function SettingsView({
   const [modelSearch, setModelSearch] = useState('');
   const [showAllCatalogModels, setShowAllCatalogModels] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState('');
+  const [deletePassword, setDeletePassword] = useState('');
 
   const selectedModalProviderMeta = useMemo(
     () => PROVIDER_CATALOG_META.find((p) => p.id === formProvider),
@@ -338,8 +339,9 @@ export function SettingsView({
     setDeleteAccountError(null);
     setDeletingAccount(true);
     try {
-      await onDeleteAccount();
+      await onDeleteAccount(deletePassword);
       setConfirmDeleteAccountOpen(false);
+      setDeletePassword('');
     } catch (err) {
       setDeleteAccountError(err instanceof Error ? err.message : t.accountDeleteFail);
     } finally {
@@ -1012,9 +1014,18 @@ export function SettingsView({
                     aria-label={t.deleteAccountAria}
                     className="h-10 sm:h-8 flex-1 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 text-[16px] sm:text-[13px] font-mono text-[var(--text)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
                   />
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    value={deletePassword}
+                    onChange={(e) => setDeletePassword(e.target.value)}
+                    placeholder={t.authPasswordLabel}
+                    aria-label={t.authPasswordLabel}
+                    className="h-10 sm:h-8 flex-1 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 text-[16px] sm:text-[13px] text-[var(--text)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
+                  />
                   <button
                     type="button"
-                    disabled={deleteConfirm !== 'HAPUS' || deletingAccount}
+                    disabled={deleteConfirm !== 'HAPUS' || !deletePassword || deletingAccount}
                     onClick={() => {
                       setDeleteAccountError(null);
                       setConfirmDeleteAccountOpen(true);

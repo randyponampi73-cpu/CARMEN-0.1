@@ -36,12 +36,12 @@ Inspect memory/handoff modules (`server/agent/projectMemory.ts`), database exten
 5. Require grounded citations and evaluate retrieval precision/recall on golden query sets.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate retrieval pipelines, chunking utilities, and project memory/handoff modules.
+- `read_file`: Review token-budget caps, chunk overlap parameters, and citation formatting logic.
+- `search_files`: Find prompt injection points where retrieved context or memory blocks are serialized.
+- `write_file`: Implement deterministic chunkers, context rankers, or retrieval evaluation tests.
+- `edit_file`: Tighten context compaction budgets and preserve source citations during summarization.
+- `run_tests`: Verify retrieval relevance, token-budget enforcement, and memory handoff tests.
 
 ## Best Practices
 - Store embedding model name + dimension alongside vectors so re-indexing on model upgrades is clean.

@@ -37,14 +37,14 @@ Read `package.json`, `tsconfig.json`, and existing component/type definitions to
 6. Run typecheck, build, and targeted component/unit tests to verify zero regressions.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `build_project`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
-- `validate_project`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Map React components, custom hooks, API clients, and shared TypeScript types.
+- `read_file`: Inspect state lifecycles, `useEffect` dependencies, cleanup callbacks, and prop contracts.
+- `search_files`: Locate unsafe type casts, dead buttons, or unguarded async state updates.
+- `write_file`: Create focused, strictly typed React components, hooks, or pure logic modules.
+- `edit_file`: Fix stale closures, loading/empty/error states, and component prop typing.
+- `build_project`: Run `tsc` and Vite build to confirm zero type or bundle errors.
+- `run_tests`: Execute unit tests for extracted pure UI/state logic.
+- `validate_project`: Confirm workspace HTML/package/runtime validation passes.
 
 ## Best Practices
 - Prefer composition (`children`, render slots) over deeply nested boolean prop matrices.

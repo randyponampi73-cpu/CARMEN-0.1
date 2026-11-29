@@ -30,6 +30,12 @@ import type {
   TriState,
   UserProfile,
 } from '../types';
+import {
+  isEncryptedIndexedDbVaultSupported,
+  LEGACY_LOCAL_KEYS_STORAGE,
+  readEncryptedVaultItems,
+  writeEncryptedVaultItems,
+} from './localKeyVault';
 
 let inMemorySessionToken: string | null = null;
 let unauthorizedHandler: ((message: string) => void) | null = null;
@@ -111,6 +117,7 @@ export interface WorkspacePayload {
   previewOrigin?: string;
   runtimeStatus: 'running' | 'error';
   runtimeError: string | null;
+  agentActive?: boolean;
   files: ProjectFile[];
   messages: ChatMessage[];
   versions: ProjectVersion[];
@@ -183,14 +190,23 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
-  deleteAccount: async () => {
-    const res = await request<{ ok: boolean }>('/api/auth/account', { method: 'DELETE' });
+  deleteAccount: async (password: string) => {
+    const res = await request<{ ok: boolean }>('/api/auth/account', {
+      method: 'DELETE',
+      body: JSON.stringify({ password }),
+    });
     setSessionToken(null);
     return res;
   },
 
   // Providers & Keys
-  listKeys: () => request<{ keys: ProviderKeyRecord[]; masterKeyConfigured?: boolean }>('/api/providers/keys'),
+  listKeys: () =>
+    request<{
+      keys: ProviderKeyRecord[];
+      masterKeyConfigured?: boolean;
+      undecryptableKeyIds?: string[];
+      decryptionWarning?: string | null;
+    }>('/api/providers/keys'),
   downloadProjectZip: async (projectId: string) => {
     const res = await fetch(`/api/projects/${projectId}/export.zip`, {
       credentials: 'include',
@@ -547,9 +563,9 @@ export const api = {
     ),
 };
 
-// Local-only key storage in browser localStorage (Mode "Key hanya di perangkat" KEY-8)
-const LOCAL_KEYS_STORAGE = 'carmen_local_only_keys_v1';
-
+// S7: Local-only key storage backed by WebCrypto AES-256-GCM encrypted IndexedDB
+// (with non-extractable CryptoKey). Legacy plaintext localStorage keys are automatically
+// migrated into the encrypted IndexedDB vault and purged from localStorage.
 export interface LocalOnlyKey {
   id: string;
   provider: ProviderType;
@@ -568,38 +584,105 @@ export interface LocalOnlyKey {
   createdAt: string;
 }
 
-export function loadLocalOnlyKeys(): LocalOnlyKey[] {
+let localKeysMemoryCache: LocalOnlyKey[] = [];
+let localKeysHydrated = false;
+let localKeysHydrationPromise: Promise<LocalOnlyKey[]> | null = null;
+let localKeysVaultPersistent = isEncryptedIndexedDbVaultSupported();
+
+function sanitizeLocalOnlyKeyList(raw: unknown): LocalOnlyKey[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (item): item is LocalOnlyKey =>
+      Boolean(item) &&
+      typeof item === 'object' &&
+      typeof (item as LocalOnlyKey).id === 'string' &&
+      typeof (item as LocalOnlyKey).provider === 'string' &&
+      typeof (item as LocalOnlyKey).apiKey === 'string'
+  );
+}
+
+function readAndPurgeLegacyLocalStorageKeys(): LocalOnlyKey[] {
   try {
-    const raw = localStorage.getItem(LOCAL_KEYS_STORAGE);
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(LEGACY_LOCAL_KEYS_STORAGE);
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is LocalOnlyKey =>
-        Boolean(item) &&
-        typeof item === 'object' &&
-        typeof item.id === 'string' &&
-        typeof item.provider === 'string' &&
-        typeof item.apiKey === 'string'
-    );
+    const parsed = sanitizeLocalOnlyKeyList(JSON.parse(raw));
+    localStorage.removeItem(LEGACY_LOCAL_KEYS_STORAGE);
+    return parsed;
   } catch {
     return [];
   }
 }
 
-function writeLocalOnlyKeysStorage(items: LocalOnlyKey[]): void {
-  try {
-    localStorage.setItem(LOCAL_KEYS_STORAGE, JSON.stringify(items));
-  } catch {
-    throw new Error(
-      'Penyimpanan lokal browser (localStorage) dibatasi atau penuh. Pastikan izin penyimpanan aktif atau simpan key terenkripsi di server.'
-    );
+export function isLocalOnlyVaultPersistent(): boolean {
+  return localKeysVaultPersistent;
+}
+
+export async function hydrateLocalOnlyKeys(): Promise<LocalOnlyKey[]> {
+  if (localKeysHydrated) return localKeysMemoryCache.slice();
+  if (localKeysHydrationPromise) return localKeysHydrationPromise;
+
+  localKeysHydrationPromise = (async () => {
+    try {
+      const legacyItems = readAndPurgeLegacyLocalStorageKeys();
+      const { items, supported } = await readEncryptedVaultItems<LocalOnlyKey>();
+      localKeysVaultPersistent = supported;
+
+      const vaultItems = sanitizeLocalOnlyKeyList(items || []);
+      // Merge any newly migrated legacy items without duplicating IDs
+      const mergedMap = new Map<string, LocalOnlyKey>();
+      for (const item of vaultItems) mergedMap.set(item.id, item);
+      for (const item of legacyItems) {
+        if (!mergedMap.has(item.id)) mergedMap.set(item.id, item);
+      }
+      // Also preserve any keys added in-memory before hydration finished
+      for (const item of localKeysMemoryCache) {
+        mergedMap.set(item.id, item);
+      }
+
+      const merged = Array.from(mergedMap.values());
+      localKeysMemoryCache = merged;
+      localKeysHydrated = true;
+
+      if (supported && legacyItems.length > 0) {
+        await writeEncryptedVaultItems(merged);
+      }
+      return merged.slice();
+    } catch {
+      localKeysVaultPersistent = false;
+      localKeysHydrated = true;
+      return localKeysMemoryCache.slice();
+    } finally {
+      localKeysHydrationPromise = null;
+    }
+  })();
+
+  return localKeysHydrationPromise;
+}
+
+export function loadLocalOnlyKeys(): LocalOnlyKey[] {
+  return localKeysMemoryCache.slice();
+}
+
+function persistLocalOnlyKeysAsync(items: LocalOnlyKey[]): void {
+  localKeysMemoryCache = items.slice();
+  localKeysHydrated = true;
+  if (!isEncryptedIndexedDbVaultSupported()) {
+    localKeysVaultPersistent = false;
+    return;
   }
+  void writeEncryptedVaultItems(items)
+    .then(({ persisted }) => {
+      localKeysVaultPersistent = persisted;
+    })
+    .catch(() => {
+      localKeysVaultPersistent = false;
+    });
 }
 
 export function saveLocalOnlyKey(item: LocalOnlyKey): void {
   const existing = loadLocalOnlyKeys().filter((k) => k.id !== item.id);
-  writeLocalOnlyKeysStorage([item, ...existing]);
+  persistLocalOnlyKeysAsync([item, ...existing]);
 }
 
 export function updateLocalOnlyKey(
@@ -616,10 +699,10 @@ export function updateLocalOnlyKey(
       keyLast4: nextApiKey.slice(-4),
     };
   });
-  writeLocalOnlyKeysStorage(updated);
+  persistLocalOnlyKeysAsync(updated);
 }
 
 export function removeLocalOnlyKey(id: string): void {
   const existing = loadLocalOnlyKeys().filter((k) => k.id !== id);
-  writeLocalOnlyKeysStorage(existing);
+  persistLocalOnlyKeysAsync(existing);
 }

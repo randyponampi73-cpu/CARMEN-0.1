@@ -36,12 +36,12 @@ Inspect `server/providers/*`, `shared/modelIdentity.ts`, model catalog, and `ser
 5. Scrub all API keys and auth headers from error strings before logging or streaming to clients.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Inventory provider adapters, model catalogs, and router modules under `server/providers/`.
+- `read_file`: Inspect SSE chunk parsing, tool-call schema conversion, and error classification logic.
+- `search_files`: Find provider-specific payload fields (`max_tokens`, `thoughtSignature`, tool IDs) across adapters.
+- `write_file`: Add unit test fixtures for malformed SSE chunks, truncation, or provider failover cases.
+- `edit_file`: Normalize streaming events, retry rules, and fallback routing in provider adapters.
+- `run_tests`: Run provider adapter and router unit tests to verify streaming and error mapping.
 
 ## Best Practices
 - Always pass `AbortSignal` into upstream `fetch` requests so user cancellation terminates billing immediately.

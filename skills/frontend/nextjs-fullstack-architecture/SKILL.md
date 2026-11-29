@@ -36,13 +36,13 @@ Inspect `next.config.*`, `app/` layout hierarchy, middleware/proxy configuration
 5. Eliminate hydration mismatches by avoiding non-deterministic `Date.now()`, `Math.random()`, or `window` reads during initial render.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `build_project`: Used during inspection, implementation, or verification steps as appropriate.
-- `validate_project`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Map `app/` routes, layouts, Server/Client components, and `api/` route handlers.
+- `read_file`: Inspect `"use client"` boundaries, Server Action auth checks, and caching directives.
+- `search_files`: Find browser-only globals in Server Components or server secrets imported by clients.
+- `write_file`: Create modular route segments, Server Actions, or typed data-fetching loaders.
+- `edit_file`: Fix hydration mismatches, tighten auth guards, and align `revalidatePath`/`revalidateTag`.
+- `build_project`: Run production build to confirm SSR, RSC boundaries, and route bundling succeed.
+- `validate_project`: Verify project files, `package.json`, and entry integrity.
 
 ## Best Practices
 - Co-locate `loading.tsx`, `error.tsx`, and `not-found.tsx` per route segment.

@@ -36,12 +36,12 @@ Inspect target module contracts, external dependencies, and existing test fixtur
 5. Cover boundary matrices: empty, null/undefined, max length, malformed input, duplicate items, and permission denied.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Identify pure logic modules, boundary adapters, and existing `*.test.ts` suites.
+- `read_file`: Review test assertions to eliminate tautologies and identify uncovered error branches.
+- `search_files`: Find skipped tests, over-mocked internals, or untested security/validation paths.
+- `write_file`: Write focused failing regression tests first before implementing minimal fixes.
+- `edit_file`: Refactor pure logic for testability and replace brittle mocks with realistic boundary fakes.
+- `run_tests`: Run unit and integration test suites to verify red-to-green transitions.
 
 ## Best Practices
 - Design pure core functions so 80%+ of business rules need zero mocks at all.

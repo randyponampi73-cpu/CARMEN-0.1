@@ -52,6 +52,7 @@ const DEFAULT_COOLDOWNS: Record<ProviderErrorCode, number> = {
   PROVIDER_DOWN: 30_000,
   MODEL_NOT_FOUND: 300_000,
   CONTEXT_TOO_LONG: 0,
+  TOOL_ARGS_TRUNCATED: 0,
   AUTH_INVALID: 600_000,
   UNKNOWN: 15_000,
 };
@@ -94,6 +95,13 @@ export function classifyFallbackEligibility(errorCode: ProviderErrorCode): Fallb
       return {
         shouldFallback: true,
         reason: 'Konteks melebihi kapasitas model — beralih ke model dengan jendela konteks lebih besar.',
+        cooldownMs: 0,
+        skipSameProviderKey: false,
+      };
+    case 'TOOL_ARGS_TRUNCATED':
+      return {
+        shouldFallback: false,
+        reason: 'Argumen tool terpotong oleh batas output token — coba ulang di model yang sama dengan perubahan lebih kecil.',
         cooldownMs: 0,
         skipSameProviderKey: false,
       };

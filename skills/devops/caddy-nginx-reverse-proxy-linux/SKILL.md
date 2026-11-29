@@ -36,12 +36,12 @@ Read `Caddyfile`, `docker-compose.yml`, server port/trust-proxy settings, and SS
 5. Harden Linux systemd units with `NoNewPrivileges=true`, `ProtectSystem=strict`, and dedicated non-root service user.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `validate_project`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate `Caddyfile`, Nginx configs, `Dockerfile`, and `docker-compose.yml`.
+- `read_file`: Audit SSE buffering flags (`flush_interval -1`), proxy headers, TLS, and non-root user config.
+- `search_files`: Find stale route rules (e.g. removed endpoints), missing `X-Forwarded-For`, or weak headers.
+- `write_file`: Author hardened proxy configs, seccomp profiles, or systemd/compose deployment files.
+- `edit_file`: Update reverse-proxy route matching, security headers, and streaming timeouts.
+- `validate_project`: Confirm workspace configs remain structurally valid after edits.
 
 ## Best Practices
 - Separate static asset caching rules (`/assets/*`, `/logos/*`) from dynamic `/api/*` no-store routes.

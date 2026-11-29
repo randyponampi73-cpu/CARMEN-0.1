@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   email TEXT UNIQUE NOT NULL,
+  email_canonical TEXT,
   password_hash TEXT NOT NULL,
   name TEXT NOT NULL,
   locale TEXT NOT NULL DEFAULT 'id',
@@ -252,6 +253,15 @@ CREATE TABLE IF NOT EXISTS skill_install_history (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS project_version_blobs (
+  hash TEXT PRIMARY KEY,
+  content TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_users_email_canonical ON users(email_canonical);
+CREATE INDEX IF NOT EXISTS idx_provider_keys_user_id ON provider_keys(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 CREATE INDEX IF NOT EXISTS idx_projects_user_id ON projects(user_id);
 CREATE INDEX IF NOT EXISTS idx_project_files_project_id ON project_files(project_id);
 CREATE INDEX IF NOT EXISTS idx_project_versions_project_id ON project_versions(project_id);
@@ -277,7 +287,8 @@ VALUES
   ('005_hash_session_tokens', 'Store SHA-256 digest in sessions.token instead of plaintext tokens'),
   ('006_shared_key_usage_metering', 'Add tokens_used and estimated_cost_usd metering columns to shared_key_usage'),
   ('007_skills_system', 'Add CARMEN Skill Intelligence System tables'),
-  ('008_skill_install_history', 'Add skill_install_history audit table')
+  ('008_skill_install_history', 'Add skill_install_history audit table'),
+  ('009_auth_email_canonical_and_indexes', 'Add indexed email_canonical column on users, missing provider_keys/sessions indexes, and version blob deduplication table')
 ON CONFLICT (version) DO NOTHING;
 
 -- Core platform tables remain strictly in the platform schema (`users`, `sessions`, `projects`, `provider_keys`).

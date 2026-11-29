@@ -36,12 +36,12 @@ Read `index.html`, `public/manifest.*`, CSS safe-area helpers, and responsive na
 5. Verify rendered mobile layout at 390x844 and 360x800 with zero horizontal overflow.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `build_project`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate `index.html`, web manifest, service worker, and responsive layout components.
+- `read_file`: Check viewport meta tags, `env(safe-area-inset-*)`, touch-target sizes, and drawer breakpoints.
+- `search_files`: Find fixed pixel widths causing horizontal overflow at 390px or tiny `<44px` tap targets.
+- `write_file`: Add PWA manifest/icon definitions or mobile-responsive drawer/navigation components.
+- `edit_file`: Fix responsive grid breakpoints, safe-area spacing, and offline fallback states.
+- `build_project`: Verify production Vite build and asset paths compile cleanly.
 
 ## Best Practices
 - Use `env(safe-area-inset-top)` and `env(safe-area-inset-bottom)` on sticky headers and bottom drawers.

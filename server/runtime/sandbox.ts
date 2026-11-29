@@ -24,8 +24,188 @@ import {
   type SandboxIsolationDriver,
   type TrackedProcessInfo,
 } from './isolation';
+import {
+  getAllowedNpmRegistryHosts,
+  startRegistryEgressProxy,
+  type RegistryEgressProxyHandle,
+} from './egressProxy';
 import { invalidatePreviewCache } from './preview';
 import { sandboxExecutionSemaphore } from './resourceBudget';
+
+const FORBIDDEN_NPMRC_DIRECTIVES = new Set([
+  'registry',
+  'proxy',
+  'https-proxy',
+  'http-proxy',
+  'noproxy',
+  'ca',
+  'cafile',
+  'strict-ssl',
+  'ignore-scripts',
+  'script-shell',
+  'onload-script',
+  'shell',
+  'prefix',
+  'cache',
+  'userconfig',
+  'globalconfig',
+  'before',
+  'init-module',
+]);
+
+const DISALLOWED_DEP_SPEC_PATTERN = /^(?:file:|git\+|git:\/\/|https?:\/\/|ssh:\/\/|github:|bitbucket:|gitlab:|link:|portal:|workspace:)/i;
+
+/**
+ * Validates project .npmrc (if present) and rejects any directives that could redirect
+ * package downloads, disable TLS/script protections, or hijack npm execution.
+ */
+export function validateProjectNpmrc(workspaceDir: string): { ok: true } | { ok: false; reason: string } {
+  const npmrcPath = path.join(workspaceDir, '.npmrc');
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(npmrcPath);
+  } catch {
+    return { ok: true };
+  }
+  if (stat.isSymbolicLink()) {
+    return { ok: false, reason: 'File .npmrc berbentuk symlink ditolak oleh kebijakan keamanan sandbox.' };
+  }
+  if (!stat.isFile()) {
+    return { ok: true };
+  }
+  let raw: string;
+  try {
+    raw = fs.readFileSync(npmrcPath, 'utf8');
+  } catch {
+    return { ok: false, reason: 'Gagal membaca .npmrc untuk validasi keamanan.' };
+  }
+  const lines = raw.split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+    const eqIdx = trimmed.indexOf('=');
+    const key = (eqIdx >= 0 ? trimmed.slice(0, eqIdx) : trimmed).trim().toLowerCase();
+    if (
+      FORBIDDEN_NPMRC_DIRECTIVES.has(key) ||
+      key.endsWith(':registry') ||
+      key.startsWith('//') ||
+      key.includes('_auth') ||
+      key.includes('script')
+    ) {
+      return {
+        ok: false,
+        reason: `Direktif "${key}" di .npmrc proyek ditolak oleh kebijakan keamanan sandbox.`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Validates package-lock.json, npm-shrinkwrap.json, and package.json dependency sources so
+ * every `resolved` URL points strictly to an allowlisted public HTTPS npm registry.
+ */
+export function validatePackageLockRegistryUrls(
+  workspaceDir: string,
+  allowedHosts: Set<string> = getAllowedNpmRegistryHosts()
+): { ok: true } | { ok: false; reason: string } {
+  const checkResolvedUrl = (rawUrl: unknown, sourceFile: string, pkgName: string): string | null => {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+    const value = rawUrl.trim();
+    if (DISALLOWED_DEP_SPEC_PATTERN.test(value) && !/^https:\/\//i.test(value)) {
+      return `Entri resolved non-registry "${value}" pada ${sourceFile} (${pkgName}) ditolak.`;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(value);
+    } catch {
+      return `URL resolved tidak valid "${value}" pada ${sourceFile} (${pkgName}).`;
+    }
+    if (parsed.protocol !== 'https:') {
+      return `Entri resolved wajib HTTPS pada ${sourceFile} (${pkgName}): ${value}`;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!allowedHosts.has(host)) {
+      return `Host registry "${host}" pada ${sourceFile} (${pkgName}) tidak berada dalam allowlist registry resmi.`;
+    }
+    return null;
+  };
+
+  for (const lockName of ['package-lock.json', 'npm-shrinkwrap.json']) {
+    const lockPath = path.join(workspaceDir, lockName);
+    if (!fs.existsSync(lockPath)) continue;
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(lockPath);
+    } catch {
+      continue;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return { ok: false, reason: `${lockName} berbentuk symlink atau tidak valid.` };
+    }
+    let parsedLock: Record<string, unknown>;
+    try {
+      parsedLock = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as Record<string, unknown>;
+    } catch {
+      return { ok: false, reason: `${lockName} tidak dapat diparsing sebagai JSON yang valid.` };
+    }
+
+    if (parsedLock.packages && typeof parsedLock.packages === 'object') {
+      for (const [pkgPath, entry] of Object.entries(parsedLock.packages as Record<string, unknown>)) {
+        if (!entry || typeof entry !== 'object') continue;
+        const rec = entry as Record<string, unknown>;
+        if (rec.link === true) {
+          return { ok: false, reason: `Entri symlink/link pada ${lockName} (${pkgPath || 'root'}) ditolak.` };
+        }
+        const err = checkResolvedUrl(rec.resolved, lockName, pkgPath || 'root');
+        if (err) return { ok: false, reason: err };
+      }
+    }
+
+    const walkDeps = (depsObj: unknown, depth = 0): string | null => {
+      if (!depsObj || typeof depsObj !== 'object' || depth > 25) return null;
+      for (const [depName, depVal] of Object.entries(depsObj as Record<string, unknown>)) {
+        if (!depVal || typeof depVal !== 'object') continue;
+        const rec = depVal as Record<string, unknown>;
+        const err = checkResolvedUrl(rec.resolved, lockName, depName);
+        if (err) return err;
+        if (typeof rec.version === 'string' && DISALLOWED_DEP_SPEC_PATTERN.test(rec.version.trim())) {
+          return `Sumber dependensi non-registry "${rec.version}" pada ${lockName} (${depName}) ditolak.`;
+        }
+        const nestedErr = walkDeps(rec.dependencies, depth + 1);
+        if (nestedErr) return nestedErr;
+      }
+      return null;
+    };
+    const depErr = walkDeps(parsedLock.dependencies);
+    if (depErr) return { ok: false, reason: depErr };
+  }
+
+  const pkgPath = path.join(workspaceDir, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const parsedPkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as Record<string, unknown>;
+      for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+        const map = parsedPkg[field];
+        if (!map || typeof map !== 'object') continue;
+        for (const [depName, spec] of Object.entries(map as Record<string, unknown>)) {
+          if (typeof spec === 'string' && DISALLOWED_DEP_SPEC_PATTERN.test(spec.trim())) {
+            return {
+              ok: false,
+              reason: `Sumber dependensi non-registry "${spec}" untuk "${depName}" di package.json ditolak.`,
+            };
+          }
+        }
+      }
+    } catch {
+      // package.json JSON syntax handled by npm/validate_project
+    }
+  }
+
+  return { ok: true };
+}
+
+const activeProjectCommands = new Map<string, { caller: string; command: string; startedAt: number }>();
 
 fs.mkdirSync(SANDBOX_DIR, { recursive: true });
 
@@ -51,7 +231,7 @@ export interface ProjectRuntime {
   runCommandAsync(
     projectId: string,
     cmd: string,
-    options?: { signal?: AbortSignal; timeoutMs?: number }
+    options?: { signal?: AbortSignal; timeoutMs?: number; caller?: 'agent' | 'terminal' | 'deploy' | 'install' }
   ): Promise<CommandExecutionResult>;
   stopRunningProcess(projectId: string): boolean;
   stopAllProcesses(): void;
@@ -961,7 +1141,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
   async runCommandAsync(
     projectId: string,
     cmd: string,
-    options: { signal?: AbortSignal; timeoutMs?: number } = {}
+    options: { signal?: AbortSignal; timeoutMs?: number; caller?: 'agent' | 'terminal' | 'deploy' | 'install' } = {}
   ): Promise<CommandExecutionResult> {
     const start = Date.now();
     let releaseSlot: () => void;
@@ -1014,7 +1194,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
   private async runCommandOnce(
     projectId: string,
     cmd: string,
-    options: { signal?: AbortSignal; timeoutMs?: number } = {}
+    options: { signal?: AbortSignal; timeoutMs?: number; caller?: string } = {}
   ): Promise<CommandExecutionResult> {
     const start = Date.now();
     const check = validateSandboxCommand(cmd);
@@ -1083,9 +1263,19 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     const { tmpDir, npmCacheDir } = getWorkspacePaths(projectId);
     const { env, secretValues } = await buildSanitizedChildEnvAsync(projectId, workspaceDir, tmpDir, npmCacheDir);
 
-    // Stop any previous running process group for this project before launching a new one
-    if (processRegistry.listProjectProcesses(projectId).length > 0) {
-      this.stopRunningProcess(projectId);
+    // Serialize command execution per project so terminal/run and agent commands never kill each other mid-flight (A4)
+    const activeCmd = activeProjectCommands.get(projectId);
+    if (activeCmd) {
+      const busyMsg = `Sandbox proyek sedang sibuk menjalankan perintah (${activeCmd.caller}: "${activeCmd.command}"). Tunggu hingga selesai sebelum menjalankan perintah baru.`;
+      this.appendLog(projectId, processName, 'error', busyMsg);
+      return {
+        ok: false,
+        output: busyMsg,
+        stdout: '',
+        stderr: busyMsg,
+        exitCode: 16,
+        durationMs: Date.now() - start,
+      };
     }
 
     const finalBin = parsed.bin!;
@@ -1102,9 +1292,71 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
       }
     }
 
+    // S1b: Validate .npmrc and package-lock.json resolved URLs before allowing any package installation
+    if (isPkgInstall) {
+      const npmrcCheck = validateProjectNpmrc(workspaceDir);
+      if (!npmrcCheck.ok) {
+        this.appendLog(projectId, processName, 'error', npmrcCheck.reason);
+        return {
+          ok: false,
+          output: npmrcCheck.reason,
+          stdout: '',
+          stderr: npmrcCheck.reason,
+          exitCode: 126,
+          durationMs: Date.now() - start,
+        };
+      }
+      const lockCheck = validatePackageLockRegistryUrls(workspaceDir);
+      if (!lockCheck.ok) {
+        this.appendLog(projectId, processName, 'error', lockCheck.reason);
+        return {
+          ok: false,
+          output: lockCheck.reason,
+          stdout: '',
+          stderr: lockCheck.reason,
+          exitCode: 126,
+          durationMs: Date.now() - start,
+        };
+      }
+    }
+
     // Network access is disabled by default for all arbitrary code execution (node, npm test, npm run, npx, git).
-    // Only package install/ci (with --ignore-scripts enforced) may use network unless CARMEN_SANDBOX_OFFLINE_ONLY=1.
+    // Only package install/ci (with --ignore-scripts enforced) may use network via the allowlisted egress proxy unless CARMEN_SANDBOX_OFFLINE_ONLY=1.
     const allowNetwork = isPkgInstall && process.env.CARMEN_SANDBOX_OFFLINE_ONLY !== '1';
+    const forcedRegistry = 'https://registry.npmjs.org/';
+    let egressProxy: RegistryEgressProxyHandle | null = null;
+    const effectiveEnv: NodeJS.ProcessEnv = { ...env };
+
+    if (isPkgInstall) {
+      effectiveEnv.npm_config_registry = forcedRegistry;
+      effectiveEnv.npm_config_userconfig = '/dev/null';
+      effectiveEnv.npm_config_ignore_scripts = process.env.CARMEN_SANDBOX_ALLOW_NPM_SCRIPTS === '1' ? 'false' : 'true';
+      if (isNpmInstall) {
+        if (!finalArgs.some((a) => a.startsWith('--registry'))) {
+          finalArgs.push(`--registry=${forcedRegistry}`);
+        }
+        if (!finalArgs.some((a) => a.startsWith('--userconfig'))) {
+          finalArgs.push('--userconfig=/dev/null');
+        }
+      }
+      if (allowNetwork) {
+        egressProxy = await startRegistryEgressProxy();
+        effectiveEnv.HTTP_PROXY = egressProxy.url;
+        effectiveEnv.HTTPS_PROXY = egressProxy.url;
+        effectiveEnv.http_proxy = egressProxy.url;
+        effectiveEnv.https_proxy = egressProxy.url;
+        effectiveEnv.NO_PROXY = '';
+        effectiveEnv.no_proxy = '';
+        effectiveEnv.npm_config_proxy = egressProxy.url;
+        effectiveEnv.npm_config_https_proxy = egressProxy.url;
+        if (isNpmInstall) {
+          finalArgs.push(`--proxy=${egressProxy.url}`, `--https-proxy=${egressProxy.url}`);
+        }
+      }
+    }
+
+    const callerLabel = options.caller || processName;
+    activeProjectCommands.set(projectId, { caller: callerLabel, command: trimmed, startedAt: Date.now() });
 
     const timeoutMs =
       options.timeoutMs ?? (processName === 'install' ? INSTALL_CMD_TIMEOUT_MS : DEFAULT_CMD_TIMEOUT_MS);
@@ -1117,6 +1369,15 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
       let killed = false;
       let settled = false;
 
+      const releaseResources = () => {
+        activeProjectCommands.delete(projectId);
+        if (egressProxy) {
+          const proxyToClose = egressProxy;
+          egressProxy = null;
+          void proxyToClose.close().catch(() => {});
+        }
+      };
+
       let handle: ReturnType<typeof spawnIsolatedProcess>;
       try {
         handle = spawnIsolatedProcess({
@@ -1125,12 +1386,13 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
           args: finalArgs,
           workspaceDir,
           tmpDir,
-          env,
+          env: effectiveEnv,
           timeoutMs,
           allowNetwork,
           label: trimmed,
         });
       } catch (err) {
+        releaseResources();
         const reason = err instanceof Error ? err.message : 'Isolasi OS sandbox tidak tersedia.';
         lastRuntimeErrors.set(projectId, reason.slice(0, 600));
         this.appendLog(projectId, processName, 'error', reason);
@@ -1179,6 +1441,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
         clearTimeout(timer);
         options.signal?.removeEventListener('abort', onAbort);
         handle.cleanup();
+        releaseResources();
 
         const cleanOut = scrubSecrets(stdout.trim(), secretValues);
         const cleanErr = scrubSecrets(stderr.trim(), secretValues);

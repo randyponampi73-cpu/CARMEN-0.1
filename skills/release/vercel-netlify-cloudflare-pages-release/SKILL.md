@@ -36,13 +36,13 @@ Read `package.json`, `vite.config.*`, `vercel.json`, `netlify.toml`, `_redirects
 5. Run a clean local production build and inspect generated output before deployment.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `build_project`: Used during inspection, implementation, or verification steps as appropriate.
-- `validate_project`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate deploy adapters, static build outputs (`dist/`), and platform rewrite configs.
+- `read_file`: Inspect build-before-upload steps, custom-backend rejection guards, and status polling.
+- `search_files`: Find raw source uploads, missing SPA rewrites, or hardcoded preview URLs.
+- `write_file`: Create platform routing/header configs (`vercel.json`, `_redirects`, `_headers`) or deploy tests.
+- `edit_file`: Enforce sandboxed production builds, static-target guards, and ready-state polling.
+- `build_project`: Verify production static bundle builds cleanly into `dist/`.
+- `validate_project`: Confirm deployment configuration and workspace files pass validation.
 
 ## Best Practices
 - Pin Node.js version via `engines.node` or `.nvmrc` for deterministic cloud builds.

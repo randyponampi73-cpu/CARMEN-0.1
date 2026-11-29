@@ -36,12 +36,12 @@ Inspect `capacitor.config.*`, `package.json`, frontend build output directory, a
 5. Verify web bundle build and TypeScript contracts cleanly.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `build_project`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Inspect Capacitor config, web bundle assets, and native bridge/plugin wrappers.
+- `read_file`: Audit WebView allowNavigation, CSP rules, deep-link validation, and storage usage.
+- `search_files`: Find plaintext token storage, unvalidated deep-link params, or layout-thrashing animations.
+- `write_file`: Add secure plugin wrappers or mobile-safe viewport/navigation helpers.
+- `edit_file`: Tighten WebView CSP, safe-area padding, and GPU-composited transitions.
+- `build_project`: Build the web asset bundle cleanly for downstream Capacitor packaging.
 
 ## Best Practices
 - Handle hardware back button and deep-link app URL events cleanly in one central lifecycle hook.

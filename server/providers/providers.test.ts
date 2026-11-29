@@ -1272,3 +1272,105 @@ test('Provider stream reliability: abort mid-tool-call returns clean done, EOF f
   assert.deepEqual(abortedEvents[abortedEvents.length - 1], { type: 'done' });
 });
 
+test('Phase 4 (A12): OpenAI-compatible and Coarena send max_tokens/max_completion_tokens and emit TOOL_ARGS_TRUNCATED on length-truncated tool JSON', async () => {
+  const capturedBodies: Array<Record<string, unknown>> = [];
+  const oai = new OpenAICompatibleAdapter('openai', async (_url, init) => {
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    capturedBodies.push(body);
+    return makeSseResponse([
+      `data: ${JSON.stringify({
+        choices: [
+          {
+            delta: {
+              tool_calls: [{ index: 0, id: 'call_trunc_1', function: { name: 'write_file', arguments: '{"path":"index.html","content":"<h1>cut off' } }],
+            },
+            finish_reason: null,
+          },
+        ],
+      })}\n\n`,
+      `data: ${JSON.stringify({
+        choices: [{ delta: {}, finish_reason: 'length' }],
+      })}\n\n`,
+      'data: [DONE]\n\n',
+    ]);
+  });
+
+  const eventsStd = await collectEvents(
+    oai.chatStream({
+      config: {
+        providerKeyId: 'k_a12_oai',
+        provider: 'openai',
+        label: 'OpenAI',
+        apiKey: 'sk-test-a12-1234',
+        tierDeclared: 'paid',
+      },
+      modelId: 'gpt-4o-mini',
+      systemPrompt: 'Sys',
+      messages: [{ role: 'user', content: 'Write app' }],
+      tools: SAMPLE_TOOLS,
+    })
+  );
+  assert.equal(typeof capturedBodies[0].max_tokens, 'number');
+  assert.ok((capturedBodies[0].max_tokens as number) >= 4096);
+  const truncErr = eventsStd.find((e) => e.type === 'error');
+  assert.ok(truncErr && truncErr.type === 'error');
+  assert.equal(truncErr.code, 'TOOL_ARGS_TRUNCATED', 'Length-truncated tool JSON must emit TOOL_ARGS_TRUNCATED');
+
+  // Reasoning models (o3-mini) must send max_completion_tokens instead of max_tokens
+  await collectEvents(
+    oai.chatStream({
+      config: {
+        providerKeyId: 'k_a12_o3',
+        provider: 'openai',
+        label: 'OpenAI',
+        apiKey: 'sk-test-a12-1234',
+        tierDeclared: 'paid',
+      },
+      modelId: 'o3-mini',
+      systemPrompt: 'Sys',
+      messages: [{ role: 'user', content: 'Think' }],
+    })
+  );
+  assert.equal(typeof capturedBodies[1].max_completion_tokens, 'number');
+  assert.equal(capturedBodies[1].max_tokens, undefined);
+
+  // Coarena adapter must also send max_tokens and emit TOOL_ARGS_TRUNCATED
+  let coarenaBody: Record<string, unknown> = {};
+  const coarena = new CoarenaAdapter(async (_url, init) => {
+    coarenaBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    return makeSseResponse([
+      `data: ${JSON.stringify({
+        choices: [
+          {
+            delta: {
+              tool_calls: [{ index: 0, id: 'ca_trunc_1', function: { name: 'write_file', arguments: '{"path":"app.js","content":"unterminated' } }],
+            },
+            finish_reason: null,
+          },
+        ],
+      })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'length' }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ]);
+  });
+  const caEvents = await collectEvents(
+    coarena.chatStream({
+      config: {
+        providerKeyId: 'k_a12_ca',
+        provider: 'coarena',
+        label: 'Coarena',
+        apiKey: 'ca-test-123456',
+        tierDeclared: 'paid',
+      },
+      modelId: 'coarena-coder',
+      systemPrompt: 'Sys',
+      messages: [{ role: 'user', content: 'Write' }],
+      tools: SAMPLE_TOOLS,
+    })
+  );
+  assert.equal(typeof coarenaBody.max_tokens, 'number');
+  assert.ok((coarenaBody.max_tokens as number) >= 4096);
+  const caErr = caEvents.find((e) => e.type === 'error');
+  assert.ok(caErr && caErr.type === 'error');
+  assert.equal(caErr.code, 'TOOL_ARGS_TRUNCATED');
+});

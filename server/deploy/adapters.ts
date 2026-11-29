@@ -1,10 +1,13 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import JSZip from 'jszip';
 import type { BuildLogEntry, DeploymentRecord, DeploymentTarget, ProjectArchitectureInfo } from '../../src/types';
 import { asyncDb, db } from '../db';
 import { parseJsonColumn, toIsoTimestamp } from '../db/dialect';
-import { collectProjectFilesForDistribution } from '../export/zipExporter';
+import { collectProjectFilesForDistribution, type CollectedProjectFile } from '../export/zipExporter';
 import { detectProjectArchitectureAsync } from '../runtime/preview';
+import { ensureProjectDependenciesInstalled, getWorkspacePaths, projectRuntime } from '../runtime/sandbox';
 import { normalizeProjectPath, readResponseTextWithLimit, safeOutboundFetch, scrubSecrets } from '../security';
 
 export interface DeployRequest {
@@ -255,18 +258,104 @@ async function saveDeploymentRecordAsync(record: DeploymentRecord): Promise<void
   );
 }
 
+export interface DeployExecutionOptions {
+  pollIntervalMs?: number;
+  pollTimeoutMs?: number;
+  buildProjectFn?: (projectId: string) => Promise<{ ok: boolean; output: string; builtDir?: string }>;
+}
+
+const DEFAULT_POLL_INTERVAL_MS = 2000;
+const DEFAULT_POLL_TIMEOUT_MS = 90_000;
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function projectRequiresBuild(packageJsonContent: string | null): boolean {
+  if (!packageJsonContent) return false;
+  try {
+    const parsed = JSON.parse(packageJsonContent) as { scripts?: Record<string, unknown> };
+    return Boolean(parsed.scripts && typeof parsed.scripts.build === 'string' && parsed.scripts.build.trim().length > 0);
+  } catch {
+    return false;
+  }
+}
+
+function collectBuiltOutputFiles(
+  workspaceDir: string,
+  preferredOutDirs: string[],
+  secretList: string[]
+): { outDir: string; files: CollectedProjectFile[] } | null {
+  for (const relDir of preferredOutDirs) {
+    const absDir = path.resolve(workspaceDir, relDir);
+    if (!absDir.startsWith(path.resolve(workspaceDir) + path.sep)) continue;
+    let dirStat: fs.Stats;
+    try {
+      dirStat = fs.lstatSync(absDir);
+    } catch {
+      continue;
+    }
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) continue;
+
+    const files: CollectedProjectFile[] = [];
+    const walk = (curAbs: string, relPrefix: string) => {
+      const entries = fs.readdirSync(curAbs, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const entryRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        const entryAbs = path.join(curAbs, entry.name);
+        if (entry.isDirectory()) {
+          walk(entryAbs, entryRel);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        const base = entry.name.toLowerCase();
+        if (base === '.env' || base.startsWith('.env.') || /\.(pem|key|p12|pfx|jks|keystore)$/i.test(base)) {
+          continue;
+        }
+        const buf = fs.readFileSync(entryAbs);
+        const isBinary = buf.includes(0);
+        if (isBinary) {
+          files.push({ path: entryRel, buffer: buf, isBinary: true });
+        } else {
+          const cleanText = scrubSecrets(buf.toString('utf8'), secretList);
+          files.push({
+            path: entryRel,
+            buffer: Buffer.from(cleanText, 'utf8'),
+            isBinary: false,
+            textContent: cleanText,
+          });
+        }
+      }
+    };
+    walk(absDir, '');
+    if (files.length > 0) {
+      return { outDir: relDir, files };
+    }
+  }
+  return null;
+}
+
 /**
  * Executes a real deployment through the selected adapter (Vercel, Netlify, Cloudflare Pages, or Self-Hosted).
  * NEVER fabricates a successful deployment URL if credentials are missing or the remote provider rejects the request.
+ * For static cloud targets, rejects custom Node.js backends, builds projects requiring a build inside the sandbox
+ * to upload dist/ output, and polls provider deployment status until READY/ERROR (or timeout).
  */
 export async function executeDeployment(
   req: DeployRequest,
-  fetchFn: DeployFetchFn = (url, init, opts) => safeOutboundFetch(url, init, opts)
+  fetchFn: DeployFetchFn = (url, init, opts) => safeOutboundFetch(url, init, opts),
+  options?: DeployExecutionOptions
 ): Promise<DeploymentRecord> {
   const deployId = `dep_${crypto.randomUUID().slice(0, 10)}`;
   const createdAt = new Date().toISOString();
   const slug = sanitizeDeploySlug(req.projectName);
   const logs: BuildLogEntry[] = [makeLog('info', `Memulai deployment target=${req.target} untuk "${slug}".`)];
+  const pollIntervalMs = options?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const pollTimeoutMs = options?.pollTimeoutMs ?? DEFAULT_POLL_TIMEOUT_MS;
 
   const secretList = req.apiToken ? [req.apiToken] : [];
   let distribution: Awaited<ReturnType<typeof collectProjectFilesForDistribution>>;
@@ -294,9 +383,10 @@ export async function executeDeployment(
     return failed;
   }
 
+  const architecture = await detectProjectArchitectureAsync(req.projectId);
+
   // 1. SELF-HOSTED DOCKER DEPLOYMENT CONFIG
   if (req.target === 'self-hosted') {
-    const architecture = await detectProjectArchitectureAsync(req.projectId);
     const artifacts = generateSelfHostedArtifacts(slug, distribution.hasPackageJson, architecture, {
       packageJsonContent: distribution.packageJsonContent,
     });
@@ -319,6 +409,29 @@ export async function executeDeployment(
     return record;
   }
 
+  // Reject custom-backend projects on static targets (Vercel/Netlify/Cloudflare Pages)
+  if (architecture.hasCustomBackend) {
+    logs.push(
+      makeLog(
+        'error',
+        `Proyek ini memiliki backend Node.js kustom (${architecture.backendEntry || 'server'}) sehingga tidak dapat di-deploy ke target statis "${req.target}". Gunakan target "Self-Hosted (Docker)" agar backend dan database berjalan penuh.`
+      )
+    );
+    const failed: DeploymentRecord = {
+      id: deployId,
+      projectId: req.projectId,
+      target: req.target,
+      status: 'failed',
+      deploymentUrl: null,
+      externalId: null,
+      projectName: slug,
+      logs,
+      createdAt,
+    };
+    await saveDeploymentRecordAsync(failed);
+    return failed;
+  }
+
   const token = (req.apiToken || '').trim();
   if (!token) {
     logs.push(makeLog('error', `Token API ${req.target} wajib diisi untuk deployment nyata.`));
@@ -337,12 +450,75 @@ export async function executeDeployment(
     return failed;
   }
 
+  // Build inside isolated sandbox when package.json declares a build script (e.g. Vite/React/TS)
+  let filesToUpload: CollectedProjectFile[] = collectedFiles;
+  if (distribution.hasPackageJson && projectRequiresBuild(distribution.packageJsonContent)) {
+    logs.push(makeLog('info', 'Proyek memerlukan tahap build (scripts.build ditemukan). Menjalankan build di sandbox terisolasi...'));
+    let buildResult: { ok: boolean; output: string; builtDir?: string };
+    if (options?.buildProjectFn) {
+      buildResult = await options.buildProjectFn(req.projectId);
+    } else {
+      await ensureProjectDependenciesInstalled(req.projectId).catch(() => {});
+      const cmdRes = await projectRuntime.runCommandAsync(req.projectId, 'npm run build');
+      buildResult = { ok: cmdRes.ok, output: cmdRes.output };
+    }
+    if (!buildResult.ok) {
+      const errOut = scrubSecrets(buildResult.output || 'Build gagal tanpa output.', secretList).slice(0, 800);
+      logs.push(makeLog('error', `Build proyek di sandbox gagal sebelum unggah: ${errOut}`));
+      const failed: DeploymentRecord = {
+        id: deployId,
+        projectId: req.projectId,
+        target: req.target,
+        status: 'failed',
+        deploymentUrl: null,
+        externalId: null,
+        projectName: slug,
+        logs,
+        createdAt,
+      };
+      await saveDeploymentRecordAsync(failed);
+      return failed;
+    }
+
+    const { workspaceDir } = getWorkspacePaths(req.projectId);
+    const preferredOutDirs = buildResult.builtDir
+      ? [buildResult.builtDir]
+      : architecture.frontendEntry && architecture.frontendEntry.startsWith('client/')
+        ? ['client/dist', 'dist', 'build']
+        : ['dist', 'build', 'client/dist'];
+    const built = collectBuiltOutputFiles(workspaceDir, preferredOutDirs, secretList);
+    if (!built || built.files.length === 0) {
+      logs.push(
+        makeLog(
+          'error',
+          `Build selesai tetapi direktori output (${preferredOutDirs.join(', ')}) kosong atau tidak ditemukan. Deployment dibatalkan agar tidak mengunggah source mentah.`
+        )
+      );
+      const failed: DeploymentRecord = {
+        id: deployId,
+        projectId: req.projectId,
+        target: req.target,
+        status: 'failed',
+        deploymentUrl: null,
+        externalId: null,
+        projectName: slug,
+        logs,
+        createdAt,
+      };
+      await saveDeploymentRecordAsync(failed);
+      return failed;
+    }
+
+    filesToUpload = built.files;
+    logs.push(makeLog('success', `Build sukses. Mengunggah ${filesToUpload.length} file hasil kompilasi dari "${built.outDir}/".`));
+  }
+
   try {
-    // 2. VERCEL REAL API (POST /v13/deployments)
+    // 2. VERCEL REAL API (POST /v13/deployments + status polling until READY/ERROR)
     if (req.target === 'vercel') {
       const qs = req.teamId?.trim() ? `?teamId=${encodeURIComponent(req.teamId.trim())}` : '';
       const url = `https://api.vercel.com/v13/deployments${qs}`;
-      logs.push(makeLog('info', `Mengunggah ${collectedFiles.length} file ke Vercel API (v13/deployments)...`));
+      logs.push(makeLog('info', `Mengunggah ${filesToUpload.length} file ke Vercel API (v13/deployments)...`));
 
       const res = await fetchFn(
         url,
@@ -355,7 +531,7 @@ export async function executeDeployment(
           body: JSON.stringify({
             name: slug,
             target: req.production === false ? 'preview' : 'production',
-            files: collectedFiles.map((f) => ({
+            files: filesToUpload.map((f) => ({
               file: f.path,
               data: f.isBinary ? f.buffer.toString('base64') : f.textContent ?? f.buffer.toString('utf8'),
               encoding: f.isBinary ? 'base64' : 'utf-8',
@@ -394,17 +570,68 @@ export async function executeDeployment(
       }
 
       const json = JSON.parse(text) as { id?: string; url?: string; readyState?: string };
-      const deployUrl = json.url ? (json.url.startsWith('http') ? json.url : `https://${json.url}`) : null;
-      logs.push(
-        makeLog('success', `Vercel mengonfirmasi deployment id=${json.id || 'unknown'} (${json.readyState || 'QUEUED'}).`)
-      );
+      let deployUrl = json.url ? (json.url.startsWith('http') ? json.url : `https://${json.url}`) : null;
+      let readyState = (json.readyState || '').toUpperCase();
+      const vercelDeployId = json.id || null;
+
+      // Poll Vercel deployment status whenever state is non-terminal (QUEUED/INITIALIZING/BUILDING)
+      if (vercelDeployId && readyState && readyState !== 'READY' && readyState !== 'ERROR' && readyState !== 'CANCELED') {
+        logs.push(makeLog('info', `Deployment Vercel id=${vercelDeployId} berstatus ${readyState}; menunggu hingga READY/ERROR...`));
+        const deadline = Date.now() + pollTimeoutMs;
+        while (Date.now() < deadline) {
+          await sleep(pollIntervalMs);
+          const pollUrl = `https://api.vercel.com/v13/deployments/${encodeURIComponent(vercelDeployId)}${qs}`;
+          const pollRes = await fetchFn(
+            pollUrl,
+            { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
+            { timeoutMs: 15_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
+          );
+          if (!pollRes.ok) continue;
+          const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
+          try {
+            const pollJson = JSON.parse(pollText) as { url?: string; readyState?: string; errorMessage?: string };
+            if (pollJson.url) {
+              deployUrl = pollJson.url.startsWith('http') ? pollJson.url : `https://${pollJson.url}`;
+            }
+            if (pollJson.readyState) {
+              readyState = pollJson.readyState.toUpperCase();
+            }
+            if (readyState === 'READY' || readyState === 'ERROR' || readyState === 'CANCELED') {
+              if (pollJson.errorMessage && readyState !== 'READY') {
+                logs.push(makeLog('error', `Vercel melaporkan error: ${scrubSecrets(pollJson.errorMessage, secretList)}`));
+              }
+              break;
+            }
+          } catch {
+            // continue polling
+          }
+        }
+      }
+
+      let finalStatus: DeploymentRecord['status'];
+      if (readyState === 'ERROR' || readyState === 'CANCELED') {
+        finalStatus = 'failed';
+        logs.push(makeLog('error', `Deployment Vercel berakhir dengan status ${readyState}.`));
+      } else if (readyState && readyState !== 'READY') {
+        finalStatus = 'pending';
+        logs.push(
+          makeLog(
+            'error',
+            `Timeout menunggu Vercel READY (status terakhir: ${readyState}). Deployment belum dikonfirmasi siap.`
+          )
+        );
+      } else {
+        finalStatus = deployUrl ? 'ready' : 'pending';
+        logs.push(makeLog('success', `Vercel mengonfirmasi deployment id=${vercelDeployId || 'unknown'} (${readyState || 'READY'}).`));
+      }
+
       const record: DeploymentRecord = {
         id: deployId,
         projectId: req.projectId,
         target: 'vercel',
-        status: deployUrl ? 'ready' : 'pending',
-        deploymentUrl: deployUrl,
-        externalId: json.id || null,
+        status: finalStatus,
+        deploymentUrl: finalStatus === 'failed' ? null : deployUrl,
+        externalId: vercelDeployId,
         projectName: slug,
         logs,
         createdAt,
@@ -413,7 +640,7 @@ export async function executeDeployment(
       return record;
     }
 
-    // 3. NETLIFY REAL API (POST /api/v1/sites/{siteId}/deploys with application/zip)
+    // 3. NETLIFY REAL API (POST /api/v1/sites/{siteId}/deploys with application/zip + status polling)
     if (req.target === 'netlify') {
       const siteId = (req.siteId || '').trim();
       if (!siteId || !/^[a-zA-Z0-9._-]+$/.test(siteId)) {
@@ -434,9 +661,9 @@ export async function executeDeployment(
       }
 
       const zip = new JSZip();
-      for (const f of collectedFiles) zip.file(f.path, f.buffer);
+      for (const f of filesToUpload) zip.file(f.path, f.buffer);
       const zipBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-      logs.push(makeLog('info', `Mengunggah arsip ZIP (${zipBuf.length} byte) ke Netlify site ${siteId}...`));
+      logs.push(makeLog('info', `Mengunggah arsip ZIP (${zipBuf.length} byte, ${filesToUpload.length} file) ke Netlify site ${siteId}...`));
 
       const res = await fetchFn(
         `https://api.netlify.com/api/v1/sites/${encodeURIComponent(siteId)}/deploys`,
@@ -469,16 +696,58 @@ export async function executeDeployment(
         return failed;
       }
 
-      const json = JSON.parse(text) as { id?: string; ssl_url?: string; deploy_ssl_url?: string; url?: string };
-      const deployUrl = json.ssl_url || json.deploy_ssl_url || json.url || null;
-      logs.push(makeLog('success', `Netlify mengonfirmasi deploy id=${json.id || 'unknown'}.`));
+      const json = JSON.parse(text) as { id?: string; state?: string; ssl_url?: string; deploy_ssl_url?: string; url?: string; error_message?: string };
+      let deployUrl = json.ssl_url || json.deploy_ssl_url || json.url || null;
+      let state = (json.state || '').toLowerCase();
+      const nfDeployId = json.id || null;
+
+      if (nfDeployId && state && state !== 'ready' && state !== 'error' && state !== 'failed') {
+        logs.push(makeLog('info', `Deployment Netlify id=${nfDeployId} berstatus "${state}"; menunggu hingga ready/error...`));
+        const deadline = Date.now() + pollTimeoutMs;
+        while (Date.now() < deadline) {
+          await sleep(pollIntervalMs);
+          const pollRes = await fetchFn(
+            `https://api.netlify.com/api/v1/sites/${encodeURIComponent(siteId)}/deploys/${encodeURIComponent(nfDeployId)}`,
+            { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
+            { timeoutMs: 15_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
+          );
+          if (!pollRes.ok) continue;
+          const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
+          try {
+            const pollJson = JSON.parse(pollText) as { state?: string; ssl_url?: string; deploy_ssl_url?: string; url?: string; error_message?: string };
+            deployUrl = pollJson.ssl_url || pollJson.deploy_ssl_url || pollJson.url || deployUrl;
+            if (pollJson.state) state = pollJson.state.toLowerCase();
+            if (state === 'ready' || state === 'error' || state === 'failed') {
+              if (pollJson.error_message && state !== 'ready') {
+                logs.push(makeLog('error', `Netlify melaporkan error: ${scrubSecrets(pollJson.error_message, secretList)}`));
+              }
+              break;
+            }
+          } catch {
+            // continue polling
+          }
+        }
+      }
+
+      let finalStatus: DeploymentRecord['status'];
+      if (state === 'error' || state === 'failed') {
+        finalStatus = 'failed';
+        logs.push(makeLog('error', `Deployment Netlify gagal (state=${state}).`));
+      } else if (state && state !== 'ready') {
+        finalStatus = 'pending';
+        logs.push(makeLog('error', `Timeout menunggu Netlify ready (status terakhir: ${state}).`));
+      } else {
+        finalStatus = deployUrl ? 'ready' : 'pending';
+        logs.push(makeLog('success', `Netlify mengonfirmasi deploy id=${nfDeployId || 'unknown'} (${state || 'ready'}).`));
+      }
+
       const record: DeploymentRecord = {
         id: deployId,
         projectId: req.projectId,
         target: 'netlify',
-        status: deployUrl ? 'ready' : 'pending',
-        deploymentUrl: deployUrl,
-        externalId: json.id || null,
+        status: finalStatus,
+        deploymentUrl: finalStatus === 'failed' ? null : deployUrl,
+        externalId: nfDeployId,
         projectName: slug,
         logs,
         createdAt,
@@ -487,7 +756,7 @@ export async function executeDeployment(
       return record;
     }
 
-    // 4. CLOUDFLARE PAGES REAL API (Verify project via Cloudflare v4 API + Direct Upload trigger)
+    // 4. CLOUDFLARE PAGES REAL API (Verify project + Direct Upload + status polling)
     if (req.target === 'cloudflare-pages') {
       const accountId = (req.accountId || '').trim();
       if (!accountId || !/^[a-fA-F0-9]{16,64}$/.test(accountId)) {
@@ -541,7 +810,7 @@ export async function executeDeployment(
 
       const manifest: Record<string, string> = {};
       const form = new FormData();
-      for (const f of collectedFiles) {
+      for (const f of filesToUpload) {
         const hash = crypto.createHash('sha256').update(f.buffer).digest('hex').slice(0, 32);
         manifest[`/${f.path.replace(/^\/+/, '')}`] = hash;
         form.append(hash, new Blob([new Uint8Array(f.buffer)], { type: 'application/octet-stream' }), f.path);
@@ -578,16 +847,68 @@ export async function executeDeployment(
         return failed;
       }
 
-      const json = JSON.parse(deployText) as { result?: { id?: string; url?: string } };
-      const deployUrl = json.result?.url || null;
-      logs.push(makeLog('success', `Cloudflare Pages mengonfirmasi deployment id=${json.result?.id || 'unknown'}.`));
+      const json = JSON.parse(deployText) as {
+        result?: { id?: string; url?: string; latest_stage?: { name?: string; status?: string } };
+      };
+      let deployUrl = json.result?.url || null;
+      const cfDeployId = json.result?.id || null;
+      let stageName = (json.result?.latest_stage?.name || '').toLowerCase();
+      let stageStatus = (json.result?.latest_stage?.status || '').toLowerCase();
+
+      const isCfDone = () =>
+        stageStatus === 'failure' ||
+        stageStatus === 'canceled' ||
+        (stageStatus === 'success' && (!stageName || stageName === 'deploy'));
+
+      if (cfDeployId && stageStatus && !isCfDone()) {
+        logs.push(
+          makeLog('info', `Deployment Cloudflare id=${cfDeployId} pada tahap ${stageName || 'queued'}:${stageStatus}; menunggu...`)
+        );
+        const deadline = Date.now() + pollTimeoutMs;
+        while (Date.now() < deadline) {
+          await sleep(pollIntervalMs);
+          const pollRes = await fetchFn(
+            `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/pages/projects/${encodeURIComponent(slug)}/deployments/${encodeURIComponent(cfDeployId)}`,
+            { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
+            { timeoutMs: 15_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
+          );
+          if (!pollRes.ok) continue;
+          const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
+          try {
+            const pollJson = JSON.parse(pollText) as {
+              result?: { url?: string; latest_stage?: { name?: string; status?: string } };
+            };
+            if (pollJson.result?.url) deployUrl = pollJson.result.url;
+            if (pollJson.result?.latest_stage) {
+              stageName = (pollJson.result.latest_stage.name || '').toLowerCase();
+              stageStatus = (pollJson.result.latest_stage.status || '').toLowerCase();
+            }
+            if (isCfDone()) break;
+          } catch {
+            // continue polling
+          }
+        }
+      }
+
+      let finalStatus: DeploymentRecord['status'];
+      if (stageStatus === 'failure' || stageStatus === 'canceled') {
+        finalStatus = 'failed';
+        logs.push(makeLog('error', `Deployment Cloudflare Pages gagal (stage=${stageName || 'unknown'}, status=${stageStatus}).`));
+      } else if (stageStatus && !isCfDone()) {
+        finalStatus = 'pending';
+        logs.push(makeLog('error', `Timeout menunggu Cloudflare Pages selesai (tahap terakhir: ${stageName}:${stageStatus}).`));
+      } else {
+        finalStatus = deployUrl ? 'ready' : 'pending';
+        logs.push(makeLog('success', `Cloudflare Pages mengonfirmasi deployment id=${cfDeployId || 'unknown'}.`));
+      }
+
       const record: DeploymentRecord = {
         id: deployId,
         projectId: req.projectId,
         target: 'cloudflare-pages',
-        status: deployUrl ? 'ready' : 'pending',
-        deploymentUrl: deployUrl,
-        externalId: json.result?.id || null,
+        status: finalStatus,
+        deploymentUrl: finalStatus === 'failed' ? null : deployUrl,
+        externalId: cfDeployId,
         projectName: slug,
         logs,
         createdAt,

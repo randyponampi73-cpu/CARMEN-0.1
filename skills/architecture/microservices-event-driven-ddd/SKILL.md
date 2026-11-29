@@ -36,11 +36,11 @@ Inspect service boundaries, database schemas, event contracts, and existing inte
 5. Add contract tests and observability tracing across service hops.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Map bounded-context directories, event contracts, and outbox/consumer modules.
+- `read_file`: Inspect aggregate invariants, event payload schemas, and idempotent consumer handlers.
+- `search_files`: Trace cross-domain imports and event topic names to uncover tight coupling.
+- `write_file`: Create versioned domain event schemas, outbox tables, or architecture decision records.
+- `edit_file`: Decouple cross-service calls into explicit contracts, idempotency keys, and dead-letter handling.
 
 ## Best Practices
 - Keep event schemas backward-compatible (additive optional fields only).

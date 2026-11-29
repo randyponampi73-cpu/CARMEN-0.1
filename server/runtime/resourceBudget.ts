@@ -270,7 +270,6 @@ export class AsyncSemaphore {
           removeFromQueue();
           reject(new Error(`Server sibuk: antrean eksekusi sandbox melebihi batas tunggu ${Math.round(options.timeoutMs! / 1000)} detik.`));
         }, options.timeoutMs);
-        timer.unref();
       }
 
       this.waiters.push(entry);

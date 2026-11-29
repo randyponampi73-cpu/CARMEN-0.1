@@ -6,7 +6,7 @@ import { HomeView } from './components/HomeView';
 import { ToastContainer } from './components/ToastContainer';
 import { COPY } from './i18n';
 import { useViewportBreakpoints } from './hooks/useMediaQuery';
-import { api, loadLocalOnlyKeys, setDefaultUnauthorizedMessage, setUnauthorizedHandler } from './lib/api';
+import { api, hydrateLocalOnlyKeys, setDefaultUnauthorizedMessage, setUnauthorizedHandler } from './lib/api';
 import { applyAccentCssVariables, getStoredAccentId, saveStoredAccentId } from './lib/theme';
 import type {
   AccentColorId,
@@ -214,7 +214,7 @@ export default function App() {
 
   const loadKeysAndModels = useCallback(
     async (forceRefresh = false, profileOverride?: UserProfile) => {
-      const localKeys = loadLocalOnlyKeys();
+      const localKeys = await hydrateLocalOnlyKeys();
       const [keysRes, modelsRes, ephemeralResults] = await Promise.all([
         api.listKeys(),
         api.listModels(forceRefresh),
@@ -390,8 +390,8 @@ export default function App() {
     clearAllToasts();
   }
 
-  async function handleDeleteAccount() {
-    await api.deleteAccount();
+  async function handleDeleteAccount(password: string) {
+    await api.deleteAccount(password);
     try {
       localStorage.removeItem('carmen_last_email');
     } catch {
@@ -493,7 +493,7 @@ export default function App() {
             onConsumedInitialPrompt={() => setPendingPrompt(null)}
             onBack={() => {
               setActiveProjectId(null);
-              void loadProjects();
+              void loadProjects().catch(() => {});
               void loadActivity();
             }}
             onOpenSettings={() => {

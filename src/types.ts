@@ -19,6 +19,7 @@ export type ProviderErrorCode =
   | 'QUOTA_EXCEEDED'
   | 'MODEL_NOT_FOUND'
   | 'CONTEXT_TOO_LONG'
+  | 'TOOL_ARGS_TRUNCATED'
   | 'PROVIDER_DOWN'
   | 'UNKNOWN';
 

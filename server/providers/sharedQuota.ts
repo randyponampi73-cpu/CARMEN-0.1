@@ -6,6 +6,9 @@ export interface SharedKeyQuotaConfig {
   maxRequestsPerDay: number;
   maxTokensPerDay: number;
   maxCostUsdPerDay: number;
+  globalMaxRequestsPerDay: number;
+  globalMaxTokensPerDay: number;
+  globalMaxCostUsdPerDay: number;
 }
 
 export interface SharedKeyUsageSummary {
@@ -14,6 +17,9 @@ export interface SharedKeyUsageSummary {
   tokensUsed: number;
   estimatedCostUsd: number;
   limits: SharedKeyQuotaConfig;
+  globalRequestCount?: number;
+  globalTokensUsed?: number;
+  globalEstimatedCostUsd?: number;
 }
 
 function readQuotaNumber(
@@ -34,6 +40,13 @@ export function getSharedKeyQuotaConfig(env: NodeJS.ProcessEnv = process.env): S
     maxRequestsPerDay: Math.floor(readQuotaNumber('CARMEN_SHARED_KEY_MAX_REQUESTS_PER_DAY', 100, 0, 1_000_000, env)),
     maxTokensPerDay: Math.floor(readQuotaNumber('CARMEN_SHARED_KEY_MAX_TOKENS_PER_DAY', 500_000, 0, 100_000_000, env)),
     maxCostUsdPerDay: readQuotaNumber('CARMEN_SHARED_KEY_MAX_COST_USD_PER_DAY', 5, 0, 10_000, env),
+    globalMaxRequestsPerDay: Math.floor(
+      readQuotaNumber('CARMEN_SHARED_KEY_GLOBAL_MAX_REQUESTS_PER_DAY', 1_000, 0, 10_000_000, env)
+    ),
+    globalMaxTokensPerDay: Math.floor(
+      readQuotaNumber('CARMEN_SHARED_KEY_GLOBAL_MAX_TOKENS_PER_DAY', 5_000_000, 0, 1_000_000_000, env)
+    ),
+    globalMaxCostUsdPerDay: readQuotaNumber('CARMEN_SHARED_KEY_GLOBAL_MAX_COST_USD_PER_DAY', 50, 0, 100_000, env),
   };
 }
 
@@ -121,8 +134,8 @@ export async function closeSharedQuotaRedis(): Promise<void> {
 }
 
 /**
- * Atomically checks and reserves 1 request against the user's daily shared-key quota in DB
- * (plus optional Redis counter sync when REDIS_URL is configured and reachable).
+ * Atomically checks and reserves 1 request against BOTH the global platform daily cap
+ * and the user's per-account daily shared-key quota in DB (plus optional Redis counter sync).
  */
 export async function checkAndReserveSharedKeyQuota(
   userId: string,
@@ -133,6 +146,23 @@ export async function checkAndReserveSharedKeyQuota(
   const limits = getSharedKeyQuotaConfig(env);
 
   const txResult = await asyncDb.transaction(async (tx) => {
+    const globalRow = await tx.get<{
+      total_requests?: number | string | null;
+      total_tokens?: number | string | null;
+      total_cost_usd?: number | string | null;
+    }>(
+      `SELECT
+         COALESCE(SUM(request_count), 0) AS total_requests,
+         COALESCE(SUM(tokens_used), 0) AS total_tokens,
+         COALESCE(SUM(estimated_cost_usd), 0) AS total_cost_usd
+       FROM shared_key_usage
+       WHERE usage_date = ?`,
+      usageDate
+    );
+    const globalReq = Number(globalRow?.total_requests ?? 0);
+    const globalTokens = Number(globalRow?.total_tokens ?? 0);
+    const globalCost = Number(globalRow?.total_cost_usd ?? 0);
+
     const row = await tx.get<{
       request_count?: number | string;
       tokens_used?: number | string;
@@ -146,17 +176,46 @@ export async function checkAndReserveSharedKeyQuota(
     const currentTokens = Number(row?.tokens_used ?? 0);
     const currentCost = Number(row?.estimated_cost_usd ?? 0);
 
+    const baseSummary: SharedKeyUsageSummary = {
+      usageDate,
+      requestCount: currentReq,
+      tokensUsed: currentTokens,
+      estimatedCostUsd: currentCost,
+      limits,
+      globalRequestCount: globalReq,
+      globalTokensUsed: globalTokens,
+      globalEstimatedCostUsd: globalCost,
+    };
+
+    if (globalReq >= limits.globalMaxRequestsPerDay) {
+      return {
+        ok: false,
+        error: `Kuota harian global key platform tercapai (${globalReq}/${limits.globalMaxRequestsPerDay} permintaan/hari). Hubungkan API key Anda sendiri (BYOK) di Pengaturan untuk melanjutkan.`,
+        summary: baseSummary,
+      };
+    }
+
+    if (globalTokens >= limits.globalMaxTokensPerDay) {
+      return {
+        ok: false,
+        error: `Batas token harian global key platform tercapai (${globalTokens}/${limits.globalMaxTokensPerDay} token/hari). Hubungkan API key Anda sendiri (BYOK) di Pengaturan untuk melanjutkan.`,
+        summary: baseSummary,
+      };
+    }
+
+    if (globalCost >= limits.globalMaxCostUsdPerDay) {
+      return {
+        ok: false,
+        error: `Batas estimasi biaya harian global key platform tercapai ($${globalCost.toFixed(4)}/$${limits.globalMaxCostUsdPerDay.toFixed(2)}). Hubungkan API key Anda sendiri (BYOK) di Pengaturan untuk melanjutkan.`,
+        summary: baseSummary,
+      };
+    }
+
     if (currentReq >= limits.maxRequestsPerDay) {
       return {
         ok: false,
         error: `Kuota harian key platform tercapai (${currentReq}/${limits.maxRequestsPerDay} permintaan/hari). Tambahkan API key Anda sendiri (BYOK) di Pengaturan untuk melanjutkan.`,
-        summary: {
-          usageDate,
-          requestCount: currentReq,
-          tokensUsed: currentTokens,
-          estimatedCostUsd: currentCost,
-          limits,
-        },
+        summary: baseSummary,
       };
     }
 
@@ -164,13 +223,7 @@ export async function checkAndReserveSharedKeyQuota(
       return {
         ok: false,
         error: `Batas token harian key platform tercapai (${currentTokens}/${limits.maxTokensPerDay} token/hari). Tambahkan API key Anda sendiri (BYOK) di Pengaturan untuk melanjutkan.`,
-        summary: {
-          usageDate,
-          requestCount: currentReq,
-          tokensUsed: currentTokens,
-          estimatedCostUsd: currentCost,
-          limits,
-        },
+        summary: baseSummary,
       };
     }
 
@@ -178,13 +231,7 @@ export async function checkAndReserveSharedKeyQuota(
       return {
         ok: false,
         error: `Batas estimasi biaya harian key platform tercapai ($${currentCost.toFixed(4)}/$${limits.maxCostUsdPerDay.toFixed(2)}). Tambahkan API key Anda sendiri (BYOK) di Pengaturan untuk melanjutkan.`,
-        summary: {
-          usageDate,
-          requestCount: currentReq,
-          tokensUsed: currentTokens,
-          estimatedCostUsd: currentCost,
-          limits,
-        },
+        summary: baseSummary,
       };
     }
 
@@ -205,6 +252,9 @@ export async function checkAndReserveSharedKeyQuota(
         tokensUsed: currentTokens,
         estimatedCostUsd: currentCost,
         limits,
+        globalRequestCount: globalReq + 1,
+        globalTokensUsed: globalTokens,
+        globalEstimatedCostUsd: globalCost,
       },
     };
   });

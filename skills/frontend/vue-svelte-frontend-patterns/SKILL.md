@@ -36,13 +36,13 @@ Read `package.json`, `vite.config.*`, `tsconfig.json`, and existing `.vue` or `.
 5. Verify type checking (`vue-tsc` or `svelte-check`) and production Vite build.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `build_project`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Survey Vue SFCs / Svelte components, stores, and typed composables.
+- `read_file`: Review reactive state declarations, typed props/emits, and unmount cleanup hooks.
+- `search_files`: Find mutated props, memory-leaking listeners, or untyped store accesses.
+- `write_file`: Author modular components, reactive stores, and component unit tests.
+- `edit_file`: Refine fine-grained reactivity, typed event contracts, and lifecycle teardown.
+- `build_project`: Run framework build to verify template compilation and type checking.
+- `run_tests`: Execute unit tests for composables, stores, and component behavior.
 
 ## Best Practices
 - Keep Pinia stores or Svelte reactive modules domain-scoped and serializable.

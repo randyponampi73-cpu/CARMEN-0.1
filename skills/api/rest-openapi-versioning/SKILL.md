@@ -36,12 +36,12 @@ Inspect existing routes, request/response DTOs, auth headers, and API client wra
 5. Keep changes backward-compatible (additive fields) or version cleanly (`/api/v2/...`) with `Deprecation`/`Sunset` headers.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate HTTP route handlers, request validators, and OpenAPI schema files.
+- `read_file`: Audit endpoint status codes, error envelopes, pagination cursors, and idempotency keys.
+- `search_files`: Find route definitions and response serialization helpers to keep contracts consistent.
+- `write_file`: Author OpenAPI contract definitions or route-level validation schemas.
+- `edit_file`: Standardize HTTP status codes, versioned paths, and structured validation errors.
+- `run_tests`: Run API contract and HTTP integration tests verifying request/response envelopes.
 
 ## Best Practices
 - Return `ETag` / `Cache-Control` headers on immutable or read-heavy GET endpoints.

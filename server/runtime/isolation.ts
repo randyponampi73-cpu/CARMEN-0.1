@@ -802,7 +802,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
 
     // Build list of sensitive host directories to overmount with empty read-only tmpfs inside the mount namespace.
     // Never mask a path that contains jailDir, sandboxTmpDir, or /usr.
-    const pathsToMask = new Set<string>();
+    const rawMaskedCandidates = new Set<string>();
     const candidateMasks = [
       resolvedDataDir,
       resolvedHostAppDir,
@@ -813,13 +813,59 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
       if (jailDir === maskPath || jailDir.startsWith(maskPath + path.sep)) continue;
       if (sandboxTmpDir === maskPath || sandboxTmpDir.startsWith(maskPath + path.sep)) continue;
       if (fs.existsSync(maskPath)) {
-        pathsToMask.add(maskPath);
+        rawMaskedCandidates.add(maskPath);
+      }
+    }
+
+    // Deduplicate nested paths (e.g. /app/data inside /app) so mounting the outer ancestor covers inner dirs
+    // without failing ENOENT on already-hidden child mountpoints.
+    const sortedCandidates = Array.from(rawMaskedCandidates).sort((a, b) => a.length - b.length);
+    const pathsToMask: string[] = [];
+    for (const candidate of sortedCandidates) {
+      if (pathsToMask.some((parent) => candidate === parent || candidate.startsWith(parent + path.sep))) {
+        continue;
+      }
+      pathsToMask.push(candidate);
+    }
+
+    // Ensure host canary files exist before spawn so the namespace setup script can verify masking succeeded.
+    const canaryChecks: Array<{ dir: string; canaryPath: string }> = [];
+    const dataCanaryPath = path.join(resolvedDataDir, '.carmen-mask-canary');
+    if (rawMaskedCandidates.has(resolvedDataDir)) {
+      try {
+        if (!fs.existsSync(dataCanaryPath)) {
+          fs.writeFileSync(dataCanaryPath, 'carmen-sandbox-mask-canary\n', { mode: 0o600 });
+        }
+        canaryChecks.push({ dir: resolvedDataDir, canaryPath: dataCanaryPath });
+      } catch {
+        // Fallback: check any existing entry inside resolvedDataDir
+        try {
+          const firstEntry = fs.readdirSync(resolvedDataDir)[0];
+          if (firstEntry) {
+            canaryChecks.push({ dir: resolvedDataDir, canaryPath: path.join(resolvedDataDir, firstEntry) });
+          }
+        } catch {
+          // ignore unreadable dir
+        }
+      }
+    }
+    if (rawMaskedCandidates.has(resolvedHostAppDir)) {
+      const hostPkgCanary = path.join(resolvedHostAppDir, 'package.json');
+      if (fs.existsSync(hostPkgCanary)) {
+        canaryChecks.push({ dir: resolvedHostAppDir, canaryPath: hostPkgCanary });
       }
     }
 
     const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-    const maskCommands = Array.from(pathsToMask)
-      .map((p) => `mount -t tmpfs -o size=1m,ro tmpfs ${sq(p)} 2>/dev/null || true`)
+    // Strict masking (NO "|| true"): any failed mount aborts setupScript via `set -e`.
+    const maskCommands = pathsToMask
+      .map((p) => `mount -t tmpfs -o size=1m,ro tmpfs ${sq(p)}`)
+      .join('\n');
+    const canaryVerifyCommands = canaryChecks
+      .map(
+        ({ dir, canaryPath }) =>
+          `if [ -e ${sq(canaryPath)} ]; then echo ${sq(`SANDBOX_MASK_VERIFICATION_FAILED: host path still visible (${dir})`)} >&2; exit 97; fi`
+      )
       .join('\n');
 
     const childEnv: NodeJS.ProcessEnv = {
@@ -863,6 +909,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         'set -e',
         `mount --bind ${sq(resolvedWorkspace)} ${sq(jailDir)}`,
         maskCommands,
+        canaryVerifyCommands,
         `cd ${sq(jailDir)}`,
         `prlimit --pid=$$ --nproc=${maxProcs} --cpu=${cpuSeconds} --fsize=${maxFileSizeBytes} --nofile=${maxOpenFiles}`,
         `exec setpriv --reuid=${sandboxUid} --regid=${sandboxUid} --clear-groups --no-new-privs -- "$@"`,
@@ -883,6 +930,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         'set -e',
         `mount --bind ${sq(resolvedWorkspace)} ${sq(jailDir)}`,
         maskCommands,
+        canaryVerifyCommands,
         `cd ${sq(jailDir)}`,
         'exec "$@"',
       ]

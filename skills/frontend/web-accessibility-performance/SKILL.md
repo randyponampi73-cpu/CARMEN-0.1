@@ -36,12 +36,12 @@ Inspect layout shells, modals, dropdowns, forms, images, and `vite.config.*` / b
 5. Honor `prefers-reduced-motion` and verify contrast ratios in both light and dark modes.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `build_project`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate layout shells, modal dialogs, forms, navigation bars, and bundle configs.
+- `read_file`: Audit semantic landmarks, `aria-label`/focus management, keyboard traps, and lazy chunks.
+- `search_files`: Find non-semantic clickable `<div>`s, missing `alt`/label attributes, or heavy eager imports.
+- `edit_file`: Add keyboard navigation, ARIA attributes, high-contrast focus rings, and code splitting.
+- `build_project`: Build production bundle to verify chunk sizes and zero compilation regressions.
+- `run_tests`: Run accessibility and UI regression checks.
 
 ## Best Practices
 - Use native HTML controls (`<button>`, `<input>`, `<dialog>`) before writing custom ARIA widgets.

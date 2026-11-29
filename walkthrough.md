@@ -1,7 +1,9 @@
-# Security Summary
+# Security Summary (Historical Archive)
 
-**Reviewed Files**: 228 (228 repository source/config/test/skill/doc files inventoried; 2 binary PDFs excluded from plain-text inspection)
-**Issues Resolved**: 59
+> **Catatan Cakupan Repositori Saat Ini (Web-Only)**: Dokumen ini merupakan ringkasan historis. Beberapa entri di bawah (mis. `server/builds/apkBuilder.ts`, `server/builds/apkWorker.ts`, `Dockerfile.android`, `.github/workflows/android-build.yml`, dan rute `/api/builds/*`) sudah **tidak ada** di repositori ini—produk CARMEN saat ini berfokus khusus pada **Web Full-Stack AI App Builder** (tipe proyek `web`, 71 built-in skills di `skills/`). Untuk status audit dan perbaikan terkini yang diverifikasi langsung terhadap kode saat ini, lihat [`docs/AUDIT.md`](docs/AUDIT.md).
+
+**Reviewed Files (historical snapshot)**: 228
+**Issues Resolved (historical snapshot)**: 59
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |

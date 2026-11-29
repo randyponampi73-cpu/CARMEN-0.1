@@ -32,7 +32,7 @@ interface AuthViewProps {
   initialNotice?: string | null;
   onToggleLocale: () => void;
   onToggleTheme: () => void;
-  onAuthenticated: (user: UserProfile, showOnboarding: boolean) => void;
+  onAuthenticated: (user: UserProfile, showOnboarding: boolean) => void | Promise<void>;
 }
 
 export function AuthView({
@@ -92,15 +92,15 @@ export function AuthView({
       if (effectiveMode === 'login') {
         const res = await api.login(cleanEmail, password);
         saveRememberedEmail(res.user.email || cleanEmail);
-        onAuthenticated(res.user, false);
+        await onAuthenticated(res.user, false);
       } else if (effectiveMode === 'register') {
         const res = await api.register(cleanEmail, password, name.trim());
         saveRememberedEmail(res.user.email || cleanEmail);
-        onAuthenticated(res.user, res.isNewUser);
+        await onAuthenticated(res.user, res.isNewUser);
       } else if (magicAwaitingCode && magicToken.trim()) {
         const res = await api.verifyMagicLink(magicToken.trim());
         saveRememberedEmail(res.user.email || cleanEmail);
-        onAuthenticated(res.user, res.isNewUser);
+        await onAuthenticated(res.user, res.isNewUser);
       } else {
         const res = await api.magicLink(cleanEmail);
         setMagicAwaitingCode(true);
@@ -128,7 +128,7 @@ export function AuthView({
     setLoading(true);
     try {
       const res = await api.loginDemo();
-      onAuthenticated(res.user, false);
+      await onAuthenticated(res.user, false);
     } catch (err) {
       setError(err instanceof Error ? err.message : t.authDemoErrorFallback);
     } finally {
@@ -317,7 +317,8 @@ export function AuthView({
                   id="auth-password"
                   type="password"
                   required
-                  minLength={6}
+                  minLength={effectiveMode === 'register' ? 8 : 1}
+                  maxLength={256}
                   autoComplete={effectiveMode === 'register' ? 'new-password' : 'current-password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}

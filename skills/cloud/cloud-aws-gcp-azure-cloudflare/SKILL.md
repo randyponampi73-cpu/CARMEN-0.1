@@ -36,11 +36,11 @@ Inspect `Dockerfile`, `server.ts`, database config (`DATABASE_URL`), `.env.examp
 5. Document exact environment variables and health checks required for smooth cloud promotion.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Inventory containerfiles, deployment configs, environment templates, and IaC manifests.
+- `read_file`: Audit stateless assumptions, secret-injection config, health probes, and proxy trust settings.
+- `search_files`: Find hardcoded hostnames, local-disk state assumptions, or plaintext credential defaults.
+- `write_file`: Author least-privilege cloud deployment manifests, `.env.example` docs, or runbooks.
+- `edit_file`: Align container startup, externalized storage config, and cloud health/readiness endpoints.
 
 ## Best Practices
 - Use Workload Identity / OIDC federation in CI/CD instead of static long-lived cloud JSON keys.

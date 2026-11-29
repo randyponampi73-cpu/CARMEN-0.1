@@ -36,12 +36,12 @@ Inspect `Dockerfile`, `docker-compose.yml`, existing manifests, `/api/health` en
 5. Validate manifests and lint IaC configs before rollout.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `validate_project`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Inventory Kubernetes manifests, Terraform/IaC modules, CI workflows, and health routes.
+- `read_file`: Audit security contexts (`runAsNonRoot`), resource limits, probes, and structured logging.
+- `search_files`: Find privileged container flags, hardcoded secrets, or unindexed request logs.
+- `write_file`: Create hardened deployment manifests, liveness/readiness probes, or observability configs.
+- `edit_file`: Enforce non-root security contexts, resource requests/limits, and request-ID logging.
+- `validate_project`: Validate manifest structure and project integrity.
 
 ## Best Practices
 - Pin container image tags/digests instead of mutable `:latest`.

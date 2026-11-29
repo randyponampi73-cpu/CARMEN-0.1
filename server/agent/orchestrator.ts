@@ -11,6 +11,7 @@ import {
   type ProviderAdapterConfig,
 } from '../providers';
 import { backendRuntimeManager } from '../runtime/backendRuntime';
+import { inspectPreviewEntryHealth } from '../runtime/preview';
 import { projectRuntime } from '../runtime/sandbox';
 import { normalizeProjectPath, scrubSecrets, sha256 } from '../security';
 import { buildAgentSystemPrompt, parseStructuredActions } from './parser';
@@ -134,7 +135,14 @@ export const MAX_PROJECT_VERSIONS = 50;
 export const MAX_AUTO_FIX_CYCLES = readIntEnv('CARMEN_MAX_AUTO_FIX_CYCLES', 5, 1, 10);
 // Agent tool-steps per turn. Env: CARMEN_MAX_AGENT_STEPS (5 - 200, default 100)
 export const DEFAULT_MAX_AGENT_STEPS = readIntEnv('CARMEN_MAX_AGENT_STEPS', 100, 5, 200);
+// Per-turn token & wall-clock budgets (A5)
+export const MAX_TURN_TOKENS = readIntEnv('CARMEN_MAX_TURN_TOKENS', 120_000, 1_000, 2_000_000);
+export const MAX_TURN_DURATION_MS = readIntEnv('CARMEN_MAX_TURN_DURATION_MS', 300_000, 10_000, 3_600_000);
 export const MAX_IDENTICAL_FAILING_CALLS = 3;
+export const MAX_TOOL_ARGS_TRUNCATED_RETRIES = 2;
+export const MAX_TOOL_EVENT_DETAIL_CHARS = 1000;
+export const MAX_PRETURN_CHECKPOINTS = 50;
+export const PRETURN_CHECKPOINT_TTL_MS = 30 * 60 * 1000;
 
 export function formatByteLimitLabel(bytes: number): string {
   const kb = Math.round(bytes / 1024);
@@ -142,11 +150,6 @@ export function formatByteLimitLabel(bytes: number): string {
     return `${kb / 1024} MB (${kb} KB)`;
   }
   return `${kb} KB`;
-}
-
-function safeParseJsonObject<T>(raw: unknown, fallback: T): T {
-  const parsed = parseJsonColumn<unknown>(raw, fallback);
-  return parsed && typeof parsed === 'object' ? (parsed as T) : fallback;
 }
 
 export const AGENT_TOOLS: AdapterToolDefinition[] = CANONICAL_AGENT_TOOLS;
@@ -157,8 +160,46 @@ interface ActiveSessionRecord {
   startedAt: number;
 }
 
+interface PreTurnCheckpointEntry {
+  files: Record<string, string>;
+  createdAt: number;
+}
+
 const activeSessions = new Map<string, ActiveSessionRecord>();
-const preTurnCheckpoints = new Map<string, Record<string, string>>();
+const preTurnCheckpoints = new Map<string, PreTurnCheckpointEntry>();
+
+function evictStalePreTurnCheckpoints(nowMs = Date.now()): void {
+  for (const [pid, entry] of preTurnCheckpoints.entries()) {
+    if (nowMs - entry.createdAt > PRETURN_CHECKPOINT_TTL_MS) {
+      preTurnCheckpoints.delete(pid);
+    }
+  }
+  while (preTurnCheckpoints.size > MAX_PRETURN_CHECKPOINTS) {
+    const oldestKey = preTurnCheckpoints.keys().next().value;
+    if (oldestKey === undefined) break;
+    preTurnCheckpoints.delete(oldestKey);
+  }
+}
+
+function setPreTurnCheckpoint(projectId: string, files: Record<string, string>): PreTurnCheckpointEntry {
+  const nowMs = Date.now();
+  evictStalePreTurnCheckpoints(nowMs);
+  preTurnCheckpoints.delete(projectId); // refresh insertion order for LRU
+  const entry: PreTurnCheckpointEntry = { files, createdAt: nowMs };
+  preTurnCheckpoints.set(projectId, entry);
+  evictStalePreTurnCheckpoints(nowMs);
+  return entry;
+}
+
+function getPreTurnCheckpoint(projectId: string): Record<string, string> | null {
+  const entry = preTurnCheckpoints.get(projectId);
+  if (!entry) return null;
+  if (Date.now() - entry.createdAt > PRETURN_CHECKPOINT_TTL_MS) {
+    preTurnCheckpoints.delete(projectId);
+    return null;
+  }
+  return entry.files;
+}
 
 export function getActiveSessionCount(): number {
   return activeSessions.size;
@@ -542,6 +583,21 @@ export async function executeTool(
     return { ok: true, target: norm, result: `File ${norm} dihapus.`, mutated: true };
   }
 
+  const formatSandboxIsolationNotice = (cmdLabel: string, rawOutput: string, driver?: string): string => {
+    if (
+      driver === 'restricted-host' ||
+      rawOutput.includes('SANDBOX_ISOLATION_UNAVAILABLE') ||
+      !projectRuntime.getIsolationCapabilities().osLevelIsolation
+    ) {
+      return (
+        `[SANDBOX_ISOLATION_UNAVAILABLE] Perintah "${cmdLabel}" tidak dapat dieksekusi karena isolasi sandbox tingkat OS (Docker/Podman atau Linux namespaces) tidak aktif di host ini. ` +
+        `Aktifkan profil seccomp user-namespace (docker/seccomp-unshare.json) atau driver sandbox container agar build/test dapat berjalan.\n` +
+        rawOutput
+      );
+    }
+    return rawOutput;
+  };
+
   if (name === 'run_command') {
     const cmd = String(safeArgs.cmd || safeArgs.command || '').trim();
     if (!cmd) return { ok: false, target: '(kosong)', result: 'Perintah tidak boleh kosong.', mutated: false };
@@ -550,10 +606,11 @@ export async function executeTool(
       res.syncedFiles && res.syncedFiles.length > 0
         ? `\n[File disinkronkan ke proyek: ${res.syncedFiles.join(', ')}]`
         : '';
+    const formatted = formatSandboxIsolationNotice(cmd, scrubSecrets(res.output, activeSecrets), res.isolationDriver);
     return {
       ok: res.ok,
       target: cmd,
-      result: `${scrubSecrets(res.output, activeSecrets).slice(0, 7800)}${syncedNote}`,
+      result: `${formatted.slice(0, 7800)}${syncedNote}`,
       mutated: Boolean(res.syncedFiles && res.syncedFiles.length > 0),
       isVerificationCmd: true,
     };
@@ -573,10 +630,11 @@ export async function executeTool(
       res.syncedFiles && res.syncedFiles.length > 0
         ? `\n[File disinkronkan ke proyek: ${res.syncedFiles.join(', ')}]`
         : '';
+    const formatted = formatSandboxIsolationNotice(cmd, scrubSecrets(res.output, activeSecrets), res.isolationDriver);
     return {
       ok: res.ok,
       target: cmd,
-      result: `${scrubSecrets(res.output, activeSecrets).slice(0, 7800)}${syncedNote}`,
+      result: `${formatted.slice(0, 7800)}${syncedNote}`,
       mutated: Boolean(res.syncedFiles && res.syncedFiles.length > 0),
       isVerificationCmd: true,
     };
@@ -584,10 +642,11 @@ export async function executeTool(
 
   if (name === 'run_tests') {
     const res = await projectRuntime.runCommandAsync(projectId, 'npm test', { signal });
+    const formatted = formatSandboxIsolationNotice('npm test', scrubSecrets(res.output, activeSecrets), res.isolationDriver);
     return {
       ok: res.ok,
       target: 'npm test',
-      result: scrubSecrets(res.output, activeSecrets).slice(0, 8000),
+      result: formatted.slice(0, 8000),
       mutated: false,
       isVerificationCmd: true,
     };
@@ -595,10 +654,11 @@ export async function executeTool(
 
   if (name === 'build_project') {
     const res = await projectRuntime.runCommandAsync(projectId, 'npm run build', { signal });
+    const formatted = formatSandboxIsolationNotice('npm run build', scrubSecrets(res.output, activeSecrets), res.isolationDriver);
     return {
       ok: res.ok,
       target: 'npm run build',
-      result: scrubSecrets(res.output, activeSecrets).slice(0, 8000),
+      result: formatted.slice(0, 8000),
       mutated: false,
       isVerificationCmd: true,
     };
@@ -729,7 +789,7 @@ export async function executeTool(
       projectId
     );
     const base: Record<string, string> = latestVer
-      ? safeParseJsonObject<Record<string, string>>(latestVer.snapshot_json, {})
+      ? (await hydrateVersionSnapshotAsync(projectId, latestVer.snapshot_json)) || {}
       : {};
     const allPaths = Array.from(new Set([...Object.keys(base), ...Object.keys(current)])).sort();
     const lines: string[] = [];
@@ -750,7 +810,7 @@ export async function executeTool(
   }
 
   if (name === 'rollback_checkpoint') {
-    const checkpoint = preTurnCheckpoints.get(projectId);
+    const checkpoint = getPreTurnCheckpoint(projectId);
     if (!checkpoint) {
       return {
         ok: false,
@@ -777,10 +837,131 @@ export async function executeTool(
   return { ok: false, target: name, result: `Tool tidak dikenal: ${name}`, mutated: false };
 }
 
+export const SNAPSHOT_BLOB_MANIFEST_KEY = '__blobManifestV1';
+
+interface SnapshotBlobManifest {
+  [SNAPSHOT_BLOB_MANIFEST_KEY]: true;
+  files: Record<string, string>;
+}
+
+function isSnapshotBlobManifest(val: unknown): val is SnapshotBlobManifest {
+  return Boolean(
+    val &&
+      typeof val === 'object' &&
+      !Array.isArray(val) &&
+      (val as Record<string, unknown>)[SNAPSHOT_BLOB_MANIFEST_KEY] === true &&
+      (val as Record<string, unknown>).files &&
+      typeof (val as Record<string, unknown>).files === 'object' &&
+      !Array.isArray((val as Record<string, unknown>).files)
+  );
+}
+
+function buildSnapshotManifest(snapshot: Record<string, string>): SnapshotBlobManifest {
+  const files: Record<string, string> = {};
+  for (const key of Object.keys(snapshot).sort()) {
+    files[key] = sha256(snapshot[key]);
+  }
+  return { [SNAPSHOT_BLOB_MANIFEST_KEY]: true, files };
+}
+
+export function countSnapshotFiles(rawSnapshotJson: unknown): number {
+  const parsed = parseJsonColumn<unknown>(rawSnapshotJson, null);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 0;
+  if (isSnapshotBlobManifest(parsed)) {
+    return Object.keys(parsed.files).length;
+  }
+  return Object.keys(parsed as Record<string, unknown>).length;
+}
+
+function normalizeSnapshotHashMap(rawSnapshotJson: unknown): Record<string, string> | null {
+  const parsed = parseJsonColumn<unknown>(rawSnapshotJson, null);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  if (isSnapshotBlobManifest(parsed)) {
+    const out: Record<string, string> = {};
+    for (const k of Object.keys(parsed.files).sort()) {
+      out[k] = String(parsed.files[k]);
+    }
+    return out;
+  }
+  const out: Record<string, string> = {};
+  for (const k of Object.keys(parsed as Record<string, unknown>).sort()) {
+    const val = (parsed as Record<string, unknown>)[k];
+    out[k] = sha256(typeof val === 'string' ? val : String(val ?? ''));
+  }
+  return out;
+}
+
+export async function hydrateVersionSnapshotAsync(
+  projectId: string,
+  rawSnapshotJson: unknown
+): Promise<Record<string, string> | null> {
+  const parsed = parseJsonColumn<unknown>(rawSnapshotJson, null);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  if (!isSnapshotBlobManifest(parsed)) {
+    const legacy: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      legacy[k] = typeof v === 'string' ? v : String(v ?? '');
+    }
+    return legacy;
+  }
+
+  const manifestFiles = parsed.files;
+  const neededHashes = Array.from(new Set(Object.values(manifestFiles).filter((h) => typeof h === 'string' && h.length > 0)));
+  const blobMap = new Map<string, string>();
+  if (neededHashes.length > 0) {
+    const placeholders = neededHashes.map(() => '?').join(', ');
+    const rows = await asyncDb.all<{ hash: string; content: string }>(
+      `SELECT hash, content FROM project_version_blobs WHERE hash IN (${placeholders})`,
+      ...neededHashes
+    );
+    for (const r of rows) {
+      blobMap.set(r.hash, r.content);
+    }
+  }
+
+  const hydrated: Record<string, string> = {};
+  for (const [filePath, hash] of Object.entries(manifestFiles)) {
+    const content = blobMap.get(hash);
+    if (content === undefined) {
+      return null;
+    }
+    hydrated[filePath] = content;
+  }
+  return hydrated;
+}
+
+export function sanitizeToolEventsForStorage(events: ToolActionEvent[]): ToolActionEvent[] {
+  return events.map((ev) => {
+    if (typeof ev.detail !== 'string' || ev.detail.length <= MAX_TOOL_EVENT_DETAIL_CHARS) {
+      return ev;
+    }
+    const suffix = '\n...[dipotong]';
+    return {
+      ...ev,
+      detail: `${ev.detail.slice(0, MAX_TOOL_EVENT_DETAIL_CHARS - suffix.length)}${suffix}`,
+    };
+  });
+}
+
 export function createVersionSnapshot(projectId: string, messageId: string | null, label: string): string {
   return runInTransaction(() => {
     const snapshot = captureWorkspaceSnapshotMap(projectId);
-    const serialized = JSON.stringify(snapshot);
+    const hasBlobTable = Boolean(
+      db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_version_blobs'`).get()
+    );
+    let serialized: string;
+    if (hasBlobTable) {
+      const manifest = buildSnapshotManifest(snapshot);
+      const insertBlob = db.prepare(
+        `INSERT OR IGNORE INTO project_version_blobs (hash, content) VALUES (?, ?)`
+      );
+      for (const [filePath, content] of Object.entries(snapshot)) {
+        insertBlob.run(manifest.files[filePath], content);
+      }
+      serialized = JSON.stringify(manifest);
+    } else {
+      serialized = JSON.stringify(snapshot);
+    }
 
     const countRow = db
       .prepare('SELECT COUNT(*) as c FROM project_versions WHERE project_id = ?')
@@ -817,7 +998,25 @@ export async function createVersionSnapshotAsync(
     );
     const snapshot: Record<string, string> = {};
     for (const r of fileRows) snapshot[r.path] = r.content;
-    const serialized = JSON.stringify(snapshot);
+    const manifest = buildSnapshotManifest(snapshot);
+    let serialized: string;
+    try {
+      const seenHashes = new Set<string>();
+      for (const [filePath, content] of Object.entries(snapshot)) {
+        const hash = manifest.files[filePath];
+        if (seenHashes.has(hash)) continue;
+        seenHashes.add(hash);
+        await tx.run(
+          `INSERT INTO project_version_blobs (hash, content) VALUES (?, ?) ON CONFLICT (hash) DO NOTHING`,
+          hash,
+          content
+        );
+      }
+      serialized = JSON.stringify(manifest);
+    } catch {
+      // Fallback for minimal test schemas without project_version_blobs
+      serialized = JSON.stringify(snapshot);
+    }
 
     const countRow = await tx.get<{ c: number | string }>(
       'SELECT COUNT(*) as c FROM project_versions WHERE project_id = ?',
@@ -860,14 +1059,13 @@ export function createVersionSnapshotIfChanged(
   label: string
 ): string | null {
   const snapshot = captureWorkspaceSnapshotMap(projectId);
-  const serialized = JSON.stringify(snapshot);
+  const currentHashes = buildSnapshotManifest(snapshot).files;
   const latest = db
     .prepare('SELECT snapshot_json FROM project_versions WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
     .get(projectId) as { snapshot_json: unknown } | undefined;
   if (latest) {
-    const latestSerialized =
-      typeof latest.snapshot_json === 'string' ? latest.snapshot_json : JSON.stringify(latest.snapshot_json);
-    if (latestSerialized === serialized) {
+    const latestHashes = normalizeSnapshotHashMap(latest.snapshot_json);
+    if (latestHashes && JSON.stringify(latestHashes) === JSON.stringify(currentHashes)) {
       return null;
     }
   }
@@ -880,15 +1078,14 @@ export async function createVersionSnapshotIfChangedAsync(
   label: string
 ): Promise<string | null> {
   const snapshot = await captureWorkspaceSnapshotMapAsync(projectId);
-  const serialized = JSON.stringify(snapshot);
+  const currentHashes = buildSnapshotManifest(snapshot).files;
   const latest = await asyncDb.get<{ snapshot_json: unknown }>(
     'SELECT snapshot_json FROM project_versions WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
     projectId
   );
   if (latest) {
-    const latestSerialized =
-      typeof latest.snapshot_json === 'string' ? latest.snapshot_json : JSON.stringify(latest.snapshot_json);
-    if (latestSerialized === serialized) {
+    const latestHashes = normalizeSnapshotHashMap(latest.snapshot_json);
+    if (latestHashes && JSON.stringify(latestHashes) === JSON.stringify(currentHashes)) {
       return null;
     }
   }
@@ -1170,6 +1367,27 @@ export function compactLoopMessages(messages: AdapterMessage[], maxContentChars 
 
   if (countAll(cloned) <= maxContentChars) return cloned;
 
+  // Collect structured context before compacting/dropping older turns (A6)
+  const firstUserGoal = cloned.find((m) => m.role === 'user')?.content?.trim().slice(0, 320) || '';
+  const touchedFiles = new Set<string>();
+  const toolSummarySet = new Set<string>();
+  let lastErrorSnippet = '';
+  for (const m of cloned) {
+    if (m.toolCalls) {
+      for (const tc of m.toolCalls) {
+        const pathArg = typeof tc.arguments?.path === 'string' ? tc.arguments.path : '';
+        if (pathArg) touchedFiles.add(pathArg);
+        toolSummarySet.add(pathArg ? `${tc.name}(${pathArg})` : tc.name);
+      }
+    }
+    if (
+      (m.role === 'tool' || (m.role === 'user' && /^\[Hasil /i.test(m.content || ''))) &&
+      /\b(error|gagal|failed|exception|syntaxerror|typeerror)\b/i.test(m.content || '')
+    ) {
+      lastErrorSnippet = (m.content || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+    }
+  }
+
   // Pass 1: compact older tool results & structured tool-result user blocks
   for (let i = 0; i < compactLimit; i += 1) {
     const m = cloned[i];
@@ -1184,7 +1402,7 @@ export function compactLoopMessages(messages: AdapterMessage[], maxContentChars 
 
   if (countAll(cloned) <= maxContentChars) return cloned;
 
-  // Pass 2: trim remaining tool contents (except the very last message) and drop oldest middle turns cleanly
+  // Pass 2: trim remaining tool contents (except the very last message)
   for (let i = 0; i < cloned.length - 1; i += 1) {
     const m = cloned[i];
     if (m.role === 'tool' && m.content.length > 220) {
@@ -1194,9 +1412,28 @@ export function compactLoopMessages(messages: AdapterMessage[], maxContentChars 
     }
   }
 
-  // Keep at least the first user message and recent tail; drop oldest middle messages if still over budget
+  // Pass 3: drop oldest middle messages while injecting a single structured summary preserving goal, files, & last error
+  let droppedCount = 0;
   while (cloned.length > 3 && countAll(cloned) > maxContentChars) {
     cloned.splice(1, 1);
+    droppedCount += 1;
+  }
+
+  if (droppedCount > 0) {
+    const summaryLines = ['[Ringkasan Konteks Terpadatkan]'];
+    if (firstUserGoal) summaryLines.push(`Tujuan awal: ${firstUserGoal}`);
+    if (touchedFiles.size > 0) summaryLines.push(`File disentuh: ${Array.from(touchedFiles).slice(0, 25).join(', ')}`);
+    if (toolSummarySet.size > 0) summaryLines.push(`Aksi sebelumnya (${droppedCount} pesan dipadatkan): ${Array.from(toolSummarySet).slice(0, 16).join(', ')}`);
+    if (lastErrorSnippet) summaryLines.push(`Error terakhir: ${lastErrorSnippet}`);
+    const summaryMsg: AdapterMessage = {
+      role: 'user',
+      content: summaryLines.join('\n'),
+    };
+    if (cloned.length >= 1) {
+      cloned.splice(1, 0, summaryMsg);
+    } else {
+      cloned.push(summaryMsg);
+    }
   }
 
   return cloned;
@@ -1282,6 +1519,9 @@ export interface RunAgentTurnParams {
   fallbackCandidates?: RouteCandidate[];
   sessionId?: string;
   maxSteps?: number;
+  maxTurnTokens?: number;
+  maxTurnDurationMs?: number;
+  autoVerifyAfterMutation?: boolean;
   requestTimeoutMs?: number;
   skillMode?: SkillInvocationMode;
   requestedSkillNames?: string[];
@@ -1309,6 +1549,9 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     fallbackCandidates = [],
     sessionId = `sess_${crypto.randomUUID().slice(0, 12)}`,
     maxSteps = DEFAULT_MAX_AGENT_STEPS,
+    maxTurnTokens = MAX_TURN_TOKENS,
+    maxTurnDurationMs = MAX_TURN_DURATION_MS,
+    autoVerifyAfterMutation = true,
     requestTimeoutMs = MODEL_REQUEST_TIMEOUT_MS,
     skillMode = 'auto',
     requestedSkillNames,
@@ -1345,18 +1588,20 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
   // Race-free session registration: abort any previous session and bind a unique sessionId
   stopAgentSession(projectId);
+  const turnStartedAtMs = Date.now();
   const abortController = new AbortController();
   activeSessions.set(projectId, {
     sessionId,
     controller: abortController,
-    startedAt: Date.now(),
+    startedAt: turnStartedAtMs,
   });
 
-  // Capture pre-turn workspace checkpoint for safe rollback in build mode
+  // Capture pre-turn workspace checkpoint for safe rollback in build mode (bounded LRU + TTL)
+  let turnCheckpointEntry: PreTurnCheckpointEntry | null = null;
   let turnCheckpoint: Record<string, string> | null = null;
   if (mode === 'build') {
     turnCheckpoint = await captureWorkspaceSnapshotMapAsync(projectId);
-    preTurnCheckpoints.set(projectId, turnCheckpoint);
+    turnCheckpointEntry = setPreTurnCheckpoint(projectId, turnCheckpoint);
   }
 
   try {
@@ -1584,6 +1829,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       projectMemory: await getProjectMemoryAsync(projectId),
       projectHandoff: await getProjectHandoffAsync(projectId),
       skillInstructions: skillPreflight.promptInstructions,
+      maxAutoFixCycles: MAX_AUTO_FIX_CYCLES,
     });
     const planAppendix = executionPlan.requiresHeavyPlanning
       ? `\n\nRencana Eksekusi Terstruktur:\n${formatPlanMarkdown(executionPlan)}`
@@ -1616,6 +1862,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   let lastStreamError: { code: ProviderErrorCode; message: string } | null = null;
   let stepCount = 0;
   let failedVerificationCycles = 0;
+  let toolArgsTruncatedRetries = 0;
   const failedCallCounts = new Map<string, number>();
   let loopBrokenReason: string | null = null;
   let lastStepHadToolCalls = false;
@@ -1648,627 +1895,658 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
   emit('status', { stage: 'thinking', sessionId });
 
-  try {
-    while (stepCount < maxSteps && !abortController.signal.aborted) {
-      stepCount += 1;
-      lastStepHadToolCalls = false;
-      const routeKey = `${activeRoute.adapterConfig.providerKeyId}::${activeRoute.modelId}`;
-      const currentAdapter = resolveAdapter(activeRoute.adapterConfig.provider);
-      const { systemPrompt, useStructuredFallback, toolCallingCapability, maxContext } = await getActiveSystemPrompt(activeRoute);
+  type ExecutedToolResult = {
+    ok: boolean;
+    target: string;
+    result: string;
+    mutated: boolean;
+    isVerificationCmd?: boolean;
+    errorClass?: AgentErrorClass;
+  };
 
-      if (stepCount === 1 && useStructuredFallback) {
-        emit('status', {
-          warning: 'Model tidak mendukung tool-calling asli; menggunakan mode format teks terstruktur.',
-        });
-      }
+  interface UnifiedToolCallSpec {
+    id?: string;
+    name: string;
+    arguments: Record<string, unknown>;
+  }
 
-      const routeMaxContentChars =
-        typeof maxContext === 'number' && maxContext > 0
-          ? Math.max(16_000, Math.floor(maxContext * 3) - systemPrompt.length)
-          : 1_000_000;
+  const VERIFICATION_TOOL_NAMES = new Set(['validate_project', 'build_project', 'run_tests', 'run_command']);
 
-      const normalizedMessages = normalizeMessagesForRoute({
-        messages: loopMessages,
-        targetProvider: activeRoute.adapterConfig.provider,
-        supportsTools: mode === 'build' && !useStructuredFallback,
+  // Shared tool execution & outcome recording helper used by native tool-calls, structured fallback, and auto-verification (A7)
+  const prepareAndExecuteToolCall = async (
+    tc: UnifiedToolCallSpec,
+    secretList: string[]
+  ): Promise<{ tc: UnifiedToolCallSpec; targetLabel: string; actionEvent: ToolActionEvent; execRes: ExecutedToolResult }> => {
+    const targetLabel = String(
+      tc.arguments.path ||
+        tc.arguments.cmd ||
+        tc.arguments.command ||
+        tc.arguments.query ||
+        tc.arguments.dir ||
+        tc.arguments.packages ||
+        tc.name
+    );
+
+    if (
+      tc.name === 'list_files' ||
+      tc.name === 'read_file' ||
+      tc.name === 'search_files' ||
+      tc.name === 'inspect_dependencies' ||
+      tc.name === 'workspace_diff'
+    ) {
+      setTaskState('executing', targetLabel);
+      emit('status', { stage: 'inspecting', target: targetLabel });
+    } else if (
+      tc.name === 'write_file' ||
+      tc.name === 'edit_file' ||
+      tc.name === 'delete_file' ||
+      tc.name === 'create_directory' ||
+      tc.name === 'rollback_checkpoint'
+    ) {
+      const isRepair = failedVerificationCycles > 0 || tc.name === 'rollback_checkpoint';
+      setTaskState(isRepair ? 'repairing' : 'executing', targetLabel);
+      emit('status', {
+        stage: isRepair ? 'repairing' : 'executing',
+        target: targetLabel,
       });
-      const preparedMessages =
-        estimateMessagesChars(systemPrompt, normalizedMessages) > systemPrompt.length + routeMaxContentChars
-          ? compactLoopMessages(normalizedMessages, routeMaxContentChars)
-          : normalizedMessages;
+    } else if (
+      tc.name === 'validate_project' ||
+      tc.name === 'build_project' ||
+      tc.name === 'run_tests' ||
+      tc.name === 'read_logs' ||
+      tc.name === 'run_command'
+    ) {
+      setTaskState('verifying', targetLabel);
+      emit('status', { stage: 'verifying', target: targetLabel });
+    }
 
-      const assistantTextBeforeStep = fullAssistantText;
-      const structuredFilter = mode === 'build' && useStructuredFallback ? new StructuredActionStreamFilter() : null;
-      let stepText = '';
-      const stepToolCalls: Array<{
-        id: string;
-        name: string;
-        arguments: Record<string, unknown>;
-        thoughtSignature?: string;
-        provider?: ProviderType;
-      }> = [];
-      let streamError: { code: ProviderErrorCode; message: string } | null = null;
-      let stepTruncated = false;
+    executionPlan = advancePlanForTool(executionPlan, tc.name, 'running');
+    emit('plan', {
+      intent: executionPlan.intent,
+      complexity: executionPlan.complexity,
+      objective: executionPlan.objective,
+      requiresHeavyPlanning: executionPlan.requiresHeavyPlanning,
+      steps: executionPlan.steps,
+    });
 
-      // Per-step idle watchdog (resets on stream progress) plus hard upper ceiling
-      const stepAbort = new AbortController();
-      let stepTimedOut = false;
-      const onParentAbort = () => stepAbort.abort();
-      abortController.signal.addEventListener('abort', onParentAbort, { once: true });
-      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-      const armIdleWatchdog = () => {
-        if (timeoutHandle) clearTimeout(timeoutHandle);
-        timeoutHandle = setTimeout(() => {
-          stepTimedOut = true;
-          stepAbort.abort();
-        }, requestTimeoutMs);
+    const actionEvent: ToolActionEvent = {
+      id: tc.id || `act_${crypto.randomUUID().slice(0, 6)}`,
+      tool: tc.name as ToolActionEvent['tool'],
+      target: targetLabel,
+      status: 'running',
+    };
+    toolEvents.push(actionEvent);
+    emit('tool_event', actionEvent);
+
+    let execRes: ExecutedToolResult;
+    try {
+      execRes = await executeTool(projectId, tc.name, tc.arguments, secretList, abortController.signal);
+    } catch (toolErr) {
+      execRes = {
+        ok: false,
+        target: targetLabel,
+        result: `Tool ${tc.name} error: ${toolErr instanceof Error ? toolErr.message : String(toolErr)}`,
+        mutated: false,
       };
-      const hardCeilingMs = Math.max(requestTimeoutMs * 4, 600_000);
-      const hardCeilingHandle = setTimeout(() => {
-        stepTimedOut = true;
-        stepAbort.abort();
-      }, hardCeilingMs);
-      armIdleWatchdog();
-      const stepStartMs = Date.now();
+    }
+    return { tc, targetLabel, actionEvent, execRes };
+  };
 
-      try {
-        for await (const evt of currentAdapter.chatStream({
-          config: activeRoute.adapterConfig,
-          modelId: activeRoute.modelId,
-          systemPrompt,
-          messages: preparedMessages,
-          tools: mode === 'build' && !useStructuredFallback ? AGENT_TOOLS : undefined,
-          signal: stepAbort.signal,
-        })) {
-          if (abortController.signal.aborted || stepTimedOut) break;
-          armIdleWatchdog();
-          if (evt.type === 'text_delta') {
-            stepText += evt.text;
-            if (structuredFilter) {
-              const visibleText = structuredFilter.push(evt.text);
-              if (visibleText) {
-                fullAssistantText += visibleText;
-                emit('text_delta', { text: visibleText });
-              }
-            } else {
-              fullAssistantText += evt.text;
-              emit('text_delta', { text: evt.text });
-            }
-          } else if (evt.type === 'tool_call') {
-            stepToolCalls.push({
-              id: evt.id,
-              name: evt.name,
-              arguments: evt.arguments,
-              provider: activeRoute.adapterConfig.provider,
-              ...(evt.thoughtSignature ? { thoughtSignature: evt.thoughtSignature } : {}),
-            });
-          } else if (evt.type === 'usage') {
-            tokensIn += evt.tokensIn;
-            tokensOut += evt.tokensOut;
-          } else if (evt.type === 'truncated') {
-            stepTruncated = true;
-            lastStepTruncated = true;
-          } else if (evt.type === 'error') {
-            streamError = { code: evt.code, message: evt.message };
-            lastStreamError = streamError;
-            break;
-          }
-        }
-        if (structuredFilter && !streamError && !abortController.signal.aborted && !stepTimedOut) {
-          const tailVisible = structuredFilter.flush();
-          if (tailVisible) {
-            fullAssistantText += tailVisible;
-            emit('text_delta', { text: tailVisible });
-          }
-        }
-      } catch (err) {
-        if (!stepTimedOut && !abortController.signal.aborted) {
-          const msg = err instanceof Error ? err.message : 'Gagal membaca stream dari model AI.';
-          streamError = { code: 'PROVIDER_DOWN', message: msg };
-          lastStreamError = streamError;
-        }
-      } finally {
-        if (timeoutHandle) clearTimeout(timeoutHandle);
-        clearTimeout(hardCeilingHandle);
-        abortController.signal.removeEventListener('abort', onParentAbort);
-      }
+  const recordUnifiedToolOutcome = (
+    outcome: { tc: UnifiedToolCallSpec; targetLabel: string; actionEvent: ToolActionEvent; execRes: ExecutedToolResult },
+    options?: { appendNativeToolMessage?: boolean }
+  ): boolean => {
+    const { tc, actionEvent, execRes } = outcome;
+    actionEvent.status = execRes.ok ? 'success' : 'error';
+    actionEvent.detail = execRes.result;
+    if (execRes.mutated) {
+      filesMutated = true;
+      lastMutationEventIdx = toolEvents.indexOf(actionEvent);
+    }
+    if (execRes.ok && (tc.name === 'write_file' || tc.name === 'edit_file')) {
+      hasSuccessfulWriteOrEdit = true;
+    }
+    executionPlan = advancePlanForTool(executionPlan, tc.name, actionEvent.status);
+    emit('plan', {
+      intent: executionPlan.intent,
+      complexity: executionPlan.complexity,
+      objective: executionPlan.objective,
+      requiresHeavyPlanning: executionPlan.requiresHeavyPlanning,
+      steps: executionPlan.steps,
+    });
+    emit('tool_event', actionEvent);
 
-      if (stepTimedOut) {
-        timedOut = true;
-        const secs = Math.max(1, Math.round(requestTimeoutMs / 1000));
-        streamError = {
-          code: 'PROVIDER_DOWN',
-          message: `Permintaan ke model melebihi batas waktu (${secs} detik). Silakan coba lagi atau pilih model lain.`,
-        };
-        lastStreamError = streamError;
-      }
-
-      // Recover gracefully when an unknown-capability model rejects native `tools` (HTTP 400 / UNKNOWN)
-      if (
-        streamError &&
-        !abortController.signal.aborted &&
-        mode === 'build' &&
-        !useStructuredFallback &&
-        toolCallingCapability === 'unknown' &&
-        streamError.code === 'UNKNOWN' &&
-        !forcedStructuredRoutes.has(routeKey) &&
-        /\b(tools?|tool_choice|function(?:_call|s)?|not\s+support|unsupported)\b/i.test(streamError.message)
-      ) {
-        forcedStructuredRoutes.add(routeKey);
-        fullAssistantText = assistantTextBeforeStep;
-        lastStreamError = null;
-        stepCount = Math.max(0, stepCount - 1);
-        emit('status', {
-          warning: 'Model menolak parameter tool-calling asli; beralih otomatis ke mode format teks terstruktur.',
-        });
-        continue;
-      }
-
-      // Recover from CONTEXT_TOO_LONG by compacting loopMessages once before failing over to another route
-      if (
-        streamError &&
-        !abortController.signal.aborted &&
-        streamError.code === 'CONTEXT_TOO_LONG' &&
-        !compactedRoutes.has(routeKey)
-      ) {
-        compactedRoutes.add(routeKey);
-        fullAssistantText = assistantTextBeforeStep;
-        loopMessages = compactLoopMessages(loopMessages, 24_000);
-        lastStreamError = null;
-        stepCount = Math.max(0, stepCount - 1);
-        emit('status', {
-          warning: 'Konteks melebihi kapasitas model; memadatkan riwayat tool dan mencoba ulang.',
-        });
-        continue;
-      }
-
-      // Automatic multi-provider / multi-model fallback while preserving task context & plan
-      if (streamError && !abortController.signal.aborted) {
-        healthMonitor.recordFailure(
-          activeRoute.adapterConfig.provider,
-          activeRoute.modelId,
-          streamError.code,
-          Date.now(),
-          makeCredentialFingerprint(activeRoute.adapterConfig)
-        );
-        const { next, decision } = selectNextFallbackRoute({
-          chain: orderedChain,
-          attemptedIds: attemptedRoutes,
-          failedCandidate: activeRoute,
-          errorCode: streamError.code,
-          health: healthMonitor,
-        });
-
-        if (next) {
-          const previous = activeRoute;
-          activeRoute = next;
-          attemptedRoutes.add(`${next.adapterConfig.providerKeyId}::${next.modelId}`);
-          timedOut = false;
-          lastStreamError = null;
-          // Roll back partial text emitted before the failed stream errored
-          fullAssistantText = assistantTextBeforeStep;
-          // Do not consume a full agent step on transparent failover
-          stepCount = Math.max(0, stepCount - 1);
-          emit('fallback', {
-            fromProvider: previous.adapterConfig.provider,
-            fromModel: previous.modelId,
-            toProvider: next.adapterConfig.provider,
-            toModel: next.modelId,
-            errorCode: streamError.code,
-            reason: decision.reason,
-          });
-          emit('status', {
-            stage: 'thinking',
-            warning: `Beralih otomatis dari ${previous.adapterConfig.provider}/${previous.modelId} ke ${next.adapterConfig.provider}/${next.modelId} (${streamError.code}).`,
-          });
-          continue;
-        }
-
-        // Preserve any non-mutated rollback before terminating on fatal stream error
-        fullAssistantText = assistantTextBeforeStep || fullAssistantText;
-        emit('error', streamError);
-        break;
-      }
-
-      if (abortController.signal.aborted) {
-        break;
-      }
-
-      healthMonitor.recordSuccess(
-        activeRoute.adapterConfig.provider,
-        activeRoute.modelId,
-        Date.now() - stepStartMs,
-        makeCredentialFingerprint(activeRoute.adapterConfig)
-      );
-
-      const secretList = Array.from(activeSecrets);
-
-      // Multi-step structured fallback parsing for non-tool-calling models (Section 7.4)
-      if (mode === 'build' && useStructuredFallback && stepToolCalls.length === 0) {
-        const parsed = parseStructuredActions(stepText);
-        // Ensure persisted text contains only clean narrative (never raw <carmen_action> blocks)
-        const separator = assistantTextBeforeStep.trim() && parsed.cleanText ? '\n' : '';
-        fullAssistantText = `${assistantTextBeforeStep.trimEnd()}${separator}${parsed.cleanText}`;
-
-        if (parsed.actions.length > 0) {
-          const actionResultLines: string[] = [];
-          lastStepHadToolCalls = true;
-
-          for (const act of parsed.actions) {
-            if (abortController.signal.aborted) break;
-            const targetLabel = String(
-              act.args.path || act.args.cmd || act.args.query || act.args.dir || act.tool
-            );
-            if (
-              act.tool === 'write_file' ||
-              act.tool === 'edit_file' ||
-              act.tool === 'delete_file' ||
-              act.tool === 'create_directory'
-            ) {
-              const isRepair = failedVerificationCycles > 0;
-              setTaskState(isRepair ? 'repairing' : 'executing', targetLabel);
-              emit('status', {
-                stage: isRepair ? 'repairing' : 'executing',
-                target: targetLabel,
-              });
-            } else if (
-              act.tool === 'validate_project' ||
-              act.tool === 'read_logs' ||
-              act.tool === 'run_command'
-            ) {
-              setTaskState('verifying', targetLabel);
-              emit('status', { stage: 'verifying', target: targetLabel });
-            }
-
-            executionPlan = advancePlanForTool(executionPlan, act.tool, 'running');
-            emit('plan', {
-              intent: executionPlan.intent,
-              complexity: executionPlan.complexity,
-              objective: executionPlan.objective,
-              requiresHeavyPlanning: executionPlan.requiresHeavyPlanning,
-              steps: executionPlan.steps,
-            });
-
-            const actionEvent: ToolActionEvent = {
-              id: `act_${crypto.randomUUID().slice(0, 6)}`,
-              tool: act.tool,
-              target: targetLabel,
-              status: 'running',
-            };
-            toolEvents.push(actionEvent);
-            emit('tool_event', actionEvent);
-
-            let res: {
-              ok: boolean;
-              target: string;
-              result: string;
-              mutated: boolean;
-              isVerificationCmd?: boolean;
-              errorClass?: AgentErrorClass;
-            };
-            try {
-              res = await executeTool(projectId, act.tool, act.args, secretList, abortController.signal);
-            } catch (toolErr) {
-              res = {
-                ok: false,
-                target: targetLabel,
-                result: `Tool ${act.tool} error: ${toolErr instanceof Error ? toolErr.message : String(toolErr)}`,
-                mutated: false,
-              };
-            }
-            actionEvent.status = res.ok ? 'success' : 'error';
-            actionEvent.detail = res.result;
-            if (res.mutated) {
-              filesMutated = true;
-              lastMutationEventIdx = toolEvents.indexOf(actionEvent);
-            }
-            if (res.ok && (act.tool === 'write_file' || act.tool === 'edit_file')) {
-              hasSuccessfulWriteOrEdit = true;
-            }
-            executionPlan = advancePlanForTool(executionPlan, act.tool, actionEvent.status);
-            emit('plan', {
-              intent: executionPlan.intent,
-              complexity: executionPlan.complexity,
-              objective: executionPlan.objective,
-              requiresHeavyPlanning: executionPlan.requiresHeavyPlanning,
-              steps: executionPlan.steps,
-            });
-            emit('tool_event', actionEvent);
-
-            actionResultLines.push(`[Hasil ${act.tool} (${targetLabel}) — ${res.ok ? 'OK' : 'GAGAL'}]:\n${res.result}`);
-
-            if (!res.ok) {
-              const errClass = res.errorClass || classifyAgentToolError(res.result);
-              const sig = `${act.tool}:${JSON.stringify(act.args)}`;
-              const nextFailCount = (failedCallCounts.get(sig) || 0) + 1;
-              failedCallCounts.set(sig, nextFailCount);
-              if (errClass === 'permission' && nextFailCount >= 2) {
-                loopBrokenReason = `Eksekusi tool "${act.tool}" dihentikan karena penolakan izin/keamanan berulang (${res.result.slice(0, 120)}).`;
-                emit('status', { warning: loopBrokenReason });
-                break;
-              }
-              if (nextFailCount >= MAX_IDENTICAL_FAILING_CALLS) {
-                loopBrokenReason = `Loop dihentikan otomatis karena pemanggilan tool "${act.tool}" gagal berulang (${MAX_IDENTICAL_FAILING_CALLS}x) dengan argumen identik.`;
-                emit('status', { warning: loopBrokenReason });
-                break;
-              }
-              if (res.isVerificationCmd) {
-                failedVerificationCycles += 1;
-                setTaskState('repairing', act.tool);
-                if (failedVerificationCycles > MAX_AUTO_FIX_CYCLES) {
-                  loopBrokenReason = `Batas maksimal perbaikan otomatis (${MAX_AUTO_FIX_CYCLES} siklus build/test) tercapai. Periksa log error di tab Terminal.`;
-                  emit('status', { warning: loopBrokenReason });
-                  break;
-                }
-              }
-            }
-          }
-
-          loopMessages.push({
-            role: 'assistant',
-            content:
-              parsed.cleanText ||
-              `[Menjalankan aksi terstruktur: ${parsed.actions.map((a) => a.tool).join(', ')}]`,
-          });
-          if (actionResultLines.length > 0) {
-            loopMessages.push({
-              role: 'user',
-              content: `${actionResultLines.join('\n\n')}\n\nLanjutkan langkah berikutnya atau berikan ringkasan akhir tanpa blok <carmen_action> jika semua sudah selesai.`,
-            });
-          }
-
-          if (loopBrokenReason) break;
-          continue;
-        }
-
-        if (stepTruncated && truncationContinuations < 32 && stepCount < maxSteps) {
-          truncationContinuations += 1;
-          emit('status', {
-            warning: 'Respons model terpotong oleh batas output token. Meminta lanjutan otomatis...',
-          });
-          loopMessages.push({
-            role: 'assistant',
-            content: parsed.cleanText || '[Respons terpotong karena batas output token]',
-          });
-          loopMessages.push({
-            role: 'user',
-            content:
-              'Respons sebelumnya terpotong oleh batas output token. Lanjutkan blok aksi atau bagian yang terpotong tanpa mengulang yang sudah selesai.',
-          });
-          continue;
-        }
-
-        if (!hasSuccessfulWriteOrEdit && !fullAssistantText.trim() && !retriedNoWrite) {
-          retriedNoWrite = true;
-          emit('status', { warning: 'AI belum menulis file. Mencoba ulang otomatis...' });
-          loopMessages.push({ role: 'user', content: NO_WRITE_RETRY_PROMPT });
-          continue;
-        }
-        lastStepTruncated = stepTruncated;
-        break;
-      }
-
-      if (stepToolCalls.length === 0) {
-        if (stepTruncated && truncationContinuations < 32 && stepCount < maxSteps) {
-          truncationContinuations += 1;
-          emit('status', {
-            warning: 'Respons model terpotong oleh batas output token. Meminta lanjutan otomatis...',
-          });
-          loopMessages.push({
-            role: 'assistant',
-            content: stepText || '[Respons terpotong karena batas output token]',
-          });
-          loopMessages.push({
-            role: 'user',
-            content:
-              'Respons sebelumnya terpotong oleh batas output token. Lanjutkan bagian yang belum selesai tanpa mengulang yang sudah selesai.',
-          });
-          continue;
-        }
-        if (mode === 'build' && !hasSuccessfulWriteOrEdit && !fullAssistantText.trim() && !retriedNoWrite) {
-          retriedNoWrite = true;
-          emit('status', { warning: 'AI belum menulis file. Mencoba ulang otomatis...' });
-          loopMessages.push({ role: 'user', content: NO_WRITE_RETRY_PROMPT });
-          continue;
-        }
-        lastStepTruncated = stepTruncated;
-        break;
-      }
-      lastStepTruncated = stepTruncated;
-
+    if (options?.appendNativeToolMessage) {
       loopMessages.push({
-        role: 'assistant',
-        content: stepText,
-        toolCalls: stepToolCalls,
+        role: 'tool',
+        toolCallId: tc.id,
+        toolName: tc.name,
+        toolProvider: activeRoute.adapterConfig.provider,
+        content: execRes.result,
       });
+    }
 
-      lastStepHadToolCalls = true;
-
-      const executeSingleToolCall = async (tc: (typeof stepToolCalls)[number]) => {
-        const targetLabel = String(
-          tc.arguments.path ||
-            tc.arguments.cmd ||
-            tc.arguments.command ||
-            tc.arguments.query ||
-            tc.arguments.dir ||
-            tc.arguments.packages ||
-            tc.name
-        );
-
-        if (
-          tc.name === 'list_files' ||
-          tc.name === 'read_file' ||
-          tc.name === 'search_files' ||
-          tc.name === 'inspect_dependencies' ||
-          tc.name === 'workspace_diff'
-        ) {
-          setTaskState('executing', targetLabel);
-          emit('status', { stage: 'inspecting', target: targetLabel });
-        } else if (
-          tc.name === 'write_file' ||
-          tc.name === 'edit_file' ||
-          tc.name === 'delete_file' ||
-          tc.name === 'create_directory' ||
-          tc.name === 'rollback_checkpoint'
-        ) {
-          const isRepair = failedVerificationCycles > 0 || tc.name === 'rollback_checkpoint';
-          setTaskState(isRepair ? 'repairing' : 'executing', targetLabel);
-          emit('status', {
-            stage: isRepair ? 'repairing' : 'executing',
-            target: targetLabel,
-          });
-        } else if (
-          tc.name === 'validate_project' ||
-          tc.name === 'build_project' ||
-          tc.name === 'run_tests' ||
-          tc.name === 'read_logs' ||
-          tc.name === 'run_command'
-        ) {
-          setTaskState('verifying', targetLabel);
-          emit('status', { stage: 'verifying', target: targetLabel });
-        }
-
-        executionPlan = advancePlanForTool(executionPlan, tc.name, 'running');
-        emit('plan', {
-          intent: executionPlan.intent,
-          complexity: executionPlan.complexity,
-          objective: executionPlan.objective,
-          requiresHeavyPlanning: executionPlan.requiresHeavyPlanning,
-          steps: executionPlan.steps,
-        });
-
-        const actionEvent: ToolActionEvent = {
-          id: tc.id || `act_${crypto.randomUUID().slice(0, 6)}`,
-          tool: tc.name as ToolActionEvent['tool'],
-          target: targetLabel,
-          status: 'running',
-        };
-        toolEvents.push(actionEvent);
-        emit('tool_event', actionEvent);
-
-        let execRes: {
-          ok: boolean;
-          target: string;
-          result: string;
-          mutated: boolean;
-          isVerificationCmd?: boolean;
-          errorClass?: AgentErrorClass;
-        };
-        try {
-          execRes = await executeTool(projectId, tc.name, tc.arguments, secretList, abortController.signal);
-        } catch (toolErr) {
-          execRes = {
-            ok: false,
-            target: targetLabel,
-            result: `Tool ${tc.name} error: ${toolErr instanceof Error ? toolErr.message : String(toolErr)}`,
-            mutated: false,
-          };
-        }
-        return { tc, actionEvent, execRes };
-      };
-
-      const recordToolOutcome = (
-        outcome: {
-          tc: (typeof stepToolCalls)[number];
-          actionEvent: ToolActionEvent;
-          execRes: {
-            ok: boolean;
-            target: string;
-            result: string;
-            mutated: boolean;
-            isVerificationCmd?: boolean;
-            errorClass?: AgentErrorClass;
-          };
-        }
-      ) => {
-        const { tc, actionEvent, execRes } = outcome;
-        actionEvent.status = execRes.ok ? 'success' : 'error';
-        actionEvent.detail = execRes.result;
-        if (execRes.mutated) {
-          filesMutated = true;
-          lastMutationEventIdx = toolEvents.indexOf(actionEvent);
-        }
-        if (execRes.ok && (tc.name === 'write_file' || tc.name === 'edit_file')) {
-          hasSuccessfulWriteOrEdit = true;
-        }
-        executionPlan = advancePlanForTool(executionPlan, tc.name, actionEvent.status);
-        emit('plan', {
-          intent: executionPlan.intent,
-          complexity: executionPlan.complexity,
-          objective: executionPlan.objective,
-          requiresHeavyPlanning: executionPlan.requiresHeavyPlanning,
-          steps: executionPlan.steps,
-        });
-        emit('tool_event', actionEvent);
-
-        loopMessages.push({
-          role: 'tool',
-          toolCallId: tc.id,
-          toolName: tc.name,
-          toolProvider: activeRoute.adapterConfig.provider,
-          content: execRes.result,
-        });
-
-        if (!execRes.ok) {
-          const errClass = execRes.errorClass || classifyAgentToolError(execRes.result);
-          const sig = `${tc.name}:${JSON.stringify(tc.arguments)}`;
-          const nextFailCount = (failedCallCounts.get(sig) || 0) + 1;
-          failedCallCounts.set(sig, nextFailCount);
-          if (errClass === 'permission' && nextFailCount >= 2) {
-            loopBrokenReason = `Eksekusi tool "${tc.name}" dihentikan karena penolakan izin/keamanan berulang (${execRes.result.slice(0, 120)}).`;
-            emit('status', { warning: loopBrokenReason });
-            return false;
-          }
-          if (nextFailCount >= MAX_IDENTICAL_FAILING_CALLS) {
-            loopBrokenReason = `Loop dihentikan otomatis karena pemanggilan tool "${tc.name}" gagal berulang (${MAX_IDENTICAL_FAILING_CALLS}x) dengan argumen identik.`;
-            emit('status', { warning: loopBrokenReason });
-            return false;
-          }
-          if (execRes.isVerificationCmd) {
-            failedVerificationCycles += 1;
-            setTaskState('repairing', tc.name);
-            if (failedVerificationCycles > MAX_AUTO_FIX_CYCLES) {
-              loopBrokenReason = `Batas maksimal perbaikan otomatis (${MAX_AUTO_FIX_CYCLES} siklus build/test) tercapai. Periksa log error di tab Terminal.`;
-              emit('status', { warning: loopBrokenReason });
-              return false;
-            }
-          }
-        }
-        return true;
-      };
-
-      // Execute consecutive pure read-only tool calls in parallel while keeping verification, memory & mutating tools serialized
-      const isReadOnlyBatchCandidate = (tc: (typeof stepToolCalls)[number]) => isParallelReadOnlyTool(tc.name);
-
-      let tcIdx = 0;
-      while (tcIdx < stepToolCalls.length && !abortController.signal.aborted) {
-        if (isReadOnlyBatchCandidate(stepToolCalls[tcIdx])) {
-          const readBatch: Array<(typeof stepToolCalls)[number]> = [];
-          while (tcIdx < stepToolCalls.length && isReadOnlyBatchCandidate(stepToolCalls[tcIdx])) {
-            readBatch.push(stepToolCalls[tcIdx]);
-            tcIdx += 1;
-          }
-          const batchOutcomes = await Promise.all(readBatch.map((tc) => executeSingleToolCall(tc)));
-          for (const out of batchOutcomes) {
-            if (!recordToolOutcome(out)) break;
-          }
-          if (loopBrokenReason) break;
-          continue;
-        }
-
-        const out = await executeSingleToolCall(stepToolCalls[tcIdx]);
-        tcIdx += 1;
-        if (!recordToolOutcome(out)) break;
+    if (!execRes.ok) {
+      const errClass = execRes.errorClass || classifyAgentToolError(execRes.result);
+      const sig = `${tc.name}:${JSON.stringify(tc.arguments)}`;
+      const nextFailCount = (failedCallCounts.get(sig) || 0) + 1;
+      failedCallCounts.set(sig, nextFailCount);
+      if (errClass === 'permission' && nextFailCount >= 2) {
+        loopBrokenReason = `Eksekusi tool "${tc.name}" dihentikan karena penolakan izin/keamanan berulang (${execRes.result.slice(0, 120)}).`;
+        emit('status', { warning: loopBrokenReason });
+        return false;
       }
-
-      if (loopBrokenReason) {
-        break;
+      if (nextFailCount >= MAX_IDENTICAL_FAILING_CALLS) {
+        loopBrokenReason = `Loop dihentikan otomatis karena pemanggilan tool "${tc.name}" gagal berulang (${MAX_IDENTICAL_FAILING_CALLS}x) dengan argumen identik.`;
+        emit('status', { warning: loopBrokenReason });
+        return false;
+      }
+      if (execRes.isVerificationCmd) {
+        failedVerificationCycles += 1;
+        setTaskState('repairing', tc.name);
+        if (failedVerificationCycles > MAX_AUTO_FIX_CYCLES) {
+          loopBrokenReason = `Batas maksimal perbaikan otomatis (${MAX_AUTO_FIX_CYCLES} siklus build/test) tercapai. Periksa log error di tab Terminal.`;
+          emit('status', { warning: loopBrokenReason });
+          return false;
+        }
       }
     }
-  } finally {
-    // Race-free cleanup: ONLY delete if this sessionId is still the registered owner
-    if (activeSessions.get(projectId)?.sessionId === sessionId) {
-      activeSessions.delete(projectId);
+    return true;
+  };
+
+  // A1: Automatic post-mutation verification & repair loop when the model finishes mutating files without calling verification tools
+  const runAutoPostMutationVerification = async (
+    secretList: string[],
+    assistantStepSummary: string
+  ): Promise<'done' | 'retry'> => {
+    if (
+      mode !== 'build' ||
+      !autoVerifyAfterMutation ||
+      !filesMutated ||
+      abortController.signal.aborted ||
+      lastStreamError ||
+      loopBrokenReason
+    ) {
+      return 'done';
+    }
+    const alreadyVerifiedPostMutation = toolEvents
+      .slice(Math.max(0, lastMutationEventIdx + 1))
+      .some((ev) => VERIFICATION_TOOL_NAMES.has(ev.tool) && (ev.status === 'success' || ev.status === 'error'));
+    if (alreadyVerifiedPostMutation) {
+      return 'done';
+    }
+
+    const checksToRun: UnifiedToolCallSpec[] = [{ name: 'validate_project', arguments: {} }];
+    const pkgRow = await asyncDb.get<{ content: string }>(
+      'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
+      projectId,
+      'package.json'
+    );
+    if (pkgRow?.content) {
+      try {
+        const parsedPkg = JSON.parse(pkgRow.content) as { scripts?: Record<string, unknown> };
+        const scripts = parsedPkg?.scripts && typeof parsedPkg.scripts === 'object' ? parsedPkg.scripts : {};
+        if (typeof scripts.build === 'string' && scripts.build.trim()) {
+          checksToRun.push({ name: 'build_project', arguments: {} });
+        }
+        if (
+          typeof scripts.test === 'string' &&
+          scripts.test.trim() &&
+          !/no test specified/i.test(scripts.test)
+        ) {
+          checksToRun.push({ name: 'run_tests', arguments: {} });
+        }
+      } catch {
+        // Invalid package.json will be caught by validate_project
+      }
+    }
+
+    const failedReports: string[] = [];
+    for (const check of checksToRun) {
+      if (abortController.signal.aborted) break;
+      const out = await prepareAndExecuteToolCall(check, secretList);
+      const keepGoing = recordUnifiedToolOutcome(out, { appendNativeToolMessage: false });
+      if (!out.execRes.ok) {
+        failedReports.push(`[${check.name} GAGAL]:\n${out.execRes.result}`);
+      }
+      if (!keepGoing || loopBrokenReason) {
+        return 'done';
+      }
+    }
+
+    if (failedReports.length > 0 && stepCount < maxSteps && !abortController.signal.aborted) {
+      emit('status', {
+        stage: 'repairing',
+        warning: `Verifikasi otomatis pasca-perubahan mendeteksi kegagalan (${failedReports.length}); meminta model memperbaiki (siklus ${failedVerificationCycles}/${MAX_AUTO_FIX_CYCLES}).`,
+      });
+      if (assistantStepSummary.trim()) {
+        loopMessages.push({ role: 'assistant', content: assistantStepSummary.trim() });
+      }
+      loopMessages.push({
+        role: 'user',
+        content:
+          `Verifikasi otomatis setelah perubahan terakhirmu GAGAL:\n\n${failedReports.join('\n\n')}\n\n` +
+          `Perbaiki akar masalahnya sekarang dengan tool file yang sesuai, lalu verifikasi ulang sampai lulus.`,
+      });
+      return 'retry';
+    }
+
+    return 'done';
+  };
+
+  while (stepCount < maxSteps && !abortController.signal.aborted) {
+    // A5: Enforce per-turn token & wall-clock duration budgets
+    if (tokensIn + tokensOut >= maxTurnTokens) {
+      loopBrokenReason = `Batas anggaran token per giliran (${maxTurnTokens.toLocaleString('en-US')} token) tercapai. Kirim "lanjutkan" untuk meneruskan dari checkpoint ini.`;
+      emit('status', { warning: loopBrokenReason });
+      break;
+    }
+    if (Date.now() - turnStartedAtMs >= maxTurnDurationMs) {
+      const secs = Math.max(1, Math.round(maxTurnDurationMs / 1000));
+      loopBrokenReason = `Batas durasi maksimal per giliran (${secs} detik) tercapai. Kirim "lanjutkan" untuk meneruskan dari checkpoint ini.`;
+      emit('status', { warning: loopBrokenReason });
+      break;
+    }
+
+    stepCount += 1;
+    lastStepHadToolCalls = false;
+    const routeKey = `${activeRoute.adapterConfig.providerKeyId}::${activeRoute.modelId}`;
+    const currentAdapter = resolveAdapter(activeRoute.adapterConfig.provider);
+    const { systemPrompt, useStructuredFallback, toolCallingCapability, maxContext } = await getActiveSystemPrompt(activeRoute);
+
+    if (stepCount === 1 && useStructuredFallback) {
+      emit('status', {
+        warning: 'Model tidak mendukung tool-calling asli; menggunakan mode format teks terstruktur.',
+      });
+    }
+
+    const routeMaxContentChars =
+      typeof maxContext === 'number' && maxContext > 0
+        ? Math.max(16_000, Math.floor(maxContext * 3) - systemPrompt.length)
+        : 1_000_000;
+
+    const normalizedMessages = normalizeMessagesForRoute({
+      messages: loopMessages,
+      targetProvider: activeRoute.adapterConfig.provider,
+      supportsTools: mode === 'build' && !useStructuredFallback,
+    });
+    const preparedMessages =
+      estimateMessagesChars(systemPrompt, normalizedMessages) > systemPrompt.length + routeMaxContentChars
+        ? compactLoopMessages(normalizedMessages, routeMaxContentChars)
+        : normalizedMessages;
+
+    const assistantTextBeforeStep = fullAssistantText;
+    const structuredFilter = mode === 'build' && useStructuredFallback ? new StructuredActionStreamFilter() : null;
+    let stepText = '';
+    const stepToolCalls: Array<{
+      id: string;
+      name: string;
+      arguments: Record<string, unknown>;
+      thoughtSignature?: string;
+      provider?: ProviderType;
+    }> = [];
+    let streamError: { code: ProviderErrorCode; message: string } | null = null;
+    let stepTruncated = false;
+
+    // Per-step idle watchdog (resets on stream progress) plus hard upper ceiling
+    const stepAbort = new AbortController();
+    let stepTimedOut = false;
+    const onParentAbort = () => stepAbort.abort();
+    abortController.signal.addEventListener('abort', onParentAbort, { once: true });
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    const armIdleWatchdog = () => {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      timeoutHandle = setTimeout(() => {
+        stepTimedOut = true;
+        stepAbort.abort();
+      }, requestTimeoutMs);
+    };
+    const remainingTurnMs = Math.max(1_000, maxTurnDurationMs - (Date.now() - turnStartedAtMs));
+    const hardCeilingMs = Math.min(Math.max(requestTimeoutMs * 4, 600_000), remainingTurnMs + 5_000);
+    const hardCeilingHandle = setTimeout(() => {
+      stepTimedOut = true;
+      stepAbort.abort();
+    }, hardCeilingMs);
+    armIdleWatchdog();
+    const stepStartMs = Date.now();
+
+    try {
+      for await (const evt of currentAdapter.chatStream({
+        config: activeRoute.adapterConfig,
+        modelId: activeRoute.modelId,
+        systemPrompt,
+        messages: preparedMessages,
+        tools: mode === 'build' && !useStructuredFallback ? AGENT_TOOLS : undefined,
+        signal: stepAbort.signal,
+      })) {
+        if (abortController.signal.aborted || stepTimedOut) break;
+        armIdleWatchdog();
+        if (evt.type === 'text_delta') {
+          stepText += evt.text;
+          if (structuredFilter) {
+            const visibleText = structuredFilter.push(evt.text);
+            if (visibleText) {
+              fullAssistantText += visibleText;
+              emit('text_delta', { text: visibleText });
+            }
+          } else {
+            fullAssistantText += evt.text;
+            emit('text_delta', { text: evt.text });
+          }
+        } else if (evt.type === 'tool_call') {
+          stepToolCalls.push({
+            id: evt.id,
+            name: evt.name,
+            arguments: evt.arguments,
+            provider: activeRoute.adapterConfig.provider,
+            ...(evt.thoughtSignature ? { thoughtSignature: evt.thoughtSignature } : {}),
+          });
+        } else if (evt.type === 'usage') {
+          tokensIn += evt.tokensIn;
+          tokensOut += evt.tokensOut;
+        } else if (evt.type === 'truncated') {
+          stepTruncated = true;
+          lastStepTruncated = true;
+        } else if (evt.type === 'error') {
+          streamError = { code: evt.code, message: evt.message };
+          lastStreamError = streamError;
+          break;
+        }
+      }
+      if (structuredFilter && !streamError && !abortController.signal.aborted && !stepTimedOut) {
+        const tailVisible = structuredFilter.flush();
+        if (tailVisible) {
+          fullAssistantText += tailVisible;
+          emit('text_delta', { text: tailVisible });
+        }
+      }
+    } catch (err) {
+      if (!stepTimedOut && !abortController.signal.aborted) {
+        const msg = err instanceof Error ? err.message : 'Gagal membaca stream dari model AI.';
+        streamError = { code: 'PROVIDER_DOWN', message: msg };
+        lastStreamError = streamError;
+      }
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      clearTimeout(hardCeilingHandle);
+      abortController.signal.removeEventListener('abort', onParentAbort);
+    }
+
+    if (stepTimedOut) {
+      timedOut = true;
+      const secs = Math.max(1, Math.round(requestTimeoutMs / 1000));
+      streamError = {
+        code: 'PROVIDER_DOWN',
+        message: `Permintaan ke model melebihi batas waktu (${secs} detik). Silakan coba lagi atau pilih model lain.`,
+      };
+      lastStreamError = streamError;
+    }
+
+    // Recover gracefully when an unknown-capability model rejects native `tools` (HTTP 400 / UNKNOWN)
+    if (
+      streamError &&
+      !abortController.signal.aborted &&
+      mode === 'build' &&
+      !useStructuredFallback &&
+      toolCallingCapability === 'unknown' &&
+      streamError.code === 'UNKNOWN' &&
+      !forcedStructuredRoutes.has(routeKey) &&
+      /\b(tools?|tool_choice|function(?:_call|s)?|not\s+support|unsupported)\b/i.test(streamError.message)
+    ) {
+      forcedStructuredRoutes.add(routeKey);
+      fullAssistantText = assistantTextBeforeStep;
+      emit('text_reset', { reason: 'structured_fallback', text: assistantTextBeforeStep });
+      lastStreamError = null;
+      stepCount = Math.max(0, stepCount - 1);
+      emit('status', {
+        warning: 'Model menolak parameter tool-calling asli; beralih otomatis ke mode format teks terstruktur.',
+      });
+      continue;
+    }
+
+    // Recover from CONTEXT_TOO_LONG by compacting loopMessages once before failing over to another route
+    if (
+      streamError &&
+      !abortController.signal.aborted &&
+      streamError.code === 'CONTEXT_TOO_LONG' &&
+      !compactedRoutes.has(routeKey)
+    ) {
+      compactedRoutes.add(routeKey);
+      fullAssistantText = assistantTextBeforeStep;
+      emit('text_reset', { reason: 'context_compaction', text: assistantTextBeforeStep });
+      loopMessages = compactLoopMessages(loopMessages, 24_000);
+      lastStreamError = null;
+      stepCount = Math.max(0, stepCount - 1);
+      emit('status', {
+        warning: 'Konteks melebihi kapasitas model; memadatkan riwayat tool dan mencoba ulang.',
+      });
+      continue;
+    }
+
+    // A12: Recover from TOOL_ARGS_TRUNCATED on the SAME route without switching models by instructing chunked writes/edits
+    if (
+      streamError &&
+      !abortController.signal.aborted &&
+      streamError.code === 'TOOL_ARGS_TRUNCATED' &&
+      toolArgsTruncatedRetries < MAX_TOOL_ARGS_TRUNCATED_RETRIES
+    ) {
+      toolArgsTruncatedRetries += 1;
+      fullAssistantText = assistantTextBeforeStep;
+      emit('text_reset', { reason: 'tool_args_truncated', text: assistantTextBeforeStep });
+      const errDetail = streamError.message;
+      lastStreamError = null;
+      loopMessages.push({
+        role: 'user',
+        content:
+          `Pemanggilan tool sebelumnya gagal karena argumen JSON terpotong oleh batas output token (${errDetail}). ` +
+          `Jangan tulis file raksasa dalam satu panggilan. Pecah perubahan menjadi beberapa file modular yang lebih kecil (~150-300 baris) atau gunakan edit_file secara bertahap.`,
+      });
+      emit('status', {
+        warning: `Argumen tool terpotong; meminta model memecah perubahan menjadi bagian lebih kecil (percobaan ${toolArgsTruncatedRetries}/${MAX_TOOL_ARGS_TRUNCATED_RETRIES}).`,
+      });
+      continue;
+    }
+
+    // Automatic multi-provider / multi-model fallback while preserving task context & plan
+    if (streamError && !abortController.signal.aborted) {
+      healthMonitor.recordFailure(
+        activeRoute.adapterConfig.provider,
+        activeRoute.modelId,
+        streamError.code,
+        Date.now(),
+        makeCredentialFingerprint(activeRoute.adapterConfig)
+      );
+      const { next, decision } = selectNextFallbackRoute({
+        chain: orderedChain,
+        attemptedIds: attemptedRoutes,
+        failedCandidate: activeRoute,
+        errorCode: streamError.code,
+        health: healthMonitor,
+      });
+
+      if (next) {
+        const previous = activeRoute;
+        activeRoute = next;
+        attemptedRoutes.add(`${next.adapterConfig.providerKeyId}::${next.modelId}`);
+        timedOut = false;
+        lastStreamError = null;
+        // Roll back partial text emitted before the failed stream errored
+        fullAssistantText = assistantTextBeforeStep;
+        emit('text_reset', { reason: 'fallback', text: assistantTextBeforeStep });
+        // Do not consume a full agent step on transparent failover
+        stepCount = Math.max(0, stepCount - 1);
+        emit('fallback', {
+          fromProvider: previous.adapterConfig.provider,
+          fromModel: previous.modelId,
+          toProvider: next.adapterConfig.provider,
+          toModel: next.modelId,
+          errorCode: streamError.code,
+          reason: decision.reason,
+        });
+        emit('status', {
+          stage: 'thinking',
+          warning: `Beralih otomatis dari ${previous.adapterConfig.provider}/${previous.modelId} ke ${next.adapterConfig.provider}/${next.modelId} (${streamError.code}).`,
+        });
+        continue;
+      }
+
+      // Preserve any non-mutated rollback before terminating on fatal stream error
+      fullAssistantText = assistantTextBeforeStep || fullAssistantText;
+      emit('error', streamError);
+      break;
+    }
+
+    if (abortController.signal.aborted) {
+      break;
+    }
+
+    healthMonitor.recordSuccess(
+      activeRoute.adapterConfig.provider,
+      activeRoute.modelId,
+      Date.now() - stepStartMs,
+      makeCredentialFingerprint(activeRoute.adapterConfig)
+    );
+
+    const secretList = Array.from(activeSecrets);
+
+    // Multi-step structured fallback parsing for non-tool-calling models (Section 7.4)
+    if (mode === 'build' && useStructuredFallback && stepToolCalls.length === 0) {
+      const parsed = parseStructuredActions(stepText);
+      // Ensure persisted text contains only clean narrative (never raw <carmen_action> blocks)
+      const separator = assistantTextBeforeStep.trim() && parsed.cleanText ? '\n' : '';
+      fullAssistantText = `${assistantTextBeforeStep.trimEnd()}${separator}${parsed.cleanText}`;
+
+      if (parsed.actions.length > 0) {
+        const actionResultLines: string[] = [];
+        lastStepHadToolCalls = true;
+
+        for (const act of parsed.actions) {
+          if (abortController.signal.aborted) break;
+          const out = await prepareAndExecuteToolCall(
+            { name: act.tool, arguments: act.args },
+            secretList
+          );
+          const keepGoing = recordUnifiedToolOutcome(out, { appendNativeToolMessage: false });
+          actionResultLines.push(`[Hasil ${act.tool} (${out.targetLabel}) — ${out.execRes.ok ? 'OK' : 'GAGAL'}]:\n${out.execRes.result}`);
+          if (!keepGoing) break;
+        }
+
+        loopMessages.push({
+          role: 'assistant',
+          content:
+            parsed.cleanText ||
+            `[Menjalankan aksi terstruktur: ${parsed.actions.map((a) => a.tool).join(', ')}]`,
+        });
+        if (actionResultLines.length > 0) {
+          loopMessages.push({
+            role: 'user',
+            content: `${actionResultLines.join('\n\n')}\n\nLanjutkan langkah berikutnya atau berikan ringkasan akhir tanpa blok <carmen_action> jika semua sudah selesai.`,
+          });
+        }
+
+        if (loopBrokenReason) break;
+        continue;
+      }
+
+      if (stepTruncated && truncationContinuations < 32 && stepCount < maxSteps) {
+        truncationContinuations += 1;
+        emit('status', {
+          warning: 'Respons model terpotong oleh batas output token. Meminta lanjutan otomatis...',
+        });
+        loopMessages.push({
+          role: 'assistant',
+          content: parsed.cleanText || '[Respons terpotong karena batas output token]',
+        });
+        loopMessages.push({
+          role: 'user',
+          content:
+            'Respons sebelumnya terpotong oleh batas output token. Lanjutkan blok aksi atau bagian yang terpotong tanpa mengulang yang sudah selesai.',
+        });
+        continue;
+      }
+
+      if (!hasSuccessfulWriteOrEdit && !fullAssistantText.trim() && !retriedNoWrite) {
+        retriedNoWrite = true;
+        emit('status', { warning: 'AI belum menulis file. Mencoba ulang otomatis...' });
+        loopMessages.push({ role: 'user', content: NO_WRITE_RETRY_PROMPT });
+        continue;
+      }
+      lastStepTruncated = stepTruncated;
+      if (!stepTruncated) {
+        const autoCheck = await runAutoPostMutationVerification(secretList, parsed.cleanText);
+        if (autoCheck === 'retry') continue;
+      }
+      break;
+    }
+
+    if (stepToolCalls.length === 0) {
+      if (stepTruncated && truncationContinuations < 32 && stepCount < maxSteps) {
+        truncationContinuations += 1;
+        emit('status', {
+          warning: 'Respons model terpotong oleh batas output token. Meminta lanjutan otomatis...',
+        });
+        loopMessages.push({
+          role: 'assistant',
+          content: stepText || '[Respons terpotong karena batas output token]',
+        });
+        loopMessages.push({
+          role: 'user',
+          content:
+            'Respons sebelumnya terpotong oleh batas output token. Lanjutkan bagian yang belum selesai tanpa mengulang yang sudah selesai.',
+        });
+        continue;
+      }
+      if (mode === 'build' && !hasSuccessfulWriteOrEdit && !fullAssistantText.trim() && !retriedNoWrite) {
+        retriedNoWrite = true;
+        emit('status', { warning: 'AI belum menulis file. Mencoba ulang otomatis...' });
+        loopMessages.push({ role: 'user', content: NO_WRITE_RETRY_PROMPT });
+        continue;
+      }
+      lastStepTruncated = stepTruncated;
+      if (!stepTruncated) {
+        const autoCheck = await runAutoPostMutationVerification(secretList, stepText);
+        if (autoCheck === 'retry') continue;
+      }
+      break;
+    }
+    lastStepTruncated = stepTruncated;
+
+    loopMessages.push({
+      role: 'assistant',
+      content: stepText,
+      toolCalls: stepToolCalls,
+    });
+
+    lastStepHadToolCalls = true;
+
+    // Execute consecutive pure read-only tool calls in parallel while keeping verification, memory & mutating tools serialized
+    const isReadOnlyBatchCandidate = (tc: (typeof stepToolCalls)[number]) => isParallelReadOnlyTool(tc.name);
+
+    let tcIdx = 0;
+    while (tcIdx < stepToolCalls.length && !abortController.signal.aborted) {
+      if (isReadOnlyBatchCandidate(stepToolCalls[tcIdx])) {
+        const readBatch: Array<(typeof stepToolCalls)[number]> = [];
+        while (tcIdx < stepToolCalls.length && isReadOnlyBatchCandidate(stepToolCalls[tcIdx])) {
+          readBatch.push(stepToolCalls[tcIdx]);
+          tcIdx += 1;
+        }
+        const batchOutcomes = await Promise.all(
+          readBatch.map((tc) => prepareAndExecuteToolCall(tc, secretList))
+        );
+        for (const out of batchOutcomes) {
+          if (!recordUnifiedToolOutcome(out, { appendNativeToolMessage: true })) break;
+        }
+        if (loopBrokenReason) break;
+        continue;
+      }
+
+      const out = await prepareAndExecuteToolCall(stepToolCalls[tcIdx], secretList);
+      tcIdx += 1;
+      if (!recordUnifiedToolOutcome(out, { appendNativeToolMessage: true })) break;
+    }
+
+    if (loopBrokenReason) {
+      break;
     }
   }
 
@@ -2287,7 +2565,6 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   }
 
   // Tool-Evidence Verification Gate: track latest post-mutation outcome per check so any failing check blocks verified_pass
-  const VERIFICATION_TOOL_NAMES = new Set(['validate_project', 'build_project', 'run_tests', 'run_command']);
   const postMutationVerifications = toolEvents
     .slice(Math.max(0, lastMutationEventIdx + 1))
     .filter((ev) => VERIFICATION_TOOL_NAMES.has(ev.tool));
@@ -2313,9 +2590,42 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
           ? 'verified_pass'
           : 'not_verified';
 
+  // A2: Opt-in automatic rollback on verified_fail when CARMEN_ROLLBACK_ON_VERIFY_FAIL=1
+  let rolledBackOnVerifyFail = false;
+  if (
+    verificationGateStatus === 'verified_fail' &&
+    process.env.CARMEN_ROLLBACK_ON_VERIFY_FAIL === '1' &&
+    turnCheckpoint
+  ) {
+    await restoreWorkspaceSnapshotMapAsync(projectId, turnCheckpoint);
+    backendRuntimeManager.stopBackend(projectId);
+    projectRuntime.clearError(projectId);
+    await projectRuntime.ensureReadyAsync(projectId);
+    rolledBackOnVerifyFail = true;
+    emit('status', {
+      warning: 'Verifikasi gagal dan CARMEN_ROLLBACK_ON_VERIFY_FAIL=1 aktif: workspace dipulihkan ke checkpoint pra-giliran.',
+    });
+  }
+
+  // A2: Compute previewRunning from real preview entry health + backend health (not just !getLastError)
+  let previewRunning = false;
+  if (filesMutated) {
+    try {
+      const entryHealth = await inspectPreviewEntryHealth(projectId);
+      const hasBackend = await backendRuntimeManager.hasRunnableBackend(projectId);
+      let backendHealthy = true;
+      if (hasBackend) {
+        const backendStatus = await backendRuntimeManager.checkHealth(projectId);
+        backendHealthy = backendStatus.status === 'running' && backendStatus.healthy;
+      }
+      previewRunning = Boolean(entryHealth.ok && backendHealthy && !projectRuntime.getLastError(projectId));
+    } catch {
+      previewRunning = false;
+    }
+  }
+
   const compiledPassed = passedChecks.some((c) => c.startsWith('build_project(') || c.startsWith('validate_project('));
   const testsPassed = passedChecks.some((c) => c.startsWith('run_tests('));
-  const previewRunning = filesMutated && !projectRuntime.getLastError(projectId);
   const runtimeVerified = verificationGateStatus === 'verified_pass' && (compiledPassed || testsPassed);
 
   emit('verification_gate', {
@@ -2334,8 +2644,10 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
   const assistantMessageId = `msg_${crypto.randomUUID().slice(0, 10)}`;
   let versionId: string | null = null;
-  if (filesMutated) {
-    versionId = await createVersionSnapshotIfChangedAsync(projectId, assistantMessageId, prompt);
+  if (filesMutated && !rolledBackOnVerifyFail) {
+    const versionLabel =
+      verificationGateStatus === 'verified_fail' ? `[VERIFY FAILED] ${prompt}` : prompt;
+    versionId = await createVersionSnapshotIfChangedAsync(projectId, assistantMessageId, versionLabel);
     if (versionId) {
       emit('version', { versionId });
     }
@@ -2377,8 +2689,10 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
   if (!abortController.signal.aborted && !lastStreamError) {
     if (verificationGateStatus === 'verified_fail') {
-      const failNote = `Status verifikasi: FAILED — tool verifikasi gagal setelah perubahan terakhir (${failedChecks.join(', ')}).`;
-      if (!/gagal|failed|error/i.test(finalText)) {
+      const failNote = rolledBackOnVerifyFail
+        ? `[VERIFY FAILED — ROLLBACK DITERAPKAN]: Tool verifikasi gagal (${failedChecks.join(', ')}). Workspace dikembalikan ke checkpoint pra-giliran.`
+        : `[VERIFY FAILED]: Tool verifikasi gagal setelah perubahan terakhir (${failedChecks.join(', ')}).`;
+      if (!finalText.includes('[VERIFY FAILED')) {
         finalText = `${finalText}\n\n${failNote}`;
       }
     } else if (
@@ -2462,6 +2776,8 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     tokensOut
   );
 
+  const persistedToolEvents = sanitizeToolEventsForStorage(toolEvents);
+
   await asyncDb.run(
     `INSERT INTO messages (id, project_id, role, content, mode, plan, tool_events_json, provider, model, tokens_in, tokens_out, estimated_cost_usd, version_id)
      VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -2470,7 +2786,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     scrubbedFinalText,
     mode,
     planText,
-    JSON.stringify(toolEvents),
+    JSON.stringify(persistedToolEvents),
     activeRoute.adapterConfig.provider,
     activeRoute.modelId,
     tokensIn || null,
@@ -2486,7 +2802,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     content: scrubbedFinalText,
     mode,
     plan: planText,
-    toolEvents,
+    toolEvents: persistedToolEvents,
     provider: activeRoute.adapterConfig.provider,
     model: activeRoute.modelId,
     tokensIn: tokensIn || null,
@@ -2555,7 +2871,11 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     });
     return saved;
   } finally {
-    if (turnCheckpoint && preTurnCheckpoints.get(projectId) === turnCheckpoint) {
+    // A4: Race-free session release ONLY after post-turn runtime sync, snapshot, and persistence finish
+    if (activeSessions.get(projectId)?.sessionId === sessionId) {
+      activeSessions.delete(projectId);
+    }
+    if (turnCheckpointEntry && preTurnCheckpoints.get(projectId) === turnCheckpointEntry) {
       preTurnCheckpoints.delete(projectId);
     }
   }

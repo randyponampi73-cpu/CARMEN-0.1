@@ -5,6 +5,21 @@ export interface DbMigration {
   name: string;
   upSql: string;
   downSql?: string;
+  upFn?: (database: DatabaseSync) => void;
+  downFn?: (database: DatabaseSync) => void;
+}
+
+function sqliteTableExists(database: DatabaseSync, tableName: string): boolean {
+  const row = database
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+    .get(tableName) as { name?: string } | undefined;
+  return Boolean(row?.name);
+}
+
+function sqliteColumnExists(database: DatabaseSync, tableName: string, columnName: string): boolean {
+  if (!sqliteTableExists(database, tableName)) return false;
+  const cols = database.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name?: string }>;
+  return cols.some((c) => c.name === columnName);
 }
 
 export const SQLITE_MIGRATIONS: DbMigration[] = [
@@ -218,6 +233,53 @@ export const SQLITE_MIGRATIONS: DbMigration[] = [
       DROP TABLE IF EXISTS skill_install_history;
     `,
   },
+  {
+    version: '008_auth_email_canonical_and_indexes',
+    name: 'Add indexed email_canonical column on users, missing provider_keys/sessions indexes, and version blob deduplication table',
+    upSql: `
+      CREATE TABLE IF NOT EXISTS project_version_blobs (
+        hash TEXT PRIMARY KEY,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `,
+    upFn: (database: DatabaseSync) => {
+      if (sqliteTableExists(database, 'users')) {
+        if (!sqliteColumnExists(database, 'users', 'email_canonical')) {
+          database.exec(`ALTER TABLE users ADD COLUMN email_canonical TEXT;`);
+        }
+        database.exec(`
+          UPDATE users
+          SET email_canonical = CASE
+            WHEN lower(trim(email)) LIKE '%@gmail.com' THEN
+              replace(substr(lower(trim(email)), 1, instr(lower(trim(email)), '@') - 1), '.', '') || '@gmail.com'
+            WHEN lower(trim(email)) LIKE '%@googlemail.com' THEN
+              replace(substr(lower(trim(email)), 1, instr(lower(trim(email)), '@') - 1), '.', '') || '@gmail.com'
+            ELSE lower(trim(email))
+          END
+          WHERE email_canonical IS NULL;
+          CREATE INDEX IF NOT EXISTS idx_users_email_canonical ON users(email_canonical);
+        `);
+      }
+      if (sqliteTableExists(database, 'provider_keys')) {
+        database.exec(`CREATE INDEX IF NOT EXISTS idx_provider_keys_user_id ON provider_keys(user_id);`);
+      }
+      if (sqliteTableExists(database, 'sessions')) {
+        database.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);`);
+      }
+    },
+    downSql: `
+      DROP TABLE IF EXISTS project_version_blobs;
+      DROP INDEX IF EXISTS idx_sessions_expires_at;
+      DROP INDEX IF EXISTS idx_provider_keys_user_id;
+      DROP INDEX IF EXISTS idx_users_email_canonical;
+    `,
+    downFn: (database: DatabaseSync) => {
+      if (sqliteColumnExists(database, 'users', 'email_canonical')) {
+        database.exec(`ALTER TABLE users DROP COLUMN email_canonical;`);
+      }
+    },
+  },
 ];
 
 export interface MigrationRunResult {
@@ -251,7 +313,8 @@ export function runSqliteMigrations(database: DatabaseSync, migrations: DbMigrat
 
     database.exec('BEGIN IMMEDIATE');
     try {
-      database.exec(mig.upSql);
+      if (mig.upSql.trim()) database.exec(mig.upSql);
+      if (mig.upFn) mig.upFn(database);
       database
         .prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)')
         .run(mig.version, mig.name);
@@ -291,7 +354,8 @@ export function rollbackLastSqliteMigration(
 
   database.exec('BEGIN IMMEDIATE');
   try {
-    database.exec(mig.downSql);
+    if (mig.downSql.trim()) database.exec(mig.downSql);
+    if (mig.downFn) mig.downFn(database);
     database.prepare('DELETE FROM schema_migrations WHERE version = ?').run(mig.version);
     database.exec('COMMIT');
     return { rolledBack: mig.version };

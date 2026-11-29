@@ -182,6 +182,12 @@ test('10 concurrent asyncDb.transaction mutations serialize cleanly without SQLi
   assert.equal(health.ok, true);
 });
 
+function extractSessionCookieToken(headers: Headers): string {
+  const raw = headers.get('set-cookie') || '';
+  const m = raw.match(/(?:^|,\s*)carmen_session=([^;,\s]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+
 test('Load test (10 concurrent users): auth, project creation, isolated preview + SQLite CRUD, and /api/health telemetry', async () => {
   resetRateLimitsForTest();
   const userCount = 10;
@@ -198,7 +204,9 @@ test('Load test (10 concurrent users): auth, project creation, isolated preview 
         body: { email, password: `StrongPass_${idx}_123`, name: `Load User ${idx}` },
       });
       assert.equal(reg.status, 201, `User ${idx} register failed: ${JSON.stringify(reg.json)}`);
-      const token = String(reg.json.sessionToken);
+      assert.equal(reg.json.sessionToken, undefined, 'S4: sessionToken must not be exposed in JSON by default');
+      const token = extractSessionCookieToken(reg.headers);
+      assert.ok(token.length > 20);
 
       const sess = await apiJson('/api/auth/session', { token });
       assert.equal(sess.status, 200);
@@ -263,7 +271,7 @@ test('Load test (10 concurrent users): auth, project creation, isolated preview 
 
       const elapsed = performance.now() - t0;
       durationsMs.push(elapsed);
-      return { projectId, marker, htmlBody };
+      return { projectId, marker, htmlBody, token };
     })
   );
 
@@ -280,9 +288,16 @@ test('Load test (10 concurrent users): auth, project creation, isolated preview 
     }
   }
 
-  const healthCheck = await apiJson('/api/health');
+  // S2: Unauthenticated /api/health returns only { ok }
+  const publicHealth = await apiJson('/api/health');
+  assert.equal(publicHealth.status, 200);
+  assert.deepEqual(publicHealth.json, { ok: true });
+
+  // Authenticated /api/health returns full telemetry
+  const healthCheck = await apiJson('/api/health', { token: outcomes[0].token });
   assert.equal(healthCheck.status, 200);
   assert.equal(healthCheck.json.ok, true);
+  assert.equal(healthCheck.json.deploymentMode, 'single-instance');
   const resources = healthCheck.json.resources as {
     budget: { maxConcurrentSandboxes: number; maxConcurrentAgentSessions: number; hostCpuCount: number; hostTotalMemoryMb: number };
   };
@@ -308,7 +323,7 @@ test('8 concurrent users execute isolated sandbox commands through bounded semap
           body: { email: `cmduser-${idx}@example.com`, password: `CmdPass_${idx}_123`, name: `Cmd User ${idx}` },
         });
         assert.equal(reg.status, 201);
-        const token = String(reg.json.sessionToken);
+        const token = extractSessionCookieToken(reg.headers);
 
         const prj = await apiJson('/api/projects', {
           method: 'POST',
@@ -371,7 +386,7 @@ test('Global agent session admission guard returns 429 AGENT_CAPACITY_EXCEEDED w
       body: { email: 'capguard@example.com', password: 'CapGuardPassword123', name: 'Cap Guard' },
     });
     assert.equal(reg.status, 201);
-    const token = String(reg.json.sessionToken);
+    const token = extractSessionCookieToken(reg.headers);
 
     const pIds: string[] = [];
     for (let i = 0; i < 3; i += 1) {

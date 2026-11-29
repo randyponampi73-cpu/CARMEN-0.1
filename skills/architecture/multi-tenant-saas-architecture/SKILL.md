@@ -36,12 +36,12 @@ Inspect user/org/project schema, auth middleware, repository queries, and quota/
 5. Write negative cross-tenant isolation tests proving User B receives 403/404 when targeting User A resources.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate tenant middleware, RBAC guards, quota meters, and database query repositories.
+- `read_file`: Audit tenant/user scoping predicates (`WHERE user_id = ?`) and role enforcement checks.
+- `search_files`: Find unscoped queries, shared caches, or file paths lacking tenant ownership checks.
+- `write_file`: Add cross-tenant isolation tests and usage-metering/audit-log helpers.
+- `edit_file`: Enforce ownership filters, RBAC checks, and per-tenant quota guards at every boundary.
+- `run_tests`: Run multi-tenant isolation and authorization regression tests.
 
 ## Best Practices
 - Return `404 Not Found` rather than `403 Forbidden` when probing private resource IDs to avoid leaking resource existence.

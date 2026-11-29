@@ -223,6 +223,35 @@ export const POSTGRES_MIGRATIONS: DbMigration[] = [
       DROP TABLE IF EXISTS skill_install_history;
     `,
   },
+  {
+    version: '009_auth_email_canonical_and_indexes',
+    name: 'Add indexed email_canonical column on users, missing provider_keys/sessions indexes, and version blob deduplication table',
+    upSql: `
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS email_canonical TEXT;
+      UPDATE users
+      SET email_canonical = CASE
+        WHEN lower(trim(email)) LIKE '%@gmail.com' OR lower(trim(email)) LIKE '%@googlemail.com' THEN
+          replace(split_part(lower(trim(email)), '@', 1), '.', '') || '@gmail.com'
+        ELSE lower(trim(email))
+      END
+      WHERE email_canonical IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_users_email_canonical ON users(email_canonical);
+      CREATE INDEX IF NOT EXISTS idx_provider_keys_user_id ON provider_keys(user_id);
+      CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+      CREATE TABLE IF NOT EXISTS project_version_blobs (
+        hash TEXT PRIMARY KEY,
+        content TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `,
+    downSql: `
+      DROP TABLE IF EXISTS project_version_blobs;
+      DROP INDEX IF EXISTS idx_sessions_expires_at;
+      DROP INDEX IF EXISTS idx_provider_keys_user_id;
+      DROP INDEX IF EXISTS idx_users_email_canonical;
+      ALTER TABLE users DROP COLUMN IF EXISTS email_canonical;
+    `,
+  },
 ];
 
 export async function runPostgresMigrations(

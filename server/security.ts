@@ -16,14 +16,44 @@ export const MASTER_KEY_TOO_SHORT_ERROR =
   'ENCRYPTION_SECRET atau CARMEN_MASTER_KEY terlalu pendek (minimal 32 karakter).';
 
 const VAULT_V2_PREFIX = 'v2:';
+const VAULT_V3_PREFIX = 'v3:';
 const VAULT_SCRYPT_SALT = 'carmen-secret-vault-scrypt-v2';
-let cachedScryptKey: { raw: string; key: Buffer } | null = null;
+
+interface DerivedVaultKey {
+  raw: string;
+  kid: string;
+  scryptKey: Buffer;
+  legacyShaKey: Buffer;
+}
+
+const derivedVaultKeyCache = new Map<string, DerivedVaultKey>();
+
+function deriveVaultKeyMaterial(raw: string): DerivedVaultKey {
+  const cached = derivedVaultKeyCache.get(raw);
+  if (cached) return cached;
+  const scryptKey = crypto.scryptSync(raw, VAULT_SCRYPT_SALT, 32, { N: 16384, r: 8, p: 1 });
+  const legacyShaKey = crypto.createHash('sha256').update(raw, 'utf8').digest();
+  const kid = crypto.createHash('sha256').update(scryptKey).digest('hex').slice(0, 8);
+  const entry: DerivedVaultKey = { raw, kid, scryptKey, legacyShaKey };
+  if (derivedVaultKeyCache.size > 16) derivedVaultKeyCache.clear();
+  derivedVaultKeyCache.set(raw, entry);
+  return entry;
+}
 
 function readEncryptionSecretRaw(): string | undefined {
   const enc = process.env.ENCRYPTION_SECRET?.trim();
   if (enc) return enc;
   const master = process.env.CARMEN_MASTER_KEY?.trim();
   return master || undefined;
+}
+
+function readPreviousEncryptionSecretsRaw(): string[] {
+  const raw = (process.env.ENCRYPTION_SECRET_PREVIOUS || process.env.CARMEN_MASTER_KEY_PREVIOUS || '').trim();
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length >= MIN_MASTER_KEY_LENGTH);
 }
 
 export function getMasterKeyConfigurationError(): string | null {
@@ -48,19 +78,18 @@ function getValidatedSecretRaw(): string {
   return raw;
 }
 
-function getMasterKeyBuffer(): Buffer {
-  const raw = getValidatedSecretRaw();
-  if (cachedScryptKey && cachedScryptKey.raw === raw) {
-    return cachedScryptKey.key;
+function getAllVaultKeyMaterials(): DerivedVaultKey[] {
+  const current = deriveVaultKeyMaterial(getValidatedSecretRaw());
+  const all: DerivedVaultKey[] = [current];
+  for (const prevRaw of readPreviousEncryptionSecretsRaw()) {
+    if (prevRaw === current.raw) continue;
+    all.push(deriveVaultKeyMaterial(prevRaw));
   }
-  const derived = crypto.scryptSync(raw, VAULT_SCRYPT_SALT, 32, { N: 16384, r: 8, p: 1 });
-  cachedScryptKey = { raw, key: derived };
-  return derived;
+  return all;
 }
 
-function getLegacySha256KeyBuffer(): Buffer {
-  const raw = getValidatedSecretRaw();
-  return crypto.createHash('sha256').update(raw, 'utf8').digest();
+export function getCurrentVaultKeyId(): string {
+  return deriveVaultKeyMaterial(getValidatedSecretRaw()).kid;
 }
 
 function decryptWithKey(raw: Buffer, key: Buffer): string {
@@ -77,30 +106,68 @@ function decryptWithKey(raw: Buffer, key: Buffer): string {
 
 /**
  * Encrypts sensitive strings (API keys, env secrets, custom headers) with AES-256-GCM.
- * Stored format: "v2:" + base64(iv[12] + authTag[16] + ciphertext) using scrypt-derived key.
+ * Stored format: "v3:<kid>:" + base64(iv[12] + authTag[16] + ciphertext) using scrypt-derived key.
  */
 export function encryptSecret(plaintext: string): string {
-  const key = getMasterKeyBuffer();
+  const mat = deriveVaultKeyMaterial(getValidatedSecretRaw());
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', mat.scryptKey, iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return `${VAULT_V2_PREFIX}${Buffer.concat([iv, tag, encrypted]).toString('base64')}`;
+  return `${VAULT_V3_PREFIX}${mat.kid}:${Buffer.concat([iv, tag, encrypted]).toString('base64')}`;
 }
 
 export function decryptSecret(payload: string): string {
-  const v2Key = getMasterKeyBuffer();
+  const materials = getAllVaultKeyMaterials();
+
+  if (payload.startsWith(VAULT_V3_PREFIX)) {
+    const rest = payload.slice(VAULT_V3_PREFIX.length);
+    const sep = rest.indexOf(':');
+    if (sep <= 0) {
+      throw new Error('Encrypted v3 payload missing key id');
+    }
+    const kid = rest.slice(0, sep);
+    const raw = Buffer.from(rest.slice(sep + 1), 'base64');
+    // Prioritize matching key id first, then fallback across configured rotation keys
+    const ordered = [...materials.filter((m) => m.kid === kid), ...materials.filter((m) => m.kid !== kid)];
+    let lastErr: unknown;
+    for (const mat of ordered) {
+      try {
+        return decryptWithKey(raw, mat.scryptKey);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('Failed to decrypt v3 payload');
+  }
+
   if (payload.startsWith(VAULT_V2_PREFIX)) {
     const raw = Buffer.from(payload.slice(VAULT_V2_PREFIX.length), 'base64');
-    return decryptWithKey(raw, v2Key);
+    let lastErr: unknown;
+    for (const mat of materials) {
+      try {
+        return decryptWithKey(raw, mat.scryptKey);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('Failed to decrypt v2 payload');
   }
+
   const raw = Buffer.from(payload, 'base64');
-  try {
-    return decryptWithKey(raw, v2Key);
-  } catch {
-    // Backwards-compatible fallback for legacy unprefixed SHA-256 AES-256-GCM ciphertexts
-    return decryptWithKey(raw, getLegacySha256KeyBuffer());
+  let lastErr: unknown;
+  for (const mat of materials) {
+    try {
+      return decryptWithKey(raw, mat.scryptKey);
+    } catch {
+      try {
+        return decryptWithKey(raw, mat.legacyShaKey);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
   }
+  throw lastErr instanceof Error ? lastErr : new Error('Failed to decrypt legacy payload');
 }
 
 export function maskSecretLast4(secret: string): string {
@@ -109,21 +176,138 @@ export function maskSecretLast4(secret: string): string {
   return trimmed.slice(-4);
 }
 
+const PASSWORD_SCRYPT_PREFIX = 'scrypt';
+const PASSWORD_SCRYPT_N = 32768;
+const PASSWORD_SCRYPT_R = 8;
+const PASSWORD_SCRYPT_P = 1;
+const PASSWORD_SCRYPT_KEYLEN = 64;
+const PASSWORD_SCRYPT_MAXMEM = 64 * 1024 * 1024;
+const DUMMY_PASSWORD_HASH = `${PASSWORD_SCRYPT_PREFIX}$${PASSWORD_SCRYPT_N}$${PASSWORD_SCRYPT_R}$${PASSWORD_SCRYPT_P}$${'0'.repeat(32)}$${'a'.repeat(128)}`;
+
+function scryptAsync(
+  password: string,
+  salt: string,
+  keylen: number,
+  options?: crypto.ScryptOptions
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const cb = (err: Error | null, derivedKey: Buffer) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    };
+    if (options) {
+      crypto.scrypt(password, salt, keylen, options, cb);
+    } else {
+      crypto.scrypt(password, salt, keylen, cb);
+    }
+  });
+}
+
+function parseScryptHash(stored: string): {
+  format: 'v2' | 'legacy';
+  N?: number;
+  r?: number;
+  p?: number;
+  salt: string;
+  hashHex: string;
+} | null {
+  if (!stored || typeof stored !== 'string') return null;
+  if (stored.startsWith(`${PASSWORD_SCRYPT_PREFIX}$`)) {
+    const parts = stored.split('$');
+    if (parts.length !== 6) return null;
+    const N = Number(parts[1]);
+    const r = Number(parts[2]);
+    const p = Number(parts[3]);
+    const salt = parts[4];
+    const hashHex = parts[5];
+    if (!Number.isInteger(N) || N < 16384 || N > 131072) return null;
+    if (!Number.isInteger(r) || r < 4 || r > 32) return null;
+    if (!Number.isInteger(p) || p < 1 || p > 8) return null;
+    if (!salt || !/^[0-9a-f]+$/i.test(hashHex) || hashHex.length % 2 !== 0) return null;
+    return { format: 'v2', N, r, p, salt, hashHex };
+  }
+  const parts = stored.split(':');
+  if (parts.length !== 2) return null;
+  const [salt, hashHex] = parts;
+  if (!salt || !/^[0-9a-f]+$/i.test(hashHex) || hashHex.length % 2 !== 0) return null;
+  return { format: 'legacy', salt, hashHex };
+}
+
 /**
- * Password hashing using Node crypto.scryptSync with random salt
+ * Non-blocking password hashing using async Node crypto.scrypt with stored N,r,p parameters.
+ */
+export async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = await scryptAsync(password, salt, PASSWORD_SCRYPT_KEYLEN, {
+    N: PASSWORD_SCRYPT_N,
+    r: PASSWORD_SCRYPT_R,
+    p: PASSWORD_SCRYPT_P,
+    maxmem: PASSWORD_SCRYPT_MAXMEM,
+  });
+  return `${PASSWORD_SCRYPT_PREFIX}$${PASSWORD_SCRYPT_N}$${PASSWORD_SCRYPT_R}$${PASSWORD_SCRYPT_P}$${salt}$${derived.toString('hex')}`;
+}
+
+export async function verifyPasswordAsync(password: string, stored: string): Promise<boolean> {
+  const parsed = parseScryptHash(stored);
+  if (!parsed) return false;
+  const expected = Buffer.from(parsed.hashHex, 'hex');
+  const derived =
+    parsed.format === 'v2'
+      ? await scryptAsync(password, parsed.salt, expected.length, {
+          N: parsed.N!,
+          r: parsed.r!,
+          p: parsed.p!,
+          maxmem: PASSWORD_SCRYPT_MAXMEM,
+        })
+      : await scryptAsync(password, parsed.salt, expected.length);
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+/**
+ * Performs a dummy scrypt derivation when an account email is not found so login timing
+ * does not leak account existence.
+ */
+export async function verifyDummyPasswordAsync(password: string): Promise<void> {
+  await verifyPasswordAsync(password.slice(0, 256), DUMMY_PASSWORD_HASH).catch(() => {});
+}
+
+export function passwordNeedsRehash(stored: string): boolean {
+  const parsed = parseScryptHash(stored);
+  if (!parsed || parsed.format !== 'v2') return true;
+  return parsed.N !== PASSWORD_SCRYPT_N || parsed.r !== PASSWORD_SCRYPT_R || parsed.p !== PASSWORD_SCRYPT_P;
+}
+
+/**
+ * Synchronous password hashing retained for startup seed / backward-compatible unit tests.
+ * Uses the same v2 parameterized scrypt format.
  */
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+  const derived = crypto
+    .scryptSync(password, salt, PASSWORD_SCRYPT_KEYLEN, {
+      N: PASSWORD_SCRYPT_N,
+      r: PASSWORD_SCRYPT_R,
+      p: PASSWORD_SCRYPT_P,
+      maxmem: PASSWORD_SCRYPT_MAXMEM,
+    })
+    .toString('hex');
+  return `${PASSWORD_SCRYPT_PREFIX}$${PASSWORD_SCRYPT_N}$${PASSWORD_SCRYPT_R}$${PASSWORD_SCRYPT_P}$${salt}$${derived}`;
 }
 
 export function verifyPassword(password: string, stored: string): boolean {
-  const parts = stored.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, hashHex] = parts;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const expected = Buffer.from(hashHex, 'hex');
+  const parsed = parseScryptHash(stored);
+  if (!parsed) return false;
+  const expected = Buffer.from(parsed.hashHex, 'hex');
+  const derived =
+    parsed.format === 'v2'
+      ? crypto.scryptSync(password, parsed.salt, expected.length, {
+          N: parsed.N!,
+          r: parsed.r!,
+          p: parsed.p!,
+          maxmem: PASSWORD_SCRYPT_MAXMEM,
+        })
+      : crypto.scryptSync(password, parsed.salt, expected.length);
   if (derived.length !== expected.length) return false;
   return crypto.timingSafeEqual(derived, expected);
 }
@@ -980,9 +1164,23 @@ export function validateSandboxCommand(cmd: string): { allowed: boolean; reason?
   return { allowed: true };
 }
 
+const BIDI_OVERRIDE_RE = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/;
+
+function hasControlOrBidiChars(value: string): boolean {
+  if (BIDI_OVERRIDE_RE.test(value)) return true;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 export function normalizeProjectPath(filePath: string): string | null {
+  if (typeof filePath !== 'string' || hasControlOrBidiChars(filePath)) {
+    return null;
+  }
   const cleaned = filePath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
-  if (!cleaned || cleaned.includes('\0') || cleaned.startsWith('~')) {
+  if (!cleaned || cleaned.startsWith('~') || hasControlOrBidiChars(cleaned)) {
     return null;
   }
   const segments = cleaned.split('/');
@@ -1175,12 +1373,12 @@ export function sanitizeDownloadFilename(name: string, fallback = 'download.zip'
   return cleaned.length > 0 && cleaned.length <= 120 ? cleaned : fallback;
 }
 
-// Ephemeral fallback signing key for short-lived preview tokens when CARMEN_MASTER_KEY is unset
+// Ephemeral fallback signing key for short-lived preview tokens when PREVIEW_TOKEN_SECRET / SESSION_SECRET is unset
 const EPHEMERAL_PREVIEW_SECRET = crypto.randomBytes(32).toString('hex');
 
 function getPreviewSigningKey(): Buffer {
   const base =
-    readEncryptionSecretRaw() ||
+    process.env.PREVIEW_TOKEN_SECRET?.trim() ||
     process.env.SESSION_SECRET?.trim() ||
     EPHEMERAL_PREVIEW_SECRET;
   return crypto.createHash('sha256').update(`carmen-preview-v1:${base}`, 'utf8').digest();

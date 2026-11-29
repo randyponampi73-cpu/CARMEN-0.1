@@ -36,13 +36,13 @@ Read server logs (`read_logs`), failing route handler, DB migration/query code, 
 5. Re-run tests and inspect health endpoints to confirm recovery.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_logs`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_command`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate server entry points, database clients, proxy middleware, and runtime scripts.
+- `read_file`: Inspect failing route handlers, SQL queries, and timeout/proxy configuration.
+- `search_files`: Trace HTTP error codes, DB lock messages, and upstream fetch call sites.
+- `edit_file`: Apply targeted fixes to broken queries, route middleware, or proxy headers.
+- `read_logs`: Capture backend stdout/stderr, SQLite/Postgres errors, and preview proxy traces.
+- `run_tests`: Execute API integration and reliability tests to confirm the fault is resolved.
+- `run_command`: Run minimal diagnostic or reproduction commands inside the isolated sandbox.
 
 ## Best Practices
 - Enable SQLite `WAL` mode and `busy_timeout` to prevent transient lock contention.

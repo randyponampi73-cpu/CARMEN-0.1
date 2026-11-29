@@ -36,15 +36,15 @@ Read error logs, `workspace_diff`, recent changes, and failing test output.
 5. If a speculative edit worsens failures or fails twice identically, roll back (`rollback_checkpoint`), revise the hypothesis, and report honest evidence.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `workspace_diff`: Used during inspection, implementation, or verification steps as appropriate.
-- `rollback_checkpoint`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
-- `build_project`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_logs`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Survey affected project files and recent workspace layout before changing code.
+- `read_file`: Read exact failing lines and surrounding call sites cited in stack traces.
+- `search_files`: Trace symbol definitions, callers, and error codes across the codebase.
+- `edit_file`: Apply minimal, hypothesis-driven surgical patches to fix the verified root cause.
+- `workspace_diff`: Review exact modifications against the last snapshot before re-verifying.
+- `rollback_checkpoint`: Revert speculative edits cleanly if a repair hypothesis fails repeatedly.
+- `run_tests`: Re-run failing and adjacent regression tests to prove the bug is fixed.
+- `build_project`: Verify full compilation passes after the targeted fix.
+- `read_logs`: Inspect runtime, preview, and sandbox logs for exact failure diagnostics.
 
 ## Best Practices
 - Change one variable at a time so cause-and-effect remains clear.

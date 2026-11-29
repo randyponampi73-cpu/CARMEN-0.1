@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import cookieParser from 'cookie-parser';
@@ -22,10 +23,12 @@ import type {
 } from './src/types';
 import {
   clearProjectCheckpoint,
+  countSnapshotFiles,
   createVersionSnapshotAsync,
   formatByteLimitLabel,
   getActiveSessionCount,
   hasActiveSession,
+  hydrateVersionSnapshotAsync,
   MAX_PROJECT_FILE_BYTES,
   MAX_PROJECT_FILES,
   runAgentTurn,
@@ -107,11 +110,12 @@ import {
   decryptSecret,
   encryptSecret,
   getMasterKeyConfigurationError,
-  hashPassword,
+  hashPasswordAsync,
   isMasterKeyConfigured,
   maskSecretLast4,
   MASTER_KEY_MISSING_ERROR,
   normalizeProjectPath,
+  passwordNeedsRehash,
   sanitizeDownloadFilename,
   scrubSecrets,
   sha256,
@@ -119,7 +123,8 @@ import {
   validateProviderChatPath,
   validateProviderExtraHeaders,
   validateProviderHeaderName,
-  verifyPassword,
+  verifyDummyPasswordAsync,
+  verifyPasswordAsync,
   verifyPreviewToken,
 } from './server/security';
 import { buildBlankProjectFiles, PROJECT_TEMPLATES } from './server/templates/projectTemplates';
@@ -188,26 +193,45 @@ function resolveTrustProxySetting(env: NodeJS.ProcessEnv = process.env): boolean
 export const app = express();
 app.set('trust proxy', resolveTrustProxySetting());
 app.disable('x-powered-by');
-const defaultJsonParser = express.json({
-  limit: '15mb',
-  verify: (req, _res, buf) => {
-    (req as Request & { rawBody?: Buffer }).rawBody = buf;
-  },
-});
-const importZipJsonParser = express.json({ limit: '75mb' });
+
+// G6: Request correlation ID on every request/response
 app.use((req, res, next) => {
-  if (req.path === '/api/projects/import-zip') {
-    return importZipJsonParser(req, res, next);
-  }
-  return defaultJsonParser(req, res, next);
+  const incoming = typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'].trim() : '';
+  const requestId =
+    incoming && /^[a-zA-Z0-9._-]{4,64}$/.test(incoming) ? incoming : `req_${crypto.randomUUID().slice(0, 12)}`;
+  (req as Request & { requestId?: string }).requestId = requestId;
+  res.setHeader('X-Request-Id', requestId);
+  next();
 });
-// Guard against null or primitive JSON bodies (e.g. `null`, `"str"`, `123`) breaking route destructuring
-app.use((req, _res, next) => {
+
+// S3: Strict 1mb default JSON limit without global rawBody buffering.
+// Large-payload routes parse their body ONLY AFTER requireAuth using route-scoped parsers.
+const defaultJsonParser = express.json({ limit: '1mb' });
+const chatJsonParser = express.json({ limit: '15mb' });
+const skillImportJsonParser = express.json({ limit: '4mb' });
+const importZipJsonParser = express.json({ limit: '75mb' });
+
+function normalizeJsonBody(req: Request, _res: Response, next: NextFunction): void {
   if (req.body === null || (req.body !== undefined && typeof req.body !== 'object')) {
     req.body = {};
   }
   next();
+}
+
+function isDeferredLargeBodyRoute(req: Request): boolean {
+  if (req.method !== 'POST') return false;
+  if (req.path === '/api/projects/import-zip' || req.path === '/api/skills/import') return true;
+  return /^\/api\/projects\/[^/]+\/chat$/.test(req.path);
+}
+
+app.use((req, res, next) => {
+  if (isDeferredLargeBodyRoute(req)) {
+    return next();
+  }
+  return defaultJsonParser(req, res, next);
 });
+// Guard against null or primitive JSON bodies (e.g. `null`, `"str"`, `123`) breaking route destructuring
+app.use(normalizeJsonBody);
 app.use(cookieParser());
 
 // Baseline security headers
@@ -255,10 +279,57 @@ function getRateBucket(category: string): Map<string, { count: number; resetAt: 
   return bucket;
 }
 
+// S2: Per-account + IP failed login throttle (bounded map, 10 failures / 15 min)
+const LOGIN_FAILURE_WINDOW_MS = 15 * 60_000;
+const LOGIN_FAILURE_MAX_ATTEMPTS = 10;
+const loginFailureBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function getLoginFailureKey(req: Request, canonicalEmail: string): string {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  return `${ip}::${canonicalEmail}`;
+}
+
+function isLoginThrottled(req: Request, canonicalEmail: string): boolean {
+  const key = getLoginFailureKey(req, canonicalEmail);
+  const now = Date.now();
+  const entry = loginFailureBuckets.get(key);
+  if (!entry) return false;
+  if (entry.resetAt <= now) {
+    loginFailureBuckets.delete(key);
+    return false;
+  }
+  return entry.count >= LOGIN_FAILURE_MAX_ATTEMPTS;
+}
+
+function recordLoginFailure(req: Request, canonicalEmail: string): void {
+  const key = getLoginFailureKey(req, canonicalEmail);
+  const now = Date.now();
+  const entry = loginFailureBuckets.get(key);
+  if (!entry || entry.resetAt <= now) {
+    if (loginFailureBuckets.size >= MAX_RATE_BUCKET_ENTRIES) {
+      for (const [k, v] of loginFailureBuckets.entries()) {
+        if (v.resetAt <= now) loginFailureBuckets.delete(k);
+      }
+      if (loginFailureBuckets.size >= MAX_RATE_BUCKET_ENTRIES) {
+        const firstKey = loginFailureBuckets.keys().next().value;
+        if (firstKey) loginFailureBuckets.delete(firstKey);
+      }
+    }
+    loginFailureBuckets.set(key, { count: 1, resetAt: now + LOGIN_FAILURE_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearLoginFailures(req: Request, canonicalEmail: string): void {
+  loginFailureBuckets.delete(getLoginFailureKey(req, canonicalEmail));
+}
+
 export function resetRateLimitsForTest(): void {
   for (const bucket of rateBuckets.values()) {
     bucket.clear();
   }
+  loginFailureBuckets.clear();
   rateLimitRedisCooldownUntil = 0;
   rateLimitRedisDegraded = false;
   rateLimitRedisLastError = null;
@@ -432,6 +503,15 @@ const authRateLimiter = createCategoryRateLimiter({
   errorMessage: 'Terlalu banyak percobaan autentikasi. Coba lagi dalam 15 menit.',
 });
 
+// G5: Tighter per-IP registration rate limit to prevent open-signup exhaustion of shared platform keys
+const registerRateLimiter = createCategoryRateLimiter({
+  category: 'register',
+  windowMs: 60 * 60_000,
+  getMax: () => readRateLimitNumber('CARMEN_REGISTER_RATE_LIMIT_PER_HOUR', 10, 2, 200),
+  keyBy: 'ip',
+  errorMessage: 'Terlalu banyak pendaftaran akun baru dari IP ini. Coba lagi nanti.',
+});
+
 const chatRateLimiter = createCategoryRateLimiter({
   category: 'chat',
   windowMs: 60_000,
@@ -512,13 +592,50 @@ function isHttpsRequest(req: Request): boolean {
   return false;
 }
 
+function isAiStudioPreviewHost(host: string): boolean {
+  const cleanHost = host.split(':')[0].trim().toLowerCase();
+  return /^ais-(?:dev|pre)-[a-z0-9-]+(?:\.[a-z0-9-]+)*\.run\.app$/i.test(cleanHost);
+}
+
+function extractUrlHost(rawUrl: unknown): string {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+  try {
+    return new URL(rawUrl.trim()).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function isEmbeddedMode(req?: Request): boolean {
+  if (process.env.CARMEN_EMBEDDED === '1') return true;
+  if (process.env.CARMEN_EMBEDDED === '0') return false;
+  if (!req || !isHttpsRequest(req)) return false;
+
+  // Auto-detect AI Studio cross-site preview iframe hosts over HTTPS so session auth works
+  // inside the preview iframe without weakening SameSite=Lax on standard deployments (S4).
+  const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+  const rawHost = forwardedHost || String(req.headers.host || '').trim();
+  if (isAiStudioPreviewHost(rawHost)) return true;
+
+  const appHost = extractUrlHost(process.env.APP_URL);
+  if (appHost && isAiStudioPreviewHost(appHost)) {
+    const originHost = extractUrlHost(req.headers.origin);
+    const refererHost = extractUrlHost(req.headers.referer);
+    if (originHost === appHost || refererHost === appHost) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function getSessionCookieOptions(req: Request) {
   const https = isHttpsRequest(req);
+  const embedded = isEmbeddedMode(req);
   return {
     httpOnly: true,
-    sameSite: (https ? 'none' : 'lax') as 'none' | 'lax',
+    sameSite: (embedded && https ? 'none' : 'lax') as 'none' | 'lax',
     secure: https,
-    partitioned: https,
+    partitioned: embedded && https,
     path: '/',
     maxAge: 30 * 24 * 60 * 60 * 1000,
   };
@@ -753,7 +870,9 @@ async function getUserByokAdapterConfigs(userId: string): Promise<ProviderAdapte
     try {
       configs.push(resolveAdapterConfigFromRow(row));
     } catch {
-      // Skip undecryptable key if master key changed
+      console.warn(
+        `[CARMEN][VAULT] Provider key ${String(row.id)} for user ${userId} could not be decrypted with the current or previous master key.`
+      );
     }
   }
   return configs;
@@ -808,17 +927,23 @@ function canonicalEmailKey(cleanEmail: string): string {
 }
 
 async function findUserByAuthEmail(cleanEmail: string): Promise<Record<string, unknown> | undefined> {
+  const targetCanonical = canonicalEmailKey(cleanEmail);
+  const byCanonical = await asyncDb.get<Record<string, unknown>>(
+    'SELECT * FROM users WHERE email_canonical = ?',
+    targetCanonical
+  );
+  if (byCanonical) return byCanonical;
+
   const exact = await asyncDb.get<Record<string, unknown>>(
     'SELECT * FROM users WHERE lower(trim(email)) = ?',
     cleanEmail
   );
   if (exact) return exact;
 
-  const targetCanonical = canonicalEmailKey(cleanEmail);
   if (!targetCanonical.endsWith('@gmail.com')) return undefined;
 
   const gmailRows = await asyncDb.all<Record<string, unknown>>(
-    `SELECT * FROM users WHERE lower(email) LIKE '%@gmail.com' OR lower(email) LIKE '%@googlemail.com'`
+    `SELECT * FROM users WHERE email_canonical IS NULL AND (lower(email) LIKE '%@gmail.com' OR lower(email) LIKE '%@googlemail.com')`
   );
   return gmailRows.find((r) => canonicalEmailKey(normalizeAuthEmail(r.email)) === targetCanonical);
 }
@@ -826,14 +951,14 @@ async function findUserByAuthEmail(cleanEmail: string): Promise<Record<string, u
 // ============================================================
 // AUTH ROUTES (AUTH-1 .. AUTH-4)
 // ============================================================
-app.post('/api/auth/register', authRateLimiter, asyncHandler(async (req, res) => {
-  const { email, password, name } = req.body as { email?: string; password?: string; name?: string };
+app.post('/api/auth/register', registerRateLimiter, authRateLimiter, asyncHandler(async (req, res) => {
+  const { email, password, name } = req.body as { email?: unknown; password?: unknown; name?: unknown };
   const cleanEmail = normalizeAuthEmail(email);
-  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+  if (!cleanEmail || cleanEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
     return res.status(400).json({ error: 'Alamat email tidak valid.' });
   }
-  if (!password || password.length < 6) {
-    return res.status(400).json({ error: 'Kata sandi minimal 6 karakter.' });
+  if (typeof password !== 'string' || password.length < 8 || password.length > 256) {
+    return res.status(400).json({ error: 'Kata sandi harus terdiri dari 8 hingga 256 karakter.' });
   }
   const existing = await findUserByAuthEmail(cleanEmail);
   if (existing) {
@@ -843,13 +968,16 @@ app.post('/api/auth/register', authRateLimiter, asyncHandler(async (req, res) =>
     });
   }
   const userId = `usr_${crypto.randomUUID().slice(0, 12)}`;
-  const displayName = (name || '').trim().slice(0, 80) || cleanEmail.split('@')[0];
+  const displayName = (typeof name === 'string' ? name : '').trim().slice(0, 80) || cleanEmail.split('@')[0];
+  const emailCanonical = canonicalEmailKey(cleanEmail);
+  const passwordHash = await hashPasswordAsync(password);
   try {
     await asyncDb.run(
-      `INSERT INTO users (id, email, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, 'id', 'dark')`,
+      `INSERT INTO users (id, email, email_canonical, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, ?, 'id', 'dark')`,
       userId,
       cleanEmail,
-      hashPassword(password),
+      emailCanonical,
+      passwordHash,
       displayName
     );
   } catch (err) {
@@ -864,28 +992,56 @@ app.post('/api/auth/register', authRateLimiter, asyncHandler(async (req, res) =>
   ensureServerGeminiKey(userId);
   const sessionToken = await createSession(userId, req, res);
   const userRow = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', userId);
-  return res.status(201).json({ user: mapUserRow(userRow!), sessionToken, isNewUser: true });
+  const payload: Record<string, unknown> = { user: mapUserRow(userRow!), isNewUser: true };
+  if (isEmbeddedMode(req)) payload.sessionToken = sessionToken;
+  return res.status(201).json(payload);
 }));
 
 app.post('/api/auth/login', authRateLimiter, asyncHandler(async (req, res) => {
-  const { email, password } = req.body as { email?: string; password?: string };
+  const { email, password } = req.body as { email?: unknown; password?: unknown };
   const cleanEmail = normalizeAuthEmail(email);
-  if (!cleanEmail || !password) {
+  if (!cleanEmail || typeof password !== 'string' || !password || password.length > 256) {
     return res.status(400).json({ error: 'Email dan kata sandi wajib diisi.' });
   }
+  const emailCanonical = canonicalEmailKey(cleanEmail);
+  if (isLoginThrottled(req, emailCanonical)) {
+    return res.status(429).json({
+      error: 'Terlalu banyak percobaan login gagal untuk akun ini. Coba lagi dalam 15 menit.',
+      code: 'LOGIN_THROTTLED',
+    });
+  }
   const row = await findUserByAuthEmail(cleanEmail);
-  if (!row || !verifyPassword(password, String(row.password_hash))) {
+  if (!row) {
+    await verifyDummyPasswordAsync(password);
+    recordLoginFailure(req, emailCanonical);
     return res.status(401).json({ error: 'Email atau kata sandi salah.' });
+  }
+  const storedHash = String(row.password_hash || '');
+  const valid = await verifyPasswordAsync(password, storedHash);
+  if (!valid) {
+    recordLoginFailure(req, emailCanonical);
+    return res.status(401).json({ error: 'Email atau kata sandi salah.' });
+  }
+  clearLoginFailures(req, emailCanonical);
+  if (passwordNeedsRehash(storedHash)) {
+    try {
+      const upgradedHash = await hashPasswordAsync(password);
+      await asyncDb.run('UPDATE users SET password_hash = ?, email_canonical = COALESCE(email_canonical, ?) WHERE id = ?', upgradedHash, emailCanonical, String(row.id));
+    } catch {
+      // Best-effort transparent rehash
+    }
   }
   ensureServerGeminiKey(String(row.id));
   const sessionToken = await createSession(String(row.id), req, res);
   const fresh = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', String(row.id));
-  return res.json({ user: mapUserRow(fresh!), sessionToken });
+  const payload: Record<string, unknown> = { user: mapUserRow(fresh!) };
+  if (isEmbeddedMode(req)) payload.sessionToken = sessionToken;
+  return res.json(payload);
 }));
 
 /**
- * Magic Link request — email transport is not yet implemented on this server.
- * Always responds with HTTP 501 so callers are never misled into believing an email was sent.
+ * Magic Link request & verify — email transport is not implemented on this server.
+ * Both endpoints consistently respond with HTTP 501 (H2).
  */
 app.post('/api/auth/magic-link', authRateLimiter, (_req, res) => {
   return res.status(501).json({
@@ -895,53 +1051,13 @@ app.post('/api/auth/magic-link', authRateLimiter, (_req, res) => {
   });
 });
 
-app.post('/api/auth/magic-link/verify', authRateLimiter, asyncHandler(async (req, res) => {
-  const { token } = req.body as { token?: string };
-  const cleanToken = (token || '').trim();
-  if (!cleanToken) {
-    return res.status(400).json({ error: 'Token verifikasi wajib diisi.' });
-  }
-  const tokenHash = crypto.createHash('sha256').update(cleanToken, 'utf8').digest('hex');
-  const record = await asyncDb.get<{ token_hash: string; email: string; expires_at: string; used_at: string | null }>(
-    'SELECT token_hash, email, expires_at, used_at FROM magic_link_tokens WHERE token_hash = ?',
-    tokenHash
-  );
-
-  if (!record || record.used_at || new Date(record.expires_at).getTime() < Date.now()) {
-    return res.status(401).json({ error: 'Token Magic Link tidak valid atau sudah kedaluwarsa.' });
-  }
-
-  const cleanMagicEmail = normalizeAuthEmail(record.email);
-  const { user, isNewUser } = await asyncDb.transaction(async (tx) => {
-    await tx.run(`UPDATE magic_link_tokens SET used_at = datetime('now') WHERE token_hash = ?`, tokenHash);
-    let row = await tx.get<Record<string, unknown>>('SELECT * FROM users WHERE lower(trim(email)) = ?', cleanMagicEmail);
-    if (!row && canonicalEmailKey(cleanMagicEmail).endsWith('@gmail.com')) {
-      const targetCanonical = canonicalEmailKey(cleanMagicEmail);
-      const gmailRows = await tx.all<Record<string, unknown>>(
-        `SELECT * FROM users WHERE lower(email) LIKE '%@gmail.com' OR lower(email) LIKE '%@googlemail.com'`
-      );
-      row = gmailRows.find((r) => canonicalEmailKey(normalizeAuthEmail(r.email)) === targetCanonical);
-    }
-    let created = false;
-    if (!row) {
-      const userId = `usr_${crypto.randomUUID().slice(0, 12)}`;
-      await tx.run(
-        `INSERT INTO users (id, email, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, 'id', 'dark')`,
-        userId,
-        cleanMagicEmail,
-        hashPassword(crypto.randomBytes(24).toString('hex')),
-        cleanMagicEmail.split('@')[0]
-      );
-      ensureServerGeminiKey(userId);
-      row = await tx.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', userId);
-      created = true;
-    }
-    return { user: mapUserRow(row!), isNewUser: created };
+app.post('/api/auth/magic-link/verify', authRateLimiter, (_req, res) => {
+  return res.status(501).json({
+    code: 'EMAIL_TRANSPORT_UNAVAILABLE',
+    error:
+      'Verifikasi email Magic Link dinonaktifkan karena pengiriman email belum diimplementasikan pada server ini. Gunakan Masuk atau Daftar dengan kata sandi.',
   });
-
-  const sessionToken = await createSession(user.id, req, res);
-  return res.json({ user, sessionToken, isNewUser });
-}));
+});
 
 function isDemoLoginEnabled(): boolean {
   return process.env.CARMEN_ENABLE_DEMO === '1';
@@ -960,7 +1076,9 @@ app.post('/api/auth/demo', authRateLimiter, asyncHandler(async (req, res) => {
   ensureServerGeminiKey(String(row.id));
   const sessionToken = await createSession(String(row.id), req, res);
   const fresh = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', String(row.id));
-  return res.json({ user: mapUserRow(fresh!), sessionToken });
+  const payload: Record<string, unknown> = { user: mapUserRow(fresh!) };
+  if (isEmbeddedMode(req)) payload.sessionToken = sessionToken;
+  return res.json(payload);
 }));
 
 app.post('/api/auth/logout', asyncHandler(async (req, res) => {
@@ -981,18 +1099,25 @@ app.post('/api/auth/logout', asyncHandler(async (req, res) => {
 app.get('/api/auth/session', asyncHandler(async (req, res) => {
   const demoEnabled = isDemoLoginEnabled();
   const emailEnabled = false;
+  const embedded = isEmbeddedMode(req);
   const token = extractSessionToken(req);
-  if (!token) return res.json({ user: null, sessionToken: null, demoEnabled, emailEnabled });
+  if (!token) {
+    return res.json(embedded ? { user: null, sessionToken: null, demoEnabled, emailEnabled } : { user: null, demoEnabled, emailEnabled });
+  }
   const session = await asyncDb.get<{ user_id: string; expires_at: string }>(
     'SELECT user_id, expires_at FROM sessions WHERE token = ?',
     hashSessionToken(token)
   );
   if (!session || new Date(session.expires_at).getTime() < Date.now()) {
-    return res.json({ user: null, sessionToken: null, demoEnabled, emailEnabled });
+    return res.json(embedded ? { user: null, sessionToken: null, demoEnabled, emailEnabled } : { user: null, demoEnabled, emailEnabled });
   }
   const userRow = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', session.user_id);
-  if (!userRow) return res.json({ user: null, sessionToken: null, demoEnabled, emailEnabled });
-  return res.json({ user: mapUserRow(userRow), sessionToken: token, demoEnabled, emailEnabled });
+  if (!userRow) {
+    return res.json(embedded ? { user: null, sessionToken: null, demoEnabled, emailEnabled } : { user: null, demoEnabled, emailEnabled });
+  }
+  const payload: Record<string, unknown> = { user: mapUserRow(userRow), demoEnabled, emailEnabled };
+  if (embedded) payload.sessionToken = token;
+  return res.json(payload);
 }));
 
 app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
@@ -1048,14 +1173,46 @@ app.patch('/api/auth/profile', requireAuth, asyncHandler(async (req: AuthedReque
   return res.json({ user: mapUserRow(updatedRow!) });
 }));
 
+function cleanupProjectArtifactsBestEffort(projectId: string): void {
+  const artifactRoot = (process.env.ARTIFACT_DIR || '').trim();
+  if (!artifactRoot) return;
+  const safeId = projectId.replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safeId) return;
+  const resolvedRoot = path.resolve(artifactRoot);
+  const candidate = path.resolve(resolvedRoot, safeId);
+  if (candidate.startsWith(resolvedRoot + path.sep) && fs.existsSync(candidate)) {
+    try {
+      fs.rmSync(candidate, { recursive: true, force: true });
+    } catch {
+      // Best-effort artifact cleanup
+    }
+  }
+}
+
 app.delete('/api/auth/account', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const u = req.user!;
+  const { password } = req.body as { password?: unknown };
+  if (typeof password !== 'string' || !password) {
+    return res.status(400).json({
+      error: 'Kata sandi saat ini wajib diisi untuk mengonfirmasi penghapusan akun.',
+      code: 'PASSWORD_CONFIRMATION_REQUIRED',
+    });
+  }
+  const userRow = await asyncDb.get<{ password_hash?: string }>('SELECT password_hash FROM users WHERE id = ?', u.id);
+  if (!userRow || !(await verifyPasswordAsync(password, String(userRow.password_hash || '')))) {
+    return res.status(403).json({
+      error: 'Kata sandi konfirmasi salah. Penghapusan akun dibatalkan.',
+      code: 'INVALID_PASSWORD',
+    });
+  }
   const ownedProjects = await asyncDb.all<{ id: string }>('SELECT id FROM projects WHERE user_id = ?', u.id);
   for (const p of ownedProjects) {
     stopAgentSession(p.id);
     clearProjectCheckpoint(p.id);
+    await backendRuntimeManager.stopBackend(p.id);
     previewLifecycleManager.removeProjectSession(p.id);
     projectRuntime.cleanupProjectSandbox(p.id);
+    cleanupProjectArtifactsBestEffort(p.id);
   }
   await asyncDb.run('DELETE FROM users WHERE id = ?', u.id);
   const opts = getSessionCookieOptions(req);
@@ -1073,16 +1230,22 @@ app.delete('/api/auth/account', requireAuth, asyncHandler(async (req: AuthedRequ
 // ============================================================
 const SERVER_STARTED_AT = Date.now();
 
-app.get('/api/health', asyncHandler(async (_req, res) => {
+app.get('/api/health', asyncHandler(async (req, res) => {
   const integrity = ACTIVE_DB_DRIVER === 'sqlite' ? checkSqliteIntegrity(db) : await asyncDb.healthCheck();
+  const ok = integrity.ok;
+  // S2: Unauthenticated /api/health returns only minimal liveness boolean
+  const authedUser = await getAuthenticatedUserFromRequest(req);
+  if (!authedUser) {
+    return res.status(ok ? 200 : 503).json({ ok });
+  }
   const driverStatus = getDatabaseDriverStatus();
   const sandboxCaps = projectRuntime.getIsolationCapabilities();
   const activeAgentSessions = getActiveSessionCount();
   const resources = inspectRuntimeCapacitySnapshot(activeAgentSessions);
-  const ok = integrity.ok;
   return res.status(ok ? 200 : 503).json({
     ok,
     service: 'carmen',
+    deploymentMode: 'single-instance',
     uptimeSeconds: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
     database: {
       driver: driverStatus.activeDriver,
@@ -1100,6 +1263,9 @@ app.get('/api/health', asyncHandler(async (_req, res) => {
     sandbox: {
       driver: sandboxCaps.driver,
       osLevelIsolation: sandboxCaps.osLevelIsolation,
+      warning: sandboxCaps.osLevelIsolation
+        ? null
+        : 'OS-level sandbox isolation is unavailable on this host; untrusted command execution fails closed.',
     },
     rateLimiter: getRateLimiterHealthStatus(),
     resources,
@@ -1127,7 +1293,21 @@ app.get('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedReque
     'SELECT * FROM provider_keys WHERE user_id = ? ORDER BY created_at DESC',
     req.user!.id
   );
-  const userKeys = rows.map(mapProviderKeyRow);
+  const undecryptableKeyIds: string[] = [];
+  const userKeys = rows.map((row) => {
+    const mapped = mapProviderKeyRow(row);
+    if (!mapped.isServerEnv) {
+      try {
+        decryptSecret(String(row.encrypted_key || ''));
+      } catch {
+        undecryptableKeyIds.push(mapped.id);
+        mapped.lastTestStatus = 'error';
+        mapped.lastTestMessage =
+          'Key tidak dapat didekripsi (ENCRYPTION_SECRET/CARMEN_MASTER_KEY berubah atau belum diatur). Simpan ulang key ini atau atur ENCRYPTION_SECRET_PREVIOUS.';
+      }
+    }
+    return mapped;
+  });
   const platformFallbacks: ProviderKeyRecord[] = [];
   for (const plat of listAvailablePlatformFallbackProviders()) {
     const alreadyDbEnv = userKeys.some((k) => k.isServerEnv && k.provider === plat.provider);
@@ -1148,7 +1328,15 @@ app.get('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedReque
       createdAt: new Date(0).toISOString(),
     });
   }
-  return res.json({ keys: [...userKeys, ...platformFallbacks], masterKeyConfigured: isMasterKeyConfigured() });
+  return res.json({
+    keys: [...userKeys, ...platformFallbacks],
+    masterKeyConfigured: isMasterKeyConfigured(),
+    undecryptableKeyIds,
+    decryptionWarning:
+      undecryptableKeyIds.length > 0
+        ? `${undecryptableKeyIds.length} API key tidak dapat didekripsi dengan master key saat ini.`
+        : null,
+  });
 }));
 
 app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
@@ -1965,7 +2153,61 @@ app.get('/api/activity', requireAuth, asyncHandler(async (req: AuthedRequest, re
   return res.json({ recentActivity, activityLog });
 }));
 
+function getMaxProjectsPerUser(): number {
+  const raw = Number(process.env.CARMEN_MAX_PROJECTS_PER_USER);
+  return Number.isFinite(raw) && raw >= 1 && raw <= 1000 ? Math.floor(raw) : 50;
+}
+
+function getMaxUserStorageBytes(): number {
+  const raw = Number(process.env.CARMEN_MAX_USER_STORAGE_BYTES);
+  return Number.isFinite(raw) && raw >= 1024 && raw <= 10 * 1024 * 1024 * 1024
+    ? Math.floor(raw)
+    : 256 * 1024 * 1024;
+}
+
+async function checkUserProjectCountQuota(userId: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  const limit = getMaxProjectsPerUser();
+  const row = await asyncDb.get<{ c: number | string }>(
+    'SELECT COUNT(*) as c FROM projects WHERE user_id = ?',
+    userId
+  );
+  if (Number(row?.c ?? 0) >= limit) {
+    return {
+      ok: false,
+      error: `Batas maksimal ${limit} proyek per akun tercapai. Hapus proyek yang tidak dipakai sebelum membuat proyek baru.`,
+    };
+  }
+  return { ok: true };
+}
+
+async function checkUserStorageQuota(
+  userId: string,
+  additionalBytes: number
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const limit = getMaxUserStorageBytes();
+  const row = await asyncDb.get<{ total: number | string | null }>(
+    `SELECT COALESCE(SUM(LENGTH(pf.content)), 0) as total
+     FROM project_files pf
+     INNER JOIN projects p ON p.id = pf.project_id
+     WHERE p.user_id = ?`,
+    userId
+  );
+  const currentBytes = Number(row?.total ?? 0);
+  if (currentBytes + Math.max(0, additionalBytes) > limit) {
+    return {
+      ok: false,
+      error: `Kuota penyimpanan akun (${formatByteLimitLabel(limit)}) terlampaui. Hapus file atau proyek lama untuk mengosongkan ruang.`,
+    };
+  }
+  return { ok: true };
+}
+
 app.post('/api/projects', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  const countQuota = await checkUserProjectCountQuota(req.user!.id);
+  if (!countQuota.ok) {
+    return res.status(403).json({ error: countQuota.error, code: 'PROJECT_QUOTA_EXCEEDED' });
+  }
+
   const { name, templateId, initialPrompt } = req.body as {
     name?: string;
     type?: ProjectType;
@@ -1984,6 +2226,11 @@ app.post('/api/projects', requireAuth, asyncHandler(async (req: AuthedRequest, r
 
   const projectId = `prj_${crypto.randomUUID().slice(0, 10)}`;
   const files = tpl ? tpl.files : buildBlankProjectFiles(cleanName, projectType, initialPrompt);
+  const newBytes = Object.values(files).reduce((sum, c) => sum + Buffer.byteLength(c, 'utf8'), 0);
+  const storageQuota = await checkUserStorageQuota(req.user!.id, newBytes);
+  if (!storageQuota.ok) {
+    return res.status(413).json({ error: storageQuota.error, code: 'STORAGE_QUOTA_EXCEEDED' });
+  }
 
   await asyncDb.transaction(async (tx) => {
     await tx.run(
@@ -2082,13 +2329,17 @@ function isZipSystemJunkPath(rawPath: string): boolean {
   return base === '.ds_store' || base === 'thumbs.db';
 }
 
-app.post('/api/projects/import-zip', requireAuth, importRateLimiter, asyncHandler(async (req: AuthedRequest, res) => {
+app.post('/api/projects/import-zip', requireAuth, importRateLimiter, importZipJsonParser, normalizeJsonBody, asyncHandler(async (req: AuthedRequest, res) => {
+  const countQuota = await checkUserProjectCountQuota(req.user!.id);
+  if (!countQuota.ok) {
+    return res.status(403).json({ error: countQuota.error, code: 'PROJECT_QUOTA_EXCEEDED' });
+  }
   const { name, zipBase64 } = req.body as {
     name?: string;
     type?: ProjectType;
     zipBase64?: string;
   };
-  if (!zipBase64) return res.status(400).json({ error: 'File ZIP wajib dilampirkan.' });
+  if (typeof zipBase64 !== 'string' || !zipBase64) return res.status(400).json({ error: 'File ZIP wajib dilampirkan.' });
 
   try {
     const buffer = Buffer.from(zipBase64, 'base64');
@@ -2235,6 +2486,7 @@ app.post('/api/projects/import-zip', requireAuth, importRateLimiter, asyncHandle
 
     const textFiles: Array<{ path: string; content: string }> = [];
     const binaryFiles: Array<{ path: string; buffer: Buffer }> = [];
+    const scrubbedFiles: string[] = [];
     let totalDecompressedBytes = 0;
 
     for (const item of filteredEntries) {
@@ -2255,12 +2507,22 @@ app.post('/api/projects/import-zip', requireAuth, importRateLimiter, asyncHandle
           return res.status(400).json({ error: `Ukuran file teks "${item.finalPath}" melebihi batas 2 MB.` });
         }
         const decoded = entryBuf.toString('utf8');
-        textFiles.push({ path: item.finalPath, content: scrubSecrets(decoded) });
+        const scrubbed = scrubSecrets(decoded);
+        if (scrubbed !== decoded) {
+          scrubbedFiles.push(item.finalPath);
+        }
+        textFiles.push({ path: item.finalPath, content: scrubbed });
       }
     }
 
     if (textFiles.length === 0 && binaryFiles.length === 0) {
       return res.status(400).json({ error: 'ZIP tidak berisi file proyek yang valid.' });
+    }
+
+    const importBytes = textFiles.reduce((sum, f) => sum + Buffer.byteLength(f.content, 'utf8'), 0);
+    const storageQuota = await checkUserStorageQuota(req.user!.id, importBytes);
+    if (!storageQuota.ok) {
+      return res.status(413).json({ error: storageQuota.error, code: 'STORAGE_QUOTA_EXCEEDED' });
     }
 
     let projectCreatedInDb = false;
@@ -2320,6 +2582,11 @@ app.post('/api/projects/import-zip', requireAuth, importRateLimiter, asyncHandle
       projectId,
       fileCount: textFiles.length + binaryFiles.length,
       installingDependencies,
+      scrubbedFiles,
+      warning:
+        scrubbedFiles.length > 0
+          ? `Terdeteksi pola kredensial/secret pada ${scrubbedFiles.length} file (${scrubbedFiles.slice(0, 5).join(', ')}). Nilai sensitif telah disensor otomatis; simpan secret di tab Env Vars.`
+          : null,
     });
   } catch (err) {
     return res.status(400).json({ error: `Gagal membaca arsip ZIP: ${err instanceof Error ? err.message : String(err)}` });
@@ -2351,6 +2618,19 @@ app.patch('/api/projects/:id', requireAuth, requireProjectOwner, asyncHandler(as
 }));
 
 app.post('/api/projects/:id/duplicate', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  const countQuota = await checkUserProjectCountQuota(req.user!.id);
+  if (!countQuota.ok) {
+    return res.status(403).json({ error: countQuota.error, code: 'PROJECT_QUOTA_EXCEEDED' });
+  }
+  const origSizeRow = await asyncDb.get<{ total: number | string | null }>(
+    'SELECT COALESCE(SUM(LENGTH(content)), 0) as total FROM project_files WHERE project_id = ?',
+    req.params.id
+  );
+  const storageQuota = await checkUserStorageQuota(req.user!.id, Number(origSizeRow?.total ?? 0));
+  if (!storageQuota.ok) {
+    return res.status(413).json({ error: storageQuota.error, code: 'STORAGE_QUOTA_EXCEEDED' });
+  }
+
   const orig = req.project!;
   const newId = `prj_${crypto.randomUUID().slice(0, 10)}`;
   const newName = `${String(orig.name)} (Salinan)`.slice(0, 80);
@@ -2406,8 +2686,10 @@ app.post('/api/projects/:id/duplicate', requireAuth, requireProjectOwner, asyncH
 app.delete('/api/projects/:id', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
   stopAgentSession(req.params.id);
   clearProjectCheckpoint(req.params.id);
+  await backendRuntimeManager.stopBackend(req.params.id);
   previewLifecycleManager.removeProjectSession(req.params.id);
   projectRuntime.cleanupProjectSandbox(req.params.id);
+  cleanupProjectArtifactsBestEffort(req.params.id);
   await asyncDb.run('DELETE FROM projects WHERE id = ? AND user_id = ?', req.params.id, req.user!.id);
   return res.json({ ok: true });
 }));
@@ -2467,6 +2749,7 @@ app.get('/api/projects/:id/workspace', requireAuth, requireProjectOwner, asyncHa
     previewOrigin: process.env.PREVIEW_ORIGIN || '',
     runtimeStatus: runtimeState.status,
     runtimeError: runtimeState.error ?? null,
+    agentActive: hasActiveSession(req.params.id),
     files: files.map((f) => ({
       id: String(f.id),
       projectId: String(f.project_id),
@@ -2496,8 +2779,7 @@ app.get('/api/projects/:id/workspace', requireAuth, requireProjectOwner, asyncHa
       };
     }),
     versions: versions.map((v) => {
-      const snap = parseJsonColumn<Record<string, unknown> | null>(v.snapshot_json, null);
-      const fileCount = snap && typeof snap === 'object' && !Array.isArray(snap) ? Object.keys(snap).length : 0;
+      const fileCount = countSnapshotFiles(v.snapshot_json);
       return {
         id: String(v.id),
         projectId: String(v.project_id),
@@ -2531,11 +2813,19 @@ app.put('/api/projects/:id/files', requireAuth, requireProjectOwner, asyncHandle
   }
 
   const cleanContent = scrubSecrets(rawContent, await getAllUserSecrets(req.user!.id));
-  const existing = await asyncDb.get<{ id: string }>(
-    'SELECT id FROM project_files WHERE project_id = ? AND path = ?',
+  const existing = await asyncDb.get<{ id: string; content: string }>(
+    'SELECT id, content FROM project_files WHERE project_id = ? AND path = ?',
     req.params.id,
     norm
   );
+  const previousBytes = existing ? Buffer.byteLength(existing.content, 'utf8') : 0;
+  const deltaBytes = Math.max(0, Buffer.byteLength(cleanContent, 'utf8') - previousBytes);
+  if (deltaBytes > 0) {
+    const storageQuota = await checkUserStorageQuota(req.user!.id, deltaBytes);
+    if (!storageQuota.ok) {
+      return res.status(413).json({ error: storageQuota.error, code: 'STORAGE_QUOTA_EXCEEDED' });
+    }
+  }
 
   if (existing) {
     await asyncDb.run(
@@ -2591,7 +2881,15 @@ app.delete('/api/projects/:id/files', requireAuth, requireProjectOwner, asyncHan
   return res.json({ ok: true });
 }));
 
-app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLimiter, asyncHandler(async (req: AuthedRequest, res) => {
+app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLimiter, chatJsonParser, normalizeJsonBody, asyncHandler(async (req: AuthedRequest, res) => {
+  // A3: Reject concurrent chat turns on the same project explicitly with HTTP 409
+  if (hasActiveSession(req.params.id)) {
+    return res.status(409).json({
+      error: 'Sesi AI sedang berjalan untuk proyek ini. Tunggu hingga selesai atau klik Hentikan terlebih dahulu.',
+      code: 'AGENT_SESSION_ACTIVE',
+    });
+  }
+
   const {
     prompt,
     mode = 'build',
@@ -2604,12 +2902,12 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
     selectedSkillNames: rawSelectedSkillNames,
     disableAllSkills: rawDisableAllSkills,
   } = req.body as {
-    prompt?: string;
+    prompt?: unknown;
     mode?: 'build' | 'discuss';
     providerKeyId?: string;
     modelId?: string;
-    imageBase64?: string;
-    imageMimeType?: string;
+    imageBase64?: unknown;
+    imageMimeType?: unknown;
     skillMode?: SkillInvocationMode;
     selectedSkillNames?: string[];
     disableAllSkills?: boolean;
@@ -2635,8 +2933,30 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
     : undefined;
   const disableAllSkills = Boolean(rawDisableAllSkills);
 
-  if (!prompt || !prompt.trim()) {
-    return res.status(400).json({ error: 'Prompt tidak boleh kosong.' });
+  // S3: Strict input validation on prompt and optional image attachment
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    return res.status(400).json({ error: 'Prompt wajib berupa teks dan tidak boleh kosong.' });
+  }
+  if (prompt.length > 100_000) {
+    return res.status(400).json({ error: 'Prompt melebihi batas maksimal 100.000 karakter.' });
+  }
+
+  let validatedImageBase64: string | undefined;
+  let validatedImageMimeType: string | undefined;
+  const ALLOWED_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+  if (imageBase64 !== undefined && imageBase64 !== null && imageBase64 !== '') {
+    if (typeof imageBase64 !== 'string') {
+      return res.status(400).json({ error: 'Lampiran gambar harus berupa string base64.' });
+    }
+    if (imageBase64.length > 14_000_000) {
+      return res.status(400).json({ error: 'Ukuran lampiran gambar melebihi batas maksimal 10 MB.' });
+    }
+    const cleanMime = typeof imageMimeType === 'string' ? imageMimeType.trim().toLowerCase() : 'image/png';
+    if (!ALLOWED_IMAGE_MIME.has(cleanMime)) {
+      return res.status(400).json({ error: 'Format gambar tidak didukung. Gunakan PNG, JPEG, WebP, atau GIF.' });
+    }
+    validatedImageBase64 = imageBase64;
+    validatedImageMimeType = cleanMime;
   }
 
   let adapterConfig: ProviderAdapterConfig | null = null;
@@ -2720,7 +3040,10 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
     });
   }
 
-  // Build ordered fallback candidates from user's explicit fallback preference + other saved keys + platform fallback providers
+  // S6: Build ordered fallback candidates strictly from:
+  //   (1) user's explicitly configured fallback model ("Model cadangan"), and
+  //   (2) cached secondary models on the SAME provider key.
+  // Never silently send user prompts/code to unrelated provider keys or call listModels() in the chat hot path.
   const fallbackCandidates: RouteCandidate[] = [];
   if (!localProviderConfig) {
     const seenRoutes = new Set<string>([`${adapterConfig.providerKeyId}::${chosenModel}`]);
@@ -2740,41 +3063,6 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
         supportsTools: effectiveToolCalling !== 'no',
         maxContext: effectiveMaxContext,
       });
-    };
-
-    const resolveFallbackModelsForConfig = async (cfg: ProviderAdapterConfig): Promise<string[]> => {
-      const cached = (getCachedModels(cfg.providerKeyId) || []).filter((m) => !m.isNonChat);
-      if (cached.length > 0) {
-        return cached
-          .slice()
-          .sort((a, b) => (b.toolCalling === 'yes' ? 1 : 0) - (a.toolCalling === 'yes' ? 1 : 0))
-          .slice(0, 3)
-          .map((m) => m.id);
-      }
-      if (cfg.customModels && cfg.customModels.length > 0) {
-        return cfg.customModels.slice(0, 3);
-      }
-      const catalogMatches = loadModelCatalog().filter((e) => e.provider === cfg.provider);
-      if (catalogMatches.length > 0) {
-        return catalogMatches.slice(0, 3).map((e) => e.modelId);
-      }
-      try {
-        const fetched = await Promise.race([
-          getProviderAdapter(cfg.provider).listModels(cfg),
-          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('model list timeout')), 4500)),
-        ]);
-        if (fetched.length > 0) {
-          setCachedModels(cfg.providerKeyId, fetched);
-          return fetched
-            .filter((m) => !m.isNonChat)
-            .sort((a, b) => (b.toolCalling === 'yes' ? 1 : 0) - (a.toolCalling === 'yes' ? 1 : 0))
-            .slice(0, 3)
-            .map((m) => m.id);
-        }
-      } catch {
-        // Ignore transient discovery failure on secondary fallback keys
-      }
-      return [];
     };
 
     // 1) User's explicitly configured fallback model ("Model cadangan") ALWAYS gets highest backup priority (500)
@@ -2803,38 +3091,7 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
       }
     }
 
-    // 2) Add other saved BYOK keys + available platform .env fallback keys (priority 80 so cross-key failover beats same-key quota exhaustion)
-    const otherKeyConfigs: ProviderAdapterConfig[] = [];
-    const otherKeys = await asyncDb.all<Record<string, unknown>>(
-      'SELECT * FROM provider_keys WHERE user_id = ? AND id != ? ORDER BY created_at DESC',
-      req.user!.id,
-      adapterConfig.providerKeyId
-    );
-    for (const row of otherKeys) {
-      try {
-        otherKeyConfigs.push(resolveAdapterConfigFromRow(row));
-      } catch {
-        // Ignore undecryptable secondary keys
-      }
-    }
-    for (const plat of listAvailablePlatformFallbackProviders()) {
-      const platCfg = buildPlatformFallbackAdapterConfig(plat.provider);
-      if (!platCfg) continue;
-      if (platCfg.providerKeyId === adapterConfig.providerKeyId) continue;
-      if (otherKeyConfigs.some((c) => c.providerKeyId === platCfg.providerKeyId)) continue;
-      otherKeyConfigs.push(platCfg);
-    }
-
-    await Promise.all(
-      otherKeyConfigs.map(async (otherCfg) => {
-        const modelIds = await resolveFallbackModelsForConfig(otherCfg);
-        for (const mid of modelIds) {
-          pushCandidate(otherCfg, mid, 80);
-        }
-      })
-    );
-
-    // 3) Add secondary models from cached discovery for the active provider key (priority 60)
+    // 2) Add secondary models from cached discovery for the ACTIVE provider key only (priority 60)
     const activeCached = getCachedModels(adapterConfig.providerKeyId) || [];
     let activeSameKeyAdded = 0;
     for (const m of activeCached) {
@@ -2896,11 +3153,12 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
   }, 15_000);
   heartbeat.unref?.();
 
+  // A3: Client disconnect detaches SSE writer only; the agent turn finishes & persists cleanly.
+  // Explicit cancellation is performed via POST /api/projects/:id/chat/stop.
   res.on('close', () => {
     if (!res.writableEnded) {
       clientClosed = true;
       clearInterval(heartbeat);
-      stopAgentSession(req.params.id, sessionId);
     }
   });
 
@@ -2921,8 +3179,8 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
       userId: req.user!.id,
       prompt: prompt.trim(),
       mode: mode === 'discuss' ? 'discuss' : 'build',
-      imageBase64,
-      imageMimeType,
+      imageBase64: validatedImageBase64,
+      imageMimeType: validatedImageMimeType,
       adapterConfig,
       modelId: chosenModel,
       fallbackCandidates,
@@ -2970,11 +3228,10 @@ app.post('/api/projects/:id/versions/:vid/restore', requireAuth, requireProjectO
   );
   if (!ver) return res.status(404).json({ error: 'Versi tidak ditemukan.' });
 
-  const parsedRestore = parseJsonColumn<Record<string, string> | null>(ver.snapshot_json, null);
-  if (!parsedRestore || typeof parsedRestore !== 'object' || Array.isArray(parsedRestore)) {
+  const snapshot = await hydrateVersionSnapshotAsync(req.params.id, ver.snapshot_json);
+  if (!snapshot) {
     return res.status(500).json({ error: 'Data snapshot versi rusak atau tidak valid.' });
   }
-  const snapshot: Record<string, string> = parsedRestore;
 
   // Automatic backup snapshot of current files BEFORE overwriting
   const backupVersionId = await createVersionSnapshotAsync(req.params.id, null, `Sebelum pulihkan: ${ver.label}`);
@@ -3012,11 +3269,10 @@ app.get('/api/projects/:id/versions/:vid/diff', requireAuth, requireProjectOwner
   );
   if (!ver) return res.status(404).json({ error: 'Versi tidak ditemukan.' });
 
-  const parsedDiff = parseJsonColumn<Record<string, string> | null>(ver.snapshot_json, null);
-  if (!parsedDiff || typeof parsedDiff !== 'object' || Array.isArray(parsedDiff)) {
+  const snapshot = await hydrateVersionSnapshotAsync(req.params.id, ver.snapshot_json);
+  if (!snapshot) {
     return res.status(500).json({ error: 'Data snapshot versi rusak atau gagal dibaca.' });
   }
-  const snapshot: Record<string, string> = parsedDiff;
   const currentRows = await asyncDb.all<{ path: string; content: string }>(
     'SELECT path, content FROM project_files WHERE project_id = ?',
     req.params.id
@@ -3047,7 +3303,10 @@ app.post('/api/projects/:id/env', requireAuth, requireProjectOwner, asyncHandler
       .status(400)
       .json({ error: `Variabel "${cleanKey}" dilindungi sistem demi keamanan sandbox dan tidak dapat ditimpa.` });
   }
-  if (!value) return res.status(400).json({ error: 'Nilai variabel wajib diisi.' });
+  if (typeof value !== 'string' || !value) return res.status(400).json({ error: 'Nilai variabel wajib diisi.' });
+  if (value.length > 32_768) {
+    return res.status(400).json({ error: 'Nilai variabel melebihi batas maksimal 32 KB.' });
+  }
   const keyConfigErr = getMasterKeyConfigurationError();
   if (keyConfigErr) {
     return res.status(503).json({ error: keyConfigErr });
@@ -3093,7 +3352,10 @@ app.post('/api/projects/:id/terminal/run', requireAuth, requireProjectOwner, asy
   };
   res.once('close', onDisconnect);
   try {
-    const result = await projectRuntime.runCommandAsync(req.params.id, cmd || '', { signal: controller.signal });
+    const result = await projectRuntime.runCommandAsync(req.params.id, typeof cmd === 'string' ? cmd : '', {
+      signal: controller.signal,
+      caller: 'terminal',
+    });
     res.off('close', onDisconnect);
     if (!res.writableEnded) {
       return res.json({ ...result, logs: await projectRuntime.getLogsAsync(req.params.id) });
@@ -3439,7 +3701,7 @@ app.get('/api/skills/history', requireAuth, asyncHandler(async (req: AuthedReque
   return res.json({ history });
 }));
 
-app.post('/api/skills/import', requireAuth, importRateLimiter, asyncHandler(async (req: AuthedRequest, res) => {
+app.post('/api/skills/import', requireAuth, importRateLimiter, skillImportJsonParser, normalizeJsonBody, asyncHandler(async (req: AuthedRequest, res) => {
   const { zipBase64 } = req.body as { zipBase64?: string };
   if (typeof zipBase64 !== 'string' || !zipBase64.trim()) {
     return res.status(400).json({ error: 'Data ZIP base64 wajib diisi.' });
@@ -4281,8 +4543,8 @@ app.all('/api/*', (_req, res) => {
   res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
 });
 
-// Global error handler — preserve 4xx client/parser statuses and never expose internal stack traces or secrets
-app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+// Global error handler — preserve 4xx client/parser statuses, attach requestId, and never expose internal stack traces or secrets
+app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
   const errObj = err && typeof err === 'object' ? (err as { status?: unknown; statusCode?: unknown; type?: unknown }) : null;
   const rawStatus = typeof errObj?.status === 'number'
     ? errObj.status
@@ -4290,14 +4552,18 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
       ? errObj.statusCode
       : 500;
   const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+  const requestId = (req as Request & { requestId?: string }).requestId || 'unknown';
   let message = scrubSecrets(err instanceof Error ? err.message : 'Terjadi kesalahan internal server.');
   if (errObj?.type === 'entity.parse.failed') {
     message = 'Body JSON tidak valid.';
   } else if (errObj?.type === 'entity.too.large') {
     message = 'Ukuran payload melebihi batas yang diizinkan.';
   }
+  if (status >= 500) {
+    console.error(`[CARMEN][${requestId}] ${req.method} ${req.path} -> ${status}: ${message}`);
+  }
   if (!res.headersSent) {
-    res.status(status).json({ error: message });
+    res.status(status).json({ error: message, requestId });
   }
 });
 
@@ -4440,6 +4706,14 @@ export function removeStyle(id) {
 
   const server = httpServer.listen(PORT, HOST, () => {
     console.log(`CARMEN server running on http://${HOST}:${PORT}`);
+    const startupSandboxCaps = projectRuntime.getIsolationCapabilities();
+    if (!startupSandboxCaps.osLevelIsolation) {
+      console.warn(
+        `[CARMEN][SANDBOX WARNING] OS-level sandbox isolation unavailable (driver=${startupSandboxCaps.driver}). ` +
+          `build_project, run_tests, install_dependencies, and run_command will fail closed with SANDBOX_ISOLATION_UNAVAILABLE. ` +
+          `In Docker, attach ./docker/seccomp-unshare.json (see docker-compose.yml) or configure CARMEN_SANDBOX_DRIVER=docker|podman.`
+      );
+    }
     previewLifecycleManager.startReaper();
   });
 

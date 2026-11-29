@@ -58,10 +58,10 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.equal(integrity.ok, true);
 
     const rolled = rollbackLastSqliteMigration(dbMod.db);
-    assert.equal(rolled.rolledBack, '007_skill_install_history');
+    assert.equal(rolled.rolledBack, '008_auth_email_canonical_and_indexes');
 
     const reapplied = runSqliteMigrations(dbMod.db);
-    assert.deepEqual(reapplied.applied, ['007_skill_install_history']);
+    assert.deepEqual(reapplied.applied, ['008_auth_email_canonical_and_indexes']);
   });
 
   it('validates PostgreSQL pool configuration and schema readiness without fabricating active PG connection', () => {
@@ -356,5 +356,171 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.equal(cfManifest['/public/logo.png'], expectedHash);
     const cfBlob = cfForm!.get(expectedHash) as File;
     assert.deepEqual(Buffer.from(await cfBlob.arrayBuffer()), pngBytes);
+  });
+
+  it('D1/D2: Dockerfile copies shared/ in builder & runner, and docker-compose wires seccomp-unshare.json', () => {
+    const dockerfileRaw = fs.readFileSync(path.resolve(process.cwd(), 'Dockerfile'), 'utf8');
+    const copySharedMatches = dockerfileRaw.match(/COPY\s+shared\s+\.\/shared/g) || [];
+    assert.ok(copySharedMatches.length >= 2, 'Dockerfile must COPY shared/ into both builder and runner stages');
+
+    const composeRaw = fs.readFileSync(path.resolve(process.cwd(), 'docker-compose.yml'), 'utf8');
+    assert.match(composeRaw, /seccomp=\.\/docker\/seccomp-unshare\.json/);
+
+    const seccompPath = path.resolve(process.cwd(), 'docker/seccomp-unshare.json');
+    assert.equal(fs.existsSync(seccompPath), true);
+    const seccompJson = JSON.parse(fs.readFileSync(seccompPath, 'utf8')) as { defaultAction?: string; syscalls?: unknown[] };
+    assert.ok(seccompJson.defaultAction);
+    assert.ok(Array.isArray(seccompJson.syscalls) && seccompJson.syscalls.length > 0);
+  });
+
+  it('D3: rejects custom Node.js backend projects on static targets (Vercel/Netlify/Cloudflare) and recommends self-hosted', async () => {
+    const userRow = dbMod.db.prepare('SELECT id FROM users LIMIT 1').get() as { id: string };
+    const backendProjectId = `prj_${crypto.randomUUID().slice(0, 8)}`;
+    dbMod.db
+      .prepare('INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(backendProjectId, userRow.id, 'API Backend App', 'web', 'Node + Express', '', '{}');
+    dbMod.db
+      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
+      .run(crypto.randomUUID(), backendProjectId, 'server/index.ts', 'import http from "node:http"; http.createServer().listen(3000);', 'hb1');
+    dbMod.db
+      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
+      .run(crypto.randomUUID(), backendProjectId, 'index.html', '<!doctype html><html><body>API UI</body></html>', 'hb2');
+
+    let fetchCalled = false;
+    for (const target of ['vercel', 'netlify', 'cloudflare-pages'] as const) {
+      const rec = await deployMod.executeDeployment(
+        {
+          projectId: backendProjectId,
+          target,
+          projectName: 'API Backend App',
+          apiToken: 'valid_token_xyz',
+          siteId: 'site_1',
+          accountId: '0123456789abcdef0123456789abcdef',
+        },
+        async () => {
+          fetchCalled = true;
+          return new Response('{}', { status: 200 });
+        }
+      );
+      assert.equal(rec.status, 'failed');
+      assert.equal(rec.deploymentUrl, null);
+      assert.ok(rec.logs.some((l) => /Self-Hosted/i.test(l.message)));
+    }
+    assert.equal(fetchCalled, false, 'Static targets must be rejected before calling external deploy APIs');
+  });
+
+  it('D3: builds projects with scripts.build before upload and uploads only compiled dist/ assets', async () => {
+    const userRow = dbMod.db.prepare('SELECT id FROM users LIMIT 1').get() as { id: string };
+    const viteProjectId = `prj_${crypto.randomUUID().slice(0, 8)}`;
+    dbMod.db
+      .prepare('INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(viteProjectId, userRow.id, 'Vite SPA', 'web', 'React + Vite', '', '{}');
+    dbMod.db
+      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
+      .run(
+        crypto.randomUUID(),
+        viteProjectId,
+        'package.json',
+        JSON.stringify({ name: 'vite-spa', scripts: { build: 'vite build' } }),
+        'hv1'
+      );
+    dbMod.db
+      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
+      .run(crypto.randomUUID(), viteProjectId, 'src/main.tsx', 'console.log("raw tsx source");', 'hv2');
+    dbMod.db
+      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
+      .run(crypto.randomUUID(), viteProjectId, 'index.html', '<!doctype html><html><body><script type="module" src="/src/main.tsx"></script></body></html>', 'hv3');
+
+    let uploadedFiles: Array<{ file: string; data: string }> = [];
+    const rec = await deployMod.executeDeployment(
+      { projectId: viteProjectId, target: 'vercel', projectName: 'Vite SPA', apiToken: 'vc_tok_build' },
+      async (_url, init) => {
+        const body = JSON.parse(String(init.body || '{}')) as { files: typeof uploadedFiles };
+        uploadedFiles = body.files;
+        return new Response(JSON.stringify({ id: 'dpl_built', url: 'vite-spa.vercel.app', readyState: 'READY' }), {
+          status: 200,
+        });
+      },
+      {
+        pollIntervalMs: 1,
+        pollTimeoutMs: 50,
+        buildProjectFn: async (pid) => {
+          const distDir = path.join(process.env.CARMEN_SANDBOX_ROOT!, pid, 'workspace', 'dist');
+          fs.mkdirSync(path.join(distDir, 'assets'), { recursive: true });
+          fs.writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><html><body><script src="/assets/app.js"></script></body></html>');
+          fs.writeFileSync(path.join(distDir, 'assets', 'app.js'), 'console.log("compiled bundle");');
+          return { ok: true, output: 'vite build succeeded' };
+        },
+      }
+    );
+
+    assert.equal(rec.status, 'ready');
+    assert.ok(uploadedFiles.some((f) => f.file === 'index.html' && f.data.includes('/assets/app.js')));
+    assert.ok(uploadedFiles.some((f) => f.file === 'assets/app.js'));
+    assert.equal(uploadedFiles.some((f) => f.file === 'src/main.tsx'), false, 'Raw TSX source must not be uploaded');
+
+    // Failed build must fail deployment without calling Vercel
+    let calledOnBuildFail = false;
+    const failedRec = await deployMod.executeDeployment(
+      { projectId: viteProjectId, target: 'vercel', projectName: 'Vite SPA', apiToken: 'vc_tok_build' },
+      async () => {
+        calledOnBuildFail = true;
+        return new Response('{}', { status: 200 });
+      },
+      {
+        buildProjectFn: async () => ({ ok: false, output: 'TS2304: Cannot find name Foo' }),
+      }
+    );
+    assert.equal(failedRec.status, 'failed');
+    assert.equal(calledOnBuildFail, false);
+  });
+
+  it('D3: polls Vercel readyState until READY/ERROR and never reports ready while QUEUED on timeout', async () => {
+    // 1) QUEUED -> BUILDING -> READY
+    let pollCalls = 0;
+    const readyRec = await deployMod.executeDeployment(
+      { projectId, target: 'vercel', projectName: 'My Store App', apiToken: 'vc_poll_tok' },
+      async (url, init) => {
+        if (init.method === 'POST') {
+          return new Response(JSON.stringify({ id: 'dpl_q1', url: 'q1.vercel.app', readyState: 'QUEUED' }), { status: 200 });
+        }
+        assert.match(url, /\/v13\/deployments\/dpl_q1$/);
+        pollCalls += 1;
+        const state = pollCalls === 1 ? 'BUILDING' : 'READY';
+        return new Response(JSON.stringify({ id: 'dpl_q1', url: 'q1.vercel.app', readyState: state }), { status: 200 });
+      },
+      { pollIntervalMs: 1, pollTimeoutMs: 500 }
+    );
+    assert.equal(pollCalls, 2);
+    assert.equal(readyRec.status, 'ready');
+    assert.equal(readyRec.deploymentUrl, 'https://q1.vercel.app');
+
+    // 2) QUEUED -> ERROR
+    const errRec = await deployMod.executeDeployment(
+      { projectId, target: 'vercel', projectName: 'My Store App', apiToken: 'vc_poll_tok' },
+      async (_url, init) => {
+        if (init.method === 'POST') {
+          return new Response(JSON.stringify({ id: 'dpl_q2', url: 'q2.vercel.app', readyState: 'QUEUED' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ id: 'dpl_q2', readyState: 'ERROR', errorMessage: 'Build crashed' }), { status: 200 });
+      },
+      { pollIntervalMs: 1, pollTimeoutMs: 500 }
+    );
+    assert.equal(errRec.status, 'failed');
+    assert.equal(errRec.deploymentUrl, null);
+
+    // 3) Stuck in QUEUED -> times out as pending (never falsely ready)
+    const timeoutRec = await deployMod.executeDeployment(
+      { projectId, target: 'vercel', projectName: 'My Store App', apiToken: 'vc_poll_tok' },
+      async (_url, init) => {
+        if (init.method === 'POST') {
+          return new Response(JSON.stringify({ id: 'dpl_q3', url: 'q3.vercel.app', readyState: 'QUEUED' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ id: 'dpl_q3', url: 'q3.vercel.app', readyState: 'QUEUED' }), { status: 200 });
+      },
+      { pollIntervalMs: 5, pollTimeoutMs: 15 }
+    );
+    assert.equal(timeoutRec.status, 'pending');
+    assert.notEqual(timeoutRec.status, 'ready');
   });
 });

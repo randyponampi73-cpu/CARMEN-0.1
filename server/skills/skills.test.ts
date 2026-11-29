@@ -99,7 +99,10 @@ async function apiJson(
   } catch {
     // raw text
   }
-  return { status: res.status, headers: res.headers, text, json };
+  const setCookie = res.headers.get('set-cookie') || '';
+  const cookieMatch = setCookie.match(/carmen_session=([^;]+)/);
+  const cookieToken = cookieMatch ? decodeURIComponent(cookieMatch[1]) : '';
+  return { status: res.status, headers: res.headers, text, json, cookieToken };
 }
 
 test('Built-in Skills: All 71 skills scan, validate cleanly, map to canonical AGENT_TOOLS, and sync idempotently', async () => {
@@ -480,14 +483,14 @@ test('HTTP Integration: Skill APIs enforce Auth, RBAC/IDOR, ADMIN rejection, Cre
     body: { email: 'skilla@example.com', password: 'password123', name: 'SkillA' },
   });
   assert.equal(regA.status, 201);
-  const tokenA = String(regA.json.sessionToken);
+  const tokenA = String(regA.cookieToken || regA.json.sessionToken || '');
 
   const regB = await apiJson('/api/auth/register', {
     method: 'POST',
     body: { email: 'skillb@example.com', password: 'password123', name: 'SkillB' },
   });
   assert.equal(regB.status, 201);
-  const tokenB = String(regB.json.sessionToken);
+  const tokenB = String(regB.cookieToken || regB.json.sessionToken || '');
 
   // Unauthenticated access rejected
   const unauth = await apiJson('/api/skills');

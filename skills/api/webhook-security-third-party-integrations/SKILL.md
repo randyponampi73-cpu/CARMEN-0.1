@@ -36,12 +36,12 @@ Inspect raw body middleware, outbound fetch helpers (`safeOutboundFetch`), secre
 5. Scrub API tokens and Authorization headers from all logs and error responses.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Identify inbound webhook endpoints, outbound HTTP clients, and retry/queue modules.
+- `read_file`: Audit HMAC signature verification, timestamp replay windows, and outbound timeouts.
+- `search_files`: Locate `fetch` calls, raw-body parsers, and secret-header handling across server code.
+- `write_file`: Add webhook signature verification helpers or replay-protection regression tests.
+- `edit_file`: Enforce timing-safe HMAC checks, SSRF guards, and bounded backoff retries.
+- `run_tests`: Run integration and adversarial tests for forged signatures, replays, and upstream 5xx.
 
 ## Best Practices
 - Acknowledge verified webhooks rapidly and offload heavy processing to async workers when possible.

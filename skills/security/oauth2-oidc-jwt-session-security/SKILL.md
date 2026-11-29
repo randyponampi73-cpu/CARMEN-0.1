@@ -36,12 +36,12 @@ Inspect auth routes, session middleware, cookie flags, token hashing/signing, an
 5. Write negative security tests for invalid tokens, expired sessions, tampered JWTs, and CSRF attempts.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate authentication routes, session middleware, password hashing, and token helpers.
+- `read_file`: Audit cookie flags (`HttpOnly`, `SameSite`, `Secure`), password hashing, and CSRF guards.
+- `search_files`: Find plaintext token storage, weak hash algorithms, or unauthenticated state mutations.
+- `write_file`: Add authentication hardening tests (timing, brute-force throttle, cookie/CSRF checks).
+- `edit_file`: Upgrade async scrypt hashing, per-account+IP throttling, and strict cookie/CSRF policies.
+- `run_tests`: Run security and auth integration test suites.
 
 ## Best Practices
 - Rotate session IDs immediately upon login or privilege elevation to prevent session fixation.

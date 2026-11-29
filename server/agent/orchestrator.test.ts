@@ -20,9 +20,11 @@ const {
   executeTool,
   formatFileSlice,
   getRecentHistoryForPrompt,
+  hydrateVersionSnapshotAsync,
   MAX_AUTO_FIX_CYCLES,
   MAX_PROJECT_FILE_BYTES,
   MAX_PROJECT_FILES,
+  sanitizeToolEventsForStorage,
   MAX_PROJECT_VERSIONS,
   NO_CHANGE_WARNING_TEXT,
   NO_WRITE_RETRY_PROMPT,
@@ -426,7 +428,8 @@ test('E2E agent workflow: inspect -> multi-file frontend+SQLite edit -> detect e
   const verRow = db
     .prepare('SELECT snapshot_json FROM project_versions WHERE id = ?')
     .get(savedMsg.versionId) as { snapshot_json: string };
-  const snapshot = JSON.parse(verRow.snapshot_json) as Record<string, string>;
+  const snapshot = await hydrateVersionSnapshotAsync(projectId, verRow.snapshot_json);
+  assert.ok(snapshot, 'Hydrated snapshot must resolve all version blobs');
   assert.match(snapshot['index.html'], /Task Tracker/);
 
   // Restore snapshot back to project_files
@@ -1522,6 +1525,7 @@ test('Agent Engineering Phase 4: task_state transitions, schema validation, read
     adapterConfig: mockAdapterConfig,
     modelId: 'gemini-2.5-flash',
     adapterOverride: lyingAdapter,
+    autoVerifyAfterMutation: false,
     emit(event, payload) {
       if (event === 'task_state' && payload && typeof payload === 'object') {
         taskStates.push(String((payload as { state?: string }).state));
@@ -1652,6 +1656,7 @@ test('Master Audit F-02/F-03/F-04/F-05: verification gate rejects mixed pass+fai
       },
       modelId: 'custom-text-model',
       adapterOverride: structuredFallbackAdapter,
+      autoVerifyAfterMutation: false,
       emit(event, payload) {
         if (event === 'task_state' && payload && typeof payload === 'object') {
           states.push(String((payload as { state?: string }).state));
@@ -1704,6 +1709,363 @@ test('Master Audit F-02/F-03/F-04/F-05: verification gate rejects mixed pass+fai
 
     assert.equal(msg.content.includes(headerSecret), false, 'extraHeaders secret must be scrubbed from saved assistant output');
     assert.match(msg.content, /\[REDACTED_KEY\]/);
+  }
+});
+
+test('Phase 4 (A1/A2/A5/A6/A9/A10/A12): auto post-mutation verification, repair loop, verify-fail opt-in rollback, turn budgets, blob dedup, text_reset, and TOOL_ARGS_TRUNCATED same-route retry', async () => {
+  // 1. A1: Auto post-mutation verification runs automatically when model stops after mutating without verifying
+  {
+    const { projectId } = seedTestProject('A1 Auto-Verify Pass');
+    let step = 0;
+    const noVerifyAdapter: ProviderAdapter = {
+      id: 'gemini',
+      capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 64_000, maxOutput: 4096 }),
+      async testConnection() {
+        return { ok: true, message: 'ok' };
+      },
+      async listModels() {
+        return [];
+      },
+      async *chatStream(): AsyncIterable<StreamEvent> {
+        step += 1;
+        if (step === 1) {
+          yield {
+            type: 'tool_call',
+            id: 'a1_w1',
+            name: 'write_file',
+            arguments: { path: 'index.html', content: '<!doctype html><html><body><h1>Auto Verified</h1></body></html>' },
+          };
+          yield { type: 'done' };
+          return;
+        }
+        yield { type: 'text_delta', text: 'Aplikasi selesai ditulis.' };
+        yield { type: 'done' };
+      },
+    };
+
+    let gate: { status?: string } = {};
+    const msg = await runAgentTurn({
+      projectId,
+      prompt: 'Tulis index.html',
+      mode: 'build',
+      adapterConfig: mockAdapterConfig,
+      modelId: 'gemini-2.5-flash',
+      adapterOverride: noVerifyAdapter,
+      emit(event, payload) {
+        if (event === 'verification_gate' && payload && typeof payload === 'object') {
+          gate = payload as { status?: string };
+        }
+      },
+    });
+    assert.equal(gate.status, 'verified_pass', 'A1 auto post-mutation verification must run validate_project automatically');
+    assert.ok(msg.toolEvents.some((e) => e.tool === 'validate_project' && e.status === 'success'));
+  }
+
+  // 2. A1: Auto post-mutation verification detects broken JSON and feeds failure back into repair loop
+  {
+    const { projectId } = seedTestProject('A1 Auto-Verify Repair');
+    await executeTool(projectId, 'write_file', { path: 'index.html', content: '<!doctype html><html><body><h1>Real App</h1></body></html>' }, []);
+    let step = 0;
+    const autoRepairAdapter: ProviderAdapter = {
+      id: 'gemini',
+      capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 64_000, maxOutput: 4096 }),
+      async testConnection() {
+        return { ok: true, message: 'ok' };
+      },
+      async listModels() {
+        return [];
+      },
+      async *chatStream({ messages }): AsyncIterable<StreamEvent> {
+        step += 1;
+        if (step === 1) {
+          yield {
+            type: 'tool_call',
+            id: 'a1r_w1',
+            name: 'write_file',
+            arguments: { path: 'package.json', content: '{ "name": "broken", ' },
+          };
+          yield { type: 'done' };
+          return;
+        }
+        if (step === 2) {
+          yield { type: 'text_delta', text: 'Sudah selesai.' };
+          yield { type: 'done' };
+          return;
+        }
+        if (step === 3) {
+          const lastMsg = messages[messages.length - 1];
+          assert.match(String(lastMsg?.content || ''), /verifikasi otomatis|package\.json/i);
+          yield {
+            type: 'tool_call',
+            id: 'a1r_fix',
+            name: 'write_file',
+            arguments: { path: 'package.json', content: JSON.stringify({ name: 'fixed-app', version: '1.0.0' }, null, 2) },
+          };
+          yield { type: 'done' };
+          return;
+        }
+        yield { type: 'text_delta', text: 'package.json sudah diperbaiki.' };
+        yield { type: 'done' };
+      },
+    };
+
+    let gate: { status?: string } = {};
+    const msg = await runAgentTurn({
+      projectId,
+      prompt: 'Buat package.json',
+      mode: 'build',
+      adapterConfig: mockAdapterConfig,
+      modelId: 'gemini-2.5-flash',
+      adapterOverride: autoRepairAdapter,
+      emit(event, payload) {
+        if (event === 'verification_gate' && payload && typeof payload === 'object') {
+          gate = payload as { status?: string };
+        }
+      },
+    });
+    assert.equal(gate.status, 'verified_pass', 'A1 auto-verify failure must trigger repair cycle until verified_pass');
+    assert.ok(step >= 3);
+    assert.ok(msg.toolEvents.some((e) => e.tool === 'validate_project' && e.status === 'error'));
+  }
+
+  // 3a. A2 (default): Explicit [VERIFY FAILED] label on version snapshot and message
+  {
+    const { projectId } = seedTestProject('A2 Verify Fail Label');
+    await executeTool(projectId, 'write_file', { path: 'package.json', content: JSON.stringify({ name: 'clean-start' }) }, []);
+    let step = 0;
+    const stubbornBrokenAdapter: ProviderAdapter = {
+      id: 'gemini',
+      capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 64_000, maxOutput: 4096 }),
+      async testConnection() {
+        return { ok: true, message: 'ok' };
+      },
+      async listModels() {
+        return [];
+      },
+      async *chatStream(): AsyncIterable<StreamEvent> {
+        step += 1;
+        if (step === 1) {
+          yield { type: 'tool_call', id: 'bad1', name: 'write_file', arguments: { path: 'package.json', content: '{BROKEN' } };
+          yield { type: 'tool_call', id: 'bad2', name: 'validate_project', arguments: {} };
+          yield { type: 'done' };
+          return;
+        }
+        yield { type: 'text_delta', text: 'Tidak dapat diperbaiki.' };
+        yield { type: 'done' };
+      },
+    };
+
+    let gate: { status?: string } = {};
+    const msg = await runAgentTurn({
+      projectId,
+      prompt: 'Ubah package.json',
+      mode: 'build',
+      adapterConfig: mockAdapterConfig,
+      modelId: 'gemini-2.5-flash',
+      adapterOverride: stubbornBrokenAdapter,
+      emit(event, payload) {
+        if (event === 'verification_gate' && payload && typeof payload === 'object') {
+          gate = payload as { status?: string };
+        }
+      },
+    });
+    assert.equal(gate.status, 'verified_fail');
+    assert.match(msg.content, /\[VERIFY FAILED\]/);
+    assert.ok(msg.versionId, 'Expected versionId on non-rollback verify fail');
+    const verRow = db.prepare('SELECT label FROM project_versions WHERE id = ?').get(msg.versionId) as { label: string } | undefined;
+    assert.match(verRow?.label || '', /\[VERIFY FAILED\]/);
+  }
+
+  // 3b. A2 (opt-in CARMEN_ROLLBACK_ON_VERIFY_FAIL=1): restores pre-turn files cleanly
+  {
+    const { projectId } = seedTestProject('A2 Verify Fail Opt-In Rollback');
+    await executeTool(projectId, 'write_file', { path: 'package.json', content: JSON.stringify({ name: 'clean-start' }) }, []);
+    const prevRollbackEnv = process.env.CARMEN_ROLLBACK_ON_VERIFY_FAIL;
+    process.env.CARMEN_ROLLBACK_ON_VERIFY_FAIL = '1';
+    try {
+      let step = 0;
+      const stubbornBrokenAdapter: ProviderAdapter = {
+        id: 'gemini',
+        capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 64_000, maxOutput: 4096 }),
+        async testConnection() {
+          return { ok: true, message: 'ok' };
+        },
+        async listModels() {
+          return [];
+        },
+        async *chatStream(): AsyncIterable<StreamEvent> {
+          step += 1;
+          if (step === 1) {
+            yield { type: 'tool_call', id: 'bad_rb1', name: 'write_file', arguments: { path: 'package.json', content: '{BROKEN' } };
+            yield { type: 'tool_call', id: 'bad_rb2', name: 'validate_project', arguments: {} };
+            yield { type: 'done' };
+            return;
+          }
+          yield { type: 'text_delta', text: 'Tidak dapat diperbaiki.' };
+          yield { type: 'done' };
+        },
+      };
+
+      let gate: { status?: string } = {};
+      const msg = await runAgentTurn({
+        projectId,
+        prompt: 'Ubah package.json',
+        mode: 'build',
+        adapterConfig: mockAdapterConfig,
+        modelId: 'gemini-2.5-flash',
+        adapterOverride: stubbornBrokenAdapter,
+        emit(event, payload) {
+          if (event === 'verification_gate' && payload && typeof payload === 'object') {
+            gate = payload as { status?: string };
+          }
+        },
+      });
+      assert.equal(gate.status, 'verified_fail');
+      assert.match(msg.content, /VERIFY FAILED — ROLLBACK DITERAPKAN/);
+      assert.equal(msg.versionId, null);
+      const pkgAfter = db
+        .prepare(`SELECT content FROM project_files WHERE project_id = ? AND path = 'package.json'`)
+        .get(projectId) as { content: string };
+      assert.equal(JSON.parse(pkgAfter.content).name, 'clean-start', 'Opt-in rollback must restore pre-turn workspace on verified_fail');
+    } finally {
+      if (prevRollbackEnv === undefined) delete process.env.CARMEN_ROLLBACK_ON_VERIFY_FAIL;
+      else process.env.CARMEN_ROLLBACK_ON_VERIFY_FAIL = prevRollbackEnv;
+    }
+  }
+
+  // 4. A5: Per-turn token budget stops loop cleanly without runaway spend
+  {
+    const { projectId } = seedTestProject('A5 Token Budget');
+    let calls = 0;
+    const hungryAdapter: ProviderAdapter = {
+      id: 'gemini',
+      capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 64_000, maxOutput: 4096 }),
+      async testConnection() {
+        return { ok: true, message: 'ok' };
+      },
+      async listModels() {
+        return [];
+      },
+      async *chatStream(): AsyncIterable<StreamEvent> {
+        calls += 1;
+        yield { type: 'usage', tokensIn: 800, tokensOut: 400 };
+        yield { type: 'tool_call', id: `tok_${calls}`, name: 'list_files', arguments: {} };
+        yield { type: 'done' };
+      },
+    };
+    const msg = await runAgentTurn({
+      projectId,
+      prompt: 'Loop terus',
+      mode: 'build',
+      adapterConfig: mockAdapterConfig,
+      modelId: 'gemini-2.5-flash',
+      adapterOverride: hungryAdapter,
+      maxTurnTokens: 1000,
+      emit() {},
+    });
+    assert.equal(calls, 1, 'Token budget must stop after the first step exceeds maxTurnTokens');
+    assert.match(msg.content, /batas anggaran token/i);
+  }
+
+  // 5. A6: sanitizeToolEventsForStorage caps detail to <= 1000 chars
+  {
+    const longDetail = 'X'.repeat(2500);
+    const sanitized = sanitizeToolEventsForStorage([
+      { id: 'ev_1', tool: 'run_command', target: 'npm test', status: 'success', detail: longDetail },
+    ]);
+    assert.ok((sanitized[0].detail || '').length <= 1000);
+    assert.match(sanitized[0].detail || '', /\[dipotong\]$/);
+  }
+
+  // 6. A9: Content-addressed version blob deduplication & legacy inline JSON backward compatibility
+  {
+    const { projectId } = seedTestProject('A9 Blob Dedup');
+    await executeTool(projectId, 'write_file', { path: 'index.html', content: '<h1>Same Content</h1>' }, []);
+    await executeTool(projectId, 'write_file', { path: 'app.js', content: 'console.log("v1");' }, []);
+    const v1 = createVersionSnapshot(projectId, null, 'Snap 1');
+    await executeTool(projectId, 'write_file', { path: 'app.js', content: 'console.log("v2");' }, []);
+    const v2 = createVersionSnapshot(projectId, null, 'Snap 2');
+
+    const row1 = db.prepare('SELECT snapshot_json FROM project_versions WHERE id = ?').get(v1) as { snapshot_json: string };
+    const row2 = db.prepare('SELECT snapshot_json FROM project_versions WHERE id = ?').get(v2) as { snapshot_json: string };
+    const parsed1 = JSON.parse(row1.snapshot_json) as { __blobManifestV1?: boolean; files: Record<string, string> };
+    const parsed2 = JSON.parse(row2.snapshot_json) as { __blobManifestV1?: boolean; files: Record<string, string> };
+    assert.equal(parsed1.__blobManifestV1, true);
+    assert.equal(parsed1.files['index.html'], parsed2.files['index.html'], 'Identical unchanged files share the same blob hash');
+    assert.notEqual(parsed1.files['app.js'], parsed2.files['app.js']);
+
+    const hydrated1 = await hydrateVersionSnapshotAsync(projectId, row1.snapshot_json);
+    const hydrated2 = await hydrateVersionSnapshotAsync(projectId, row2.snapshot_json);
+    assert.equal(hydrated1?.['app.js'], 'console.log("v1");');
+    assert.equal(hydrated2?.['app.js'], 'console.log("v2");');
+
+    // Legacy inline JSON still hydrates transparently
+    const legacy = await hydrateVersionSnapshotAsync(projectId, JSON.stringify({ 'legacy.txt': 'hello' }));
+    assert.deepEqual(legacy, { 'legacy.txt': 'hello' });
+  }
+
+  // 7. A10 + A12: TOOL_ARGS_TRUNCATED retries on SAME route with text_reset and chunking instruction without switching models
+  {
+    const { projectId } = seedTestProject('A10 A12 Truncated Tool Retry');
+    let calls = 0;
+    const seenModels: string[] = [];
+    const truncatingAdapter: ProviderAdapter = {
+      id: 'openai',
+      capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 64_000, maxOutput: 8192 }),
+      async testConnection() {
+        return { ok: true, message: 'ok' };
+      },
+      async listModels() {
+        return [];
+      },
+      async *chatStream({ modelId, messages }): AsyncIterable<StreamEvent> {
+        calls += 1;
+        seenModels.push(modelId);
+        if (calls === 1) {
+          yield { type: 'text_delta', text: 'Draft awal yang akan direset...' };
+          yield { type: 'error', code: 'TOOL_ARGS_TRUNCATED', message: 'Argumen tool terpotong batas output token.' };
+          return;
+        }
+        if (calls === 2) {
+          const lastMsg = messages[messages.length - 1];
+          assert.match(String(lastMsg?.content || ''), /terpotong|pecah|edit_file/i);
+          yield {
+            type: 'tool_call',
+            id: 'chunk_w1',
+            name: 'write_file',
+            arguments: { path: 'index.html', content: '<!doctype html><html><body><h1>Chunked OK</h1></body></html>' },
+          };
+          yield { type: 'done' };
+          return;
+        }
+        yield { type: 'text_delta', text: 'Berhasil ditulis bertahap.' };
+        yield { type: 'done' };
+      },
+    };
+
+    const resetReasons: string[] = [];
+    const msg = await runAgentTurn({
+      projectId,
+      prompt: 'Bangun halaman utama',
+      mode: 'build',
+      adapterConfig: { ...mockAdapterConfig, provider: 'openai', providerKeyId: 'k_oai_a12' },
+      modelId: 'gpt-4o-mini',
+      fallbackCandidates: [
+        {
+          adapterConfig: { ...mockAdapterConfig, provider: 'gemini', providerKeyId: 'k_gem_fallback' },
+          modelId: 'gemini-2.5-flash',
+        },
+      ],
+      adapterOverride: truncatingAdapter,
+      emit(event, payload) {
+        if (event === 'text_reset' && payload && typeof payload === 'object') {
+          resetReasons.push(String((payload as { reason?: string }).reason || ''));
+        }
+      },
+    });
+    assert.ok(resetReasons.includes('tool_args_truncated'), 'A10 must emit text_reset on truncated tool retry');
+    assert.ok(seenModels.every((m) => m === 'gpt-4o-mini'), 'A12 must retry on SAME route without switching models');
+    assert.equal(msg.content.includes('Draft awal yang akan direset'), false, 'Reset draft text must not leak into final message');
   }
 });
 

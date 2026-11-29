@@ -11,6 +11,7 @@ RUN npm ci --ignore-scripts
 
 COPY tsconfig.json vite.config.ts index.html metadata.json ./
 COPY public ./public
+COPY shared ./shared
 COPY src ./src
 
 RUN npm run build \
@@ -45,6 +46,7 @@ COPY --from=builder /app/dist ./dist
 
 COPY package.json package-lock.json tsconfig.json server.ts ./
 COPY server ./server
+COPY shared ./shared
 COPY skills ./skills
 COPY src/types.ts ./src/types.ts
 

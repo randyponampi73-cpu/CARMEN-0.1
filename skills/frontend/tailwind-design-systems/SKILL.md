@@ -36,12 +36,12 @@ Read `src/index.css` (or global stylesheet), `package.json`, and existing shared
 5. Avoid static pill clutter for plain metadata; use crisp typography and hairline borders.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `build_project`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate `index.css`, Tailwind config, theme tokens, and shared UI primitives.
+- `read_file`: Audit CSS custom properties, contrast pairs, spacing rhythm, and responsive breakpoints.
+- `search_files`: Detect ad-hoc hex colors, conflicting multi-accent classes, or emoji UI icons.
+- `write_file`: Create reusable design-system primitives or semantic token stylesheets.
+- `edit_file`: Align components to single-accent CSS variables, accessible contrast, and clean spacing.
+- `build_project`: Compile Tailwind CSS and production bundle to confirm zero utility/CSS errors.
 
 ## Best Practices
 - Reference semantic tokens (`bg-[var(--surface)]`, `text-[var(--text)]`) instead of hardcoded hex values inside components.

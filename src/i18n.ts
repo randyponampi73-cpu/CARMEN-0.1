@@ -353,9 +353,9 @@ export const COPY = {
     masterKeyDetailText: 'Setel environment variable ENCRYPTION_SECRET atau CARMEN_MASTER_KEY (minimal 32 karakter acak) di Secrets / environment server.',
     encryptionNotice:
       'API key dienkripsi dengan AES-256-GCM di server dan tidak pernah ditulis ke kode proyek, log, atau ekspor ZIP. Hanya 4 karakter terakhir yang tampil di UI.',
-    localOnlyToggleLabel: 'Simpan hanya di perangkat ini (Browser localStorage)',
+    localOnlyToggleLabel: 'Simpan hanya di perangkat ini (IndexedDB terenkripsi WebCrypto)',
     localOnlyWarningNotice:
-      'Key tidak disimpan ke database server, tetapi tersimpan dalam browser localStorage (tetap dapat dibaca oleh skrip origin yang sama / risiko XSS dan hanya berlaku di browser ini).',
+      'Key tidak disimpan di database server dan dienkripsi menggunakan WebCrypto AES-256-GCM (kunci non-extractable) di IndexedDB browser. Tetap terikat ke profil browser ini dan rentan jika terjadi XSS origin sama.',
     localOnlyBadge: 'Hanya di perangkat',
     getKeyLink: 'Buat key',
     connectedCount: 'key terhubung',
@@ -389,7 +389,7 @@ export const COPY = {
     accountNameLabel: 'Nama',
     deleteAccountTitle: 'Hapus Akun Permanen',
     deleteAccountDesc:
-      'Tindakan ini menghapus akun, seluruh proyek, riwayat versi, dan semua API key terenkripsi secara permanen. Ketik HAPUS untuk mengonfirmasi.',
+      'Tindakan ini menghapus akun, seluruh proyek, riwayat versi, dan semua API key terenkripsi secara permanen. Ketik HAPUS dan masukkan kata sandi saat ini untuk mengonfirmasi.',
     deleteAccountAria: 'Konfirmasi penghapusan akun',
     deleteAccountButton: 'Hapus Akun',
     confirmDeleteAccountTitle: 'Konfirmasi akhir hapus akun?',
@@ -859,9 +859,9 @@ export const COPY = {
     masterKeyDetailText: 'Set the ENCRYPTION_SECRET or CARMEN_MASTER_KEY environment variable (at least 32 random chars) in server Secrets / env.',
     encryptionNotice:
       'API keys are encrypted with AES-256-GCM on the server and never appear in logs, project code, or ZIP exports. Only the last 4 characters are shown.',
-    localOnlyToggleLabel: 'Store on this device only (Browser localStorage)',
+    localOnlyToggleLabel: 'Store on this device only (WebCrypto-encrypted IndexedDB)',
     localOnlyWarningNotice:
-      'The key skips server database storage, but remains in browser localStorage (readable by same-origin JS/XSS and bound to this browser profile).',
+      'The key skips server database storage and is encrypted with WebCrypto AES-256-GCM (non-extractable key) in browser IndexedDB. Still bound to this browser profile and exposed to same-origin XSS.',
     localOnlyBadge: 'Device only',
     getKeyLink: 'Get key',
     connectedCount: 'connected',
@@ -895,7 +895,7 @@ export const COPY = {
     accountNameLabel: 'Name',
     deleteAccountTitle: 'Delete Account Permanently',
     deleteAccountDesc:
-      'This permanently deletes your account, all projects, versions, and encrypted API keys. Type HAPUS to confirm.',
+      'This permanently deletes your account, all projects, versions, and encrypted API keys. Type HAPUS and enter your current password to confirm.',
     deleteAccountAria: 'Confirm account deletion',
     deleteAccountButton: 'Delete Account',
     confirmDeleteAccountTitle: 'Final confirmation to delete account?',

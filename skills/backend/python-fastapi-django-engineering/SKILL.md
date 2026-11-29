@@ -36,13 +36,13 @@ Read `pyproject.toml` or `requirements.txt`, app factory, settings module, and e
 5. Run `pytest`, `ruff` / `mypy` where configured to verify typing and runtime behavior.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_command`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Map FastAPI routers/Django apps, Pydantic/ORM models, and Alembic/Django migrations.
+- `read_file`: Audit async vs sync endpoint definitions, ORM query patterns (N+1), and dependency overrides.
+- `search_files`: Locate raw SQL queries, blocking calls inside `async def`, or unvalidated request bodies.
+- `write_file`: Add typed Pydantic schemas, service modules, or pytest API test suites.
+- `edit_file`: Fix ORM prefetching, dependency injection scopes, and migration scripts.
+- `run_command`: Run Python type checks (`mypy`/`ruff`) or migration validation inside the sandbox.
+- `run_tests`: Execute `pytest` or Django test suites to verify endpoint and ORM behavior.
 
 ## Best Practices
 - Use dependency injection (`Depends`) for DB sessions, auth principals, and config objects.

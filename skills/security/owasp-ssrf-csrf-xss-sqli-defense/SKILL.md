@@ -36,12 +36,12 @@ Inspect `server/security.ts`, HTTP routes, DB queries, outbound fetch helpers, a
 5. Path traversal: normalize and verify `resolvedPath.startsWith(rootDir + path.sep)` before every filesystem access.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Survey HTTP endpoints, SQL repositories, HTML/preview renderers, and outbound fetch clients.
+- `read_file`: Audit path normalization, DNS-pinned SSRF checks, CSP headers, and parameterized SQL.
+- `search_files`: Scan for `dangerouslySetInnerHTML`, string-concatenated SQL, or unguarded `fetch(url)`.
+- `write_file`: Create adversarial exploit tests for SSRF, XSS, SQLi, CSRF, and path/bidi traversal.
+- `edit_file`: Patch injection sinks, enforce allowlists, and escape untrusted HTML/script boundaries.
+- `run_tests`: Execute `security.test.ts` and `security.adversarial.test.ts` suites.
 
 ## Best Practices
 - Centralize security primitives (`safeOutboundFetch`, `normalizeProjectPath`, `scrubSecrets`) and require all routes to use them.

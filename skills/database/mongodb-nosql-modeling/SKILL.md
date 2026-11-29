@@ -36,12 +36,12 @@ Read existing Mongoose/MongoDB models, query services, and index initialization 
 5. Project only safe fields and verify index usage with `.explain("executionStats")`.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate Mongoose/MongoDB schemas, repository modules, and aggregation pipelines.
+- `read_file`: Review embedding vs referencing boundaries, compound indexes, and schema validators.
+- `search_files`: Find raw user-controlled query objects vulnerable to `$ne`/`$where` operator injection.
+- `write_file`: Create strict schema validators, index migration scripts, and query unit tests.
+- `edit_file`: Sanitize filter inputs, add compound indexes, and bound pagination/projection fields.
+- `run_tests`: Run repository and injection-defense tests against collection query helpers.
 
 ## Best Practices
 - Always coerce expected scalar query params to primitive `String`/`Number` before passing to `.find()`.

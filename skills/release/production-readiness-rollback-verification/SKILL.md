@@ -36,13 +36,13 @@ Inspect CI workflows, DB migrations, health endpoints, test results, security au
 5. Document exact rollback steps (previous container image digest, migration down-script safety, cache invalidation).
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
-- `build_project`: Used during inspection, implementation, or verification steps as appropriate.
-- `validate_project`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_logs`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Inventory CI workflows, Docker/compose manifests, audit docs, and test suites.
+- `read_file`: Verify release checklists, backup/rollback procedures, and environment variable docs.
+- `search_files`: Scan for leftover debug flags, skipped tests, or unverified production claims.
+- `run_tests`: Execute full unit, security, reliability, concurrency, and integration test suites.
+- `build_project`: Run clean TypeScript typecheck and production Vite/server build.
+- `validate_project`: Run final structural and secret-leak validation across workspace files.
+- `read_logs`: Inspect server startup, health check, and test logs for warnings or unhandled errors.
 
 ## Best Practices
 - Never mark a stage verified without live command or runtime evidence.

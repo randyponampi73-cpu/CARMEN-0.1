@@ -16,6 +16,7 @@ const { app, resetRateLimitsForTest } = await import('../server');
 const { db } = await import('./db');
 const { projectRuntime } = await import('./runtime/sandbox');
 const { sha256 } = await import('./security');
+const { hydrateVersionSnapshotAsync } = await import('./agent/orchestrator');
 
 let server: http.Server;
 let baseUrl = '';
@@ -46,6 +47,12 @@ test.after(async () => {
     // ignore
   }
 });
+
+function extractSessionCookieToken(headers: Headers): string {
+  const raw = headers.get('set-cookie') || '';
+  const m = raw.match(/(?:^|,\s*)carmen_session=([^;,\s]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
 
 async function apiJson(
   urlPath: string,
@@ -78,7 +85,7 @@ async function apiJson(
   } catch {
     // raw text
   }
-  return { status: res.status, headers: res.headers, text, json };
+  return { status: res.status, headers: res.headers, text, json, cookieToken: extractSessionCookieToken(res.headers) };
 }
 
 test('Auth security: register, login, logout invalidation, magic-link no-takeover, and CSRF origin check', async () => {
@@ -89,11 +96,13 @@ test('Auth security: register, login, logout invalidation, magic-link no-takeove
     body: { email: 'alice@example.com', password: 'password123', name: 'Alice' },
   });
   assert.equal(regA.status, 201);
-  const tokenA = String(regA.json.sessionToken);
+  assert.equal(regA.json.sessionToken, undefined, 'S4: sessionToken must not be returned in JSON by default');
+  const tokenA = regA.cookieToken;
   assert.ok(tokenA.length > 20);
   const setCookie = regA.headers.get('set-cookie') || '';
   assert.match(setCookie, /carmen_session=/);
   assert.match(setCookie, /HttpOnly/i);
+  assert.match(setCookie, /SameSite=Lax/i);
 
   // Wrong password rejected
   const badLogin = await apiJson('/api/auth/login', {
@@ -160,13 +169,13 @@ test('Authorization & IDOR protection: User B is blocked from User A projects, k
     method: 'POST',
     body: { email: 'alice@example.com', password: 'password123' },
   });
-  const tokenA = String(loginA.json.sessionToken);
+  const tokenA = loginA.cookieToken;
 
   const regB = await apiJson('/api/auth/register', {
     method: 'POST',
     body: { email: 'bob@example.com', password: 'password123', name: 'Bob' },
   });
-  const tokenB = String(regB.json.sessionToken);
+  const tokenB = regB.cookieToken;
 
   // User A creates a project and a provider key
   const projRes = await apiJson('/api/projects', {
@@ -305,7 +314,7 @@ test('Real sandbox execution runs real node commands and strips host secrets fro
     method: 'POST',
     body: { email: 'alice@example.com', password: 'password123' },
   });
-  const tokenA = String(loginA.json.sessionToken);
+  const tokenA = loginA.cookieToken;
 
   const projRes = await apiJson('/api/projects', {
     method: 'POST',
@@ -371,7 +380,7 @@ test('ZIP export excludes secrets/env and scrubs embedded API keys', async () =>
     method: 'POST',
     body: { email: 'alice@example.com', password: 'password123' },
   });
-  const tokenA = String(loginA.json.sessionToken);
+  const tokenA = loginA.cookieToken;
 
   const projRes = await apiJson('/api/projects', {
     method: 'POST',
@@ -410,7 +419,7 @@ test('Dedicated Coarena AI provider CRUD, sandbox-status, and preview-error repo
     method: 'POST',
     body: { email: 'alice@example.com', password: 'password123' },
   });
-  const tokenA = String(loginA.json.sessionToken);
+  const tokenA = loginA.cookieToken;
 
   // 1) Sandbox status endpoint reports honest OS isolation status
   const sbRes = await apiJson('/api/system/sandbox-status', { token: tokenA });
@@ -519,7 +528,7 @@ test('Demo login is disabled by default, opt-in via CARMEN_ENABLE_DEMO=1 with ra
 
   const demoAllowed = await apiJson('/api/auth/demo', { method: 'POST' });
   assert.equal(demoAllowed.status, 200);
-  assert.ok(demoAllowed.json.sessionToken);
+  assert.ok(demoAllowed.cookieToken.length > 20);
 
   delete process.env.CARMEN_ENABLE_DEMO;
 });
@@ -539,7 +548,7 @@ test('Unrestricted platform .env fallback, BYOK priority, and in-place BYOK key 
       body: { email: 'nokey-fallback@example.com', password: 'password123', name: 'No Key' },
     });
     assert.equal(regNoKey.status, 201);
-    const token = String(regNoKey.json.sessionToken);
+    const token = regNoKey.cookieToken;
     const emptyKeys = await apiJson('/api/providers/keys', { token });
     assert.equal((emptyKeys.json.keys as unknown[]).length, 0);
 
@@ -614,7 +623,7 @@ test('Version restore creates an automatic pre-restore backup snapshot before ov
     method: 'POST',
     body: { email: 'alice@example.com', password: 'password123' },
   });
-  const tokenA = String(loginA.json.sessionToken);
+  const tokenA = loginA.cookieToken;
 
   const projRes = await apiJson('/api/projects', {
     method: 'POST',
@@ -659,7 +668,8 @@ test('Version restore creates an automatic pre-restore backup snapshot before ov
     .get(backupVersionId, projectId) as { label: string; snapshot_json: string } | undefined;
   assert.ok(backupRow);
   assert.ok(backupRow.label.includes(`Sebelum pulihkan: ${v1Label}`));
-  const backupFiles = JSON.parse(backupRow.snapshot_json) as Record<string, string>;
+  const backupFiles = await hydrateVersionSnapshotAsync(projectId, backupRow.snapshot_json);
+  assert.ok(backupFiles, 'Backup snapshot must hydrate cleanly');
   assert.equal(backupFiles['pre-restore-marker.txt'], 'UNSAVED_WORK_KEEP_IN_BACKUP');
 });
 
@@ -670,7 +680,7 @@ test('Custom-PK queryTable, Sec-Fetch-Site CSRF, and JSON /api/* 404', async () 
     method: 'POST',
     body: { email: 'alice@example.com', password: 'password123' },
   });
-  const tokenA = String(loginA.json.sessionToken);
+  const tokenA = loginA.cookieToken;
 
   const projRes = await apiJson('/api/projects', {
     method: 'POST',
@@ -727,7 +737,7 @@ test('Preview pipeline handles HTML, React/Vite+Tailwind, assets/fonts, CSP, err
     method: 'POST',
     body: { email: 'alice@example.com', password: 'password123' },
   });
-  const tokenA = String(loginA.json.sessionToken);
+  const tokenA = loginA.cookieToken;
 
   const projRes = await apiJson('/api/projects', {
     method: 'POST',
@@ -1069,7 +1079,7 @@ test('Multi-tenant upgrades: preview sleep/wake lifecycle and isolated DB schema
     body: { email: 'multitenant@example.com', password: 'password123', name: 'Tenant User' },
   });
   assert.equal(reg.status, 201);
-  const token = String(reg.json.sessionToken);
+  const token = reg.cookieToken;
   const userId = String((reg.json.user as { id: string }).id);
 
   // Create 2 projects to test preview concurrency limit and isolated database metadata
@@ -1143,7 +1153,7 @@ test('ZIP importer extracts 160+ files with wrapper stripping, binary woff2 font
     body: { email: 'zipimport@example.com', password: 'password123', name: 'Zip Importer' },
   });
   assert.equal(reg.status, 201);
-  const token = String(reg.json.sessionToken);
+  const token = reg.cookieToken;
 
   const zip = new JSZip();
   // macOS junk must be skipped and NOT prevent common wrapper stripping
@@ -1278,7 +1288,7 @@ test('Automatic dependency installation selects npm/bun, deduplicates runs, and 
     body: { email: 'depinstaller@example.com', password: 'password123', name: 'Dep Tester' },
   });
   assert.equal(reg.status, 201);
-  const token = String(reg.json.sessionToken);
+  const token = reg.cookieToken;
 
   const projRes = await apiJson('/api/projects', {
     method: 'POST',
@@ -1391,7 +1401,7 @@ test('Group E audit fixes: corrupt DB JSON resilience, disk binary ZIP export, t
     body: { email: 'groupe-audit@example.com', password: 'password123', name: 'Group E User' },
   });
   assert.equal(reg.status, 201);
-  const token = String(reg.json.sessionToken);
+  const token = reg.cookieToken;
   const userId = String((reg.json.user as { id: string }).id);
 
   // 1) Import ZIP with binary font asset -> verify exportProjectZip preserves binary bytes and excludes symlinks/.env
@@ -1459,10 +1469,22 @@ test('Group E audit fixes: corrupt DB JSON resilience, disk binary ZIP export, t
   assert.ok(posTpl?.files['index.html']?.includes('escapeHtml(p.sku)'));
   assert.ok(posTpl?.files['index.html']?.includes('escapeHtml(p.name)'));
 
-  // 4) Deleting account cleans up owned project sandboxes on disk
+  // 4) Deleting account requires password confirmation (S2) and cleans up owned project sandboxes on disk (G2)
   const sandboxProjectRoot = path.join(SANDBOX_DIR, projectId);
   assert.equal(fs.existsSync(sandboxProjectRoot), true);
-  const delAccRes = await apiJson('/api/auth/account', { method: 'DELETE', token });
+  const delNoPass = await apiJson('/api/auth/account', { method: 'DELETE', token });
+  assert.equal(delNoPass.status, 400);
+  const delWrongPass = await apiJson('/api/auth/account', {
+    method: 'DELETE',
+    token,
+    body: { password: 'wrong-password-123' },
+  });
+  assert.equal(delWrongPass.status, 403);
+  const delAccRes = await apiJson('/api/auth/account', {
+    method: 'DELETE',
+    token,
+    body: { password: 'password123' },
+  });
   assert.equal(delAccRes.status, 200);
   assert.equal(fs.existsSync(sandboxProjectRoot), false);
 });
@@ -1477,7 +1499,7 @@ test('Canonical Gmail deduplication blocks repeat registration while allowing ca
   });
   assert.equal(reg.status, 201);
   const userId = String((reg.json.user as { id: string }).id);
-  const token = String(reg.json.sessionToken);
+  const token = reg.cookieToken;
 
   // 2) Dotless & googlemail variants cannot re-register -> 409 EMAIL_EXISTS
   for (const duplicateVariant of ['carmentesterone@gmail.com', 'Carmen.Tester.One@googlemail.com', 'CARMEN.TESTER.ONE@gmail.com']) {
@@ -1554,10 +1576,10 @@ test('Canonical Gmail deduplication blocks repeat registration while allowing ca
   }
 });
 
-test('Session cookie persists across reloads with Partitioned attribute on HTTPS and /api/activity + workspace deployments are user-scoped', async () => {
+test('Session cookie defaults to SameSite=Lax (no Partitioned/sessionToken), enables SameSite=None; Partitioned only when CARMEN_EMBEDDED=1, and scopes /api/activity + deployments', async () => {
   resetRateLimitsForTest();
 
-  // 1) Register user A via HTTPS-forwarded request and inspect Set-Cookie
+  // 1) Default non-embedded HTTPS request -> SameSite=Lax, no Partitioned, no sessionToken in JSON (S4)
   const regRes = await fetch(`${baseUrl}/api/auth/register`, {
     method: 'POST',
     headers: {
@@ -1573,21 +1595,98 @@ test('Session cookie persists across reloads with Partitioned attribute on HTTPS
   assert.equal(regRes.status, 201);
   const setCookieHeader = regRes.headers.get('set-cookie') || '';
   assert.match(setCookieHeader, /carmen_session=/);
-  assert.match(setCookieHeader, /SameSite=None/i);
-  assert.match(setCookieHeader, /Partitioned/i);
+  assert.match(setCookieHeader, /SameSite=Lax/i);
+  assert.doesNotMatch(setCookieHeader, /Partitioned/i);
   const cookiePair = setCookieHeader.split(';')[0];
+  const tokenA = extractSessionCookieToken(regRes.headers);
+  assert.ok(tokenA.length > 20);
 
-  const regBody = (await regRes.json()) as { user: { id: string }; sessionToken: string };
+  const regBody = (await regRes.json()) as { user: { id: string }; sessionToken?: string };
+  assert.equal(regBody.sessionToken, undefined);
   const userAId = regBody.user.id;
 
-  // 2) Reload simulation: Cookie-only request (no Authorization header) must identify User A
+  // 2) Reload simulation: Cookie-only request (no Authorization header) must identify User A without leaking sessionToken
   const sessionReloadRes = await fetch(`${baseUrl}/api/auth/session`, {
     headers: { Cookie: cookiePair },
   });
   assert.equal(sessionReloadRes.status, 200);
-  const sessionReloadJson = (await sessionReloadRes.json()) as { user: { id: string } | null; sessionToken: string | null };
+  const sessionReloadJson = (await sessionReloadRes.json()) as { user: { id: string } | null; sessionToken?: string | null };
   assert.equal(sessionReloadJson.user?.id, userAId);
-  assert.ok(sessionReloadJson.sessionToken);
+  assert.equal(sessionReloadJson.sessionToken, undefined);
+
+  // 2b) Embedded mode (CARMEN_EMBEDDED=1) opts into SameSite=None; Partitioned on HTTPS + JSON sessionToken
+  const prevEmbedded = process.env.CARMEN_EMBEDDED;
+  process.env.CARMEN_EMBEDDED = '1';
+  try {
+    const embLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'https',
+      },
+      body: JSON.stringify({
+        email: 'session.activity.usera@gmail.com',
+        password: 'password123',
+      }),
+    });
+    assert.equal(embLogin.status, 200);
+    const embCookie = embLogin.headers.get('set-cookie') || '';
+    assert.match(embCookie, /SameSite=None/i);
+    assert.match(embCookie, /Partitioned/i);
+    const embJson = (await embLogin.json()) as { sessionToken?: string };
+    assert.ok(typeof embJson.sessionToken === 'string' && embJson.sessionToken.length > 20);
+  } finally {
+    if (prevEmbedded === undefined) delete process.env.CARMEN_EMBEDDED;
+    else process.env.CARMEN_EMBEDDED = prevEmbedded;
+  }
+
+  // 2c) AI Studio cross-site preview iframe host (ais-dev-*.run.app over HTTPS) auto-enables embedded cookies + token,
+  // while CARMEN_EMBEDDED=0 explicitly disables it
+  const prevEmbedded2 = process.env.CARMEN_EMBEDDED;
+  delete process.env.CARMEN_EMBEDDED;
+  try {
+    const aisLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'ais-dev-demo123.asia-northeast1.run.app',
+      },
+      body: JSON.stringify({
+        email: 'session.activity.usera@gmail.com',
+        password: 'password123',
+      }),
+    });
+    assert.equal(aisLogin.status, 200);
+    const aisCookie = aisLogin.headers.get('set-cookie') || '';
+    assert.match(aisCookie, /SameSite=None/i);
+    assert.match(aisCookie, /Partitioned/i);
+    const aisJson = (await aisLogin.json()) as { sessionToken?: string };
+    assert.ok(typeof aisJson.sessionToken === 'string' && aisJson.sessionToken.length > 20);
+
+    process.env.CARMEN_EMBEDDED = '0';
+    const disabledLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'ais-dev-demo123.asia-northeast1.run.app',
+      },
+      body: JSON.stringify({
+        email: 'session.activity.usera@gmail.com',
+        password: 'password123',
+      }),
+    });
+    assert.equal(disabledLogin.status, 200);
+    const disabledCookie = disabledLogin.headers.get('set-cookie') || '';
+    assert.match(disabledCookie, /SameSite=Lax/i);
+    assert.doesNotMatch(disabledCookie, /Partitioned/i);
+    const disabledJson = (await disabledLogin.json()) as { sessionToken?: string };
+    assert.equal(disabledJson.sessionToken, undefined);
+  } finally {
+    if (prevEmbedded2 === undefined) delete process.env.CARMEN_EMBEDDED;
+    else process.env.CARMEN_EMBEDDED = prevEmbedded2;
+  }
 
   const meReloadRes = await fetch(`${baseUrl}/api/auth/me`, {
     headers: { Cookie: cookiePair },
@@ -1599,7 +1698,7 @@ test('Session cookie persists across reloads with Partitioned attribute on HTTPS
   // 3) Create project and deployment for User A and another project for User B
   const projARes = await apiJson('/api/projects', {
     method: 'POST',
-    token: regBody.sessionToken,
+    token: tokenA,
     body: { name: 'Alpha Tracker', type: 'web' },
   });
   assert.equal(projARes.status, 201);
@@ -1615,7 +1714,7 @@ test('Session cookie persists across reloads with Partitioned attribute on HTTPS
     body: { email: 'session.activity.userb@gmail.com', password: 'password123', name: 'User B' },
   });
   assert.equal(userBReg.status, 201);
-  const tokenB = String(userBReg.json.sessionToken);
+  const tokenB = userBReg.cookieToken;
   const projBRes = await apiJson('/api/projects', {
     method: 'POST',
     token: tokenB,
@@ -1624,7 +1723,7 @@ test('Session cookie persists across reloads with Partitioned attribute on HTTPS
   assert.equal(projBRes.status, 201);
 
   // 4) /api/activity must contain User A's edits, deployments, and creations, and zero User B projects
-  const actARes = await apiJson('/api/activity', { token: regBody.sessionToken });
+  const actARes = await apiJson('/api/activity', { token: tokenA });
   assert.equal(actARes.status, 200);
   const recentA = actARes.json.recentActivity as Array<{ kind: string; projectId: string; projectName: string }>;
   const logA = actARes.json.activityLog as Array<{ kind: string; projectId: string; projectName: string }>;
@@ -1637,7 +1736,7 @@ test('Session cookie persists across reloads with Partitioned attribute on HTTPS
   assert.equal(logA.some((item) => item.projectName === 'Secret Beta Project'), false);
 
   // 5) Workspace payload includes deployments array for the current project Activity tab
-  const wsARes = await apiJson(`/api/projects/${projAId}/workspace`, { token: regBody.sessionToken });
+  const wsARes = await apiJson(`/api/projects/${projAId}/workspace`, { token: tokenA });
   assert.equal(wsARes.status, 200);
   const wsDeployments = wsARes.json.deployments as Array<{ id: string; target: string }>;
   assert.equal(Array.isArray(wsDeployments), true);
@@ -1665,7 +1764,7 @@ test('ZIP importer rejects symlinks and oversized file counts without creating o
     body: { email: 'ziphardening@example.com', password: 'password123', name: 'Zip Hardener' },
   });
   assert.equal(reg.status, 201);
-  const token = String(reg.json.sessionToken);
+  const token = reg.cookieToken;
   const userId = String((reg.json.user as { id: string }).id);
 
   // 1) Archive containing a symlink entry must be rejected
@@ -1740,20 +1839,25 @@ test('Preview error HTML and runtime bridge escape script close tags and do not 
 test('Full-stack project (client/index.html + server/index.ts + schema.sql) resolves preview & architecture and /api/health reports PG compatibility', async () => {
   resetRateLimitsForTest();
 
-  const healthRes = await apiJson('/api/health');
+  const reg = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: { email: 'fullstack@example.com', password: 'password123', name: 'Fullstack Dev' },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.cookieToken;
+
+  // S2: Public health exposes only { ok }; authenticated health exposes full PG compatibility metadata
+  const publicHealth = await apiJson('/api/health');
+  assert.equal(publicHealth.status, 200);
+  assert.deepEqual(publicHealth.json, { ok: true });
+
+  const healthRes = await apiJson('/api/health', { token });
   assert.equal(healthRes.status, 200);
   const dbInfo = healthRes.json.database as Record<string, unknown>;
   assert.equal(dbInfo.driver, 'sqlite');
   assert.equal(dbInfo.postgresSchemaReady, true);
   assert.equal(dbInfo.postgresCompatibilityReady, true);
   assert.equal(dbInfo.pgDriverInstalled, true);
-
-  const reg = await apiJson('/api/auth/register', {
-    method: 'POST',
-    body: { email: 'fullstack@example.com', password: 'password123', name: 'Fullstack Dev' },
-  });
-  assert.equal(reg.status, 201);
-  const token = String(reg.json.sessionToken);
 
   const created = await apiJson('/api/projects', {
     method: 'POST',
@@ -1844,14 +1948,14 @@ test('F-09 Full-stack backend runtime executes TS backend in OS isolation, serve
     body: { email: 'backend-a@example.com', password: 'password123', name: 'Backend Owner A' },
   });
   assert.equal(regA.status, 201);
-  const tokenA = String(regA.json.sessionToken);
+  const tokenA = regA.cookieToken;
 
   const regB = await apiJson('/api/auth/register', {
     method: 'POST',
     body: { email: 'backend-b@example.com', password: 'password123', name: 'Backend Owner B' },
   });
   assert.equal(regB.status, 201);
-  const tokenB = String(regB.json.sessionToken);
+  const tokenB = regB.cookieToken;
 
   const projA = await apiJson('/api/projects', {
     method: 'POST',
@@ -2122,7 +2226,7 @@ test('FASE 4 (F-13, F-14): ephemeral local-only models endpoint and shared-key d
       body: { email: 'fase4quota@example.com', password: 'password123', name: 'Fase4 Quota' },
     });
     assert.equal(reg.status, 201);
-    const token = String(reg.json.sessionToken);
+    const token = reg.cookieToken;
     const userId = String((reg.json.user as { id: string }).id);
 
     // 1) POST /api/providers/models/ephemeral returns manual custom models + blocks private SSRF URLs without DB persistence
@@ -2226,7 +2330,7 @@ test('4.1 Preview security: rejects URL/query tokens, blocks malicious outbound 
     body: { email: 'previewsec@example.com', password: 'password123', name: 'Preview Sec' },
   });
   assert.equal(reg.status, 201);
-  const authToken = String(reg.json.sessionToken);
+  const authToken = reg.cookieToken;
 
   const projRes = await apiJson('/api/projects', {
     method: 'POST',
@@ -2290,7 +2394,7 @@ test('Phase 5: Per-category rate limiter emits X-RateLimit-* + Retry-After heade
     body: { email: 'phase5sec@example.com', password: 'password123', name: 'Phase5 Sec' },
   });
   assert.equal(reg.status, 201);
-  const token = String(reg.json.sessionToken);
+  const token = reg.cookieToken;
 
   // 1) Category rate limiter for ZIP imports (CARMEN_IMPORT_RATE_LIMIT_PER_5M=5) emits headers & 429 RATE_LIMITED
   const prevImportLimit = process.env.CARMEN_IMPORT_RATE_LIMIT_PER_5M;
@@ -2360,11 +2464,24 @@ test('Phase 5: Per-category rate limiter emits X-RateLimit-* + Retry-After heade
   assert.match(String(bombRes.json.error || ''), /Rasio kompresi/i);
 });
 
-test('Audit Hardening: /api/health exposes rateLimiter & DB TLS metadata, JSON null bodies return 400 cleanly, and removed Android routes return 404', async () => {
+test('Audit Hardening: /api/health exposes rateLimiter & DB TLS metadata to authed users, JSON null bodies return 400 cleanly, and removed Android routes return 404', async () => {
   resetRateLimitsForTest();
 
-  // 1) /api/health exposes rateLimiter and database ssl/directUrl fields cleanly
-  const healthRes = await fetch(`${baseUrl}/api/health`);
+  const regHealth = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: { email: 'health-auditor@example.com', password: 'password123', name: 'Health Auditor' },
+  });
+  assert.equal(regHealth.status, 201);
+  const healthToken = regHealth.cookieToken;
+
+  // 1) Public /api/health returns minimal { ok }, authenticated /api/health exposes rateLimiter and database ssl/directUrl fields cleanly
+  const unauthHealth = await apiJson('/api/health');
+  assert.equal(unauthHealth.status, 200);
+  assert.deepEqual(unauthHealth.json, { ok: true });
+
+  const healthRes = await fetch(`${baseUrl}/api/health`, {
+    headers: { Authorization: `Bearer ${healthToken}` },
+  });
   assert.equal(healthRes.status, 200);
   const healthJson = (await healthRes.json()) as {
     database?: { driver?: string; sslMode?: string; sslVerified?: boolean; directUrlConfigured?: boolean };
@@ -2397,14 +2514,14 @@ test('Internal Preview Engine Repair: proxy origin/CSP/base alignment, code-spli
     body: { email: 'preview-repair-a@example.com', password: 'password123', name: 'Preview Repair A' },
   });
   assert.equal(userA.status, 201);
-  const tokenA = String(userA.json.sessionToken);
+  const tokenA = userA.cookieToken;
 
   const userB = await apiJson('/api/auth/register', {
     method: 'POST',
     body: { email: 'preview-repair-b@example.com', password: 'password123', name: 'Preview Repair B' },
   });
   assert.equal(userB.status, 201);
-  const tokenB = String(userB.json.sessionToken);
+  const tokenB = userB.cookieToken;
 
   const projRes = await apiJson('/api/projects', {
     method: 'POST',
@@ -2644,7 +2761,7 @@ test('Security hardening: CSRF bearer/cookie precedence, protected env var rejec
     body: { email: 'hardening@example.com', password: 'password123', name: 'Hardening User' },
   });
   assert.equal(reg.status, 201);
-  const token = String(reg.json.sessionToken);
+  const token = reg.cookieToken;
 
   const projRes = await apiJson('/api/projects', {
     method: 'POST',
@@ -2783,7 +2900,7 @@ test('Model Identity API, Local SVG Logos & Expanded Skills Marketplace/History 
     body: { email: 'identity-api@example.com', password: 'password123', name: 'IdentityUser' },
   });
   assert.equal(reg.status, 201);
-  const token = String(reg.json.sessionToken);
+  const token = reg.cookieToken;
 
   // 1. /api/models/identity brand catalog + query resolution
   const catalogRes = await apiJson('/api/models/identity', { token });
@@ -2836,6 +2953,206 @@ test('Model Identity API, Local SVG Logos & Expanded Skills Marketplace/History 
   assert.ok(historyArr.length >= 1, 'Expected install/lifecycle history entry after skill toggle');
   assert.equal(historyArr[0].skillSlug, firstSkill.slug);
 });
+
+test('Phase 3 Hardening (S2/S3/S5/G5/G6/G8/H2): password policy, login throttle, pre-auth body limits, magic-link/verify 501, requestId, undecryptable keys, scrubbedFiles, and global shared-key cap', async () => {
+  resetRateLimitsForTest();
+
+  // S2: Reject password < 8 chars
+  const shortPw = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: { email: 'shortpw@example.com', password: 'short6', name: 'Short' },
+  });
+  assert.equal(shortPw.status, 400);
+
+  // H2: /api/auth/magic-link/verify consistently returns 501 EMAIL_TRANSPORT_UNAVAILABLE
+  const magicVerify = await apiJson('/api/auth/magic-link/verify', {
+    method: 'POST',
+    body: { token: 'any-token' },
+  });
+  assert.equal(magicVerify.status, 501);
+  assert.equal(magicVerify.json.code, 'EMAIL_TRANSPORT_UNAVAILABLE');
+
+  // G6: X-Request-Id header returned on responses and errors
+  assert.ok(magicVerify.headers.get('x-request-id'));
+
+  // S3: Unauthenticated large payload to deferred route (/api/projects/import-zip) is rejected 401 BEFORE body parsing
+  const unauthZip = await fetch(`${baseUrl}/api/projects/import-zip`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Unauth', zipBase64: 'A'.repeat(2 * 1024 * 1024) }),
+  });
+  assert.equal(unauthZip.status, 401);
+
+  // S2: Per-account+IP failed login throttling returns 429 after 10 failures
+  const regP3 = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: { email: 'phase3.user@example.com', password: 'StrongPassword#2026', name: 'Phase3' },
+  });
+  assert.equal(regP3.status, 201);
+  const tokenP3 = regP3.cookieToken;
+
+  for (let i = 0; i < 10; i += 1) {
+    const failLogin = await apiJson('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'phase3.user@example.com', password: 'wrong-password-attempt' },
+    });
+    assert.equal(failLogin.status, 401);
+  }
+  const throttledLogin = await apiJson('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'phase3.user@example.com', password: 'StrongPassword#2026' },
+  });
+  assert.equal(throttledLogin.status, 429);
+  assert.equal(throttledLogin.json.code, 'LOGIN_THROTTLED');
+  resetRateLimitsForTest();
+
+  // S3: Oversized prompt, invalid image MIME, and oversized env var value return 400
+  const projRes = await apiJson('/api/projects', {
+    method: 'POST',
+    token: tokenP3,
+    body: { name: 'Phase3 Validation App', type: 'web' },
+  });
+  assert.equal(projRes.status, 201);
+  const projectId = String((projRes.json.project as { id: string }).id);
+
+  const badPrompt = await apiJson(`/api/projects/${projectId}/chat`, {
+    method: 'POST',
+    token: tokenP3,
+    body: { prompt: 'x'.repeat(100_005) },
+  });
+  assert.equal(badPrompt.status, 400);
+
+  const badMime = await apiJson(`/api/projects/${projectId}/chat`, {
+    method: 'POST',
+    token: tokenP3,
+    body: { prompt: 'Check image', imageBase64: 'AAAA', imageMimeType: 'image/svg+xml' },
+  });
+  assert.equal(badMime.status, 400);
+
+  const bigEnv = await apiJson(`/api/projects/${projectId}/env`, {
+    method: 'POST',
+    token: tokenP3,
+    body: { key: 'BIG_VAR', value: 'v'.repeat(40_000) },
+  });
+  assert.equal(bigEnv.status, 400);
+
+  // G8: ZIP import reports scrubbedFiles when secret patterns are redacted
+  const zip = new JSZip();
+  zip.file('index.html', '<h1>Hi</h1>');
+  zip.file('config.js', 'export const KEY = "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890";');
+  const zipB64 = await zip.generateAsync({ type: 'base64' });
+  const importRes = await apiJson('/api/projects/import-zip', {
+    method: 'POST',
+    token: tokenP3,
+    body: { name: 'Scrubbed Import', zipBase64: zipB64 },
+  });
+  assert.equal(importRes.status, 201);
+  assert.deepEqual(importRes.json.scrubbedFiles, ['config.js']);
+  assert.ok(typeof importRes.json.warning === 'string' && importRes.json.warning.includes('config.js'));
+
+  // S5: Undecryptable BYOK keys are explicitly reported in /api/providers/keys
+  const addKey = await apiJson('/api/providers/keys', {
+    method: 'POST',
+    token: tokenP3,
+    body: { provider: 'openai', label: 'Corrupt Test', apiKey: 'sk-test-corrupt-detect-1234', tierDeclared: 'paid' },
+  });
+  assert.equal(addKey.status, 201);
+  const corruptKeyId = String((addKey.json.key as { id: string }).id);
+  db.prepare(`UPDATE provider_keys SET encrypted_key = 'v3:deadbeef:invalid_ciphertext' WHERE id = ?`).run(corruptKeyId);
+  const keysList = await apiJson('/api/providers/keys', { token: tokenP3 });
+  assert.equal(keysList.status, 200);
+  assert.ok(Array.isArray(keysList.json.undecryptableKeyIds) && (keysList.json.undecryptableKeyIds as string[]).includes(corruptKeyId));
+  assert.ok(typeof keysList.json.decryptionWarning === 'string');
+
+  // G5: Global shared-key daily cap blocks third user after global budget exhausted
+  const { checkAndReserveSharedKeyQuota } = await import('./providers/sharedQuota');
+  const regG5A = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: { email: 'g5a@example.com', password: 'StrongPassword#2026', name: 'G5A' },
+  });
+  const regG5B = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: { email: 'g5b@example.com', password: 'StrongPassword#2026', name: 'G5B' },
+  });
+  const regG5C = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: { email: 'g5c@example.com', password: 'StrongPassword#2026', name: 'G5C' },
+  });
+  const uidA = String((regG5A.json.user as { id: string }).id);
+  const uidB = String((regG5B.json.user as { id: string }).id);
+  const uidC = String((regG5C.json.user as { id: string }).id);
+  const testDate = new Date('2035-06-15T12:00:00Z');
+  const envCaps: NodeJS.ProcessEnv = {
+    CARMEN_SHARED_KEY_MAX_REQUESTS_PER_DAY: '50',
+    CARMEN_SHARED_KEY_GLOBAL_MAX_REQUESTS_PER_DAY: '2',
+  };
+  const r1 = await checkAndReserveSharedKeyQuota(uidA, envCaps, testDate);
+  const r2 = await checkAndReserveSharedKeyQuota(uidB, envCaps, testDate);
+  const r3 = await checkAndReserveSharedKeyQuota(uidC, envCaps, testDate);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.equal(r3.ok, false);
+  assert.match(String(r3.error || ''), /global/i);
+});
+
+test('Phase 4 (A9/A11): per-user project/storage quotas return 403/413 and preview bridge enforces header allowlist, safe query, and base64 binary responses', async () => {
+  resetRateLimitsForTest();
+
+  const reg = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: { email: 'phase4-quota@example.com', password: 'StrongPassword#2026', name: 'Phase4 Quota' },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.cookieToken;
+
+  const prevMaxProjects = process.env.CARMEN_MAX_PROJECTS_PER_USER;
+  const prevMaxBytes = process.env.CARMEN_MAX_USER_STORAGE_BYTES;
+  process.env.CARMEN_MAX_PROJECTS_PER_USER = '1';
+  process.env.CARMEN_MAX_USER_STORAGE_BYTES = '8192';
+  try {
+    const p1 = await apiJson('/api/projects', {
+      method: 'POST',
+      token,
+      body: { name: 'Quota Project 1', description: 'First', templateId: 'blank' },
+    });
+    assert.equal(p1.status, 201);
+    const projectId = String((p1.json.project as { id: string }).id);
+
+    const p2 = await apiJson('/api/projects', {
+      method: 'POST',
+      token,
+      body: { name: 'Quota Project 2', description: 'Exceeds limit', templateId: 'blank' },
+    });
+    assert.equal(p2.status, 403);
+    assert.equal(p2.json.code, 'PROJECT_QUOTA_EXCEEDED');
+
+    const bigPut = await apiJson(`/api/projects/${projectId}/files`, {
+      method: 'PUT',
+      token,
+      body: { path: 'big.txt', content: 'A'.repeat(10_000) },
+    });
+    assert.equal(bigPut.status, 413);
+    assert.equal(bigPut.json.code, 'STORAGE_QUOTA_EXCEEDED');
+
+    const { injectPreviewRuntimeBridge } = await import('./runtime/preview');
+    const htmlWithBridge = injectPreviewRuntimeBridge(
+      '<html><head></head><body>Hi</body></html>',
+      projectId,
+      '',
+      `/preview/${projectId}/`
+    );
+    assert.match(htmlWithBridge, /authorization/i);
+    assert.match(htmlWithBridge, /x-app-/i);
+    assert.match(htmlWithBridge, /isBase64/);
+    assert.match(htmlWithBridge, /kl\.indexOf\('x-carmen-'\)===0/);
+  } finally {
+    if (prevMaxProjects === undefined) delete process.env.CARMEN_MAX_PROJECTS_PER_USER;
+    else process.env.CARMEN_MAX_PROJECTS_PER_USER = prevMaxProjects;
+    if (prevMaxBytes === undefined) delete process.env.CARMEN_MAX_USER_STORAGE_BYTES;
+    else process.env.CARMEN_MAX_USER_STORAGE_BYTES = prevMaxBytes;
+  }
+});
+
 
 
 

@@ -60,6 +60,7 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+      - seccomp=./docker/seccomp-unshare.json
     environment:
       NODE_ENV: production
       PORT: 8080

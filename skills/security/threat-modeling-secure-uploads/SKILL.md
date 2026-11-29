@@ -36,12 +36,12 @@ Inspect upload routes, ZIP extraction utilities, encryption helpers, and storage
 5. Verify every threat mitigation with negative test cases.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate ZIP import/export handlers, file upload routes, and encryption vault modules.
+- `read_file`: Audit ZIP Slip checks, symlink rejection, compression-bomb caps, and AES-GCM key rotation.
+- `search_files`: Find archive extractors, raw body parsers, and secret encryption/decryption call sites.
+- `write_file`: Add adversarial ZIP bomb/symlink/traversal tests and vault key-rotation tests.
+- `edit_file`: Enforce strict pre-auth body limits, post-auth upload caps, and safe archive extraction.
+- `run_tests`: Run adversarial upload, vault encryption, and API integration tests.
 
 ## Best Practices
 - Serve user-uploaded files with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff` (or on a separate sandboxed origin).

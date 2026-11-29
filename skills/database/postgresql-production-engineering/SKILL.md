@@ -36,12 +36,12 @@ Inspect SQL migrations, schema files, repository queries, and DB connection conf
 5. Use parameterized queries (`$1, $2`) exclusively and wrap multi-step writes in explicit transactions.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Inventory `postgres-schema.sql`, migration files, dialect helpers, and query repositories.
+- `read_file`: Audit constraints, `ON DELETE` cascades, index coverage, and transactional migration safety.
+- `search_files`: Find SQLite-only syntax, missing indexes on foreign keys, or unparameterized SQL.
+- `write_file`: Author additive PostgreSQL migrations and parity/migration unit tests.
+- `edit_file`: Align SQLite/Postgres schema parity, add missing indexes, and harden parameterized queries.
+- `run_tests`: Run PostgreSQL schema, migration rollback, and dialect parity tests.
 
 ## Best Practices
 - Use `CREATE INDEX CONCURRENTLY` in live production environments to avoid blocking writes.

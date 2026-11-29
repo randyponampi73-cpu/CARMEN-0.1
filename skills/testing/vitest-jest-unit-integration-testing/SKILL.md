@@ -36,12 +36,12 @@ Inspect `package.json` test scripts and existing `*.test.ts` files to match the 
 5. Run the full test suite and confirm 100% deterministic passes with zero skipped/hanging handles.
 
 ## Tool mapping
-- `list_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `read_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `search_files`: Used during inspection, implementation, or verification steps as appropriate.
-- `write_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `edit_file`: Used during inspection, implementation, or verification steps as appropriate.
-- `run_tests`: Used during inspection, implementation, or verification steps as appropriate.
+- `list_files`: Locate test files, test setup helpers, and temp-DB/server test fixtures.
+- `read_file`: Audit test isolation (temp SQLite DBs, rate-limit resets, cleanup hooks) and assertions.
+- `search_files`: Find shared mutable state between tests, unclosed handles, or flaky timers.
+- `write_file`: Create deterministic unit and HTTP integration tests covering happy and error paths.
+- `edit_file`: Isolate per-test fixtures, clean up environment overrides in `finally`, and tighten assertions.
+- `run_tests`: Execute full test suites to confirm fast, deterministic, zero-flake passes.
 
 ## Best Practices
 - Give every test a descriptive name stating scenario + expected behavior.

@@ -8,6 +8,8 @@ on:
     paths:
       - 'src/**'
       - 'server/**'
+      - 'shared/**'
+      - 'docker/**'
       - 'server.ts'
       - 'skills/**'
       - 'scripts/**'
@@ -31,6 +33,8 @@ on:
     paths:
       - 'src/**'
       - 'server/**'
+      - 'shared/**'
+      - 'docker/**'
       - 'server.ts'
       - 'skills/**'
       - 'scripts/**'
@@ -202,13 +206,41 @@ jobs:
       - name: Build production Docker image
         run: docker build -t carmen-ci:latest .
 
-      - name: Verify non-root runtime, built-in skills presence & server healthcheck
+      - name: Verify non-root runtime, built-in skills presence & live /api/health check
         run: |
           set -euo pipefail
           docker run --rm --entrypoint node carmen-ci:latest -e "
             const fs = require('fs');
             if (process.getuid && process.getuid() === 0) process.exit(2);
             if (!fs.existsSync('/app/skills/development/fullstack-development/SKILL.md')) process.exit(3);
+            if (!fs.existsSync('/app/shared/modelIdentity.ts')) process.exit(5);
             if (!fs.existsSync('/app/dist/index.html')) process.exit(4);
             console.log('Docker image verified non-root uid=' + (process.getuid ? process.getuid() : 'n/a'));
           "
+          CONTAINER_NAME="carmen-ci-smoke-$$"
+          cleanup() {
+            docker logs "$CONTAINER_NAME" || true
+            docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker run -d --name "$CONTAINER_NAME" \
+            -p 127.0.0.1:8080:8080 \
+            -e NODE_ENV=production \
+            -e PORT=8080 \
+            -e ENCRYPTION_SECRET=ci_smoke_test_encryption_secret_32bytes_min \
+            -e SESSION_SECRET=ci_smoke_test_session_secret_32bytes_min \
+            carmen-ci:latest
+          READY=0
+          for i in $(seq 1 30); do
+            if BODY="$(curl -sf http://127.0.0.1:8080/api/health 2>/dev/null)"; then
+              echo "Health response: $BODY"
+              echo "$BODY" | grep -q '"ok":true'
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "Container failed /api/health check within 30s" >&2
+            exit 1
+          fi

@@ -412,6 +412,7 @@ export function PreviewPane({
             apiPath?: string;
             assetPath?: string;
             method?: string;
+            headers?: Record<string, unknown>;
             body?: string;
             mountTimeMs?: number;
           }
@@ -500,10 +501,16 @@ export function PreviewPane({
         if (!SAFE_REQ_ID_REGEX.test(reqId)) return;
         const apiPath = data.apiPath.trim();
         const method = String(data.method || 'GET').toUpperCase();
+        const hasUnsafeChars =
+          apiPath.includes('..') ||
+          Array.from(apiPath).some((ch) => {
+            const code = ch.charCodeAt(0);
+            return code < 32 || code === 127 || ch === '\\';
+          });
         const safeApiPath =
-          !apiPath.includes('..') &&
-          /^api\/[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*(?:\?[a-zA-Z0-9_.~%&=-]*)?$/.test(apiPath);
-        const safeMethod = ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'].includes(method);
+          !hasUnsafeChars &&
+          /^api\/[a-zA-Z0-9._~%-]+(?:\/[a-zA-Z0-9._~%-]+)*(?:\?[a-zA-Z0-9_.~%&=:+,/()[\]-]*)?$/.test(apiPath);
+        const safeMethod = ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'HEAD'].includes(method);
         const replyTarget = iframeRef.current?.contentWindow;
         if (!safeApiPath || !safeMethod) {
           replyTarget?.postMessage(
@@ -515,8 +522,32 @@ export function PreviewPane({
         const targetUrl = `${previewBasePath}${apiPath}`;
         const hasBody = typeof data.body === 'string' && method !== 'GET' && method !== 'HEAD';
         const headers: Record<string, string> = {};
+        if (data.headers && typeof data.headers === 'object' && !Array.isArray(data.headers)) {
+          for (const [rawKey, rawVal] of Object.entries(data.headers as Record<string, unknown>)) {
+            const lower = String(rawKey || '').trim().toLowerCase();
+            if (!lower || lower === 'cookie' || lower === 'origin' || lower === 'host' || lower.startsWith('x-carmen-')) {
+              continue;
+            }
+            const allowed =
+              lower === 'authorization' ||
+              lower === 'accept' ||
+              lower === 'x-requested-with' ||
+              lower === 'content-type' ||
+              lower.startsWith('x-app-');
+            if (!allowed) continue;
+            const cleanedVal = String(rawVal ?? '').replace(/[\r\n]/g, '').slice(0, 2048);
+            if (cleanedVal) headers[lower] = cleanedVal;
+          }
+        }
         if (activeToken) headers['X-Carmen-Preview-Token'] = activeToken;
-        if (hasBody) headers['Content-Type'] = 'application/json';
+        if (hasBody && !headers['content-type']) headers['content-type'] = 'application/json';
+
+        const MAX_BINARY_BRIDGE_BYTES = 5 * 1024 * 1024;
+        const isTextLike = (ct: string) =>
+          !ct ||
+          /^text\//i.test(ct) ||
+          /json|xml|javascript|ecmascript|svg|csv|form-urlencoded/i.test(ct);
+
         void fetch(targetUrl, {
           method,
           credentials: fetchCredentials,
@@ -524,15 +555,52 @@ export function PreviewPane({
           body: hasBody ? data.body : undefined,
         })
           .then(async (resp) => {
-            const text = await resp.text();
+            const contentType = resp.headers.get('content-type') || 'application/json';
+            if (isTextLike(contentType)) {
+              const text = await resp.text();
+              iframeRef.current?.contentWindow?.postMessage(
+                {
+                  ...replyBase,
+                  type: 'carmen-preview-fetch-result',
+                  reqId,
+                  status: resp.status,
+                  contentType,
+                  body: text,
+                  isBase64: false,
+                },
+                replyOrigin
+              );
+              return;
+            }
+
+            const buf = await resp.arrayBuffer();
+            if (buf.byteLength > MAX_BINARY_BRIDGE_BYTES) {
+              iframeRef.current?.contentWindow?.postMessage(
+                {
+                  ...replyBase,
+                  type: 'carmen-preview-fetch-result',
+                  reqId,
+                  error: `Respons biner melebihi batas pratinjau (${Math.round(MAX_BINARY_BRIDGE_BYTES / (1024 * 1024))} MB).`,
+                },
+                replyOrigin
+              );
+              return;
+            }
+            const bytes = new Uint8Array(buf);
+            let bin = '';
+            const chunk = 0x8000;
+            for (let i = 0; i < bytes.length; i += chunk) {
+              bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+            }
             iframeRef.current?.contentWindow?.postMessage(
               {
                 ...replyBase,
                 type: 'carmen-preview-fetch-result',
                 reqId,
                 status: resp.status,
-                contentType: resp.headers.get('content-type') || 'application/json',
-                body: text,
+                contentType,
+                body: btoa(bin),
+                isBase64: true,
               },
               replyOrigin
             );

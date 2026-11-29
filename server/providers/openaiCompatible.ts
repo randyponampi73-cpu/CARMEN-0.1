@@ -441,9 +441,19 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       }),
     ];
 
+    const modelCaps = this.capabilities(modelId, config);
+    const resolvedMaxTokens =
+      typeof modelCaps.maxOutput === 'number' && Number.isFinite(modelCaps.maxOutput) && modelCaps.maxOutput > 0
+        ? Math.max(1024, Math.min(32_768, Math.floor(modelCaps.maxOutput)))
+        : 8192;
+    const useMaxCompletionTokens = config.provider === 'openai' && /^o[134](?:-|$)/i.test(modelId.trim());
+
     const payload: Record<string, unknown> = {
       model: modelId,
       stream: true,
+      ...(useMaxCompletionTokens
+        ? { max_completion_tokens: resolvedMaxTokens }
+        : { max_tokens: resolvedMaxTokens }),
       ...(config.provider !== 'custom' ? { stream_options: { include_usage: true } } : {}),
       messages: mappedMessages,
     };
@@ -618,7 +628,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           const errMsg = parseErr instanceof Error ? parseErr.message : 'JSON tidak valid';
           yield {
             type: 'error',
-            code: 'UNKNOWN',
+            code: 'TOOL_ARGS_TRUNCATED',
             message: `Argumen JSON untuk tool "${tool.name}" rusak atau terpotong (${errMsg}).`,
           };
           return;

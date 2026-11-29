@@ -12,9 +12,9 @@
 		-Server
 	}
 
-	# SSE endpoints (AI chat streaming & APK build log streaming) require flush_interval -1
+	# SSE endpoint (AI chat streaming) requires flush_interval -1
 	@sse {
-		path /api/projects/*/chat /api/builds/*/logs
+		path /api/projects/*/chat
 	}
 	handle @sse {
 		reverse_proxy app:8080 {

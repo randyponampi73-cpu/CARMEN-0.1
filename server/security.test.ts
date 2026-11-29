@@ -391,15 +391,15 @@ test('ENCRYPTION_SECRET is supported alongside CARMEN_MASTER_KEY and encrypts/de
     assert.equal(isMasterKeyConfigured(), true);
     const cipher = encryptSecret('sk-or-v1-abc123def456');
     assert.notEqual(cipher, 'sk-or-v1-abc123def456');
-    assert.ok(cipher.startsWith('v2:'), 'New vault ciphertexts must use versioned scrypt key derivation');
+    assert.ok(cipher.startsWith('v3:'), 'New vault ciphertexts must use versioned v3 key-ID scrypt derivation');
     assert.equal(decryptSecret(cipher), 'sk-or-v1-abc123def456');
 
-    // Naive SHA-256 decryption of v2 payload must fail (proves key is not plain sha256)
+    // Naive SHA-256 decryption of v3 payload must fail (proves key is not plain sha256)
     const legacyKey = crypto.createHash('sha256').update(validSecret, 'utf8').digest();
-    const rawV2 = Buffer.from(cipher.slice(3), 'base64');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', legacyKey, rawV2.subarray(0, 12));
-    decipher.setAuthTag(rawV2.subarray(12, 28));
-    assert.throws(() => Buffer.concat([decipher.update(rawV2.subarray(28)), decipher.final()]));
+    const rawV3 = Buffer.from(cipher.split(':')[2], 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', legacyKey, rawV3.subarray(0, 12));
+    decipher.setAuthTag(rawV3.subarray(12, 28));
+    assert.throws(() => Buffer.concat([decipher.update(rawV3.subarray(28)), decipher.final()]));
 
     // Legacy unprefixed SHA-256 ciphertext remains readable for seamless backwards compatibility
     const legIv = crypto.randomBytes(12);
@@ -609,4 +609,89 @@ test('scrubSecrets redacts session cookies, database/redis URIs, GitHub tokens, 
     else process.env.DATABASE_URL = prevDbUrl;
   }
 });
+
+test('S2/S5/S7/G8: async scrypt cost N=32768, vault key rotation, separate preview signing key, control/bidi paths, and WebCrypto vault', async () => {
+  const {
+    hashPasswordAsync,
+    verifyPasswordAsync,
+    verifyDummyPasswordAsync,
+    passwordNeedsRehash,
+    getCurrentVaultKeyId,
+  } = await import('./security');
+  const { generateNonExtractableVaultKey, encryptVaultJson, decryptVaultJson } = await import(
+    '../src/lib/localKeyVault'
+  );
+
+  // S2: Async scrypt with cost N=32768 and transparent rehash detection for legacy salt:hex hashes
+  const legacySalt = crypto.randomBytes(16).toString('hex');
+  const legacyDerived = crypto.scryptSync('MySecurePass123!', legacySalt, 64).toString('hex');
+  const legacyHash = `${legacySalt}:${legacyDerived}`;
+  assert.equal(passwordNeedsRehash(legacyHash), true);
+  assert.equal(await verifyPasswordAsync('MySecurePass123!', legacyHash), true);
+  assert.equal(await verifyPasswordAsync('WrongPass123!', legacyHash), false);
+
+  const modernHash = await hashPasswordAsync('MySecurePass123!');
+  assert.match(modernHash, /^scrypt\$32768\$8\$1\$/);
+  assert.equal(passwordNeedsRehash(modernHash), false);
+  assert.equal(await verifyPasswordAsync('MySecurePass123!', modernHash), true);
+  assert.equal(await verifyPasswordAsync('WrongPass123!', modernHash), false);
+  await verifyDummyPasswordAsync('any-password');
+
+  // S5: Key rotation with ENCRYPTION_SECRET_PREVIOUS & separate preview signing key
+  const prevEnc = process.env.ENCRYPTION_SECRET;
+  const prevPrev = process.env.ENCRYPTION_SECRET_PREVIOUS;
+  const prevMaster = process.env.CARMEN_MASTER_KEY;
+  const prevSession = process.env.SESSION_SECRET;
+  const prevPreview = process.env.PREVIEW_TOKEN_SECRET;
+  try {
+    delete process.env.CARMEN_MASTER_KEY;
+    delete process.env.ENCRYPTION_SECRET_PREVIOUS;
+    process.env.ENCRYPTION_SECRET = 'old-master-secret-key-for-rotation-test-0001';
+    process.env.SESSION_SECRET = 'independent-session-signing-secret-0001';
+    delete process.env.PREVIEW_TOKEN_SECRET;
+
+    const oldKid = getCurrentVaultKeyId();
+    const cipherOld = encryptSecret('sk-rotated-api-key-9999');
+    assert.ok(cipherOld.startsWith(`v3:${oldKid}:`));
+
+    const previewTokenBefore = createPreviewToken('prj_rot', 'usr_rot', 120);
+
+    // Rotate vault master key while preserving old key in ENCRYPTION_SECRET_PREVIOUS
+    process.env.ENCRYPTION_SECRET_PREVIOUS = process.env.ENCRYPTION_SECRET;
+    process.env.ENCRYPTION_SECRET = 'new-master-secret-key-for-rotation-test-0002';
+    const newKid = getCurrentVaultKeyId();
+    assert.notEqual(newKid, oldKid);
+    assert.equal(decryptSecret(cipherOld), 'sk-rotated-api-key-9999');
+
+    // Preview token remains valid across vault master key rotation because signing key is separate!
+    assert.equal(verifyPreviewToken(previewTokenBefore, 'prj_rot').valid, true);
+  } finally {
+    if (prevEnc === undefined) delete process.env.ENCRYPTION_SECRET;
+    else process.env.ENCRYPTION_SECRET = prevEnc;
+    if (prevPrev === undefined) delete process.env.ENCRYPTION_SECRET_PREVIOUS;
+    else process.env.ENCRYPTION_SECRET_PREVIOUS = prevPrev;
+    if (prevMaster === undefined) delete process.env.CARMEN_MASTER_KEY;
+    else process.env.CARMEN_MASTER_KEY = prevMaster;
+    if (prevSession === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = prevSession;
+    if (prevPreview === undefined) delete process.env.PREVIEW_TOKEN_SECRET;
+    else process.env.PREVIEW_TOKEN_SECRET = prevPreview;
+  }
+
+  // G8: Control chars and Unicode bidi overrides rejected in project paths
+  assert.equal(normalizeProjectPath('src/app\n.tsx'), null);
+  assert.equal(normalizeProjectPath('src/app\x1f.tsx'), null);
+  assert.equal(normalizeProjectPath('src/safe\u202Egpj.exe'), null);
+
+  // S7: WebCrypto AES-256-GCM non-extractable key round-trip
+  const subtle = globalThis.crypto.subtle;
+  const vaultKey = await generateNonExtractableVaultKey(subtle);
+  assert.equal(vaultKey.extractable, false);
+  const encBlob = await encryptVaultJson(subtle, vaultKey, [{ id: 'loc_1', apiKey: 'sk-local-secret-42' }]);
+  assert.equal(encBlob.v, 1);
+  assert.ok(!encBlob.ctB64.includes('sk-local-secret-42'));
+  const dec = await decryptVaultJson<Array<{ id: string; apiKey: string }>>(subtle, vaultKey, encBlob);
+  assert.deepEqual(dec, [{ id: 'loc_1', apiKey: 'sk-local-secret-42' }]);
+});
+
 

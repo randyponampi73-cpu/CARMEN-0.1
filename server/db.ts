@@ -38,6 +38,10 @@ function openLocalSqliteDb(): DatabaseSync {
 
 const rawSqliteDb: DatabaseSync | null = ACTIVE_DB_DRIVER === 'sqlite' ? openLocalSqliteDb() : null;
 
+/**
+ * @deprecated Legacy synchronous SQLite handle — only available when CARMEN_DB_DRIVER=sqlite.
+ * Use `asyncDb` or `repositories` for database-agnostic (SQLite + PostgreSQL) queries.
+ */
 export const db: DatabaseSync =
   rawSqliteDb ??
   (new Proxy(
@@ -66,7 +70,7 @@ export function getDatabaseCapabilities() {
 }
 
 /**
- * Executes a multi-step database mutation atomically inside a synchronous SQLite transaction.
+ * @deprecated Legacy synchronous SQLite transaction helper. Use `asyncDb.transaction()` instead.
  */
 export function runInTransaction<T>(fn: () => T): T {
   if (!rawSqliteDb) {
@@ -87,6 +91,9 @@ export function runInTransaction<T>(fn: () => T): T {
   }
 }
 
+/**
+ * @deprecated Legacy synchronous SQLite session cleanup. Use `cleanupExpiredSessionsAsync()` instead.
+ */
 export function cleanupExpiredSessions(): number {
   if (!rawSqliteDb) return 0;
   const nowIso = new Date().toISOString();
@@ -102,6 +109,9 @@ export async function cleanupExpiredSessionsAsync(): Promise<number> {
   return res.changes;
 }
 
+/**
+ * @deprecated Legacy synchronous SQLite initializer. Use `initDatabaseAsync()` instead.
+ */
 export function initDatabase(): void {
   if (!rawSqliteDb) {
     throw new Error('initDatabase() sinkron dipanggil saat CARMEN_DB_DRIVER=postgres; gunakan await initDatabaseAsync().');
@@ -307,6 +317,9 @@ function buildDemoSeedData() {
   return { userId, passwordHash: hashPassword(demoPassword) };
 }
 
+/**
+ * @deprecated Legacy synchronous SQLite seeder. Use `seedDemoWorkspaceAsync()` instead.
+ */
 export function seedDemoWorkspace(): void {
   if (!rawSqliteDb) return;
   const existing = rawSqliteDb.prepare('SELECT id FROM users WHERE email = ?').get('dev@carmen.app') as

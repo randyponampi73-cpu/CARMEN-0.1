@@ -1,32 +1,32 @@
-# CARMEN — Full-Stack AI App Builder (BYOK)
+# CARMEN — Full-Stack Web AI App Builder (BYOK)
 
-CARMEN adalah platform pembuat aplikasi web full-stack berbasis perintah bahasa alami (*prompt*) dengan arsitektur **BYOK (*Bring Your Own Key*)** multi-provider, isolasi eksekusi tingkat OS, pratinjau *opaque-origin*, dan alur kerja AI agent terstruktur (*plan → inspect → execute → verify → repair*).
+CARMEN adalah platform pembuat **aplikasi web full-stack** (*web-only*) berbasis perintah bahasa alami (*prompt*) dengan arsitektur **BYOK (*Bring Your Own Key*)** multi-provider, 71 built-in Agent Skills (`skills/`), isolasi eksekusi tingkat OS, pratinjau *opaque-origin*, dan alur kerja AI agent terstruktur (*plan → inspect → execute → verify → repair*).
+
+> **Cakupan Produk**: Repositori ini mendukung pembuatan, pratinjau, pengujian, ekspor ZIP, dan deployment **aplikasi web** (`type = 'web'`). Fitur Android APK builder tidak termasuk dalam rilis/repositori ini.
 
 ---
 
 ## Arsitektur Singkat
 
 - **Frontend**: React 19 + Vite + Tailwind CSS + Monaco Editor (`src/`).
-- **Backend**: Express + TypeScript (`server.ts`, `server/`) + SQLite bawaan Node (`node:sqlite`, `data/carmen.db`).
-- **Secret Vault**: Enkripsi AES-256-GCM (`server/security.ts`) dengan `CARMEN_MASTER_KEY` wajib untuk penyimpanan API key dan *environment variable* proyek di server. Tersedia juga mode `KEY-8` penyimpanan key hanya di perangkat (`localStorage`) yang dikirim secara *ephemeral* ke `POST /api/providers/models/ephemeral` dan chat tanpa pernah menulis kunci ke database server.
+- **Backend**: Express + TypeScript (`server.ts`, `server/`) + SQLite bawaan Node (`node:sqlite`, `data/carmen.db`) serta adapter PostgreSQL (`server/db/postgres.ts`).
+- **Built-in Agent Skills**: 71 paket skill terverifikasi di `skills/` dengan progressive disclosure (`DISCOVERY → ACTIVATION → EXECUTION`), validasi keamanan ketat, dan mode skill-opsional.
+- **Secret Vault**: Enkripsi AES-256-GCM (`server/security.ts`) dengan `CARMEN_MASTER_KEY` (atau `ENCRYPTION_SECRET`) minimal 32 karakter serta dukungan rotasi kunci (`ENCRYPTION_SECRET_PREVIOUS`). Tersedia juga mode `KEY-8` penyimpanan key hanya di perangkat (terenkripsi WebCrypto AES-GCM pada IndexedDB) yang dikirim secara *ephemeral* ke `POST /api/providers/models/ephemeral` dan chat tanpa menulis kunci ke database server.
 - **Isolasi Eksekusi (`server/runtime/isolation.ts` & `server/runtime/sandbox.ts`)**:
   - Prioritas 1: **Docker / Podman container** (`--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit --memory --cpus`).
-  - Prioritas 2: **Linux Namespaces** (`unshare -Urnm -pf --mount-proc --kill-child`) + **`prlimit`** (CPU, ukuran file, file descriptor, batas proses), menyembunyikan direktori host (`data/`, kode server) dengan `tmpfs` kosong *read-only*, memutus jaringan pada eksekusi kode, dan menghapus env rahasia host.
-  - Fallback jujur: **Host Terbatas** (*restricted-host*) bila host tidak mendukung container maupun Linux namespaces (tidak pernah dilabeli sebagai container).
+  - Prioritas 2: **Linux Namespaces** (`unshare -Urnm -pf --mount-proc --kill-child`) + **`prlimit`** (CPU, ukuran file, file descriptor, batas proses), menyembunyikan direktori host sensitif dengan `tmpfs` kosong *read-only* terverifikasi canary, memutus jaringan pada eksekusi kode, membatasi egress `npm install` ke registry allowlist, dan menghapus env rahasia host.
+  - Fail-closed: bila host tidak menyediakan container maupun Linux namespaces (`osLevelIsolation=false`), eksekusi perintah proyek ditolak secara eksplisit dan dilaporkan di log startup, `/api/health` (terautentikasi), serta ke agent/UI.
   - Manajemen siklus proses (`ProcessLifecycleRegistry`): menghentikan seluruh *process group* (`-pgid`) termasuk proses cucu saat pembatalan, *timeout*, atau *shutdown* server.
 - **Proteksi SSRF & DNS Rebinding (`server/security.ts`)**:
-  - `safeOutboundFetch()` melakukan resolusi DNS terlebih dahulu, menolak seluruh rentang IP privat/loopback/link-local/CGNAT/metadata IPv4 & IPv6 (termasuk IPv4-mapped IPv6, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, Teredo `2001:0::/32`, dan zone ID), lalu **mengunci (pin) alamat IP tervalidasi langsung ke koneksi soket** (`http.request`/`https.request` custom `lookup`) untuk menghilangkan celah TOCTOU DNS rebinding.
-  - Memvalidasi setiap *hop* redirect dan menghapus header kredensial (`Authorization`, `Cookie`, `x-api-key`, `x-goog-api-key`) pada redirect lintas-origin.
-- **Pratinjau Terisolasi & Health Check**: Iframe `sandbox="allow-scripts allow-forms allow-downloads"` tanpa `allow-same-origin`, token preview HMAC berumur pendek khusus proyek, endpoint `GET /api/projects/:id/preview-health` untuk deteksi status pratinjau nyata (`empty` vs `running` vs `error`), dan pelaporan error runtime kembali ke agent.
-- **Autonomous AI Agent, Routing & Multi-Model Fallback (`server/agent/planner.ts`, `router.ts`, `orchestrator.ts`)**:
-  - Klasifikasi intent terstruktur (`new_app`, `fullstack_feature`, `bug_repair`, `simple_edit`, `architecture_discuss`), rencana eksekusi live (`event: plan`) yang otomatis melewati perencanaan berat untuk suntingan kecil, serta *pre-turn workspace checkpoint* untuk `rollback_checkpoint`.
-  - Pemantauan kesehatan provider (`ProviderHealthMonitor` + `GET /api/system/provider-health`) dan fallback otomatis lintas model / lintas provider saat terjadi `QUOTA_EXCEEDED`, `RATE_LIMIT`, `PROVIDER_DOWN`, `MODEL_NOT_FOUND`, `CONTEXT_TOO_LONG`, atau `AUTH_INVALID` (dengan jaminan tidak pernah mengulang key yang tidak valid).
-  - Isolasi siklus sesi berbasis `sessionId` untuk mencegah *race condition* antar sesi chat berurutan.
-- **Database Migrations & PostgreSQL Readiness (`server/db/migrations.ts`, `server/db/postgres-schema.sql`, `server/db/postgres.ts`)**:
-  - Runner migrasi SQLite berversi dengan dukungan rollback dan `PRAGMA integrity_check` saat startup serta pada `GET /api/health`.
-  - Skema PostgreSQL produksi siap pakai (`server/db/postgres-schema.sql`) dan validator konfigurasi pool (`DATABASE_URL`, `PGPOOL_MAX`, `PGSSLMODE`).
-- **Deployment Produksi Nyata (`server/deploy/adapters.ts`, `DeployModal.tsx`)**:
-  - Mendukung **Vercel** (Deployments API v13), **Netlify** (Site ZIP API), **Cloudflare Pages** (Direct Upload API v4), dan **Self-Hosted** (`Dockerfile` + `docker-compose.yml` + arsip ZIP bersih), seluruhnya melalui `safeOutboundFetch()`, menyaring file rahasia (`.env`), mencatat riwayat di tabel `deployments`, dan tidak pernah memalsukan URL deployment saat kredensial kosong/ditolak.
+  - `safeOutboundFetch()` melakukan resolusi DNS terlebih dahulu, menolak seluruh rentang IP privat/loopback/link-local/CGNAT/metadata IPv4 & IPv6, dan mengunci (pin) alamat IP tervalidasi ke soket untuk mencegah DNS rebinding.
+  - Memvalidasi setiap *hop* redirect, memblokir penerusan body lintas-origin, dan menghapus header kredensial pada redirect lintas-origin.
+- **Pratinjau Terisolasi & Health Check**: Iframe `sandbox="allow-scripts allow-forms allow-downloads"` tanpa `allow-same-origin`, token preview HMAC berumur pendek khusus proyek (menggunakan kunci penandatanganan terpisah dari vault master key), endpoint `GET /api/projects/:id/preview-health`, dan pelaporan error runtime kembali ke agent.
+- **Autonomous AI Agent (`server/agent/planner.ts`, `router.ts`, `orchestrator.ts`)**:
+  - Klasifikasi intent terstruktur, rencana eksekusi live (`event: plan`), *pre-turn workspace checkpoint* untuk `rollback_checkpoint`, gerbang verifikasi otomatis pasca-mutasi (`validate_project` + `build_project` + `run_tests`), dan fallback yang menghormati preferensi fallback pengguna.
+- **Database Migrations & PostgreSQL (`server/db/migrations.ts`, `server/db/postgres-schema.sql`, `server/db/postgres.ts`)**:
+  - Runner migrasi SQLite berversi dengan `PRAGMA integrity_check`, serta skema dan runner migrasi PostgreSQL (`server/db/postgresMigrations.ts`).
+- **Deployment (`server/deploy/adapters.ts`, `DeployModal.tsx`)**:
+  - Mendukung **Vercel**, **Netlify**, **Cloudflare Pages** (membangun proyek di sandbox terlebih dahulu sebelum mengunggah output `dist/`, menolak target statis untuk proyek dengan backend kustom, dan polling status deployment hingga `READY`/`ERROR`), serta **Self-Hosted** (`Dockerfile` + `docker-compose.yml` + ZIP bersih).
 
 ---
 
@@ -34,11 +34,11 @@ CARMEN adalah platform pembuat aplikasi web full-stack berbasis perintah bahasa 
 
 | Provider | Adapter | Endpoint Default | Validasi Kunci | Penemuan Model | Streaming | Tool Calling | Vision | Usage |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Coarena AI** | Dedicated (`server/providers/coarena.ts`) | `https://coarena.ai/api/v1` (dapat dikonfigurasi) | `GET /api/v1/limits` (Bearer `coa_...`) | Dinamis via `GET /api/v1/models` (termasuk `capabilities.tools`, `capabilities.vision`, `pricing`) | Ya (SSE) | Sesuai metadata model | Sesuai metadata model | Ya (`stream_options`) |
+| **Coarena AI** | Dedicated (`server/providers/coarena.ts`) | `https://coarena.ai/api/v1` (dapat dikonfigurasi) | `GET /api/v1/limits` (Bearer `coa_...`) | Dinamis via `GET /api/v1/models` | Ya (SSE) | Sesuai metadata model | Sesuai metadata model | Ya (`stream_options`) |
 | **Gemini** | Native (`@google/genai`) | `generativelanguage.googleapis.com/v1beta` | `GET /v1beta/models?pageSize=1` (`x-goog-api-key`) | Dinamis via `GET /v1beta/models` | Ya | Ya (termasuk `thoughtSignature`) | Ya (`inlineData`) | Ya (`usageMetadata`) |
 | **Anthropic** | Native (`server/providers/anthropic.ts`) | `https://api.anthropic.com/v1` | `GET /v1/models?limit=1` (`x-api-key`) | Dinamis via `GET /v1/models` | Ya (SSE) | Ya (`tool_use`) | Ya (`image` base64) | Ya (`message_start`/`delta`) |
 | **OpenAI** | OpenAI-compatible | `https://api.openai.com/v1` | `GET /v1/models` (Bearer) | Dinamis via `GET /v1/models` | Ya (SSE) | Ya | Ya (`image_url`) | Ya (`stream_options`) |
-| **OpenRouter** | OpenAI-compatible | `https://openrouter.ai/api/v1` | `GET /api/v1/key` (Bearer + `HTTP-Referer`, `X-Title`) | Dinamis + kalkulasi tier otomatis dari `pricing` | Ya (SSE) | Sesuai `supported_parameters` | Sesuai katalog | Ya (`stream_options`) |
+| **OpenRouter** | OpenAI-compatible | `https://openrouter.ai/api/v1` | `GET /api/v1/key` (Bearer + `HTTP-Referer`, `X-Title`) | Dinamis + kalkulasi tier | Ya (SSE) | Sesuai `supported_parameters` | Sesuai katalog | Ya (`stream_options`) |
 | **Groq** | OpenAI-compatible | `https://api.groq.com/openai/v1` | `GET /openai/v1/models` (Bearer) | Dinamis via `GET /openai/v1/models` | Ya (SSE) | Ya | Sesuai model | Ya (`stream_options`) |
 | **Custom Provider** | OpenAI-compatible | Wajib HTTPS publik (pengguna) | `GET /models` (fallback `POST <chatPath>`) | Dinamis + daftar model manual opsional | Ya (SSE) | Konfigurasi pengguna | Konfigurasi pengguna | Ya (bila dikembalikan server) |
 
@@ -50,17 +50,54 @@ Salin `.env.example` menjadi `.env` atau atur melalui panel **Secrets**:
 
 | Variabel | Status | Keterangan |
 | --- | --- | --- |
-| `CARMEN_MASTER_KEY` | **Wajib** (penyimpanan key di server) | Kunci rahasia (minimal 32 karakter acak) untuk enkripsi AES-256-GCM API key & env var proyek. |
+| `CARMEN_MASTER_KEY` / `ENCRYPTION_SECRET` | **Wajib** (penyimpanan key di server) | Kunci rahasia (minimal 32 karakter acak) untuk enkripsi AES-256-GCM API key & env var proyek. |
+| `ENCRYPTION_SECRET_PREVIOUS` | Opsional | Kunci vault lama untuk rotasi tanpa downtime (mendekripsi ciphertext lama, mengenkripsi ulang dengan kunci baru). |
+| `SESSION_SECRET` | Direkomendasikan | Kunci rahasia terpisah untuk penandatanganan HMAC token pratinjau (terpisah dari vault master key). |
 | `PORT` | Opsional | Port server HTTP (default: `3000`). |
-| `APP_URL` | Opsional | URL publik aplikasi (HTTPS) untuk header referer dan cookie `Secure`/`SameSite=None`. |
+| `APP_URL` | Opsional | URL publik aplikasi (HTTPS) untuk header referer dan cookie `Secure`. |
+| `CARMEN_EMBEDDED` | Opsional | Setel `1` **hanya** bila CARMEN di-embed di iframe lintas-situs (mengaktifkan `SameSite=None; Partitioned` dan token Bearer fallback; default mati → `SameSite=Lax`). |
+| `CARMEN_TRUST_PROXY` | Opsional | Konfigurasi Express `trust proxy` untuk reverse proxy (default: `1`, atau `false`/`0` bila langsung terpapar tanpa proxy). |
 | `CARMEN_DB_PATH` | Opsional | Path file SQLite utama (default: `data/carmen.db`). |
-| `CARMEN_DB_DRIVER`, `DATABASE_URL` | Opsional | Driver database (`sqlite` default atau `postgres` dengan skema `server/db/postgres-schema.sql`). |
+| `CARMEN_DB_DRIVER`, `DATABASE_URL`, `DIRECT_URL` | Opsional | Driver database (`sqlite` default atau `postgres` dengan `PGSSLMODE=verify-full`). |
 | `CARMEN_SANDBOX_DRIVER` | Opsional | Override driver isolasi: `auto` (default), `docker`, `podman`, `linux-namespace`, atau `restricted-host`. |
 | `CARMEN_SANDBOX_IMAGE` | Opsional | Image OCI untuk mode Docker/Podman (default: `node:22-alpine`). |
 | `PREVIEW_ORIGIN` | Opsional | Origin terpisah untuk hosting preview produksi. |
-| `CARMEN_ENABLE_DEMO` | Opsional | Setel `1` untuk mengaktifkan tombol akun demo (`POST /api/auth/demo`) dan `?autostart=1` (default: mati). |
-| `CARMEN_DEMO_PASSWORD` | Opsional | Kata sandi akun demo saat inisialisasi database pertama kali (default: dibuat acak aman per instalasi). |
-| `CARMEN_SHARED_KEY_MAX_REQUESTS_PER_DAY`, `CARMEN_SHARED_KEY_MAX_TOKENS_PER_DAY`, `CARMEN_SHARED_KEY_MAX_COST_USD_PER_DAY` | Opsional | Batas harian (*requests*, *tokens*, estimasi USD) per pengguna untuk delegasi `GEMINI_API_KEY` server bersama (`server/providers/sharedQuota.ts`). |
+| `CARMEN_ENABLE_DEMO` | Opsional | Setel `1` untuk mengaktifkan akun demo (`POST /api/auth/demo`, default: mati). |
+| `CARMEN_SHARED_KEY_MAX_*_PER_DAY` & `CARMEN_SHARED_KEY_GLOBAL_MAX_*_PER_DAY` | Opsional | Batas harian per pengguna dan batas **global** untuk delegasi API key server bersama (`server/providers/sharedQuota.ts`). |
+| `CARMEN_MAX_TURN_TOKENS`, `CARMEN_MAX_TURN_DURATION_MS` | Opsional | Batas anggaran token dan durasi maksimum per giliran agent. |
+| `CARMEN_ROLLBACK_ON_VERIFY_FAIL` | Opsional | Setel `1` untuk rollback otomatis ke pre-turn checkpoint bila verifikasi gagal (default: `0`). |
+
+---
+
+## Docker, Seccomp & Sandbox
+
+Image produksi berjalan sebagai user non-root (`USER node`). Profil seccomp bawaan Docker sering memblokir syscall `unshare(CLONE_NEWUSER)` yang dibutuhkan driver `linux-namespace`.
+
+- `docker-compose.yml` menyertakan profil seccomp khusus `./docker/seccomp-unshare.json` yang mempertahankan `no-new-privileges:true` sambil mengizinkan `unshare`/`mount`/`umount2` di dalam user namespace agar isolasi sandbox tingkat OS bekerja tanpa memberi hak root.
+- Alternatif lain: jalankan dengan runtime container sandbox terpisah (`CARMEN_SANDBOX_DRIVER=docker` atau `podman`) yang memiliki daemon terisolasi.
+- Bila `osLevelIsolation=false`, server mencatat peringatan saat startup, menandainya pada `GET /api/health` (terautentikasi), dan menolak perintah `build_project` / `run_tests` / `run_command` dengan pesan eksplisit.
+
+---
+
+## Arsitektur Single-Instance & Batasan
+
+Mode operasional saat ini dirancang untuk **single-instance** (`deploymentMode: "single-instance"` pada `/api/health` terautentikasi):
+
+- Sesi agent aktif (`activeSessions`), proses preview backend (`backendRuntimeManager`), cache instalasi sandbox, cooldown provider, dan rate-limiter lokal (bila `REDIS_URL` tidak disetel) disimpan di memori proses tunggal.
+- Menjalankan beberapa replika horizontal tanpa shared state eksternal tidak didukung untuk sesi agent atau preview backend aktif.
+
+---
+
+## Backup & Pemulihan (Backup / Restore)
+
+1. **SQLite (`CARMEN_DB_PATH`, default `data/carmen.db`)**:
+   - Hentikan server atau gunakan `sqlite3 data/carmen.db ".backup 'backup-carmen.db'"` agar WAL konsisten (jangan menyalin file `.db` mentah saat ada penulisan aktif tanpa menyertakan `.db-wal`/`.db-shm`).
+   - Simpan cadangan `CARMEN_MASTER_KEY` / `ENCRYPTION_SECRET` di secret manager terpisah—tanpa kunci ini, API key dan env var terenkripsi tidak dapat didekripsi.
+2. **PostgreSQL (`DATABASE_URL`)**:
+   - Backup: `pg_dump --format=custom --no-owner --no-acl "$DATABASE_URL" > carmen.dump`
+   - Restore: `pg_restore --clean --if-exists --no-owner --no-acl -d "$DATABASE_URL" carmen.dump`
+3. **Volume Sandbox & Artefak (`/app/data/sandboxes`, `/app/data/artifacts`)**:
+   - Direktori sandbox dapat dibangun ulang otomatis dari tabel `project_files` saat proyek dibuka; yang kritis untuk dicadangkan adalah database (`carmen.db` / PostgreSQL) beserta kunci enkripsi vault.
 
 ---
 
@@ -73,20 +110,14 @@ npm install
 # 2. Jalankan server pengembangan (Express + Vite di port 3000)
 CARMEN_MASTER_KEY="ganti-dengan-kunci-acak-minimal-32-karakter" npm run dev
 
-# 3. Pemeriksaan tipe TypeScript
+# 3. Pemeriksaan tipe & lint
 npm run typecheck
 npm run lint
 
-# 4. Uji unit (keamanan, DNS rebinding/SSRF, isolasi OS, 7 provider, parser, agent E2E)
-npm run test:unit
-
-# 5. Uji integrasi API lengkap (auth, IDOR, CSRF, preview isolation, Coarena CRUD, sandbox)
-npm run test:integration
-
-# 6. Jalankan seluruh suite pengujian
+# 4. Uji lengkap
 npm test
 
-# 7. Build produksi & jalankan server produksi
+# 5. Build produksi & jalankan server produksi
 npm run build
 npm start
 ```
@@ -95,6 +126,8 @@ npm start
 
 ## Batasan yang Diketahui
 
-- Pengujian panggilan API *live* berbayar ke Anthropic/OpenAI/Groq/OpenRouter/Gemini/Coarena memerlukan API key valid milik pengguna; pengujian otomatis dalam repositori memverifikasi seluruh adapter secara deterministik terhadap kontrak resmi tanpa mengirim kunci rahasia.
-- Login *magic link* belum memiliki transport pengiriman email sehingga endpoint `/api/auth/magic-link` mengembalikan `501` dan tab *Magic Link* disembunyikan sampai pengiriman email diimplementasikan.
-- Mode `KEY-8` ("Key hanya di perangkat") pada `localStorage` berjalan secara *ephemeral* per permintaan (daftar model melalui `/api/providers/models/ephemeral` dan chat melalui `localProviderConfig`), sehingga tidak tersinkronisasi lintas perangkat kecuali disimpan ke Secret Vault terenkripsi di server.
+- Pengujian panggilan API *live* ke provider eksternal memerlukan API key valid milik pengguna; pengujian otomatis dalam repositori memverifikasi adapter secara deterministik.
+- Login *magic link* belum memiliki transport email sehingga `/api/auth/magic-link` dan `/api/auth/magic-link/verify` mengembalikan `501` dan tab *Magic Link* disembunyikan.
+- Alur lupa kata sandi (*forgot password*) dan ganti kata sandi (*change password*) belum diimplementasikan (keputusan pemilik produk, dicatat di `docs/AUDIT.md`).
+- Mode `KEY-8` ("Key hanya di perangkat") tersimpan terenkripsi di browser lokal (IndexedDB + WebCrypto AES-GCM) sehingga tidak tersinkronisasi lintas perangkat.
+
