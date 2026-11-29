@@ -3722,8 +3722,15 @@ app.post('/api/projects/:id/workflows/:workflowId/resume', requireAuth, requireP
 }));
 
 app.post('/api/projects/:id/workflows/:workflowId/cancel', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
-  const { reason } = (req.body || {}) as { reason?: unknown };
-  const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 240) : 'Dibatalkan oleh pengguna.';
+  const body = req.body && typeof req.body === 'object' ? (req.body as { reason?: unknown }) : {};
+  const rawReason =
+    typeof body.reason === 'string'
+      ? Array.from(body.reason)
+          .map((ch) => (ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127 ? ' ' : ch))
+          .join('')
+          .trim()
+      : '';
+  const cleanReason = rawReason ? rawReason.slice(0, 240) : 'Dibatalkan oleh pengguna.';
   const workflow = await cancelEngineeringWorkflowAsync(req.params.id, req.params.workflowId, cleanReason);
   if (!workflow) {
     return res.status(404).json({ error: 'Workflow proyek tidak ditemukan.' });
@@ -4770,9 +4777,12 @@ app.all('/api/*', (_req, res) => {
   res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
 });
 
-// Global error handler — preserve 4xx client/parser statuses, attach requestId, and never expose internal stack traces or secrets
+// Global error handler — preserve 4xx client/parser statuses, attach requestId, and never expose internal stack traces, DB errors, or secrets
 app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
-  const errObj = err && typeof err === 'object' ? (err as { status?: unknown; statusCode?: unknown; type?: unknown }) : null;
+  const errObj =
+    err && typeof err === 'object'
+      ? (err as { status?: unknown; statusCode?: unknown; type?: unknown; code?: unknown })
+      : null;
   const rawStatus = typeof errObj?.status === 'number'
     ? errObj.status
     : typeof errObj?.statusCode === 'number'
@@ -4780,17 +4790,19 @@ app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
       : 500;
   const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
   const requestId = (req as Request & { requestId?: string }).requestId || 'unknown';
-  let message = scrubSecrets(err instanceof Error ? err.message : 'Terjadi kesalahan internal server.');
+  const internalMessage = scrubSecrets(err instanceof Error ? err.message : 'Terjadi kesalahan internal server.');
+  let clientMessage = status >= 500 ? 'Terjadi kesalahan internal server.' : internalMessage;
   if (errObj?.type === 'entity.parse.failed') {
-    message = 'Body JSON tidak valid.';
+    clientMessage = 'Body JSON tidak valid.';
   } else if (errObj?.type === 'entity.too.large') {
-    message = 'Ukuran payload melebihi batas yang diizinkan.';
+    clientMessage = 'Ukuran payload melebihi batas yang diizinkan.';
   }
   if (status >= 500) {
-    console.error(`[CARMEN][${requestId}] ${req.method} ${req.path} -> ${status}: ${message}`);
+    console.error(`[CARMEN][${requestId}] ${req.method} ${req.path} -> ${status}: ${internalMessage}`);
   }
   if (!res.headersSent) {
-    res.status(status).json({ error: message, requestId });
+    const code = status < 500 && typeof errObj?.code === 'string' ? errObj.code : undefined;
+    res.status(status).json({ error: clientMessage, ...(code ? { code } : {}), requestId });
   }
 });
 
