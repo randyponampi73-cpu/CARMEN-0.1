@@ -20,6 +20,7 @@ import {
   formatCompactNumber,
 } from '../i18n';
 import { api, loadLocalOnlyKeys, removeLocalOnlyKey, saveLocalOnlyKey, updateLocalOnlyKey } from '../lib/api';
+import { isEncryptedIndexedDbVaultSupported } from '../lib/localKeyVault';
 import { ACCENT_PRESETS } from '../lib/theme';
 import type {
   AccentColorId,
@@ -67,6 +68,8 @@ export function SettingsView({
   const t = COPY[user.locale];
   const [tab, setTab] = useState<SettingsTab>('providers');
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
+  const localVaultSupported = isEncryptedIndexedDbVaultSupported();
   const tabBaseId = useId();
   const providerModalTitleId = useId();
 
@@ -246,9 +249,10 @@ export function SettingsView({
             ? 'Custom Provider'
             : selectedModalProviderMeta?.name || formProvider;
 
+      let savedEphemeralOnly = false;
       if (modalMode === 'rotate' && editingKey) {
         if (editingKey.localOnly) {
-          updateLocalOnlyKey(editingKey.id, {
+          const persistRes = await updateLocalOnlyKey(editingKey.id, {
             label: formLabel.trim() || editingKey.label,
             apiKey: formApiKey.trim(),
             tierDeclared: formTier,
@@ -259,6 +263,7 @@ export function SettingsView({
             supportsTools: formTools,
             supportsVision: formVision,
           });
+          savedEphemeralOnly = persistRes.ephemeralOnly;
         } else {
           await api.updateKey(editingKey.id, {
             label: formLabel.trim() || editingKey.label,
@@ -275,7 +280,7 @@ export function SettingsView({
       } else if (formLocalOnly) {
         const trimmedApiKey = formApiKey.trim();
         const localId = `key_local_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-        saveLocalOnlyKey({
+        const persistRes = await saveLocalOnlyKey({
           id: localId,
           provider: formProvider,
           label: formLabel.trim() || fallbackDefaultLabel,
@@ -290,6 +295,7 @@ export function SettingsView({
           supportsVision: formVision,
           createdAt: new Date().toISOString(),
         });
+        savedEphemeralOnly = persistRes.ephemeralOnly;
       } else {
         await api.addKey({
           provider: formProvider,
@@ -306,6 +312,7 @@ export function SettingsView({
         });
       }
       await onRefreshKeysAndModels(true);
+      setSettingsNotice(savedEphemeralOnly ? t.localOnlyEphemeralSavedNotice : null);
       setEditingKey(null);
       setModalMode('none');
     } catch (err) {
@@ -321,7 +328,7 @@ export function SettingsView({
     setBusyKeyId(deleteKeyTarget.id);
     try {
       if (deleteKeyTarget.localOnly) {
-        removeLocalOnlyKey(deleteKeyTarget.id);
+        await removeLocalOnlyKey(deleteKeyTarget.id);
       } else {
         await api.deleteKey(deleteKeyTarget.id);
       }
@@ -410,6 +417,17 @@ export function SettingsView({
           >
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.5} />
             <span>{settingsError}</span>
+          </div>
+        )}
+
+        {settingsNotice && (
+          <div
+            role="status"
+            data-testid="settings-vault-notice"
+            className="flex items-start gap-2 rounded-[6px] border border-[var(--warning)] bg-[var(--surface)] px-3 py-2 text-[13px] text-[var(--warning-text)]"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.5} />
+            <span>{settingsNotice}</span>
           </div>
         )}
 
@@ -524,7 +542,7 @@ export function SettingsView({
                                                 chatPath: rawLocal.chatPath,
                                                 customModels: rawLocal.customModels,
                                               });
-                                              updateLocalOnlyKey(k.id, {
+                                              await updateLocalOnlyKey(k.id, {
                                                 lastTestStatus: testRes.ok ? 'ok' : 'error',
                                                 lastTestMessage: testRes.message,
                                               });
@@ -535,10 +553,14 @@ export function SettingsView({
                                           } catch (err) {
                                             const msg = err instanceof Error ? err.message : t.providerTestFail;
                                             if (k.localOnly) {
-                                              updateLocalOnlyKey(k.id, {
-                                                lastTestStatus: 'error',
-                                                lastTestMessage: msg,
-                                              });
+                                              try {
+                                                await updateLocalOnlyKey(k.id, {
+                                                  lastTestStatus: 'error',
+                                                  lastTestMessage: msg,
+                                                });
+                                              } catch {
+                                                // Surface original test error while avoiding unhandled rejection
+                                              }
                                               await onRefreshKeysAndModels(false);
                                             }
                                             setSettingsError(msg);
@@ -593,7 +615,7 @@ export function SettingsView({
                                           setSettingsError(null);
                                           try {
                                             if (k.localOnly) {
-                                              updateLocalOnlyKey(k.id, { tierDeclared: val as ModelTier });
+                                              await updateLocalOnlyKey(k.id, { tierDeclared: val as ModelTier });
                                             } else {
                                               await api.updateKey(k.id, { tierDeclared: val as ModelTier });
                                             }
@@ -1276,8 +1298,11 @@ export function SettingsView({
                 <span>{t.localOnlyToggleLabel}</span>
               </label>
               {formLocalOnly && (
-                <div className="rounded-[6px] border border-[var(--warning)] bg-[var(--surface-2)] px-3 py-2 text-[12px] text-[var(--warning-text)]">
-                  {t.localOnlyWarningNotice}
+                <div
+                  data-testid="local-only-vault-notice"
+                  className="rounded-[6px] border border-[var(--warning)] bg-[var(--surface-2)] px-3 py-2 text-[12px] text-[var(--warning-text)]"
+                >
+                  {localVaultSupported ? t.localOnlyWarningNotice : t.localOnlyUnsupportedNotice}
                 </div>
               )}
             </div>

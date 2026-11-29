@@ -19,6 +19,7 @@ import {
   getEngineeringMemoryAsync,
   queryCodeIndex,
   refreshProjectCodeIndexAsync,
+  resolveMaxProjectFilesLimit,
   retrieveTaskContext,
 } from './codeMemory';
 import { buildAgentSystemPrompt, parseStructuredActions } from './parser';
@@ -137,7 +138,7 @@ export function readIntEnv(
 // Per-file size limit. Env: CARMEN_MAX_FILE_BYTES (16 KB - 5 MB, default 512 KB)
 export const MAX_PROJECT_FILE_BYTES = readIntEnv('CARMEN_MAX_FILE_BYTES', 512 * 1024, 16 * 1024, 5 * 1024 * 1024);
 // Files per project. Env: CARMEN_MAX_PROJECT_FILES (20 - 5000, default 500)
-export const MAX_PROJECT_FILES = readIntEnv('CARMEN_MAX_PROJECT_FILES', 500, 20, 5000);
+export const MAX_PROJECT_FILES = resolveMaxProjectFilesLimit();
 export const MAX_PROJECT_VERSIONS = 50;
 // Automatic build/test repair cycles per turn. Env: CARMEN_MAX_AUTO_FIX_CYCLES (1 - 10, default 5)
 export const MAX_AUTO_FIX_CYCLES = readIntEnv('CARMEN_MAX_AUTO_FIX_CYCLES', 5, 1, 10);

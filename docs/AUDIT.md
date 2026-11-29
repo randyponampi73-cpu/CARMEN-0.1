@@ -6,25 +6,28 @@
 
 ---
 
-## 1. Lingkungan & Baseline Verifikasi
+## 1. Lingkungan & Baseline Verifikasi (Tersinkronisasi Phase 1 — P0 Reliability)
 
-| Pemeriksaan | Baseline (Sebelum Perbaikan) | Setelah Perbaikan | Catatan |
+> Baseline commit sebelum Phase 1: `cfe9188` (branch `main`). Pengujian dijalankan di Node `v22.23.5`, Chromium/Chrome `158.0.8127.36`, dan Docker sandbox runtime aktif.
+
+| Pemeriksaan | CI Gate (`.github/workflows/ci.yml`) | Hasil Aktual Lokal | Catatan Spesifik |
 | --- | --- | --- | --- |
-| `npm run typecheck` | PASS (exit 0) | **PASS** (exit 0) | Node v22.23.5, tanpa `any` / `@ts-ignore` baru |
-| `npm run lint` | PASS (exit 0) | **PASS** (exit 0, 0 errors, 0 warnings) | ESLint flat config |
-| `npm run test:unit` | **FAIL** (113/114 pass; 1 fail: `server/db/postgres.test.ts:557` ENOENT `package-lock.json`) | **PASS** (122/122, 0 fail, 0 cancelled) | +8 tes regresi baru (`D3`, `S1`, `A1`–`A12`, `G7`) |
-| `npm run test:skills` | PASS (19/19) | **PASS** (19/19) | 71/71 built-in skills valid, 0 boilerplate `Tool mapping` |
-| `npm run test:security` | PASS (8/8) | **PASS** (9/9) | +1 tes adversarial S1 (`.npmrc` & `package-lock.json` `resolved`) |
-| `npm run test:benchmark` | PASS (2/2) | **PASS** (2/2) | Benchmark suite |
-| `npm run test:reliability` | PASS (3/3) | **PASS** (3/3) | Reliability suite |
-| `npm run test:concurrency` | PASS (6/6) | **PASS** (6/6) | Concurrency suite |
-| `npm run test:integration` | PASS (28/28) | **PASS** (30/30) | +2 tes integrasi (`S2`/`S3`/`S5`/`G5`/`G6`/`G8`/`H2`, `A9`/`A11`) |
-| `npm test` (total) | **FAIL** (179/180 pass, 1 fail) | **PASS** (191/191, 0 fail, 0 skipped) | +11 tes regresi baru, seluruh suite hijau |
-| `npm run build` | PASS (exit 0, 6.15s) | **PASS** (exit 0) | Vite production bundle bersih (`index-*.js` ~1,045 kB / gzip ~299 kB; `CodePane-*.js` ~4,069 kB / gzip ~1,037 kB) |
-| Verifikasi visual Chromium (`playwright-cli`) | Belum dijalankan | **PASS** | 1280×800, 768×1024, 390×844 (Auth, Home, Skills, Settings): 0 console error, 0 horizontal overflow |
-| Live PostgreSQL (`test:postgres`) | **NOT RUN** | **NOT RUN** | `psql`/server PostgreSQL tidak tersedia di kontainer ini |
-| Live Redis | **NOT RUN** | **NOT RUN** | `redis-cli`/server Redis tidak tersedia di kontainer ini |
-| Live Docker build/run | **NOT RUN** | **NOT RUN** | Binary `docker` tidak tersedia di kontainer ini (dijalankan oleh CI job `docker-production-check`) |
+| `npm run typecheck` | Gate 1 | **PASS** (exit 0) | `tsc --noEmit`, 0 error |
+| `npm run lint` | Gate 2 | **PASS** (exit 0) | ESLint flat config, 0 errors, 0 warnings |
+| `npm run test:unit` | Gate 5 | **PASS** (129/129, 0 fail, 0 skipped; 17.28s) | Termasuk `src/lib/localKeyVault.test.ts` (3/3), `server/agent/codeMemory.test.ts` (4/4; fixture 500/1.000/5.000 file), dan `server/db/postgres.test.ts` (unit/dialect/mocked pool — **bukan** live PG server) |
+| `npm run test:skills` | Gate 4 | **PASS** (19/19, 0 fail, 0 skipped; 11.66s) | 71/71 built-in skills valid, 20 canonical tools |
+| `npm run test:security` | Gate 3 | **PASS** (10/10, 0 fail, 0 skipped; 9.85s) | Adversarial sandbox escape, fork bomb, CPU/RAM cap, S1 `.npmrc`/lockfile/egress SSRF |
+| `npm run test:benchmark` | Gate 6 | **PASS** (2/2, 0 fail, 0 skipped; 7.16s) | Internal benchmark suite |
+| `npm run test:reliability` | Gate 6 | **PASS** (3/3, 0 fail, 0 skipped; 1.99s) | Reliability suite |
+| `npm run test:concurrency` | Gate 6 | **PASS** (6/6, 0 fail, 0 skipped; 7.25s) | Concurrency & semaphore load suite |
+| `npm run test:integration` | Gate 6 | **PASS** (30/30, 0 fail, 0 skipped; 18.67s) | HTTP API, auth cookie plain-HTTP LAN/VPS & iframe embedded mode, S4 `HttpOnly` guard, preview security |
+| `npm run test:acceptance` | *(belum di CI; dijalankan di `npm test`)* | **PASS** (2/2, 0 fail, 0 skipped; 19.14s) | Multi-module enterprise SaaS workflow di Docker OS sandbox (`taskCompletionRate=1`, `regressionRate=0`, `recoverySuccess=1`, peak RSS 143 MB) |
+| `npm test` (total 8 suite) | Gate 3–6 | **PASS** (201/201, 0 fail, 0 skipped) | Seluruh 8 suite di script `npm test` hijau |
+| `npm run build` | Gate 7 | **PASS** (exit 0, 9.50s) | `dist/index.html` terbangun bersih |
+| `npm run test:e2e` (Chromium Playwright) | Gate 9 | **PASS** (5/5, 0 fail, 0 skipped; 22.10s) | 5 skenario terisolasi: Auth/Session, WebCrypto AES-256-GCM + IndexedDB Vault (0 plaintext `localStorage`), Unsupported Browser Fallback, Persistence Failure Handling, Workspace Monaco + Preview + Self-Hosted Deploy + Mobile 390px |
+| `npm run test:postgres` (`server/db/postgres.integration.test.ts`) | Gate 8 (`postgres-integration`) | **NOT RUN** (lokal) | Server PostgreSQL 16 live tidak tersedia di kontainer ini; hanya `server/db/postgres.test.ts` (dialect/unit/mocked pool) yang lulus di `test:unit`. Jangan menyamakan hasil `postgres.test.ts` dengan integrasi live PostgreSQL. |
+| Live Redis (`REDIS_URL`) | Opsional | **NOT RUN** (lokal) | Server Redis tidak dijalankan di kontainer ini; konfigurasi/validasi diuji di `security.test.ts` |
+| Docker Production Image Smoke (`docker build` + container `/api/health`) | Gate 10 (`docker-production-check`) | **NOT RUN** (lokal) | Didefinisikan di `.github/workflows/ci.yml:195-247`; belum dijalankan lokal pada sesi ini |
 
 ---
 
@@ -69,6 +72,11 @@
 | G9 | P2 | `src/components/*`, `src/i18n.ts`, `src/index.css` | Perlu audit kelengkapan ID/EN, zero emoji icons, zero multi-accent, serta verifikasi visual 1280px/768px/390px di Chromium. | Potensi cacat UI atau teks tidak diterjemahkan. | Terverifikasi `COPY.id` & `COPY.en` paritas tepat 480/480 key (0 kosong), 0 ikon emoji, aksen tunggal carmine (`#B52A42`/`#C8324B`), serta verifikasi Chromium nyata (`playwright-cli`) pada 1280×800, 768×1024, dan 390×844 dengan 0 console error dan 0 horizontal overflow (`scrollWidth === innerWidth`). | FIXED |
 | G10 | P2 | `README.md` | Belum ada panduan backup & pemulihan SQLite, PostgreSQL, dan volume sandbox. | Risiko kehilangan data saat insiden operasional. | Ditambahkan bagian Backup & Pemulihan di `README.md`. | FIXED |
 | G11 | P2 | `server.ts` (Auth) | Alur *forgot password* dan *change password* tidak ada. | Pengguna tidak dapat mereset kata sandi secara mandiri. | Dicatat sebagai keputusan pemilik produk (tidak diimplementasikan sesuai aturan keras tanpa fitur baru). | OPEN (Owner Decision) |
+| P0-AUTH-COOKIE | P0 | `server.ts:581-678,1148-1155`, `src/lib/api.ts:52-95`, `.env.example:24` | `isHttpsRequest` memasang flag `Secure` pada akses `http://` LAN/VPS saat `NODE_ENV=production`; `isEmbeddedMode` hanya mengenali `ais-(dev|pre)-*.run.app` sehingga login di iframe preview lain terlempar 401 (`Sesi tidak ditemukan`). | Pengguna gagal masuk ruang kerja pada akses HTTP LAN/VPS maupun iframe preview lintas situs. | Hormati `Origin`/`Referer` `http://` & host IPv4; perluas host preview + header `X-Carmen-Embedded: 1` untuk iframe saat auth; pisahkan `isServerVerifiedEmbeddedMode` pada `GET /api/auth/session` (menjaga S4 `HttpOnly`); uji regresi di `api.integration.test.ts` (30/30 PASS). | FIXED (`cfe9188`) |
+| P0-E2E | P0 | `scripts/e2e.playwright.test.ts:170-185` | Test E2E masih menunggu teks `localStorage` dan membaca plaintext `carmen_local_only_keys_v1` (gagal `TimeoutError 30000ms` karena vault memakai WebCrypto AES-256-GCM + IndexedDB); seluruh skenario digabung dalam 1 test monolitik. | Gate 9 E2E gagal dan satu error menutupi seluruh skenario lain. | Pecah menjadi 5 skenario terisolasi (`Auth`, `Encrypted IndexedDB Vault`, `Unsupported Browser Fallback`, `Persistence Failure Handling`, `Workspace/Preview/Deploy/Responsive`), verifikasi `CryptoKey.extractable === false`, 0 plaintext di `localStorage`/ciphertext, dan lulus 5/5 di Chromium nyata (`22.10s`). | FIXED |
+| P0-INDEX-LIMIT | P0 | `server/agent/codeMemory.ts:65,206`, `server/agent/orchestrator.ts:140` | `MAX_INDEXED_FILES = 500` hardcoded dan memotong alfabetis (`files.slice(0, 500)`) sementara orchestrator/sandbox mendukung hingga 5.000 file (`CARMEN_MAX_PROJECT_FILES`). | File penting di akhir abjad (`src/`, `server/`, `schema.sql`) diam-diam hilang dari indeks pada proyek >500 file. | Satukan resolver limit (`resolveMaxProjectFilesLimit` / `resolveMaxIndexedFilesLimit` hingga 5.000/10.000), tambah `computeFileIndexPriority`, incremental hash reuse, dependency pull-in, dan paginated SQL batching (`batchSize=200`); teruji pada fixture 500/1.000/5.000 file (`codeMemory.test.ts` 4/4 PASS). | FIXED |
+| P0-ASYNC-VAULT | P0 | `src/lib/api.ts:679-720`, `src/components/SettingsView.tsx:251-600` | `saveLocalOnlyKey`/`updateLocalOnlyKey`/`removeLocalOnlyKey` memakai `void writeEncryptedVaultItems(...)` (fire-and-forget) dan menelan error IndexedDB secara diam-diam sebelum UI menutup modal sukses. | Race condition penulisan, kegagalan persistence tidak terlihat, dan potensi kehilangan key saat reload cepat. | Ubah menjadi operasi `async` terserialisasi melalui antrean (`enqueueLocalKeyMutation`), `await` di seluruh handler `SettingsView.tsx`, rollback cache memori + propagasi error saat gagal tulis, dan peringatan eksplisit untuk browser tanpa IndexedDB/WebCrypto (`localKeyVault.test.ts` 3/3 PASS + E2E Scenario 3 & 4 PASS). | FIXED |
+| P0-AUDIT-SYNC | P1 | `docs/AUDIT.md` | Angka test (`191/191`, `test:security 9/9`) dan pemetaan CI Gate tertinggal dari state repo & `.github/workflows/ci.yml`. | Laporan audit tidak akurat terhadap pengujian aktual. | Sinkronkan seluruh angka aktual (`201/201` `npm test` + `5/5` E2E), bedakan tegas `postgres.test.ts` (unit/mocked pool) vs `postgres.integration.test.ts` (`NOT RUN` lokal, CI Gate 8). | FIXED |
 
 ---
 
@@ -136,7 +144,7 @@ Status jujur berdasarkan kode aktual (`docs/aistudio/PRD_CARMEN_bcc157dc.pdf`):
 | --- | --- | --- | --- | --- |
 | WEB-1 | Generate frontend (React + Vite + Tailwind) | P0 | PASS | Didukung penuh melalui template, system prompt modular (`A8`), dan preview/build sandbox. |
 | WEB-2 | Generate backend (Node.js + API routes) | P0 | PASS | `server/runtime/backendRuntime.ts` menjalankan backend proyek terisolasi dan diproksi aman melalui preview bridge (`A11`). |
-| WEB-3 | Database SQLite default; opsi Postgres eksternal | P0/P1 | PARTIAL | SQLite berjalan dan teruji penuh; skema & migrasi PostgreSQL (`009`) + tes unit paritas lulus, namun pengujian dengan server PostgreSQL nyata berstatus `NOT RUN` di kontainer ini. |
+| WEB-3 | Database SQLite default; opsi Postgres eksternal | P0/P1 | PARTIAL | SQLite berjalan dan teruji penuh; skema & migrasi PostgreSQL (`010`) + tes unit paritas (`server/db/postgres.test.ts`) lulus di `test:unit`, namun integrasi server PostgreSQL live (`server/db/postgres.integration.test.ts`, CI Gate 8) berstatus `NOT RUN` di kontainer ini. |
 | WEB-4 | Autentikasi bawaan untuk aplikasi hasil generate | P1 | PASS | Didukung lewat prompt/template/skill auth dan panduan keamanan di Runtime Contract (`A8`). |
 | WEB-5 | Manajemen environment variable proyek terenkripsi | P0 | PASS | `/api/projects/:id/env` mengenkripsi secret dengan AES-256-GCM Vault dan memvalidasi tipe input (`S3`, `S5`). |
 | WEB-6 | Deploy satu klik ke hosting | P1 | PASS | `server/deploy/adapters.ts` (Vercel, Netlify, Cloudflare Pages, Self-Hosted Docker): build `dist/` di sandbox, menolak backend kustom pada target statis, dan polling hingga `READY`/`ERROR` (`D3`). |
@@ -156,7 +164,7 @@ Status jujur berdasarkan kode aktual (`docs/aistudio/PRD_CARMEN_bcc157dc.pdf`):
 | MVP 11.5 | Error build/runtime dapat dikirim ke AI lewat tombol Perbaiki + auto-fix | PASS | Auto-verifikasi + loop perbaikan otomatis 3 siklus (`A1`) & tombol Perbaiki di UI. |
 | MVP 11.6 | Proyek Android dapat di-build menjadi APK debug | N/A (Web-Only) | Tidak termasuk cakupan repositori web-only saat ini. |
 | MVP 11.7 | Ekspor ZIP dapat dijalankan lokal dan tidak mengandung API key | PASS | Teruji di `api.integration.test.ts` & `security.adversarial.test.ts`. |
-| MVP 11.8 | Tidak ada API key di log server maupun respons API | PASS | Teruji di `security.test.ts` & `security.adversarial.test.ts` (9/9 PASS). |
+| MVP 11.8 | Tidak ada API key di log server maupun respons API | PASS | Teruji di `security.test.ts` & `security.adversarial.test.ts` (10/10 PASS). |
 | MVP 11.9 | Tata letak responsif + lolos uji desain `6.8.7` + preset Coarena AI | PASS | Preset Coarena tersedia di `SettingsView.tsx`; verifikasi visual Chromium pada 1280px, 768px, 390px lulus tanpa overflow/console error (`G9`). |
 | Desain 6.8.7 (1–6) | Tanpa gradien/glow/emoji/radius >8px (kecuali avatar), token tunggal carmine `#C8324B`/`#B52A42`, state loading/empty/error/success, kontras AA, responsif 1280/768/390px | PASS | Audit statis (`src/index.css`, `src/i18n.ts`, `src/components/*`) + inspeksi Chromium nyata (`playwright-cli`) lulus (`G9`). |
 

@@ -596,10 +596,16 @@ export interface LocalOnlyKey {
   createdAt: string;
 }
 
+export interface LocalOnlyPersistResult {
+  persisted: boolean;
+  ephemeralOnly: boolean;
+}
+
 let localKeysMemoryCache: LocalOnlyKey[] = [];
 let localKeysHydrated = false;
 let localKeysHydrationPromise: Promise<LocalOnlyKey[]> | null = null;
 let localKeysVaultPersistent = isEncryptedIndexedDbVaultSupported();
+let localKeysPersistQueue: Promise<unknown> = Promise.resolve();
 
 function sanitizeLocalOnlyKeyList(raw: unknown): LocalOnlyKey[] {
   if (!Array.isArray(raw)) return [];
@@ -627,7 +633,15 @@ function readAndPurgeLegacyLocalStorageKeys(): LocalOnlyKey[] {
 }
 
 export function isLocalOnlyVaultPersistent(): boolean {
-  return localKeysVaultPersistent;
+  return localKeysVaultPersistent && isEncryptedIndexedDbVaultSupported();
+}
+
+export function resetLocalOnlyKeyCacheForTest(): void {
+  localKeysMemoryCache = [];
+  localKeysHydrated = false;
+  localKeysHydrationPromise = null;
+  localKeysVaultPersistent = isEncryptedIndexedDbVaultSupported();
+  localKeysPersistQueue = Promise.resolve();
 }
 
 export async function hydrateLocalOnlyKeys(): Promise<LocalOnlyKey[]> {
@@ -676,45 +690,69 @@ export function loadLocalOnlyKeys(): LocalOnlyKey[] {
   return localKeysMemoryCache.slice();
 }
 
-function persistLocalOnlyKeysAsync(items: LocalOnlyKey[]): void {
-  localKeysMemoryCache = items.slice();
-  localKeysHydrated = true;
-  if (!isEncryptedIndexedDbVaultSupported()) {
-    localKeysVaultPersistent = false;
-    return;
-  }
-  void writeEncryptedVaultItems(items)
-    .then(({ persisted }) => {
-      localKeysVaultPersistent = persisted;
-    })
-    .catch(() => {
+function enqueueLocalKeyMutation(
+  computeNext: (current: LocalOnlyKey[]) => LocalOnlyKey[]
+): Promise<LocalOnlyPersistResult> {
+  const run = async (): Promise<LocalOnlyPersistResult> => {
+    await hydrateLocalOnlyKeys();
+    const previous = localKeysMemoryCache.slice();
+    const next = computeNext(previous);
+
+    if (!isEncryptedIndexedDbVaultSupported()) {
+      localKeysMemoryCache = next.slice();
+      localKeysHydrated = true;
       localKeysVaultPersistent = false;
-    });
+      return { persisted: false, ephemeralOnly: true };
+    }
+
+    try {
+      const { persisted } = await writeEncryptedVaultItems(next);
+      if (!persisted) {
+        localKeysMemoryCache = next.slice();
+        localKeysHydrated = true;
+        localKeysVaultPersistent = false;
+        return { persisted: false, ephemeralOnly: true };
+      }
+      localKeysMemoryCache = next.slice();
+      localKeysHydrated = true;
+      localKeysVaultPersistent = true;
+      return { persisted: true, ephemeralOnly: false };
+    } catch (err) {
+      localKeysMemoryCache = previous;
+      localKeysVaultPersistent = false;
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`Gagal menyimpan API key ke vault terenkripsi IndexedDB: ${reason}`, { cause: err });
+    }
+  };
+
+  const chained = localKeysPersistQueue.then(run, run);
+  // Keep queue settled so a single rejection never poisons subsequent mutations
+  localKeysPersistQueue = chained.catch(() => undefined);
+  return chained;
 }
 
-export function saveLocalOnlyKey(item: LocalOnlyKey): void {
-  const existing = loadLocalOnlyKeys().filter((k) => k.id !== item.id);
-  persistLocalOnlyKeysAsync([item, ...existing]);
+export async function saveLocalOnlyKey(item: LocalOnlyKey): Promise<LocalOnlyPersistResult> {
+  return enqueueLocalKeyMutation((current) => [item, ...current.filter((k) => k.id !== item.id)]);
 }
 
-export function updateLocalOnlyKey(
+export async function updateLocalOnlyKey(
   id: string,
   patch: Partial<Omit<LocalOnlyKey, 'id' | 'createdAt'>>
-): void {
-  const updated = loadLocalOnlyKeys().map((k) => {
-    if (k.id !== id) return k;
-    const nextApiKey = typeof patch.apiKey === 'string' && patch.apiKey ? patch.apiKey : k.apiKey;
-    return {
-      ...k,
-      ...patch,
-      apiKey: nextApiKey,
-      keyLast4: nextApiKey.slice(-4),
-    };
-  });
-  persistLocalOnlyKeysAsync(updated);
+): Promise<LocalOnlyPersistResult> {
+  return enqueueLocalKeyMutation((current) =>
+    current.map((k) => {
+      if (k.id !== id) return k;
+      const nextApiKey = typeof patch.apiKey === 'string' && patch.apiKey ? patch.apiKey : k.apiKey;
+      return {
+        ...k,
+        ...patch,
+        apiKey: nextApiKey,
+        keyLast4: nextApiKey.slice(-4),
+      };
+    })
+  );
 }
 
-export function removeLocalOnlyKey(id: string): void {
-  const existing = loadLocalOnlyKeys().filter((k) => k.id !== id);
-  persistLocalOnlyKeysAsync(existing);
+export async function removeLocalOnlyKey(id: string): Promise<LocalOnlyPersistResult> {
+  return enqueueLocalKeyMutation((current) => current.filter((k) => k.id !== id));
 }

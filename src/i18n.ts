@@ -356,6 +356,10 @@ export const COPY = {
     localOnlyToggleLabel: 'Simpan hanya di perangkat ini (IndexedDB terenkripsi WebCrypto)',
     localOnlyWarningNotice:
       'Key tidak disimpan di database server dan dienkripsi menggunakan WebCrypto AES-256-GCM (kunci non-extractable) di IndexedDB browser. Tetap terikat ke profil browser ini dan rentan jika terjadi XSS origin sama.',
+    localOnlyUnsupportedNotice:
+      'Browser ini tidak mendukung IndexedDB atau WebCrypto. Key hanya akan disimpan sementara di memori tab aktif (hilang saat halaman dimuat ulang) dan tidak pernah ditulis plaintext ke localStorage.',
+    localOnlyEphemeralSavedNotice:
+      'Key aktif hanya di memori sesi tab ini karena IndexedDB/WebCrypto tidak tersedia di browser Anda.',
     localOnlyBadge: 'Hanya di perangkat',
     getKeyLink: 'Buat key',
     connectedCount: 'key terhubung',
@@ -862,6 +866,10 @@ export const COPY = {
     localOnlyToggleLabel: 'Store on this device only (WebCrypto-encrypted IndexedDB)',
     localOnlyWarningNotice:
       'The key skips server database storage and is encrypted with WebCrypto AES-256-GCM (non-extractable key) in browser IndexedDB. Still bound to this browser profile and exposed to same-origin XSS.',
+    localOnlyUnsupportedNotice:
+      'This browser does not support IndexedDB or WebCrypto. The key will be held in active tab memory only (cleared on reload) and is never written in plaintext to localStorage.',
+    localOnlyEphemeralSavedNotice:
+      'Key is active in this tab memory only because IndexedDB/WebCrypto is unavailable in your browser.',
     localOnlyBadge: 'Device only',
     getKeyLink: 'Get key',
     connectedCount: 'connected',

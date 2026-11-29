@@ -5,13 +5,16 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { chromium, type Browser } from 'playwright-core';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 
 function resolveChromiumExecutable(): string {
   const candidates = [
     process.env.CHROMIUM_PATH,
     '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
     '/ms-playwright/chromium_headless_shell-1247/chrome-headless-shell-linux64/chrome-headless-shell',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
   ].filter((p): p is string => Boolean(p && p.trim()));
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) return candidate;
@@ -52,6 +55,42 @@ async function waitForHealth(baseUrl: string, timeoutMs = 20_000): Promise<void>
     await new Promise((r) => setTimeout(r, 200));
   }
   throw new Error(`CARMEN server failed healthcheck within ${timeoutMs}ms: ${String(lastErr)}`);
+}
+
+async function openTrackedPage(
+  browser: Browser,
+  options: { initScript?: string; ignore401?: boolean } = {}
+): Promise<{ context: BrowserContext; page: Page; pageErrors: string[]; fatalConsoleErrors: string[] }> {
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    colorScheme: 'dark',
+  });
+  if (options.initScript) {
+    await context.addInitScript(options.initScript);
+  }
+  const page = await context.newPage();
+  const pageErrors: string[] = [];
+  const fatalConsoleErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      const text = msg.text();
+      if (options.ignore401 && text.includes('401')) return;
+      fatalConsoleErrors.push(text);
+    }
+  });
+  return { context, page, pageErrors, fatalConsoleErrors };
+}
+
+async function registerAndSkipOnboarding(page: Page, baseUrl: string, email: string, name: string): Promise<void> {
+  await page.goto(baseUrl, { waitUntil: 'networkidle' });
+  await page.locator('[role="tab"]', { hasText: /Daftar|Register/i }).click();
+  await page.fill('#auth-name', name);
+  await page.fill('#auth-email', email);
+  await page.fill('#auth-password', 'SecretPass123!');
+  await page.click('button[type="submit"]');
+  await page.getByRole('button', { name: /Lewati dulu|Skip for now/i }).click();
+  await page.locator('h1').waitFor({ state: 'visible', timeout: 8000 });
 }
 
 describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
@@ -108,29 +147,13 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('verifies auth fail-closed UI, registration, session persistence, local-only key storage, Monaco code edit + live preview iframe, Self-Hosted deploy, and mobile layout', async () => {
+  it('Scenario 1: Auth fail-closed UI, design tokens, negative login handling, registration, and session reload persistence', async () => {
     assert.ok(browser);
-    const context = await browser.newContext({
-      viewport: { width: 1440, height: 900 },
-      colorScheme: 'dark',
-    });
-    const page = await context.newPage();
-
-    const pageErrors: string[] = [];
-    const fatalConsoleErrors: string[] = [];
-    page.on('pageerror', (err) => pageErrors.push(err.message));
-    page.on('console', (msg) => {
-      if (msg.type() === 'error') {
-        const text = msg.text();
-        // Ignore expected HTTP 401 notice generated during deliberate wrong-password negative check
-        if (!text.includes('401')) fatalConsoleErrors.push(text);
-      }
-    });
-
+    const { context, page, pageErrors, fatalConsoleErrors } = await openTrackedPage(browser, { ignore401: true });
     try {
       await page.goto(baseUrl, { waitUntil: 'networkidle' });
 
-      // 1) Obsidian + Crimson theme tokens & F-07 Magic Link tab hidden when emailEnabled === false
+      // Obsidian + Crimson theme tokens & F-07 Magic Link tab hidden when emailEnabled === false
       const themeTokens = await page.evaluate(() => {
         const cs = getComputedStyle(document.documentElement);
         return {
@@ -146,27 +169,38 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
       const tabTexts = await page.locator('[role="tab"]').allInnerTexts();
       assert.equal(tabTexts.some((t) => /magic/i.test(t)), false, 'Magic Link tab must be hidden when emailEnabled=false');
 
-      // 2) Negative login error handling
+      // Negative login error handling
       await page.fill('#auth-email', 'nonexistent-e2e@example.com');
       await page.fill('#auth-password', 'wrongpass123');
       await page.click('button[type="submit"]');
       await page.locator('[role="alert"]').waitFor({ state: 'visible', timeout: 8000 });
 
-      // 3) Register new account & skip provider onboarding
+      // Register new account & skip provider onboarding
       await page.locator('[role="tab"]', { hasText: /Daftar|Register/i }).click();
-      await page.fill('#auth-name', 'E2E Tester');
-      await page.fill('#auth-email', 'e2e-user@example.com');
+      await page.fill('#auth-name', 'E2E Auth Tester');
+      await page.fill('#auth-email', 'e2e-auth@example.com');
       await page.fill('#auth-password', 'SecretPass123!');
       await page.click('button[type="submit"]');
-
       await page.getByRole('button', { name: /Lewati dulu|Skip for now/i }).click();
       await page.locator('h1').waitFor({ state: 'visible', timeout: 8000 });
 
-      // 4) Reload & verify session persists across browser reload
+      // Reload & verify session persists across browser reload
       await page.reload({ waitUntil: 'networkidle' });
       await page.locator('nav').waitFor({ state: 'visible', timeout: 8000 });
 
-      // 5) F-13 Local-Only API Key flow in Settings (persists in localStorage, zero server DB rows)
+      assert.deepEqual(pageErrors, [], `Unexpected pageerror(s): ${pageErrors.join(' | ')}`);
+      assert.deepEqual(fatalConsoleErrors, [], `Unexpected console.error(s): ${fatalConsoleErrors.join(' | ')}`);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('Scenario 2: Encrypted local-only API key vault (WebCrypto AES-256-GCM + IndexedDB), zero plaintext localStorage, reload decryption, and deletion', async () => {
+    assert.ok(browser);
+    const { context, page, pageErrors, fatalConsoleErrors } = await openTrackedPage(browser);
+    try {
+      await registerAndSkipOnboarding(page, baseUrl, 'e2e-vault@example.com', 'E2E Vault Tester');
+
       await page.locator('nav button', { hasText: /Pengaturan|Settings/i }).first().click();
       await page.getByRole('button', { name: /Tambah Custom Provider|Add Custom Provider/i }).first().click();
       await page.fill('#prov-label', 'E2E Device Provider');
@@ -174,38 +208,193 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
       await page.fill('#prov-models', 'e2e-custom-chat');
       await page.fill('#prov-apikey', 'sk-e2e-device-secret-9999');
       await page.getByLabel(/Simpan hanya di perangkat ini|Store on this device only/i).check();
-      await page.locator('text=/localStorage/i').first().waitFor({ state: 'visible' });
+
+      // Verify real WebCrypto/IndexedDB notice is displayed (not legacy localStorage copy)
+      const noticeText = await page.locator('[data-testid="local-only-vault-notice"]').innerText();
+      assert.match(noticeText, /WebCrypto|IndexedDB|AES-256-GCM/i);
+
       await page.locator('form button[type="submit"]').click();
-
-      await page.locator('text=E2E Device Provider').first().waitFor({ state: 'visible', timeout: 5000 });
+      await page.locator('text=E2E Device Provider').first().waitFor({ state: 'visible', timeout: 8000 });
       await page.locator('text=/Hanya di perangkat|Device only/i').first().waitFor({ state: 'visible', timeout: 5000 });
+      await page.locator('text=••••9999').first().waitFor({ state: 'visible', timeout: 5000 });
 
-      const localStorageRaw = await page.evaluate(() => localStorage.getItem('carmen_local_only_keys_v1'));
-      assert.ok(localStorageRaw && localStorageRaw.includes('E2E Device Provider'));
+      // 1) Zero plaintext in localStorage
+      const legacyLocalStorageRaw = await page.evaluate(() => localStorage.getItem('carmen_local_only_keys_v1'));
+      assert.equal(legacyLocalStorageRaw, null, 'Local-only key must NEVER be stored in plaintext localStorage');
 
+      // 2) Inspect real IndexedDB vault: non-extractable CryptoKey + encrypted ciphertext without plaintext secret
+      const idbInspection = await page.evaluate(async () => {
+        return await new Promise<{
+          keyExists: boolean;
+          keyExtractable: boolean | null;
+          payloadVersion: number | null;
+          ivLen: number;
+          ctLen: number;
+          containsPlaintextSecret: boolean;
+        }>((resolve, reject) => {
+          const req = indexedDB.open('carmen_local_key_vault_v1', 1);
+          req.onerror = () => reject(req.error || new Error('open failed'));
+          req.onsuccess = () => {
+            const db = req.result;
+            const tx = db.transaction(['crypto_keys', 'encrypted_payloads'], 'readonly');
+            const keyReq = tx.objectStore('crypto_keys').get('device_aes_gcm_key');
+            const payloadReq = tx.objectStore('encrypted_payloads').get('local_only_provider_keys');
+            tx.oncomplete = () => {
+              const keyObj = keyReq.result as CryptoKey | undefined;
+              const payload = payloadReq.result as { v?: number; ivB64?: string; ctB64?: string } | undefined;
+              const serialized = JSON.stringify(payload || {});
+              db.close();
+              resolve({
+                keyExists: Boolean(keyObj),
+                keyExtractable: keyObj ? Boolean(keyObj.extractable) : null,
+                payloadVersion: typeof payload?.v === 'number' ? payload.v : null,
+                ivLen: payload?.ivB64?.length ?? 0,
+                ctLen: payload?.ctB64?.length ?? 0,
+                containsPlaintextSecret: serialized.includes('sk-e2e-device-secret-9999'),
+              });
+            };
+            tx.onerror = () => {
+              db.close();
+              reject(tx.error || new Error('tx failed'));
+            };
+          };
+        });
+      });
+
+      assert.equal(idbInspection.keyExists, true, 'Non-extractable CryptoKey must be stored in IndexedDB');
+      assert.equal(idbInspection.keyExtractable, false, 'Vault CryptoKey MUST be non-extractable');
+      assert.equal(idbInspection.payloadVersion, 1);
+      assert.ok(idbInspection.ivLen >= 16);
+      assert.ok(idbInspection.ctLen > 20);
+      assert.equal(idbInspection.containsPlaintextSecret, false, 'Ciphertext must never contain plaintext API key');
+
+      // 3) Zero rows written to server DB
       const serverDbKeys = await page.evaluate(async () => {
-        const token = sessionStorage.getItem('carmen_session_token');
-        const headers: Record<string, string> = {};
-        if (token) headers.Authorization = `Bearer ${token}`;
-        const r = await fetch('/api/providers/keys', { credentials: 'include', headers });
+        const r = await fetch('/api/providers/keys', { credentials: 'include' });
         return r.json();
       });
       assert.equal((serverDbKeys.keys as unknown[]).length, 0, 'Local-only key must NOT be written to server DB');
 
-      // Reload & confirm local-only key survives reload
+      // 4) Reload & confirm encrypted key is decrypted back into UI
       await page.reload({ waitUntil: 'networkidle' });
       await page.locator('nav button', { hasText: /Pengaturan|Settings/i }).first().click();
-      await page.locator('text=E2E Device Provider').first().waitFor({ state: 'visible', timeout: 5000 });
+      await page.locator('text=E2E Device Provider').first().waitFor({ state: 'visible', timeout: 8000 });
+      await page.locator('text=••••9999').first().waitFor({ state: 'visible', timeout: 5000 });
 
-      // 6) Create first project from Home & verify Workspace Code Edit + Save + Live Preview iframe + Self-Hosted Deploy
-      await page.locator('nav button', { hasText: /Beranda|Home/i }).first().click();
+      // 5) Delete local-only key & confirm deletion persists across reload
+      await page.getByRole('button', { name: /(Hapus|Delete) E2E Device Provider/i }).click();
+      await page.getByRole('button', { name: /^(Hapus key|Delete key)$/i }).click();
+      await page.getByText('E2E Device Provider', { exact: true }).waitFor({ state: 'hidden', timeout: 8000 });
+
+      await page.reload({ waitUntil: 'networkidle' });
+      await page.locator('nav button', { hasText: /Pengaturan|Settings/i }).first().click();
+      assert.equal(await page.getByText('E2E Device Provider', { exact: true }).count(), 0);
+
+      assert.deepEqual(pageErrors, [], `Unexpected pageerror(s): ${pageErrors.join(' | ')}`);
+      assert.deepEqual(fatalConsoleErrors, [], `Unexpected console.error(s): ${fatalConsoleErrors.join(' | ')}`);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('Scenario 3: Unsupported browser without IndexedDB/WebCrypto falls back to ephemeral memory with clear warning and zero plaintext localStorage', async () => {
+    assert.ok(browser);
+    const disableVaultScript = `
+      Object.defineProperty(window, 'indexedDB', { value: undefined, configurable: true, writable: true });
+    `;
+    const { context, page, pageErrors, fatalConsoleErrors } = await openTrackedPage(browser, {
+      initScript: disableVaultScript,
+    });
+    try {
+      await registerAndSkipOnboarding(page, baseUrl, 'e2e-unsupported@example.com', 'E2E Unsupported Tester');
+
+      await page.locator('nav button', { hasText: /Pengaturan|Settings/i }).first().click();
+      await page.getByRole('button', { name: /Tambah Custom Provider|Add Custom Provider/i }).first().click();
+      await page.fill('#prov-label', 'Ephemeral Provider');
+      await page.fill('#prov-baseurl', 'https://api.example.com/v1');
+      await page.fill('#prov-models', 'ephemeral-chat');
+      await page.fill('#prov-apikey', 'sk-ephemeral-only-8888');
+      await page.getByLabel(/Simpan hanya di perangkat ini|Store on this device only/i).check();
+
+      // Modal notice must explain browser lacks IndexedDB/WebCrypto and will use ephemeral tab memory
+      const unsupportedNotice = await page.locator('[data-testid="local-only-vault-notice"]').innerText();
+      assert.match(unsupportedNotice, /tidak mendukung|does not support/i);
+
+      await page.locator('form button[type="submit"]').click();
+      await page.locator('text=Ephemeral Provider').first().waitFor({ state: 'visible', timeout: 8000 });
+      await page.locator('[data-testid="settings-vault-notice"]').waitFor({ state: 'visible', timeout: 5000 });
+
+      // Must never fall back to plaintext localStorage
+      const lsRaw = await page.evaluate(() => localStorage.getItem('carmen_local_only_keys_v1'));
+      assert.equal(lsRaw, null, 'Unsupported browser must never persist plaintext API key in localStorage');
+
+      // Reload clears ephemeral-only key cleanly
+      await page.reload({ waitUntil: 'networkidle' });
+      await page.locator('nav button', { hasText: /Pengaturan|Settings/i }).first().click();
+      assert.equal(await page.locator('text=Ephemeral Provider').count(), 0);
+
+      assert.deepEqual(pageErrors, [], `Unexpected pageerror(s): ${pageErrors.join(' | ')}`);
+      assert.deepEqual(fatalConsoleErrors, [], `Unexpected console.error(s): ${fatalConsoleErrors.join(' | ')}`);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('Scenario 4: IndexedDB persistence failure surfaces error alert, keeps modal open, and prevents phantom saved key', async () => {
+    assert.ok(browser);
+    const injectWriteFailureScript = `
+      const origPut = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (...args) {
+        if (this && this.name === 'encrypted_payloads') {
+          throw new DOMException('Simulated QuotaExceededError', 'QuotaExceededError');
+        }
+        return origPut.apply(this, args);
+      };
+    `;
+    const { context, page, pageErrors, fatalConsoleErrors } = await openTrackedPage(browser, {
+      initScript: injectWriteFailureScript,
+    });
+    try {
+      await registerAndSkipOnboarding(page, baseUrl, 'e2e-persist-fail@example.com', 'E2E Persist Fail');
+
+      await page.locator('nav button', { hasText: /Pengaturan|Settings/i }).first().click();
+      await page.getByRole('button', { name: /Tambah Custom Provider|Add Custom Provider/i }).first().click();
+      await page.fill('#prov-label', 'Doomed Provider');
+      await page.fill('#prov-baseurl', 'https://api.example.com/v1');
+      await page.fill('#prov-models', 'doomed-chat');
+      await page.fill('#prov-apikey', 'sk-doomed-7777');
+      await page.getByLabel(/Simpan hanya di perangkat ini|Store on this device only/i).check();
+      await page.locator('form button[type="submit"]').click();
+
+      // Persistence failure MUST show visible error alert inside modal and keep form open
+      const formAlert = page.locator('form [role="alert"]').first();
+      await formAlert.waitFor({ state: 'visible', timeout: 8000 });
+      const alertText = await formAlert.innerText();
+      assert.match(alertText, /IndexedDB|QuotaExceededError|Gagal menyimpan/i);
+      assert.equal(await page.locator('#prov-label').isVisible(), true, 'Modal must stay open when persistence fails');
+
+      // Close modal and verify no phantom key was added to provider list
+      await page.getByRole('button', { name: /Batal|Cancel/i }).first().click();
+      assert.equal(await page.locator('text=Doomed Provider').count(), 0, 'Failed write must not leave phantom key in UI');
+
+      assert.deepEqual(pageErrors, [], `Unexpected pageerror(s): ${pageErrors.join(' | ')}`);
+      assert.deepEqual(fatalConsoleErrors, [], `Unexpected console.error(s): ${fatalConsoleErrors.join(' | ')}`);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('Scenario 5: Workspace Monaco code edit, Save, Live Preview iframe DOM verification, Self-Hosted deploy, and Desktop/Mobile layout', async () => {
+    assert.ok(browser);
+    const { context, page, pageErrors, fatalConsoleErrors } = await openTrackedPage(browser);
+    try {
+      await registerAndSkipOnboarding(page, baseUrl, 'e2e-workspace@example.com', 'E2E Workspace Tester');
+
       await page.getByRole('button', { name: /Buat Proyek Pertama|Create First Project/i }).first().click();
-
       await page.locator('[role="tab"]', { hasText: /Kode|Code/i }).first().waitFor({ state: 'visible', timeout: 10_000 });
       await page.locator('[role="tab"]', { hasText: /Kode|Code/i }).first().click();
       await page.locator('[data-testid="vscode-code-pane"]').waitFor({ state: 'visible', timeout: 15_000 });
 
-      // Wait for Monaco editor lines to mount cleanly, ensure index.html is active, replace content, and save
       const indexTreeBtn = page.locator('[data-testid="vscode-code-pane"] [role="tree"] button', { hasText: 'index.html' }).first();
       if (await indexTreeBtn.isVisible().catch(() => false)) {
         await indexTreeBtn.click();
@@ -253,23 +442,19 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
       const headingText = await previewFrame.locator('#e2e-preview-ok').innerText();
       assert.equal(headingText.trim(), 'E2E Live Preview Verified');
 
-      // 7) Deploy modal -> generate Self-Hosted config
+      // Deploy modal -> generate Self-Hosted config
       await page.getByRole('button', { name: 'Deploy' }).first().click();
       await page.getByRole('button', { name: /Buat Konfigurasi Self-Hosted|Generate Self-Hosted Config/i }).click();
       await page.locator('text=Dockerfile').first().waitFor({ state: 'visible', timeout: 10_000 });
       await page.getByRole('button', { name: /Tutup|Close/i }).first().click();
 
-      // 8) Desktop & Mobile zero horizontal overflow check
-      const desktopOverflow = await page.evaluate(
-        () => document.documentElement.scrollWidth > window.innerWidth
-      );
+      // Desktop & Mobile zero horizontal overflow check
+      const desktopOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
       assert.equal(desktopOverflow, false, 'Desktop 1440px viewport must not horizontally overflow');
 
       await page.setViewportSize({ width: 390, height: 844 });
       await page.waitForTimeout(250);
-      const mobileOverflow = await page.evaluate(
-        () => document.documentElement.scrollWidth > window.innerWidth
-      );
+      const mobileOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
       assert.equal(mobileOverflow, false, 'Mobile 390px viewport must not horizontally overflow');
 
       assert.deepEqual(pageErrors, [], `Unexpected pageerror(s): ${pageErrors.join(' | ')}`);
