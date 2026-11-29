@@ -106,8 +106,26 @@ test('Real OS-level sandbox isolates PID, masks host DATA_DIR & source files, bl
       scriptPath,
       [
         'import fs from "node:fs";',
+        'let pid1Cmdline = null;',
+        'try {',
+        '  pid1Cmdline = fs.readFileSync("/proc/1/cmdline", "utf8").replace(/\\0+/g, " ").trim();',
+        '} catch {',
+        '  pid1Cmdline = null;',
+        '}',
+        'let procPids = [];',
+        'try {',
+        '  procPids = fs',
+        '    .readdirSync("/proc")',
+        '    .filter((entry) => /^\\d+$/.test(entry))',
+        '    .map((entry) => Number(entry));',
+        '} catch {',
+        '  procPids = [];',
+        '}',
         'const result = {',
         '  pid: process.pid,',
+        '  ppid: process.ppid,',
+        '  pid1Cmdline,',
+        '  procPids,',
         '  hasMasterKey: Boolean(process.env.CARMEN_MASTER_KEY),',
         `  canReadHostServer: fs.existsSync(${JSON.stringify(hostServerPath)}),`,
         `  canReadHostDb: fs.existsSync(${JSON.stringify(hostDbPath)}),`,
@@ -137,6 +155,9 @@ test('Real OS-level sandbox isolates PID, masks host DATA_DIR & source files, bl
     assert.equal(res.ok, true, `Isolated execution failed: ${res.stderr}`);
     const parsed = JSON.parse(res.stdout.trim()) as {
       pid: number;
+      ppid: number;
+      pid1Cmdline: string | null;
+      procPids: number[];
       hasMasterKey: boolean;
       canReadHostServer: boolean;
       canReadHostDb: boolean;
@@ -147,7 +168,41 @@ test('Real OS-level sandbox isolates PID, masks host DATA_DIR & source files, bl
     assert.equal(parsed.cwdReadable, true, 'Project workspace files must be accessible');
 
     if (caps.osLevelIsolation) {
-      assert.equal(parsed.pid, 1, 'Process must run in isolated PID namespace (PID 1)');
+      if (!caps.pidIsolated) {
+        await t.test('PID namespace isolation', (st) => {
+          st.skip(`PID namespace isolation is not active for sandbox driver=${caps.driver}`);
+        });
+      } else if (caps.driver === 'docker' || caps.driver === 'podman') {
+        // Container driver runs with `--init` (docker-init/tini/catatonit) as PID 1 inside
+        // an isolated PID namespace so zombies are reaped and signals propagate cleanly;
+        // the user entrypoint executes as a direct child of PID 1 (e.g. PID 7).
+        const initOwnsPid1 =
+          parsed.ppid === 1 &&
+          typeof parsed.pid1Cmdline === 'string' &&
+          parsed.pid1Cmdline.includes('probe.mjs') &&
+          /(?:docker-init|\/init\b|tini|catatonit)/i.test(parsed.pid1Cmdline);
+        assert.ok(
+          parsed.pid === 1 || initOwnsPid1,
+          `Container process must run in isolated PID namespace (PID 1 or child of --init PID 1); got pid=${parsed.pid}, ppid=${parsed.ppid}, pid1Cmdline=${JSON.stringify(parsed.pid1Cmdline)}`
+        );
+        assert.ok(
+          parsed.procPids.includes(1) && parsed.procPids.includes(parsed.pid) && parsed.procPids.length <= 4,
+          `Container /proc must only expose isolated namespace PIDs; got ${JSON.stringify(parsed.procPids)}`
+        );
+        if (process.pid !== 1 && process.pid !== parsed.pid) {
+          assert.equal(
+            parsed.procPids.includes(process.pid),
+            false,
+            `Host test runner PID ${process.pid} must not be visible inside isolated container PID namespace`
+          );
+        }
+      } else {
+        assert.equal(parsed.pid, 1, 'Process must run in isolated PID namespace (PID 1)');
+        assert.ok(
+          parsed.procPids.includes(1) && parsed.procPids.length <= 4,
+          `Isolated PID namespace /proc must hide host processes; got ${JSON.stringify(parsed.procPids)}`
+        );
+      }
       assert.equal(parsed.canReadHostServer, false, 'Host server.ts must be masked inside namespace');
       assert.equal(parsed.canReadHostDb, false, 'Host SQLite database must be masked inside namespace');
     }
@@ -329,6 +384,12 @@ test('getSandboxResourceLimits and buildContainerRunArgs enforce CPU/RAM quotas,
     memoryLimitMb: custom.memoryLimitMb,
   });
 
+  assert.ok(args.includes('--init'), 'Container must run --init as PID 1 reaper inside isolated PID namespace');
+  assert.equal(
+    args.some((a) => a === '--pid=host' || a.startsWith('--pid=host')),
+    false,
+    'Container must never share host PID namespace'
+  );
   assert.ok(args.includes('--read-only'));
   assert.ok(args.includes('--cap-drop=ALL'));
   assert.ok(args.includes('--security-opt=no-new-privileges:true'));
