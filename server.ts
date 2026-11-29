@@ -41,11 +41,30 @@ import { listEngineeringRoles } from './server/agent/roles';
 import {
   cancelEngineeringWorkflowAsync,
   createEngineeringWorkflowAsync,
+  executeEngineeringWorkflowAsync,
   getEngineeringWorkflowAsync,
   listEngineeringWorkflowsAsync,
   resumeEngineeringWorkflowAsync,
   updateWorkflowStateAsync,
 } from './server/agent/workflowEngine';
+import {
+  GitStorageQuotaError,
+  commitProjectChangesAsync,
+  connectProjectGitHubRemoteAsync,
+  createGitHubPullRequestAsync,
+  createOrSwitchGitBranchAsync,
+  deleteUserGitHubTokenAsync,
+  getProjectGitDiffAsync,
+  getProjectGitLogAsync,
+  getProjectGitStatusAsync,
+  getUserGitHubConnectionAsync,
+  getUserGitHubSecretsForScrubAsync,
+  importGitHubRepositoryAsync,
+  pullProjectFromGitHubAsync,
+  pushProjectToGitHubAsync,
+  rollbackProjectToCommitAsync,
+  saveUserGitHubTokenAsync,
+} from './server/git/gitService';
 import { providerHealthMonitor, type RouteCandidate } from './server/agent/router';
 import { validateRedisConfiguration } from './server/runtime/redisConfig';
 import {
@@ -539,6 +558,14 @@ const importRateLimiter = createCategoryRateLimiter({
   errorMessage: 'Batas permintaan impor ZIP tercapai. Coba lagi beberapa menit lagi.',
 });
 
+const gitNetworkRateLimiter = createCategoryRateLimiter({
+  category: 'git_network',
+  windowMs: 5 * 60_000,
+  getMax: () => readRateLimitNumber('CARMEN_GIT_NET_RATE_LIMIT_PER_5M', 30, 5, 500),
+  keyBy: 'userOrIp',
+  errorMessage: 'Batas permintaan sinkronisasi GitHub tercapai. Tunggu beberapa menit sebelum mencoba lagi.',
+});
+
 const skillWriteRateLimiter = createCategoryRateLimiter({
   category: 'skill_write',
   windowMs: 60_000,
@@ -968,6 +995,8 @@ async function getAllUserSecrets(userId: string): Promise<string[]> {
       }
     }
   }
+  const ghSecrets = await getUserGitHubSecretsForScrubAsync(userId);
+  if (ghSecrets.length > 0) secrets.push(...ghSecrets);
   for (const p of listAvailablePlatformFallbackProviders()) {
     const cfg = buildPlatformFallbackAdapterConfig(p.provider);
     if (cfg) secrets.push(...getSecretsToScrub(cfg));
@@ -2719,26 +2748,42 @@ app.post('/api/projects/import-zip', requireAuth, importRateLimiter, importZipJs
 
 app.patch('/api/projects/:id', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
   const existing = req.project!;
-  const { name, archived, rules } = req.body as {
+  const { name, archived, rules, lockedPaths } = req.body as {
     name?: string;
     archived?: boolean;
     rules?: string;
+    lockedPaths?: unknown;
   };
+
+  let nextLockedJson = String(existing.locked_paths_json || '[]');
+  if (Array.isArray(lockedPaths)) {
+    const cleaned = Array.from(
+      new Set(
+        lockedPaths
+          .filter((v): v is string => typeof v === 'string')
+          .map((p) => normalizeProjectPath(p.replace(/\/+$/, '')))
+          .filter((p): p is string => Boolean(p))
+      )
+    ).slice(0, 100);
+    nextLockedJson = JSON.stringify(cleaned);
+  }
 
   await asyncDb.run(
     `UPDATE projects SET
       name = ?,
       archived = ?,
       rules = ?,
+      locked_paths_json = ?,
       updated_at = datetime('now')
      WHERE id = ? AND user_id = ?`,
     typeof name === 'string' ? name.trim().slice(0, 80) || String(existing.name) : String(existing.name),
     dbBool(asyncDb.dialect, archived !== undefined ? Boolean(archived) : toBooleanFlag(existing.archived)),
     rules !== undefined ? String(rules).slice(0, 10_000) : String(existing.rules || ''),
+    nextLockedJson,
     req.params.id,
     req.user!.id
   );
-  return res.json({ ok: true });
+  return res.json({ ok: true, lockedPaths: parseJsonColumn<string[]>(nextLockedJson, []) });
 }));
 
 app.post('/api/projects/:id/duplicate', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
@@ -2866,6 +2911,7 @@ app.get('/api/projects/:id/workspace', requireAuth, requireProjectOwner, asyncHa
       rules: String(proj.rules || ''),
       fileCount: files.length,
       versionCount: versions.length,
+      lockedPaths: parseJsonColumn<string[]>(proj.locked_paths_json, []),
       createdAt: toIsoTimestamp(proj.created_at),
       updatedAt: toIsoTimestamp(proj.updated_at),
     },
@@ -3754,6 +3800,170 @@ app.get('/api/projects/:id/workflows/:workflowId', requireAuth, requireProjectOw
   return res.json({ workflow });
 }));
 
+app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, requireProjectOwner, chatRateLimiter, asyncHandler(async (req: AuthedRequest, res) => {
+  if (hasActiveSession(req.params.id)) {
+    return res.status(409).json({
+      error: 'Sesi AI sedang berjalan untuk proyek ini. Tunggu hingga selesai atau hentikan sesi terlebih dahulu.',
+      code: 'AGENT_SESSION_ACTIVE',
+    });
+  }
+  const runtimeBudget = computeRuntimeResourceBudget();
+  if (getActiveSessionCount() >= runtimeBudget.maxConcurrentAgentSessions) {
+    return res.status(429).json({
+      error: `Kapasitas sesi AI bersamaan penuh (${getActiveSessionCount()}/${runtimeBudget.maxConcurrentAgentSessions}).`,
+      code: 'AGENT_CAPACITY_EXCEEDED',
+    });
+  }
+
+  const wf = await getEngineeringWorkflowAsync(req.params.id, req.params.workflowId);
+  if (!wf) {
+    return res.status(404).json({ error: 'Workflow proyek tidak ditemukan.' });
+  }
+  if (wf.status === 'cancelled' || wf.status === 'rolled_back') {
+    return res.status(409).json({ error: `Workflow berstatus "${wf.status}" tidak dapat dijalankan.` });
+  }
+
+  const body = req.body && typeof req.body === 'object'
+    ? (req.body as { providerKeyId?: string; modelId?: string; maxTasksPerRun?: number })
+    : {};
+
+  const userByokConfigs = await getUserByokAdapterConfigs(req.user!.id);
+  const adapterConfig = resolveEffectiveProviderConfig({
+    userByokConfigs,
+    requestedProviderKeyId: typeof body.providerKeyId === 'string' ? body.providerKeyId : undefined,
+  });
+  if (!adapterConfig) {
+    return res.status(400).json({
+      error: 'Belum ada API key provider AI yang terhubung. Hubungkan API key di Pengaturan > Provider & Key sebelum menjalankan workflow.',
+    });
+  }
+
+  if (adapterConfig.providerKeyId.startsWith('key_platform_')) {
+    const quotaCheck = await checkAndReserveSharedKeyQuota(req.user!.id);
+    if (!quotaCheck.ok) {
+      return res.status(429).json({
+        error: quotaCheck.error || 'Kuota harian key platform tercapai.',
+        code: 'SHARED_KEY_QUOTA_EXCEEDED',
+        quota: quotaCheck.summary,
+      });
+    }
+  }
+
+  const defaultModelForProvider =
+    (getCachedModels(adapterConfig.providerKeyId) || []).find((m) => !m.isNonChat)?.id ||
+    adapterConfig.customModels?.[0] ||
+    loadModelCatalog().find((e) => e.provider === adapterConfig.provider)?.modelId ||
+    '';
+  const chosenModel = (typeof body.modelId === 'string' ? body.modelId : '').trim() || defaultModelForProvider;
+  if (!chosenModel) {
+    return res.status(400).json({
+      error: 'Model AI belum dipilih untuk menjalankan workflow.',
+    });
+  }
+
+  const projRow = await asyncDb.get<{ locked_paths_json?: unknown }>(
+    'SELECT locked_paths_json FROM projects WHERE id = ?',
+    req.params.id
+  );
+  let projectLockedPaths: string[] = [];
+  if (projRow?.locked_paths_json) {
+    try {
+      const parsed = typeof projRow.locked_paths_json === 'string'
+        ? JSON.parse(projRow.locked_paths_json)
+        : projRow.locked_paths_json;
+      if (Array.isArray(parsed)) {
+        projectLockedPaths = parsed.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+      }
+    } catch {
+      projectLockedPaths = [];
+    }
+  }
+
+  const maxTasksPerRun =
+    typeof body.maxTasksPerRun === 'number' && Number.isFinite(body.maxTasksPerRun)
+      ? Math.max(1, Math.min(20, Math.floor(body.maxTasksPerRun)))
+      : 4;
+
+  try {
+    await ensureBuiltinSkillsSyncedAsync();
+    const updated = await executeEngineeringWorkflowAsync({
+      projectId: req.params.id,
+      workflowId: wf.id,
+      projectLockedPaths,
+      maxParallel: 1,
+      maxTasksPerRun,
+      activeSecrets: [adapterConfig.apiKey],
+      onCheckpoint: async (label) =>
+        await createVersionSnapshotAsync(req.params.id, null, label.slice(0, 120)),
+      taskExecutor: async ({ task, rolePromptContext }) => {
+        const promptText = [
+          rolePromptContext,
+          `Selesaikan tugas: ${task.title}`,
+          task.description ? `Detail: ${task.description}` : '',
+          task.ownedFiles.length > 0 ? `Fokus pada file: ${task.ownedFiles.join(', ')}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        let hadError = false;
+        let lastErr = '';
+        let buildRan = false;
+        let buildOk = false;
+        let testRan = false;
+        let testOk = false;
+
+        const saved = await runAgentTurn({
+          projectId: req.params.id,
+          userId: req.user!.id,
+          prompt: promptText,
+          mode: 'build',
+          adapterConfig,
+          modelId: chosenModel,
+          sessionId: `wf_${wf.id}_${task.id}_${Date.now()}`,
+          maxSteps: 18,
+          autoVerifyAfterMutation: true,
+          emit: (event, payload) => {
+            if (event === 'error' && payload && typeof payload === 'object') {
+              hadError = true;
+              const p = payload as { message?: unknown; error?: unknown };
+              const msg = typeof p.message === 'string' ? p.message : typeof p.error === 'string' ? p.error : '';
+              if (msg) lastErr = msg;
+            }
+            if (event === 'tool_event' && payload && typeof payload === 'object') {
+              const p = payload as { tool?: string; status?: string };
+              if (p.status === 'success' || p.status === 'error') {
+                if (p.tool === 'build_project' || p.tool === 'validate_project') {
+                  buildRan = true;
+                  buildOk = p.status === 'success';
+                }
+                if (p.tool === 'run_tests') {
+                  testRan = true;
+                  testOk = p.status === 'success';
+                }
+              }
+            }
+          },
+        });
+
+        return {
+          ok: !hadError,
+          summary: (saved.content || `Tugas "${task.title}" selesai dijalankan.`).slice(0, 800),
+          error: hadError ? lastErr || 'Eksekusi agen gagal.' : undefined,
+          buildRan,
+          buildOk,
+          testRan,
+          testOk,
+        };
+      },
+    });
+    return res.json({ workflow: updated });
+  } catch (err) {
+    return res.status(500).json({
+      error: scrubSecrets(err instanceof Error ? err.message : 'Gagal menjalankan workflow.', [adapterConfig.apiKey]),
+    });
+  }
+}));
+
 app.post('/api/projects/:id/workflows/:workflowId/resume', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
   const workflow = await resumeEngineeringWorkflowAsync(req.params.id, req.params.workflowId);
   if (!workflow) {
@@ -3817,6 +4027,309 @@ app.get('/api/projects/:id/engineering-memory', requireAuth, requireProjectOwner
   }
   const memory = await getEngineeringMemoryAsync(req.params.id);
   return res.json({ memory });
+}));
+
+// ============================================================
+// WORKSPACE GIT & GITHUB INTEGRATION (Real Git CLI + Encrypted PAT Vault)
+// ============================================================
+app.get('/api/github/connection', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  const connection = await getUserGitHubConnectionAsync(req.user!.id);
+  return res.json({ connection });
+}));
+
+app.put('/api/github/connection', requireAuth, gitNetworkRateLimiter, asyncHandler(async (req: AuthedRequest, res) => {
+  const body = req.body && typeof req.body === 'object'
+    ? (req.body as { token?: unknown; skipVerify?: unknown })
+    : {};
+  if (typeof body.token !== 'string' || !body.token.trim()) {
+    return res.status(400).json({ error: 'Personal Access Token GitHub wajib diisi.' });
+  }
+  try {
+    const allowSkipVerify = process.env.NODE_ENV === 'test' && body.skipVerify === true;
+    const connection = await saveUserGitHubTokenAsync(req.user!.id, body.token, {
+      verifyWithGitHub: !allowSkipVerify,
+    });
+    return res.json({ connection });
+  } catch (err) {
+    return res.status(400).json({
+      error: scrubSecrets(err instanceof Error ? err.message : 'Gagal menyimpan token GitHub.', [body.token]),
+    });
+  }
+}));
+
+app.delete('/api/github/connection', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  await deleteUserGitHubTokenAsync(req.user!.id);
+  return res.json({ ok: true, connection: await getUserGitHubConnectionAsync(req.user!.id) });
+}));
+
+app.post('/api/projects/import-github', requireAuth, importRateLimiter, asyncHandler(async (req: AuthedRequest, res) => {
+  const countQuota = await checkUserProjectCountQuota(req.user!.id);
+  if (!countQuota.ok) {
+    return res.status(403).json({ error: countQuota.error, code: 'PROJECT_QUOTA_EXCEEDED' });
+  }
+  const body = req.body && typeof req.body === 'object'
+    ? (req.body as { repoUrl?: unknown; branch?: unknown; name?: unknown })
+    : {};
+  if (typeof body.repoUrl !== 'string' || !body.repoUrl.trim()) {
+    return res.status(400).json({ error: 'URL repositori GitHub wajib diisi.' });
+  }
+  try {
+    const imported = await importGitHubRepositoryAsync({
+      userId: req.user!.id,
+      repoUrl: body.repoUrl.trim(),
+      branch: typeof body.branch === 'string' && body.branch.trim() ? body.branch.trim() : undefined,
+      projectName: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : undefined,
+      checkStorageQuota: (bytes) => checkUserStorageQuota(req.user!.id, bytes),
+    });
+    await refreshProjectCodeIndexAsync(imported.projectId).catch(() => {});
+    const proj = await asyncDb.get<Record<string, unknown>>(
+      'SELECT * FROM projects WHERE id = ?',
+      imported.projectId
+    );
+    return res.status(201).json({
+      project: proj
+        ? {
+            id: String(proj.id),
+            name: String(proj.name),
+            type: 'web' as ProjectType,
+            stack: String(proj.stack),
+            archived: toBooleanFlag(proj.archived),
+            rules: String(proj.rules || ''),
+            fileCount: imported.fileCount,
+            versionCount: 0,
+            lockedPaths: [],
+            createdAt: toIsoTimestamp(proj.created_at),
+            updatedAt: toIsoTimestamp(proj.updated_at),
+          }
+        : { id: imported.projectId, name: imported.name },
+      fileCount: imported.fileCount,
+      branch: imported.branch,
+      scrubbedFiles: imported.scrubbedFiles,
+      warning: imported.warning,
+    });
+  } catch (err) {
+    if (err instanceof GitStorageQuotaError) {
+      return res.status(413).json({ error: err.message, code: 'STORAGE_QUOTA_EXCEEDED' });
+    }
+    return res.status(400).json({
+      error: scrubSecrets(
+        err instanceof Error ? err.message : 'Gagal mengimpor repositori GitHub.',
+        await getAllUserSecrets(req.user!.id)
+      ),
+    });
+  }
+}));
+
+app.get('/api/projects/:id/git/status', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  try {
+    const status = await getProjectGitStatusAsync(req.params.id);
+    return res.json({ status });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal membaca status Git.' });
+  }
+}));
+
+app.get('/api/projects/:id/git/diff', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  try {
+    const targetPath = typeof req.query.path === 'string' && req.query.path.trim() ? req.query.path.trim() : undefined;
+    const result = await getProjectGitDiffAsync(req.params.id, targetPath);
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal membaca diff Git.' });
+  }
+}));
+
+app.get('/api/projects/:id/git/log', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  try {
+    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 30;
+    const commits = await getProjectGitLogAsync(req.params.id, Number.isFinite(limit) ? limit : 30);
+    return res.json({ commits });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal membaca riwayat commit.' });
+  }
+}));
+
+app.post('/api/projects/:id/git/commit', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  if (hasActiveSession(req.params.id)) {
+    return res.status(409).json({
+      error: 'Sesi AI sedang berjalan untuk proyek ini. Tunggu hingga selesai sebelum membuat commit.',
+      code: 'AGENT_SESSION_ACTIVE',
+    });
+  }
+  const body = req.body && typeof req.body === 'object' ? (req.body as { message?: unknown }) : {};
+  if (typeof body.message !== 'string' || body.message.trim().length < 2) {
+    return res.status(400).json({ error: 'Pesan commit minimal 2 karakter.' });
+  }
+  try {
+    const result = await commitProjectChangesAsync({
+      projectId: req.params.id,
+      message: body.message.trim(),
+      authorName: req.user?.name || 'CARMEN Developer',
+      authorEmail: req.user?.email || 'developer@carmen.local',
+    });
+    const status = await getProjectGitStatusAsync(req.params.id);
+    return res.json({ ...result, status });
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal membuat commit.' });
+  }
+}));
+
+app.post('/api/projects/:id/git/branch', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  if (hasActiveSession(req.params.id)) {
+    return res.status(409).json({
+      error: 'Sesi AI sedang berjalan untuk proyek ini. Tunggu hingga selesai sebelum berpindah branch.',
+      code: 'AGENT_SESSION_ACTIVE',
+    });
+  }
+  const body = req.body && typeof req.body === 'object'
+    ? (req.body as { branch?: unknown; createNew?: unknown })
+    : {};
+  if (typeof body.branch !== 'string' || !body.branch.trim()) {
+    return res.status(400).json({ error: 'Nama branch wajib diisi.' });
+  }
+  try {
+    const result = await createOrSwitchGitBranchAsync({
+      projectId: req.params.id,
+      branchName: body.branch.trim(),
+      createNew: body.createNew === true,
+    });
+    invalidatePreviewCache(req.params.id);
+    await refreshProjectCodeIndexAsync(req.params.id).catch(() => {});
+    const status = await getProjectGitStatusAsync(req.params.id);
+    return res.json({ ...result, status });
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal berpindah branch.' });
+  }
+}));
+
+app.post('/api/projects/:id/git/rollback', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  if (hasActiveSession(req.params.id)) {
+    return res.status(409).json({
+      error: 'Sesi AI sedang berjalan untuk proyek ini. Tunggu hingga selesai sebelum rollback Git.',
+      code: 'AGENT_SESSION_ACTIVE',
+    });
+  }
+  const body = req.body && typeof req.body === 'object' ? (req.body as { commitHash?: unknown }) : {};
+  if (typeof body.commitHash !== 'string' || !body.commitHash.trim()) {
+    return res.status(400).json({ error: 'Hash commit wajib diisi.' });
+  }
+  try {
+    await createVersionSnapshotAsync(req.params.id, null, `Before Git rollback to ${body.commitHash.trim().slice(0, 7)}`);
+    const result = await rollbackProjectToCommitAsync({
+      projectId: req.params.id,
+      commitHash: body.commitHash.trim(),
+    });
+    invalidatePreviewCache(req.params.id);
+    await refreshProjectCodeIndexAsync(req.params.id).catch(() => {});
+    const status = await getProjectGitStatusAsync(req.params.id);
+    return res.json({ ok: true, ...result, status });
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal rollback ke commit target.' });
+  }
+}));
+
+app.put('/api/projects/:id/git/remote', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  const body = req.body && typeof req.body === 'object'
+    ? (req.body as { repoUrl?: unknown; defaultBranch?: unknown })
+    : {};
+  if (typeof body.repoUrl !== 'string' || !body.repoUrl.trim()) {
+    return res.status(400).json({ error: 'URL repositori GitHub wajib diisi.' });
+  }
+  try {
+    const remote = await connectProjectGitHubRemoteAsync(
+      req.params.id,
+      body.repoUrl.trim(),
+      typeof body.defaultBranch === 'string' && body.defaultBranch.trim() ? body.defaultBranch.trim() : 'main'
+    );
+    const status = await getProjectGitStatusAsync(req.params.id);
+    return res.json({ remote, status });
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menghubungkan remote GitHub.' });
+  }
+}));
+
+app.post('/api/projects/:id/git/pull', requireAuth, requireProjectOwner, gitNetworkRateLimiter, asyncHandler(async (req: AuthedRequest, res) => {
+  if (hasActiveSession(req.params.id)) {
+    return res.status(409).json({
+      error: 'Sesi AI sedang berjalan untuk proyek ini. Tunggu hingga selesai sebelum pull dari GitHub.',
+      code: 'AGENT_SESSION_ACTIVE',
+    });
+  }
+  const body = req.body && typeof req.body === 'object' ? (req.body as { branch?: unknown }) : {};
+  try {
+    const result = await pullProjectFromGitHubAsync({
+      projectId: req.params.id,
+      userId: req.user!.id,
+      branch: typeof body.branch === 'string' && body.branch.trim() ? body.branch.trim() : undefined,
+    });
+    if (!result.ok && result.conflictedFiles.length > 0) {
+      const status = await getProjectGitStatusAsync(req.params.id);
+      return res.status(409).json({ ...result, status });
+    }
+    invalidatePreviewCache(req.params.id);
+    await refreshProjectCodeIndexAsync(req.params.id).catch(() => {});
+    const status = await getProjectGitStatusAsync(req.params.id);
+    return res.json({ ...result, status });
+  } catch (err) {
+    return res.status(400).json({
+      error: scrubSecrets(
+        err instanceof Error ? err.message : 'Gagal pull dari GitHub.',
+        await getAllUserSecrets(req.user!.id)
+      ),
+    });
+  }
+}));
+
+app.post('/api/projects/:id/git/push', requireAuth, requireProjectOwner, gitNetworkRateLimiter, asyncHandler(async (req: AuthedRequest, res) => {
+  const body = req.body && typeof req.body === 'object'
+    ? (req.body as { branch?: unknown; confirmed?: unknown })
+    : {};
+  if (body.confirmed !== true) {
+    return res.status(400).json({ error: 'Konfirmasi eksplisit (confirmed: true) diperlukan sebelum push ke GitHub.' });
+  }
+  try {
+    const result = await pushProjectToGitHubAsync({
+      projectId: req.params.id,
+      userId: req.user!.id,
+      branch: typeof body.branch === 'string' && body.branch.trim() ? body.branch.trim() : undefined,
+    });
+    const status = await getProjectGitStatusAsync(req.params.id);
+    return res.json({ ...result, status });
+  } catch (err) {
+    return res.status(400).json({
+      error: scrubSecrets(
+        err instanceof Error ? err.message : 'Gagal push ke GitHub.',
+        await getAllUserSecrets(req.user!.id)
+      ),
+    });
+  }
+}));
+
+app.post('/api/projects/:id/git/pr', requireAuth, requireProjectOwner, gitNetworkRateLimiter, asyncHandler(async (req: AuthedRequest, res) => {
+  const body = req.body && typeof req.body === 'object'
+    ? (req.body as { title?: unknown; body?: unknown; head?: unknown; base?: unknown })
+    : {};
+  if (typeof body.title !== 'string' || body.title.trim().length < 3) {
+    return res.status(400).json({ error: 'Judul Pull Request wajib diisi minimal 3 karakter.' });
+  }
+  try {
+    const pr = await createGitHubPullRequestAsync({
+      projectId: req.params.id,
+      userId: req.user!.id,
+      title: body.title.trim(),
+      body: typeof body.body === 'string' ? body.body : '',
+      head: typeof body.head === 'string' && body.head.trim() ? body.head.trim() : undefined,
+      base: typeof body.base === 'string' && body.base.trim() ? body.base.trim() : undefined,
+    });
+    return res.status(201).json({ pullRequest: pr });
+  } catch (err) {
+    return res.status(400).json({
+      error: scrubSecrets(
+        err instanceof Error ? err.message : 'Gagal membuat Pull Request.',
+        await getAllUserSecrets(req.user!.id)
+      ),
+    });
+  }
 }));
 
 // ============================================================

@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS projects (
   stack TEXT NOT NULL,
   rules TEXT NOT NULL DEFAULT '',
   apk_config_json JSONB NOT NULL,
+  locked_paths_json TEXT NOT NULL DEFAULT '[]',
   archived BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -325,6 +326,23 @@ CREATE INDEX IF NOT EXISTS idx_skill_executions_project ON skill_executions(proj
 CREATE INDEX IF NOT EXISTS idx_skill_executions_user ON skill_executions(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_skill_install_history_user ON skill_install_history(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_skill_install_history_skill ON skill_install_history(skill_id, created_at);
+CREATE TABLE IF NOT EXISTS user_github_tokens (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  encrypted_token TEXT NOT NULL,
+  token_last4 TEXT NOT NULL,
+  github_username TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS project_git_remotes (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  repo_url TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  repo_name TEXT NOT NULL,
+  default_branch TEXT NOT NULL DEFAULT 'main',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE INDEX IF NOT EXISTS idx_project_workflows_project ON project_workflows(project_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_project_workflow_tasks_workflow ON project_workflow_tasks(workflow_id, status);
 CREATE INDEX IF NOT EXISTS idx_project_workflow_tasks_project ON project_workflow_tasks(project_id);
@@ -340,7 +358,8 @@ VALUES
   ('007_skills_system', 'Add CARMEN Skill Intelligence System tables'),
   ('008_skill_install_history', 'Add skill_install_history audit table'),
   ('009_auth_email_canonical_and_indexes', 'Add indexed email_canonical column on users, missing provider_keys/sessions indexes, and version blob deduplication table'),
-  ('010_engineering_workflows_and_memory', 'Add persisted engineering workflows, DAG workflow tasks, and structured project architecture/code/error memory tables')
+  ('010_engineering_workflows_and_memory', 'Add persisted engineering workflows, DAG workflow tasks, and structured project architecture/code/error memory tables'),
+  ('011_git_and_locked_paths', 'Add projects.locked_paths_json for AI file locking plus user_github_tokens and project_git_remotes tables')
 ON CONFLICT (version) DO NOTHING;
 
 -- Core platform tables remain strictly in the platform schema (`users`, `sessions`, `projects`, `provider_keys`).

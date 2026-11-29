@@ -15,13 +15,15 @@
     "test:skills": "tsx --test server/skills/skills.test.ts server/agent/skillOptional.test.ts",
     "test:postgres": "tsx --test server/db/postgres.test.ts server/db/postgres.integration.test.ts",
     "test:security": "tsx --test server/security.adversarial.test.ts",
+    "test:git": "tsx --test server/git/gitService.test.ts",
     "test:benchmark": "tsx --test server/agent/benchmark.test.ts",
+    "test:competitive": "tsx --test server/agent/competitiveBenchmark.test.ts",
     "test:reliability": "tsx --test server/reliability.test.ts",
     "test:concurrency": "tsx --test server/concurrency.test.ts",
     "test:integration": "tsx --test server/api.integration.test.ts",
     "test:acceptance": "tsx --test server/agent/enterpriseWorkflow.acceptance.test.ts",
     "test:e2e": "tsx --test scripts/e2e.playwright.test.ts",
-    "test": "npm run test:unit && npm run test:skills && npm run test:security && npm run test:benchmark && npm run test:reliability && npm run test:concurrency && npm run test:integration && npm run test:acceptance",
+    "test": "npm run test:unit && npm run test:skills && npm run test:security && npm run test:git && npm run test:benchmark && npm run test:competitive && npm run test:reliability && npm run test:concurrency && npm run test:integration && npm run test:acceptance",
     "export:zip": "tsx scripts/export-release-zip.ts"
   },
   "dependencies": {

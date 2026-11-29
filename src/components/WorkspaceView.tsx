@@ -6,10 +6,12 @@ import {
   ChevronDown,
   Circle,
   Code2,
+  Cpu,
   Database,
   Download,
   Eye,
   FileText,
+  GitBranch,
   History,
   KeyRound,
   Loader2,
@@ -37,14 +39,17 @@ import type {
   ThemeMode,
   ToolActionEvent,
   VerificationGateSummary,
+  VisualSelectedElement,
 } from '../types';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ActivityPane } from './workspace/ActivityPane';
 import { ChatPanel } from './workspace/ChatPanel';
 import { DatabasePane } from './workspace/DatabasePane';
 import { DeployModal } from './workspace/DeployModal';
+import { GitModal } from './workspace/GitModal';
 import { PreviewPane } from './workspace/PreviewPane';
 import { TerminalPane } from './workspace/TerminalPane';
+import { WorkflowModal } from './workspace/WorkflowModal';
 import { DiffModal, EnvVarsModal, ProjectRulesModal } from './workspace/WorkspaceModals';
 
 const CodePane = lazy(() =>
@@ -116,7 +121,7 @@ export function WorkspaceView({
   const [hasUnsavedFiles, setHasUnsavedFiles] = useState(false);
   const [confirmExitOpen, setConfirmExitOpen] = useState(false);
 
-  const [modal, setModal] = useState<'none' | 'env' | 'rules' | 'deploy'>('none');
+  const [modal, setModal] = useState<'none' | 'env' | 'rules' | 'deploy' | 'git' | 'workflow'>('none');
   const [diffVersionId, setDiffVersionId] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(1);
 
@@ -1067,6 +1072,106 @@ export function WorkspaceView({
     />
   );
 
+  const handleToggleLockPath = async (targetPath: string) => {
+    if (!data) return;
+    const current = Array.isArray(data.project.lockedPaths) ? data.project.lockedPaths : [];
+    const exists = current.includes(targetPath);
+    const next = exists ? current.filter((p) => p !== targetPath) : [...current, targetPath];
+    try {
+      await api.updateProject(projectId, { lockedPaths: next });
+      await loadWorkspace();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Gagal memperbarui status kunci file.');
+    }
+  };
+
+  const handleApplyVisualEdit = async (
+    el: VisualSelectedElement,
+    patch: { newText?: string; newClassName?: string }
+  ): Promise<{ ok: boolean; filePath?: string; message: string }> => {
+    if (!data) return { ok: false, message: 'Workspace belum dimuat.' };
+    const lockedList = (data.project.lockedPaths || []).map((p) => p.replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''));
+    const isFileLocked = (filePath: string) =>
+      lockedList.some((lp) => lp && (filePath === lp || filePath.startsWith(`${lp}/`)));
+    const candidates = data.files.filter((f) => /\.(tsx|jsx|html|htm|ts|js)$/i.test(f.path));
+
+    const safeNewClass =
+      patch.newClassName !== undefined
+        ? patch.newClassName.replace(/["'`<>\r\n]/g, '').trim()
+        : undefined;
+
+    for (const file of candidates) {
+      if (isFileLocked(file.path)) continue;
+      let nextContent = file.content;
+      let mutated = false;
+
+      if (patch.newText !== undefined && el.text.trim().length > 0) {
+        const trimmedOld = el.text.trim();
+        const tagWrapped = `>${trimmedOld}<`;
+        const doubleQuoted = `"${trimmedOld}"`;
+        const singleQuoted = `'${trimmedOld}'`;
+        if (nextContent.includes(tagWrapped)) {
+          nextContent = nextContent.replace(tagWrapped, `>${patch.newText}<`);
+          mutated = true;
+        } else if (nextContent.includes(doubleQuoted)) {
+          nextContent = nextContent.replace(doubleQuoted, `"${patch.newText.replace(/"/g, '\\"')}"`);
+          mutated = true;
+        } else if (nextContent.includes(singleQuoted)) {
+          nextContent = nextContent.replace(singleQuoted, `'${patch.newText.replace(/'/g, "\\'")}'`);
+          mutated = true;
+        }
+      }
+      if (
+        safeNewClass !== undefined &&
+        el.className.trim().length > 0 &&
+        (nextContent.includes(`className="${el.className}"`) || nextContent.includes(`class="${el.className}"`))
+      ) {
+        nextContent = nextContent
+          .replace(`className="${el.className}"`, `className="${safeNewClass}"`)
+          .replace(`class="${el.className}"`, `class="${safeNewClass}"`);
+        mutated = true;
+      }
+
+      if (mutated && nextContent !== file.content) {
+        await api.saveFile(projectId, file.path, nextContent);
+        await loadWorkspace();
+        await handleRefreshPreview();
+        return {
+          ok: true,
+          filePath: file.path,
+          message:
+            locale === 'id'
+              ? `Perubahan visual tersimpan langsung ke ${file.path}.`
+              : `Visual edit synced directly to ${file.path}.`,
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      message:
+        locale === 'id'
+          ? 'Elemen ini dirender secara dinamis, terkunci, atau tidak cocok secara aman di kode sumber. Gunakan "Edit dengan AI" untuk memperbarui komponennya.'
+          : 'Element is dynamically rendered, locked, or could not be matched safely in source. Use "Edit with AI" to update the component.',
+    };
+  };
+
+  const handleVisualEditWithAi = (el: VisualSelectedElement) => {
+    const matchedFile = data?.files.find(
+      (f) =>
+        /\.(tsx|jsx|html|htm)$/i.test(f.path) &&
+        ((el.text.trim() && f.content.includes(el.text.trim())) ||
+          (el.className.trim() && f.content.includes(el.className.trim())))
+    );
+    const promptDraft =
+      locale === 'id'
+        ? `Ubah elemen <${el.tagName}> (${el.selector})${matchedFile ? ` pada file ${matchedFile.path}` : ''}${el.text ? ` dengan teks "${el.text.slice(0, 80)}"` : ''}: `
+        : `Update <${el.tagName}> (${el.selector})${matchedFile ? ` in ${matchedFile.path}` : ''}${el.text ? ` with text "${el.text.slice(0, 80)}"` : ''}: `;
+    setChatInput(promptDraft);
+    if (isMobile) setMobileTab('chat');
+    else setDesktopChatOpen(true);
+  };
+
   const previewPaneElement = (
     <PreviewPane
       projectId={projectId}
@@ -1084,6 +1189,8 @@ export function WorkspaceView({
       onRefresh={() => void handleRefreshPreview(false, effectiveStatus === 'error')}
       onTokenExpired={handleTokenExpired}
       onPreviewStatusChange={handlePreviewStatusChange}
+      onApplyVisualEdit={handleApplyVisualEdit}
+      onVisualEditWithAi={handleVisualEditWithAi}
       onFixWithAi={(err) => {
         if (isMobile) setMobileTab('chat');
         void handleSendPrompt(`${t.fixWithAiPromptPrefix}${err}`);
@@ -1103,6 +1210,8 @@ export function WorkspaceView({
         locale={locale}
         theme={theme}
         files={data.files}
+        lockedPaths={data.project.lockedPaths || []}
+        onToggleLockPath={handleToggleLockPath}
         onSaveFile={async (filePath, content) => {
           await api.saveFile(projectId, filePath, content);
           await loadWorkspace();
@@ -1337,6 +1446,30 @@ export function WorkspaceView({
                   role="menuitem"
                   onClick={() => {
                     setProjectMenuOpen(false);
+                    setModal('git');
+                  }}
+                  className="w-full px-2.5 h-8 rounded-[6px] hover:bg-[var(--surface-2)] text-[var(--text)] flex items-center gap-2 text-left cursor-pointer"
+                >
+                  <GitBranch className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
+                  <span>Git &amp; GitHub</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setProjectMenuOpen(false);
+                    setModal('workflow');
+                  }}
+                  className="w-full px-2.5 h-8 rounded-[6px] hover:bg-[var(--surface-2)] text-[var(--text)] flex items-center gap-2 text-left cursor-pointer"
+                >
+                  <Cpu className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
+                  <span>Workflows &amp; AST</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setProjectMenuOpen(false);
                     setModal('rules');
                   }}
                   className="w-full px-2.5 h-8 rounded-[6px] hover:bg-[var(--surface-2)] text-[var(--text)] flex items-center gap-2 text-left cursor-pointer"
@@ -1347,6 +1480,16 @@ export function WorkspaceView({
               </div>
             )}
           </div>
+
+          <button
+            type="button"
+            onClick={() => setModal('git')}
+            title="Git & GitHub"
+            className="hidden sm:flex h-7 px-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:border-[var(--text-muted)] text-[12px] font-medium text-[var(--text)] items-center gap-1 whitespace-nowrap cursor-pointer"
+          >
+            <GitBranch className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
+            <span>Git</span>
+          </button>
 
           <button
             type="button"
@@ -1649,6 +1792,31 @@ export function WorkspaceView({
             setModal('none');
             void loadWorkspace();
           }}
+        />
+      )}
+
+      {modal === 'git' && (
+        <GitModal
+          projectId={projectId}
+          locale={locale}
+          onWorkspaceChanged={async () => {
+            await loadWorkspace();
+            await handleRefreshPreview();
+          }}
+          onClose={() => setModal('none')}
+        />
+      )}
+
+      {modal === 'workflow' && (
+        <WorkflowModal
+          projectId={projectId}
+          locale={locale}
+          selectedModelKey={selectedModelKey}
+          onWorkspaceChanged={async () => {
+            await loadWorkspace();
+            await handleRefreshPreview();
+          }}
+          onClose={() => setModal('none')}
         />
       )}
 

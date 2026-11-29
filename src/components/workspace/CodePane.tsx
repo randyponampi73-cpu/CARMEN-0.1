@@ -20,13 +20,16 @@ import {
   FolderOpen,
   FolderPlus,
   Loader2,
+  Lock,
   MoreHorizontal,
   PanelLeft,
   Pencil,
+  Replace,
   Save,
   Search,
   Terminal as TerminalIcon,
   Trash2,
+  Unlock,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
@@ -58,8 +61,10 @@ interface CodePaneProps {
   locale: Locale;
   theme: ThemeMode;
   files: ProjectFile[];
+  lockedPaths?: string[];
   onSaveFile: (path: string, content: string) => Promise<void>;
   onDeleteFile: (path: string) => Promise<void>;
+  onToggleLockPath?: (path: string) => Promise<void>;
   onDirtyChange?: (hasDirty: boolean) => void;
   onOpenMobileTerminal?: () => void;
 }
@@ -196,8 +201,10 @@ export function CodePane({
   locale,
   theme,
   files,
+  lockedPaths = [],
   onSaveFile,
   onDeleteFile,
+  onToggleLockPath,
   onDirtyChange,
   onOpenMobileTerminal,
 }: CodePaneProps) {
@@ -229,8 +236,17 @@ export function CodePane({
   const [cursor, setCursor] = useState<{ line: number; column: number }>({ line: 1, column: 1 });
   const [sidebarMode, setSidebarMode] = useState<'explorer' | 'search'>('explorer');
   const [searchQuery, setSearchQuery] = useState('');
+  const [replaceQuery, setReplaceQuery] = useState('');
+  const [replacingAll, setReplacingAll] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [revealRequest, setRevealRequest] = useState<{ line: number; seq: number } | null>(null);
+
+  const lockedSet = useMemo(() => new Set(lockedPaths), [lockedPaths]);
+  const isPathLocked = useCallback(
+    (filePath: string) =>
+      lockedPaths.some((lp) => filePath === lp || filePath.startsWith(`${lp.replace(/\/+$/, '')}/`)),
+    [lockedPaths]
+  );
 
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const saveActionRef = useRef<() => void>(() => {});
@@ -358,6 +374,50 @@ export function CodePane({
     }
     return results;
   }, [files, drafts, searchQuery]);
+
+  async function handleGlobalReplace() {
+    const q = searchQuery;
+    if (!q || replacingAll) return;
+    setReplacingAll(true);
+    setActionError(null);
+    let updatedCount = 0;
+    let skippedLocked = 0;
+    try {
+      for (const file of files) {
+        const current = drafts[file.path] ?? file.content;
+        if (!current.includes(q)) continue;
+        if (isPathLocked(file.path)) {
+          skippedLocked += 1;
+          continue;
+        }
+        const replaced = current.split(q).join(replaceQuery);
+        if (replaced !== current) {
+          await onSaveFile(file.path, replaced);
+          setDrafts((prev) => {
+            if (!(file.path in prev)) return prev;
+            const next = { ...prev };
+            delete next[file.path];
+            return next;
+          });
+          updatedCount += 1;
+        }
+      }
+      setCopiedNotice(
+        locale === 'id'
+          ? `Diganti pada ${updatedCount} file${skippedLocked > 0 ? ` (${skippedLocked} file terkunci dilewati)` : ''}.`
+          : `Replaced across ${updatedCount} file(s)${skippedLocked > 0 ? ` (${skippedLocked} locked skipped)` : ''}.`
+      );
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedNotice(null);
+      }, 3000);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : t.codeActionFail);
+    } finally {
+      setReplacingAll(false);
+    }
+  }
 
   const closeTab = useCallback(
     (path: string) => {
@@ -658,6 +718,14 @@ export function CodePane({
             <span className="truncate">{node.name}</span>
           </button>
           <div className="flex items-center gap-1 shrink-0">
+            {isPathLocked(node.path) && (
+              <span
+                title={locale === 'id' ? 'Terkunci dari edit otomatis AI' : 'Locked from AI edits'}
+                className="text-[var(--warning)] flex items-center"
+              >
+                <Lock className="w-3 h-3 shrink-0" strokeWidth={1.8} />
+              </span>
+            )}
             {dirty && (
               <span
                 aria-label={t.unsavedIndicatorAria}
@@ -770,7 +838,7 @@ export function CodePane({
 
       {sidebarMode === 'search' ? (
         <div className="flex-1 flex flex-col min-h-0">
-          <div className="p-2 border-b border-[var(--border)]">
+          <div className="p-2 border-b border-[var(--border)] space-y-1.5">
             <input
               autoFocus
               type="search"
@@ -780,6 +848,26 @@ export function CodePane({
               aria-label={t.searchFilesAria}
               className="w-full h-7 px-2 rounded-[6px] text-[12px] font-mono border border-[var(--border-strong)] bg-[var(--bg)] text-[var(--text)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
             />
+            <div className="flex items-center gap-1">
+              <input
+                type="text"
+                value={replaceQuery}
+                onChange={(e) => setReplaceQuery(e.target.value)}
+                placeholder={locale === 'id' ? 'Ganti dengan...' : 'Replace with...'}
+                aria-label={locale === 'id' ? 'Ganti di seluruh proyek' : 'Replace across project'}
+                className="flex-1 min-w-0 h-7 px-2 rounded-[6px] text-[12px] font-mono border border-[var(--border-strong)] bg-[var(--bg)] text-[var(--text)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
+              />
+              <button
+                type="button"
+                disabled={!searchQuery || searchMatches.length === 0 || replacingAll}
+                onClick={() => void handleGlobalReplace()}
+                title={locale === 'id' ? 'Ganti semua kecocokan persis' : 'Replace all exact matches'}
+                className="h-7 px-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:bg-[var(--bg)] text-[11px] font-medium text-[var(--text)] flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-40"
+              >
+                {replacingAll ? <Loader2 className="w-3 h-3 animate-spin" /> : <Replace className="w-3 h-3" />}
+                <span>{locale === 'id' ? 'Ganti' : 'All'}</span>
+              </button>
+            </div>
           </div>
           <div className="flex-1 overflow-y-auto py-1">
             {searchQuery.trim() === '' ? (
@@ -1084,6 +1172,30 @@ export function CodePane({
             <Copy className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.6} />
             <span>{t.copyPathAction}</span>
           </button>
+          {onToggleLockPath && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const targetPath = contextMenu.path;
+                setContextMenu(null);
+                void onToggleLockPath(targetPath);
+              }}
+              className="w-full px-3 h-7 flex items-center gap-2 text-left cursor-pointer hover:bg-[var(--surface-2)]"
+            >
+              {lockedSet.has(contextMenu.path) ? (
+                <>
+                  <Unlock className="w-3.5 h-3.5 text-[var(--warning)]" strokeWidth={1.6} />
+                  <span>{locale === 'id' ? 'Buka Kunci AI' : 'Unlock for AI'}</span>
+                </>
+              ) : (
+                <>
+                  <Lock className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.6} />
+                  <span>{locale === 'id' ? 'Kunci dari AI' : 'Lock from AI'}</span>
+                </>
+              )}
+            </button>
+          )}
           {!(contextMenu.type === 'file' && contextMenu.path === 'index.html') && (
             <button
               type="button"

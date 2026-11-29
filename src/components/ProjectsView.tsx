@@ -3,6 +3,7 @@ import {
   Check,
   Copy,
   Edit3,
+  GitBranch,
   Globe,
   Loader2,
   Plus,
@@ -34,6 +35,12 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
   const [newName, setNewName] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
 
+  const [githubImportOpen, setGithubImportOpen] = useState(false);
+  const [ghRepoUrl, setGhRepoUrl] = useState('');
+  const [ghBranch, setGhBranch] = useState('');
+  const [ghProjectName, setGhProjectName] = useState('');
+  const [ghImportError, setGhImportError] = useState<string | null>(null);
+
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const renameSubmittingRef = useRef(false);
@@ -45,6 +52,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
 
   const zipInputRef = useRef<HTMLInputElement>(null);
   const createTitleId = useId();
+  const ghImportTitleId = useId();
 
   const activeProjectsCount = useMemo(() => projects.filter((p) => !p.archived).length, [projects]);
   const archivedProjectsCount = useMemo(() => projects.filter((p) => p.archived).length, [projects]);
@@ -75,6 +83,33 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
       onOpenProject(res.project.id);
     } catch (err) {
       setCreateError(err instanceof Error ? err.message : t.createProjectFail);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleImportGitHub(e: React.FormEvent) {
+    e.preventDefault();
+    if (!ghRepoUrl.trim() || busyId === 'import-gh') return;
+    setGhImportError(null);
+    setBusyId('import-gh');
+    try {
+      const res = await api.importGitHubProject({
+        repoUrl: ghRepoUrl.trim(),
+        branch: ghBranch.trim() || undefined,
+        name: ghProjectName.trim() || undefined,
+      });
+      if (res.warning) {
+        onImportWarning?.(res.warning);
+      }
+      setGithubImportOpen(false);
+      setGhRepoUrl('');
+      setGhBranch('');
+      setGhProjectName('');
+      await onRefresh();
+      onOpenProject(res.project.id);
+    } catch (err) {
+      setGhImportError(err instanceof Error ? err.message : 'Gagal mengimpor repositori GitHub.');
     } finally {
       setBusyId(null);
     }
@@ -199,6 +234,17 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
           </div>
           <div className="flex items-center gap-2">
             <input ref={zipInputRef} type="file" accept=".zip" onChange={handleImportZip} className="hidden" />
+            <button
+              type="button"
+              onClick={() => {
+                setGhImportError(null);
+                setGithubImportOpen(true);
+              }}
+              className="h-10 sm:h-8 px-3 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] hover:bg-[var(--surface-2)] text-[13px] font-medium text-[var(--text)] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <GitBranch className="w-3.5 h-3.5" strokeWidth={1.5} />
+              <span>{locale === 'id' ? 'Impor GitHub' : 'Import GitHub'}</span>
+            </button>
             <button
               type="button"
               onClick={() => zipInputRef.current?.click()}
@@ -661,6 +707,84 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
             >
               {busyId === 'create' && <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />}
               <span>{t.newProject}</span>
+            </button>
+          </div>
+        </form>
+      </ModalShell>
+
+      {/* Import GitHub Dialog */}
+      <ModalShell
+        open={githubImportOpen}
+        onClose={() => setGithubImportOpen(false)}
+        busy={busyId === 'import-gh'}
+        ariaLabelledBy={ghImportTitleId}
+        maxWidthClass="max-w-[460px]"
+        className="p-5"
+      >
+        <h2 id={ghImportTitleId} className="text-[16px] font-semibold text-[var(--text)] mb-3">
+          {locale === 'id' ? 'Impor Repositori GitHub' : 'Import GitHub Repository'}
+        </h2>
+        <form onSubmit={handleImportGitHub} className="space-y-3">
+          <div>
+            <label htmlFor="gh-repo-url" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
+              GitHub Repository URL
+            </label>
+            <input
+              id="gh-repo-url"
+              required
+              value={ghRepoUrl}
+              onChange={(e) => setGhRepoUrl(e.target.value)}
+              placeholder="https://github.com/owner/repo"
+              className="w-full h-9 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 text-[13px] font-mono text-[var(--text)]"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label htmlFor="gh-branch" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
+                Branch ({locale === 'id' ? 'opsional' : 'optional'})
+              </label>
+              <input
+                id="gh-branch"
+                value={ghBranch}
+                onChange={(e) => setGhBranch(e.target.value)}
+                placeholder="main"
+                className="w-full h-9 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 text-[13px] font-mono text-[var(--text)]"
+              />
+            </div>
+            <div>
+              <label htmlFor="gh-name" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
+                {locale === 'id' ? 'Nama proyek' : 'Project name'}
+              </label>
+              <input
+                id="gh-name"
+                value={ghProjectName}
+                onChange={(e) => setGhProjectName(e.target.value)}
+                placeholder="Auto"
+                className="w-full h-9 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 text-[13px] text-[var(--text)]"
+              />
+            </div>
+          </div>
+          {ghImportError && (
+            <div role="alert" className="rounded-[6px] border border-[var(--error)] bg-[var(--surface-2)] px-3 py-2 text-[12px] text-[var(--error-text)]">
+              {ghImportError}
+            </div>
+          )}
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              disabled={busyId === 'import-gh'}
+              onClick={() => setGithubImportOpen(false)}
+              className="h-8 px-3 rounded-[6px] border border-[var(--border-strong)] text-[13px] text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+            >
+              {t.cancel}
+            </button>
+            <button
+              type="submit"
+              disabled={busyId === 'import-gh' || !ghRepoUrl.trim()}
+              className="h-8 px-4 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[13px] font-medium flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+            >
+              {busyId === 'import-gh' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>{locale === 'id' ? 'Impor' : 'Import'}</span>
             </button>
           </div>
         </form>

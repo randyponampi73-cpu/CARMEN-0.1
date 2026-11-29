@@ -1,0 +1,364 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type { ChatStreamRequest, ProviderAdapter, ProviderAdapterConfig, StreamEvent } from '../providers/types';
+
+const execFileAsync = promisify(execFile);
+
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-git-test-'));
+process.env.CARMEN_DB_PATH = path.join(tempDir, 'git.db');
+process.env.CARMEN_MASTER_KEY = 'carmen-git-service-master-key-32b';
+
+const { db, asyncDb, initDatabase } = await import('../db');
+const {
+  parseGitHubRepoUrl,
+  validateGitBranchName,
+  validateGitCommitHash,
+  saveUserGitHubTokenAsync,
+  getUserGitHubConnectionAsync,
+  getUserGitHubSecretsForScrubAsync,
+  deleteUserGitHubTokenAsync,
+  ensureProjectGitRepoAsync,
+  getProjectGitStatusAsync,
+  getProjectGitDiffAsync,
+  getProjectGitLogAsync,
+  commitProjectChangesAsync,
+  createOrSwitchGitBranchAsync,
+  rollbackProjectToCommitAsync,
+  connectProjectGitHubRemoteAsync,
+} = await import('./gitService');
+const { runAgentTurn } = await import('../agent/orchestrator');
+const { injectPreviewRuntimeBridge } = await import('../runtime/preview');
+const { scrubSecrets, sha256 } = await import('../security');
+
+initDatabase();
+
+function createUserAndProject(name: string, lockedPaths: string[] = []): { userId: string; projectId: string } {
+  const suffix = crypto.randomBytes(5).toString('hex');
+  const userId = `usr_git_${suffix}`;
+  const projectId = `prj_git_${suffix}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO users (id, email, password_hash, name, locale, theme, created_at)
+     VALUES (?, ?, 'hash', 'Git Tester', 'id', 'dark', ?)`
+  ).run(userId, `${userId}@example.com`, now);
+  db.prepare(
+    `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json, locked_paths_json, created_at, updated_at)
+     VALUES (?, ?, ?, 'web', 'React + Vite', '', '{}', ?, ?, ?)`
+  ).run(projectId, userId, name, JSON.stringify(lockedPaths), now, now);
+  return { userId, projectId };
+}
+
+function seedFile(projectId: string, filePath: string, content: string): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO project_files (id, project_id, path, content, hash)
+     VALUES (COALESCE((SELECT id FROM project_files WHERE project_id = ? AND path = ?), ?), ?, ?, ?, ?)`
+  ).run(projectId, filePath, crypto.randomUUID(), projectId, filePath, content, sha256(content));
+}
+
+function makeScriptedAdapter(turns: Array<Array<StreamEvent>>): ProviderAdapter {
+  let idx = 0;
+  return {
+    id: 'coarena',
+    capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 64000, maxOutput: 8192 }),
+    async testConnection() {
+      return { ok: true, message: 'OK', latencyMs: 1 };
+    },
+    async listModels() {
+      return [];
+    },
+    async *chatStream(_req: ChatStreamRequest) {
+      const events = turns[idx] || [{ type: 'text_delta', text: 'Done.' }, { type: 'done' }];
+      idx += 1;
+      for (const ev of events) yield ev;
+    },
+  };
+}
+
+const dummyAdapterCfg: ProviderAdapterConfig = {
+  providerKeyId: 'k_git_test',
+  provider: 'coarena',
+  label: 'Git Test Adapter',
+  apiKey: 'coa_git_test_dummy',
+  baseUrl: 'https://coarena.ai/api/v1',
+  tierDeclared: 'free',
+};
+
+test('Git URL, branch, and commit hash validators block injection and non-GitHub protocols', () => {
+  assert.deepEqual(parseGitHubRepoUrl('https://github.com/randyponampi73-cpu/Carmen1'), {
+    owner: 'randyponampi73-cpu',
+    repoName: 'Carmen1',
+    normalizedUrl: 'https://github.com/randyponampi73-cpu/Carmen1.git',
+  });
+  assert.deepEqual(parseGitHubRepoUrl('octocat/hello-world.git'), {
+    owner: 'octocat',
+    repoName: 'hello-world',
+    normalizedUrl: 'https://github.com/octocat/hello-world.git',
+  });
+  // Block SSRF, file://, credentials in URL, non-github hosts, traversal
+  assert.equal(parseGitHubRepoUrl('file:///etc/passwd'), null);
+  assert.equal(parseGitHubRepoUrl('http://github.com/a/b'), null);
+  assert.equal(parseGitHubRepoUrl('https://user:secret@github.com/a/b'), null);
+  assert.equal(parseGitHubRepoUrl('https://127.0.0.1/a/b'), null);
+  assert.equal(parseGitHubRepoUrl('https://evil.example/a/b'), null);
+  assert.equal(parseGitHubRepoUrl('../etc/passwd'), null);
+
+  // Branch validation blocks git flag injection
+  assert.equal(validateGitBranchName('feat/auth-rbac'), 'feat/auth-rbac');
+  assert.equal(validateGitBranchName('--upload-pack=evil'), null);
+  assert.equal(validateGitBranchName('main..evil'), null);
+  assert.equal(validateGitBranchName('bad;whoami'), null);
+  assert.equal(validateGitBranchName('branch@{1}'), null);
+
+  // Commit hash validation
+  assert.equal(validateGitCommitHash('a1b2c3d'), 'a1b2c3d');
+  assert.equal(validateGitCommitHash('not-a-hash'), null);
+  assert.equal(validateGitCommitHash('--all'), null);
+});
+
+test('GitHub PAT vault encrypts token at rest, never exposes plaintext, and scrubs Base64 Basic digest', async () => {
+  const { userId } = createUserAndProject('PAT Vault Test');
+  const rawToken = 'ghp_SuperSecretTokenValue1234567890ABCD';
+  const base64Basic = Buffer.from(`x-access-token:${rawToken}`, 'utf8').toString('base64');
+
+  const saved = await saveUserGitHubTokenAsync(userId, rawToken, { verifyWithGitHub: false });
+  assert.equal(saved.connected, true);
+  assert.equal(saved.tokenLast4, 'ABCD');
+  assert.equal(JSON.stringify(saved).includes(rawToken), false);
+
+  const row = await asyncDb.get<{ encrypted_token: string }>(
+    'SELECT encrypted_token FROM user_github_tokens WHERE user_id = ?',
+    userId
+  );
+  assert.ok(row?.encrypted_token);
+  assert.equal(row.encrypted_token.includes(rawToken), false, 'Encrypted column must not contain plaintext PAT');
+
+  // Regression HIGH-1: scrub helper must include raw Base64 Basic auth digest
+  const scrubList = await getUserGitHubSecretsForScrubAsync(userId);
+  const scrubbedLog = scrubSecrets(`fatal: AUTHORIZATION: basic ${base64Basic} rejected`, scrubList);
+  assert.equal(scrubbedLog.includes(base64Basic), false, 'Base64 Basic credential must be scrubbed from logs');
+  assert.equal(scrubbedLog.includes(rawToken), false, 'Raw PAT must be scrubbed from logs');
+
+  const fetched = await getUserGitHubConnectionAsync(userId);
+  assert.equal(fetched.connected, true);
+  assert.equal(fetched.tokenLast4, 'ABCD');
+  assert.equal(JSON.stringify(fetched).includes(rawToken), false);
+
+  await deleteUserGitHubTokenAsync(userId);
+  const afterDelete = await getUserGitHubConnectionAsync(userId);
+  assert.equal(afterDelete.connected, false);
+});
+
+test('Workspace Git lifecycle: init, .env exclusion, commit, diff, branch DB sync, exact rollback, symlink block & MERGE_HEAD conflict preservation', async () => {
+  const { projectId } = createUserAndProject('Real Git Lifecycle');
+  seedFile(projectId, 'index.html', '<!doctype html><html><body><h1>V1</h1></body></html>');
+  seedFile(projectId, 'src/app.ts', 'export const version = 1;\n');
+
+  const workspaceDir = await ensureProjectGitRepoAsync(projectId);
+  // Create a sensitive .env file on disk to verify commit excludes it automatically
+  fs.writeFileSync(path.join(workspaceDir, '.env'), 'DATABASE_URL=postgres://secret\nAPI_KEY=sk-secret\n', 'utf8');
+
+  const statusInitial = await getProjectGitStatusAsync(projectId);
+  assert.equal(statusInitial.initialized, true);
+  assert.equal(statusInitial.branch, 'main');
+  assert.equal(statusInitial.untracked.includes('.env'), false, '.env must never appear in git status');
+  assert.equal(statusInitial.untracked.includes('index.html'), true);
+
+  // First commit (only index.html + src/app.ts)
+  const c1 = await commitProjectChangesAsync({
+    projectId,
+    message: 'feat: initial v1',
+    authorName: '--safe-author-test',
+    authorEmail: 'tester@example.com',
+  });
+  assert.equal(c1.committed, true);
+  assert.ok(c1.commitHash);
+
+  // Verify .env was NOT committed to git tree
+  const treeFiles = await execFileAsync('git', ['ls-tree', '-r', '--name-only', 'HEAD'], { cwd: workspaceDir });
+  assert.equal(treeFiles.stdout.includes('.env\n') || treeFiles.stdout.trim() === '.env', false, '.env must not be committed');
+  assert.equal(treeFiles.stdout.includes('src/app.ts'), true);
+
+  // Create feature branch and commit v2 + a new file src/added-in-v2.ts
+  const brCreate = await createOrSwitchGitBranchAsync({ projectId, branchName: 'feat/v2', createNew: true });
+  assert.equal(brCreate.branch, 'feat/v2');
+
+  seedFile(projectId, 'src/app.ts', 'export const version = 2;\nexport const feature = true;\n');
+  seedFile(projectId, 'src/added-in-v2.ts', 'export const extra = "only-in-v2";\n');
+  const diffBeforeCommit = await getProjectGitDiffAsync(projectId, 'src/app.ts');
+  assert.ok(diffBeforeCommit.diff.includes('+export const version = 2;'));
+
+  const c2 = await commitProjectChangesAsync({ projectId, message: 'feat: v2 upgrade' });
+  assert.equal(c2.committed, true);
+  assert.ok(c2.commitHash);
+
+  const log = await getProjectGitLogAsync(projectId, 10);
+  assert.equal(log.length, 2);
+  assert.equal(log[0].message, 'feat: v2 upgrade');
+  assert.equal(log[1].message, 'feat: initial v1');
+
+  // Switch back to main -> DB project_files MUST sync back to v1 and drop src/added-in-v2.ts!
+  const brBack = await createOrSwitchGitBranchAsync({ projectId, branchName: 'main', createNew: false });
+  assert.equal(brBack.branch, 'main');
+  const dbFileOnMain = db
+    .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
+    .get(projectId, 'src/app.ts') as { content: string };
+  assert.equal(dbFileOnMain.content, 'export const version = 1;\n');
+
+  // Switch back to feat/v2, plant a symlink pointing outside workspace, and rollback to c1:
+  // 1) src/added-in-v2.ts MUST be removed from DB (Regression HIGH-4 exact tree rollback)
+  // 2) symlink to /etc/passwd MUST NOT be synced into DB (Regression HIGH-3 symlink guard)
+  await createOrSwitchGitBranchAsync({ projectId, branchName: 'feat/v2', createNew: false });
+  try {
+    fs.symlinkSync('/etc/passwd', path.join(workspaceDir, 'leak.txt'));
+  } catch {
+    // Ignore if symlink creation unsupported
+  }
+  const rb = await rollbackProjectToCommitAsync({ projectId, commitHash: c1.commitHash! });
+  assert.ok(rb.restoredFiles >= 2);
+  const dbFileAfterRollback = db
+    .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
+    .get(projectId, 'src/app.ts') as { content: string };
+  assert.equal(dbFileAfterRollback.content, 'export const version = 1;\n');
+  const extraAfterRollback = db
+    .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
+    .get(projectId, 'src/added-in-v2.ts');
+  assert.equal(extraAfterRollback, undefined, 'Files added after target commit must be removed by rollback');
+  const leakRow = db
+    .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
+    .get(projectId, 'leak.txt');
+  assert.equal(leakRow, undefined, 'Symlink target outside workspace must never be synced into DB');
+
+  // Connect GitHub remote (validates HTTPS GitHub URL and sets git origin cleanly without credentials)
+  const remote = await connectProjectGitHubRemoteAsync(projectId, 'randyponampi73-cpu/Carmen1', 'main');
+  assert.equal(remote.owner, 'randyponampi73-cpu');
+  assert.equal(remote.repoUrl, 'https://github.com/randyponampi73-cpu/Carmen1.git');
+
+  // Regression HIGH-4: create a genuine Git merge conflict (MERGE_HEAD present) and verify
+  // getProjectGitStatusAsync() preserves conflict markers and reports conflicted: ['src/app.ts']!
+  await execFileAsync('git', ['checkout', '-f', 'main'], { cwd: workspaceDir });
+  fs.writeFileSync(path.join(workspaceDir, 'src/app.ts'), 'export const version = 100;\n', 'utf8');
+  await execFileAsync('git', ['add', 'src/app.ts'], { cwd: workspaceDir });
+  await execFileAsync('git', ['commit', '-m', 'main conflict change'], { cwd: workspaceDir });
+  let mergeFailed = false;
+  try {
+    await execFileAsync('git', ['merge', 'feat/v2'], { cwd: workspaceDir });
+  } catch {
+    mergeFailed = true;
+  }
+  assert.equal(mergeFailed, true, 'Expected real git merge conflict');
+  const conflictStatus = await getProjectGitStatusAsync(projectId);
+  assert.ok(
+    conflictStatus.conflicted.includes('src/app.ts'),
+    `getProjectGitStatusAsync must preserve MERGE_HEAD and report conflicted src/app.ts, got: ${JSON.stringify(conflictStatus.conflicted)}`
+  );
+  const diskContentDuringConflict = fs.readFileSync(path.join(workspaceDir, 'src/app.ts'), 'utf8');
+  assert.ok(diskContentDuringConflict.includes('<<<<<<<'), 'Conflict markers on disk must not be overwritten');
+  await execFileAsync('git', ['merge', '--abort'], { cwd: workspaceDir });
+});
+
+test('Orchestrator enforces persisted projects.locked_paths_json on write_file, edit_file, and delete_file', async () => {
+  const { userId, projectId } = createUserAndProject('Locked Paths Guard', ['src/protected.ts', 'config']);
+  seedFile(projectId, 'src/protected.ts', 'export const SECRET_GUARD = "DO_NOT_TOUCH";\n');
+  seedFile(projectId, 'config/settings.json', '{"env":"prod"}\n');
+  seedFile(projectId, 'src/open.ts', 'export const count = 1;\n');
+
+  const toolResults: Array<{ name: string; status: string; detail: string }> = [];
+  const adapter = makeScriptedAdapter([
+    [
+      {
+        type: 'tool_call',
+        id: 'open_1',
+        name: 'write_file',
+        arguments: { path: 'src/open.ts', content: 'export const count = 2;\n' },
+      },
+      {
+        type: 'tool_call',
+        id: 'lock_1',
+        name: 'write_file',
+        arguments: { path: 'src/protected.ts', content: 'export const HACKED = true;\n' },
+      },
+      {
+        type: 'tool_call',
+        id: 'lock_2',
+        name: 'edit_file',
+        arguments: { path: 'config/settings.json', search: '"prod"', replace: '"hacked"' },
+      },
+      {
+        type: 'tool_call',
+        id: 'lock_3',
+        name: 'delete_file',
+        arguments: { path: 'src/protected.ts' },
+      },
+      { type: 'done' },
+    ],
+    [{ type: 'text_delta', text: 'Updated unlocked file only.' }, { type: 'done' }],
+  ]);
+
+  await runAgentTurn({
+    projectId,
+    userId,
+    prompt: 'Update project files',
+    mode: 'build',
+    adapterConfig: dummyAdapterCfg,
+    modelId: 'test-model',
+    adapterOverride: adapter,
+    autoVerifyAfterMutation: false,
+    forceEmptySkills: true,
+    emit: (event, payload) => {
+      if (event === 'tool_event' && payload && typeof payload === 'object') {
+        const p = payload as { tool?: string; status?: string; detail?: string };
+        if (p.status === 'success' || p.status === 'error') {
+          toolResults.push({
+            name: String(p.tool || ''),
+            status: String(p.status || ''),
+            detail: String(p.detail || ''),
+          });
+        }
+      }
+    },
+  });
+
+  // Verify unlocked write succeeded first
+  assert.equal(toolResults[0]?.status, 'success');
+
+  // Verify locked mutations (write_file, edit_file, delete_file) were all blocked with FILE_LOCKED
+  assert.equal(toolResults[1]?.status, 'error');
+  assert.ok(toolResults[1]?.detail.includes('FILE_LOCKED'), `Expected FILE_LOCKED, got: ${toolResults[1]?.detail}`);
+  assert.equal(toolResults[2]?.status, 'error');
+  assert.ok(toolResults[2]?.detail.includes('FILE_LOCKED'), `Expected FILE_LOCKED, got: ${toolResults[2]?.detail}`);
+  assert.equal(toolResults[3]?.status, 'error');
+  assert.ok(toolResults[3]?.detail.includes('FILE_LOCKED'), `Expected FILE_LOCKED, got: ${toolResults[3]?.detail}`);
+
+  // Verify DB contents prove locked files remained untouched while unlocked file updated
+  const protectedRow = db
+    .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
+    .get(projectId, 'src/protected.ts') as { content: string };
+  assert.equal(protectedRow.content, 'export const SECRET_GUARD = "DO_NOT_TOUCH";\n');
+
+  const configRow = db
+    .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
+    .get(projectId, 'config/settings.json') as { content: string };
+  assert.equal(configRow.content, '{"env":"prod"}\n');
+
+  const openRow = db
+    .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
+    .get(projectId, 'src/open.ts') as { content: string };
+  assert.equal(openRow.content, 'export const count = 2;\n');
+});
+
+test('Preview runtime bridge injects nonce-authenticated Visual Element Inspector', () => {
+  const html = '<!doctype html><html><head><title>App</title></head><body><h1>Hello</h1></body></html>';
+  const injected = injectPreviewRuntimeBridge(html, 'prj_vis_1', '', '/preview/prj_vis_1/', {
+    bridgeNonce: 'nonce_abc123def456',
+    parentOrigin: 'http://localhost:3000',
+  });
+  assert.ok(injected.includes('carmen-preview-inspect-mode'), 'Must include visual inspect mode listener');
+  assert.ok(injected.includes('carmen-preview-element-selected'), 'Must post selected element payload');
+  assert.ok(injected.includes('nonce_abc123def456'), 'Must bind inspector messages to bridgeNonce');
+});

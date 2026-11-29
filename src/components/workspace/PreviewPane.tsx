@@ -1,4 +1,4 @@
-import { AlertCircle, ExternalLink, Loader2, Monitor, RefreshCw, ShieldCheck, Smartphone, Tablet, Wrench } from 'lucide-react';
+import { AlertCircle, ExternalLink, Loader2, Monitor, MousePointerClick, RefreshCw, ShieldCheck, Smartphone, Sparkles, Tablet, Wrench, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { COPY } from '../../i18n';
 import { api } from '../../lib/api';
@@ -10,7 +10,7 @@ import {
   scrubClientPreviewMessage,
   type PreviewLifecycleStage,
 } from '../../lib/previewState';
-import type { Locale } from '../../types';
+import type { Locale, VisualSelectedElement } from '../../types';
 
 interface PreviewPaneProps {
   projectId: string;
@@ -27,6 +27,11 @@ interface PreviewPaneProps {
   lifecycleState?: 'active' | 'sleeping' | 'waking';
   onRefresh: () => void;
   onFixWithAi: (errorText: string) => void;
+  onApplyVisualEdit?: (
+    element: VisualSelectedElement,
+    patch: { newText?: string; newClassName?: string }
+  ) => Promise<{ ok: boolean; filePath?: string; message: string }>;
+  onVisualEditWithAi?: (element: VisualSelectedElement) => void;
   onTokenExpired?: () => Promise<string | null | void> | string | null | void;
   onPreviewStatusChange?: (status: 'ready' | 'error' | 'installing', errorMessage?: string) => void;
 }
@@ -65,11 +70,19 @@ export function PreviewPane({
   lifecycleState = 'active',
   onRefresh,
   onFixWithAi,
+  onApplyVisualEdit,
+  onVisualEditWithAi,
   onTokenExpired,
   onPreviewStatusChange,
 }: PreviewPaneProps) {
   const t = COPY[locale];
   const [viewport, setViewport] = useState<ViewportPreset>('desktop');
+  const [inspectMode, setInspectMode] = useState(false);
+  const [selectedElement, setSelectedElement] = useState<VisualSelectedElement | null>(null);
+  const [editTextDraft, setEditTextDraft] = useState('');
+  const [editClassDraft, setEditClassDraft] = useState('');
+  const [applyingVisualEdit, setApplyingVisualEdit] = useState(false);
+  const [visualEditFeedback, setVisualEditFeedback] = useState<string | null>(null);
   const [stage, setStage] = useState<PreviewLifecycleStage>(
     isEmptyApp ? 'empty' : installingDependencies ? 'installing' : 'loading_html'
   );
@@ -636,6 +649,40 @@ export function PreviewPane({
         return;
       }
 
+      if (data.type === 'carmen-preview-element-selected') {
+        const raw = data as unknown as {
+          element?: {
+            tagName?: string;
+            id?: string;
+            className?: string;
+            text?: string;
+            selector?: string;
+            computedStyles?: Record<string, string>;
+          };
+          tagName?: string;
+          id?: string;
+          className?: string;
+          text?: string;
+          selector?: string;
+          computedStyles?: Record<string, string>;
+        };
+        const el = raw.element && typeof raw.element === 'object' ? raw.element : raw;
+        const selected: VisualSelectedElement = {
+          tagName: String(el.tagName || 'div'),
+          id: String(el.id || ''),
+          className: String(el.className || ''),
+          text: String(el.text || ''),
+          selector: String(el.selector || el.tagName || 'div'),
+          computedStyles: el.computedStyles || {},
+        };
+        setSelectedElement(selected);
+        setEditTextDraft(selected.text);
+        setEditClassDraft(selected.className);
+        setVisualEditFeedback(null);
+        setInspectMode(false);
+        return;
+      }
+
       if (data.type !== 'carmen-preview-error') return;
 
       if (typeof data.message === 'string' && data.message.trim()) {
@@ -661,6 +708,42 @@ export function PreviewPane({
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
   }, [projectId, normalizedOrigin, previewBasePath]);
+
+  useEffect(() => {
+    if (!iframeRef.current?.contentWindow || stage !== 'ready') return;
+    iframeRef.current.contentWindow.postMessage(
+      {
+        projectId,
+        bridgeNonce: bridgeNonceRef.current,
+        type: 'carmen-preview-inspect-mode',
+        enabled: inspectMode,
+      },
+      '*'
+    );
+  }, [inspectMode, stage, projectId]);
+
+  async function handleSaveVisualEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedElement || !onApplyVisualEdit || applyingVisualEdit) return;
+    setApplyingVisualEdit(true);
+    setVisualEditFeedback(null);
+    try {
+      const res = await onApplyVisualEdit(selectedElement, {
+        newText: editTextDraft !== selectedElement.text ? editTextDraft : undefined,
+        newClassName: editClassDraft !== selectedElement.className ? editClassDraft : undefined,
+      });
+      setVisualEditFeedback(res.message);
+      if (res.ok) {
+        setSelectedElement((prev) =>
+          prev ? { ...prev, text: editTextDraft, className: editClassDraft } : null
+        );
+      }
+    } catch (err) {
+      setVisualEditFeedback(err instanceof Error ? err.message : 'Gagal menerapkan edit visual.');
+    } finally {
+      setApplyingVisualEdit(false);
+    }
+  }
 
   const effectiveInstalling = installingDependencies || stage === 'installing';
   const effectivePackageManager = localInstallMeta?.packageManager ?? installPackageManager;
@@ -713,6 +796,22 @@ export function PreviewPane({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {(onApplyVisualEdit || onVisualEditWithAi) && stage === 'ready' && !isEmptyApp && (
+            <button
+              type="button"
+              aria-pressed={inspectMode}
+              onClick={() => setInspectMode((v) => !v)}
+              title={locale === 'id' ? 'Pilih elemen di pratinjau untuk edit visual' : 'Select element in preview for visual editing'}
+              className={`h-7 px-2 rounded-[6px] border text-[12px] font-medium flex items-center gap-1.5 cursor-pointer ${
+                inspectMode
+                  ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
+                  : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-muted)] hover:text-[var(--text)]'
+              }`}
+            >
+              <MousePointerClick className="w-3.5 h-3.5" strokeWidth={1.6} />
+              <span className="hidden md:inline">{locale === 'id' ? 'Inspeksi' : 'Inspect'}</span>
+            </button>
+          )}
           <div
             role="group"
             aria-label={t.previewViewportAria}
@@ -765,6 +864,79 @@ export function PreviewPane({
           </a>
         </div>
       </div>
+
+      {/* Visual Element Inspector Bar (Source-Synced Direct Edit + AI Handoff) */}
+      {selectedElement && (
+        <form
+          onSubmit={handleSaveVisualEdit}
+          className="px-3 py-2 border-b border-[var(--border-strong)] bg-[var(--surface-2)] space-y-2 text-[12px] shrink-0"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="px-1.5 py-0.5 rounded bg-[var(--accent)] text-white font-mono text-[11px] shrink-0">
+                &lt;{selectedElement.tagName}&gt;
+              </span>
+              <span className="font-mono text-[11px] text-[var(--text-muted)] truncate">
+                {selectedElement.selector}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {onVisualEditWithAi && (
+                <button
+                  type="button"
+                  onClick={() => onVisualEditWithAi(selectedElement)}
+                  className="h-7 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] hover:bg-[var(--bg)] text-[11px] font-medium text-[var(--text)] flex items-center gap-1 cursor-pointer"
+                >
+                  <Sparkles className="w-3 h-3 text-[var(--accent-text)]" />
+                  <span>{locale === 'id' ? 'Edit dengan AI' : 'Edit with AI'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedElement(null);
+                  setVisualEditFeedback(null);
+                }}
+                aria-label={t.close}
+                className="h-7 w-7 rounded-[6px] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+            <input
+              type="text"
+              value={editTextDraft}
+              onChange={(e) => setEditTextDraft(e.target.value)}
+              placeholder={locale === 'id' ? 'Teks elemen...' : 'Element text...'}
+              className="sm:col-span-2 h-7 px-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg)] text-[12px] text-[var(--text)]"
+            />
+            <input
+              type="text"
+              value={editClassDraft}
+              onChange={(e) => setEditClassDraft(e.target.value)}
+              placeholder="className / Tailwind classes..."
+              className="sm:col-span-2 h-7 px-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg)] text-[12px] font-mono text-[var(--text)]"
+            />
+            <button
+              type="submit"
+              disabled={
+                applyingVisualEdit ||
+                !onApplyVisualEdit ||
+                (editTextDraft === selectedElement.text && editClassDraft === selectedElement.className)
+              }
+              className="h-7 px-2.5 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium cursor-pointer disabled:opacity-40"
+            >
+              {applyingVisualEdit ? '...' : locale === 'id' ? 'Simpan ke Kode' : 'Sync to Code'}
+            </button>
+          </div>
+          {visualEditFeedback && (
+            <div className="text-[11px] text-[var(--text-muted)]">{visualEditFeedback}</div>
+          )}
+        </form>
+      )}
 
       {/* Auto-fix Error Banner (WS-9) — shown only when live preview is visible alongside an error */}
       {activeError && !effectiveInstalling && !isEmptyApp && !showFullErrorStage && (

@@ -89,8 +89,61 @@ export interface ProjectSummary {
   rules: string;
   fileCount: number;
   versionCount: number;
+  lockedPaths?: string[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface GitHubConnectionStatus {
+  connected: boolean;
+  username: string | null;
+  tokenLast4: string | null;
+  updatedAt: string | null;
+}
+
+export interface ProjectGitRemote {
+  repoUrl: string;
+  owner: string;
+  repoName: string;
+  defaultBranch: string;
+}
+
+export interface GitCommitSummary {
+  hash: string;
+  shortHash: string;
+  author: string;
+  date: string;
+  message: string;
+}
+
+export interface ProjectGitStatus {
+  initialized: boolean;
+  branch: string;
+  branches: string[];
+  clean: boolean;
+  modified: string[];
+  added: string[];
+  deleted: string[];
+  untracked: string[];
+  conflicted: string[];
+  ahead: number;
+  behind: number;
+  commitsCount: number;
+  remote: ProjectGitRemote | null;
+}
+
+export interface VisualSelectedElement {
+  tagName: string;
+  id: string;
+  className: string;
+  text: string;
+  selector: string;
+  computedStyles?: {
+    color?: string;
+    backgroundColor?: string;
+    fontSize?: string;
+    padding?: string;
+  };
 }
 
 export interface ProjectFile {

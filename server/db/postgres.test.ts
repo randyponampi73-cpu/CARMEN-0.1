@@ -404,7 +404,7 @@ describe('PostgreSQL Compatibility Layer & Dual-Mode Repositories', () => {
     assert.equal(mig2.alreadyApplied.length, POSTGRES_MIGRATIONS.length);
 
     const rolled = await rollbackLastPostgresMigration(pgClient, POSTGRES_MIGRATIONS);
-    assert.equal(rolled.rolledBack, '010_engineering_workflows_and_memory');
+    assert.equal(rolled.rolledBack, '011_git_and_locked_paths');
 
     const tenantSchema = await pgClient.ensureTenantSchema('prj_alpha-1');
     assert.equal(tenantSchema, 'tenant_prj_alpha_1');

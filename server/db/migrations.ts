@@ -349,6 +349,39 @@ export const SQLITE_MIGRATIONS: DbMigration[] = [
       DROP TABLE IF EXISTS project_workflows;
     `,
   },
+  {
+    version: '011_git_and_locked_paths',
+    name: 'Add projects.locked_paths_json for AI file locking plus user_github_tokens and project_git_remotes tables',
+    upSql: `
+      CREATE TABLE IF NOT EXISTS user_github_tokens (
+        user_id TEXT PRIMARY KEY,
+        encrypted_token TEXT NOT NULL,
+        token_last4 TEXT NOT NULL,
+        github_username TEXT,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS project_git_remotes (
+        project_id TEXT PRIMARY KEY,
+        repo_url TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        repo_name TEXT NOT NULL,
+        default_branch TEXT NOT NULL DEFAULT 'main',
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+      );
+    `,
+    upFn: (database) => {
+      if (sqliteTableExists(database, 'projects') && !sqliteColumnExists(database, 'projects', 'locked_paths_json')) {
+        database.exec(`ALTER TABLE projects ADD COLUMN locked_paths_json TEXT NOT NULL DEFAULT '[]'`);
+      }
+    },
+    downSql: `
+      DROP TABLE IF EXISTS project_git_remotes;
+      DROP TABLE IF EXISTS user_github_tokens;
+    `,
+  },
 ];
 
 export interface MigrationRunResult {

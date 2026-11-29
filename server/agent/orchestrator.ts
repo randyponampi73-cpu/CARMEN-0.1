@@ -471,9 +471,47 @@ export async function executeTool(
     };
   }
 
+  const checkProjectPathLockedAsync = async (targetPath: string): Promise<string | null> => {
+    const row = await asyncDb.get<{ locked_paths_json?: unknown }>(
+      'SELECT locked_paths_json FROM projects WHERE id = ?',
+      projectId
+    );
+    const raw = row?.locked_paths_json;
+    let locked: string[] = [];
+    if (Array.isArray(raw)) {
+      locked = raw.filter((v): v is string => typeof v === 'string');
+    } else if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          locked = parsed.filter((v): v is string => typeof v === 'string');
+        }
+      } catch {
+        locked = [];
+      }
+    }
+    for (const lp of locked) {
+      const clean = lp.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
+      if (!clean) continue;
+      if (targetPath === clean || targetPath.startsWith(`${clean}/`)) {
+        return clean;
+      }
+    }
+    return null;
+  };
+
   if (name === 'write_file') {
     const norm = normalizeProjectPath(String(safeArgs.path || ''));
     if (!norm) return { ok: false, target: String(safeArgs.path || ''), result: 'Path file tidak valid.', mutated: false };
+    const matchedLock = await checkProjectPathLockedAsync(norm);
+    if (matchedLock) {
+      return {
+        ok: false,
+        target: norm,
+        result: `FILE_LOCKED: Path "${norm}" dilindungi oleh kunci pengguna ("${matchedLock}") dan tidak boleh ditulis oleh AI.`,
+        mutated: false,
+      };
+    }
     if (safeArgs.content === undefined || safeArgs.content === null) {
       return { ok: false, target: norm, result: 'Argumen content wajib diisi untuk write_file.', mutated: false };
     }
@@ -538,6 +576,15 @@ export async function executeTool(
   if (name === 'edit_file') {
     const norm = normalizeProjectPath(String(safeArgs.path || ''));
     if (!norm) return { ok: false, target: String(safeArgs.path || ''), result: 'Path file tidak valid.', mutated: false };
+    const matchedLock = await checkProjectPathLockedAsync(norm);
+    if (matchedLock) {
+      return {
+        ok: false,
+        target: norm,
+        result: `FILE_LOCKED: Path "${norm}" dilindungi oleh kunci pengguna ("${matchedLock}") dan tidak boleh diedit oleh AI.`,
+        mutated: false,
+      };
+    }
     const row = await asyncDb.get<{ id: string; content: string }>(
       'SELECT id, content FROM project_files WHERE project_id = ? AND path = ?',
       projectId,
@@ -605,6 +652,15 @@ export async function executeTool(
   if (name === 'delete_file') {
     const norm = normalizeProjectPath(String(safeArgs.path || ''));
     if (!norm) return { ok: false, target: String(safeArgs.path || ''), result: 'Path file tidak valid.', mutated: false };
+    const matchedLock = await checkProjectPathLockedAsync(norm);
+    if (matchedLock) {
+      return {
+        ok: false,
+        target: norm,
+        result: `FILE_LOCKED: Path "${norm}" dilindungi oleh kunci pengguna ("${matchedLock}") dan tidak boleh dihapus oleh AI.`,
+        mutated: false,
+      };
+    }
     const info = await asyncDb.run('DELETE FROM project_files WHERE project_id = ? AND path = ?', projectId, norm);
     if (!info.changes) {
       return { ok: false, target: norm, result: `File ${norm} tidak ditemukan.`, mutated: false };
@@ -2306,7 +2362,10 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     return true;
   };
 
-  // A1: Automatic post-mutation verification & repair loop when the model finishes mutating files without calling verification tools
+  // A1: Automatic post-mutation verification & repair loop with rollback-on-regression protection
+  let lastVerificationFailureCount: number | null = null;
+  let preRepairSnapshot: Record<string, string> | null = null;
+
   const runAutoPostMutationVerification = async (
     secretList: string[],
     assistantStepSummary: string
@@ -2366,8 +2425,34 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       }
     }
 
+    if (failedReports.length === 0) {
+      lastVerificationFailureCount = 0;
+      preRepairSnapshot = null;
+      return 'done';
+    }
+
+    // Rollback-on-regression: if a repair attempt worsened failure count, restore pre-repair snapshot cleanly
+    let regressionNotice = '';
+    if (
+      lastVerificationFailureCount !== null &&
+      failedReports.length > lastVerificationFailureCount &&
+      preRepairSnapshot
+    ) {
+      await restoreWorkspaceSnapshotMapAsync(projectId, preRepairSnapshot);
+      regressionNotice =
+        `[ROLLBACK_ON_REGRESSION] Perbaikan terakhir meningkatkan jumlah kegagalan (${lastVerificationFailureCount} -> ${failedReports.length}); ` +
+        `workspace dipulihkan ke checkpoint pra-perbaikan agar tidak menimbulkan regresi.\n\n`;
+      emit('status', {
+        stage: 'repairing',
+        warning: `Regresi terdeteksi saat self-repair (${lastVerificationFailureCount} -> ${failedReports.length}); dipulihkan ke checkpoint pra-perbaikan.`,
+      });
+    } else {
+      lastVerificationFailureCount = failedReports.length;
+      preRepairSnapshot = await captureWorkspaceSnapshotMapAsync(projectId);
+    }
+
     if (failedReports.length > 0 && stepCount < maxSteps && !abortController.signal.aborted) {
-      const currentSnapshot = await captureWorkspaceSnapshotMapAsync(projectId);
+      const currentSnapshot = preRepairSnapshot ?? (await captureWorkspaceSnapshotMapAsync(projectId));
       const diagnosis = diagnoseFailure(failedReports.join('\n\n'), currentSnapshot);
       const formattedDiag = formatDiagnosisForPrompt(diagnosis);
       emit('status', {
@@ -2380,7 +2465,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       loopMessages.push({
         role: 'user',
         content:
-          `Verifikasi otomatis setelah perubahan terakhirmu GAGAL:\n\n${formattedDiag}\n\nDetail output:\n${failedReports.join('\n\n')}\n\n` +
+          `${regressionNotice}Verifikasi otomatis setelah perubahan terakhirmu GAGAL:\n\n${formattedDiag}\n\nDetail output:\n${failedReports.join('\n\n')}\n\n` +
           `Perbaiki akar masalahnya secara minimal dan terarah (jangan menimpa file membabi buta), lalu verifikasi ulang sampai seluruh pengujian lulus.`,
       });
       return 'retry';

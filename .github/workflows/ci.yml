@@ -97,12 +97,15 @@ jobs:
       - name: Gate 5 — Core unit tests (agent, providers, deploy, db dialect)
         run: npm run test:unit
 
-      - name: Gate 6 — Concurrency, reliability, benchmark & API integration tests
+      - name: Gate 6 — Concurrency, reliability, Git, benchmarks, integration & acceptance tests
         run: |
           npm run test:concurrency
           npm run test:reliability
+          npm run test:git
           npm run test:benchmark
+          npm run test:competitive
           npm run test:integration
+          npm run test:acceptance
 
       - name: Gate 7 — Production Vite frontend build
         run: |

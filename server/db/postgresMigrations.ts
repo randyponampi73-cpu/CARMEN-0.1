@@ -317,6 +317,35 @@ export const POSTGRES_MIGRATIONS: DbMigration[] = [
       DROP TABLE IF EXISTS project_workflows;
     `,
   },
+  {
+    version: '011_git_and_locked_paths',
+    name: 'Add projects.locked_paths_json for AI file locking plus user_github_tokens and project_git_remotes tables',
+    upSql: `
+      ALTER TABLE projects ADD COLUMN IF NOT EXISTS locked_paths_json TEXT NOT NULL DEFAULT '[]';
+
+      CREATE TABLE IF NOT EXISTS user_github_tokens (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        encrypted_token TEXT NOT NULL,
+        token_last4 TEXT NOT NULL,
+        github_username TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS project_git_remotes (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        repo_url TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        repo_name TEXT NOT NULL,
+        default_branch TEXT NOT NULL DEFAULT 'main',
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `,
+    downSql: `
+      DROP TABLE IF EXISTS project_git_remotes;
+      DROP TABLE IF EXISTS user_github_tokens;
+      ALTER TABLE projects DROP COLUMN IF EXISTS locked_paths_json;
+    `,
+  },
 ];
 
 export async function runPostgresMigrations(

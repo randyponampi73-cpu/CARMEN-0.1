@@ -7,10 +7,14 @@ import type {
   DeploymentRecord,
   DeploymentTarget,
   EnvVarItem,
+  GitCommitSummary,
+  GitHubConnectionStatus,
   MarketplaceCatalogData,
   ModelTier,
   PreviewHealthReport,
   ProjectFile,
+  ProjectGitRemote,
+  ProjectGitStatus,
   ProjectSummary,
   ProjectType,
   ProjectVersion,
@@ -360,7 +364,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  updateProject: (id: string, body: Partial<{ name: string; archived: boolean; rules: string }>) =>
+  importGitHubProject: (body: { repoUrl: string; branch?: string; name?: string }) =>
+    request<{
+      project: ProjectSummary;
+      fileCount: number;
+      branch: string;
+      scrubbedFiles?: string[];
+      warning?: string | null;
+    }>('/api/projects/import-github', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateProject: (id: string, body: Partial<{ name: string; archived: boolean; rules: string; lockedPaths: string[] }>) =>
     request<{ ok: boolean }>(`/api/projects/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   duplicateProject: (id: string) =>
     request<{ id: string; name: string }>(`/api/projects/${id}/duplicate`, { method: 'POST' }),
@@ -578,6 +593,98 @@ export const api = {
   getSkillInstallHistory: (skillId?: string) =>
     request<{ history: SkillInstallHistoryItem[] }>(
       `/api/skills/history${skillId ? `?skillId=${encodeURIComponent(skillId)}` : ''}`
+    ),
+
+  // Git & GitHub Integration
+  getGitHubConnection: () => request<{ connection: GitHubConnectionStatus }>('/api/github/connection'),
+  saveGitHubToken: (token: string, skipVerify = false) =>
+    request<{ connection: GitHubConnectionStatus }>('/api/github/connection', {
+      method: 'PUT',
+      body: JSON.stringify({ token, skipVerify }),
+    }),
+  deleteGitHubToken: () =>
+    request<{ ok: boolean; connection: GitHubConnectionStatus }>('/api/github/connection', {
+      method: 'DELETE',
+    }),
+  getGitStatus: (projectId: string) =>
+    request<{ status: ProjectGitStatus }>(`/api/projects/${encodeURIComponent(projectId)}/git/status`),
+  getGitDiff: (projectId: string, filePath?: string) =>
+    request<{ diff: string; truncated: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/git/diff${filePath ? `?path=${encodeURIComponent(filePath)}` : ''}`
+    ),
+  getGitLog: (projectId: string, limit = 30) =>
+    request<{ commits: GitCommitSummary[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/git/log?limit=${Math.max(1, Math.min(100, limit))}`
+    ),
+  commitGit: (projectId: string, message: string) =>
+    request<{ committed: boolean; commitHash: string | null; branch: string; summary: string; status: ProjectGitStatus }>(
+      `/api/projects/${encodeURIComponent(projectId)}/git/commit`,
+      { method: 'POST', body: JSON.stringify({ message }) }
+    ),
+  switchGitBranch: (projectId: string, branch: string, createNew = false) =>
+    request<{ branch: string; syncedFiles: number; status: ProjectGitStatus }>(
+      `/api/projects/${encodeURIComponent(projectId)}/git/branch`,
+      { method: 'POST', body: JSON.stringify({ branch, createNew }) }
+    ),
+  rollbackGit: (projectId: string, commitHash: string) =>
+    request<{ ok: boolean; commitHash: string; restoredFiles: number; status: ProjectGitStatus }>(
+      `/api/projects/${encodeURIComponent(projectId)}/git/rollback`,
+      { method: 'POST', body: JSON.stringify({ commitHash }) }
+    ),
+  connectGitRemote: (projectId: string, repoUrl: string, defaultBranch = 'main') =>
+    request<{ remote: ProjectGitRemote; status: ProjectGitStatus }>(
+      `/api/projects/${encodeURIComponent(projectId)}/git/remote`,
+      { method: 'PUT', body: JSON.stringify({ repoUrl, defaultBranch }) }
+    ),
+  pullGit: (projectId: string, branch?: string) =>
+    request<{ ok: boolean; branch: string; conflictedFiles: string[]; syncedFiles: number; message: string; status: ProjectGitStatus }>(
+      `/api/projects/${encodeURIComponent(projectId)}/git/pull`,
+      { method: 'POST', body: JSON.stringify({ branch }) }
+    ),
+  pushGit: (projectId: string, branch?: string, confirmed = true) =>
+    request<{ ok: boolean; branch: string; repoUrl: string; message: string; status: ProjectGitStatus }>(
+      `/api/projects/${encodeURIComponent(projectId)}/git/push`,
+      { method: 'POST', body: JSON.stringify({ branch, confirmed }) }
+    ),
+  createGitPr: (projectId: string, body: { title: string; body?: string; head?: string; base?: string }) =>
+    request<{ pullRequest: { number: number; url: string; title: string; state: string } }>(
+      `/api/projects/${encodeURIComponent(projectId)}/git/pr`,
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+
+  // Engineering Workflows & AST Memory
+  listWorkflows: (projectId: string) =>
+    request<{ workflows: Array<Record<string, unknown>>; roles: Array<Record<string, unknown>> }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workflows`
+    ),
+  createWorkflow: (projectId: string, prompt: string) =>
+    request<{ workflow: Record<string, unknown> }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workflows`,
+      { method: 'POST', body: JSON.stringify({ prompt }) }
+    ),
+  executeWorkflow: (projectId: string, workflowId: string, body?: { providerKeyId?: string; modelId?: string; maxTasksPerRun?: number }) =>
+    request<{ workflow: Record<string, unknown> }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workflows/${encodeURIComponent(workflowId)}/execute`,
+      { method: 'POST', body: JSON.stringify(body || {}) }
+    ),
+  resumeWorkflow: (projectId: string, workflowId: string) =>
+    request<{ workflow: Record<string, unknown> }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workflows/${encodeURIComponent(workflowId)}/resume`,
+      { method: 'POST' }
+    ),
+  cancelWorkflow: (projectId: string, workflowId: string, reason?: string) =>
+    request<{ ok: boolean; workflow: Record<string, unknown> }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workflows/${encodeURIComponent(workflowId)}/cancel`,
+      { method: 'POST', body: JSON.stringify({ reason }) }
+    ),
+  rollbackWorkflow: (projectId: string, workflowId: string) =>
+    request<{ ok: boolean; restoredFiles: number; workflow: Record<string, unknown> }>(
+      `/api/projects/${encodeURIComponent(projectId)}/workflows/${encodeURIComponent(workflowId)}/rollback`,
+      { method: 'POST' }
+    ),
+  getEngineeringMemory: (projectId: string, refresh = false) =>
+    request<{ memory: Record<string, unknown> }>(
+      `/api/projects/${encodeURIComponent(projectId)}/engineering-memory${refresh ? '?refresh=1' : ''}`
     ),
 };
 

@@ -118,25 +118,25 @@ Status jujur berdasarkan kode aktual (`docs/aistudio/PRD_CARMEN_bcc157dc.pdf`):
 | PRJ-2 | Buat proyek dari prompt atau template | P0 | PASS | Pembuatan dari prompt dan 7 template web (`server/templates/projectTemplates.ts`) berjalan penuh. |
 | PRJ-3 | Ganti nama, duplikat, arsipkan, hapus proyek | P0 | PASS | Seluruh operasi CRUD + cleanup runtime/sandbox (`G2`) tersedia di `/api/projects/*`. |
 | PRJ-4 | Pencarian dan filter proyek | P1 | PASS | Pencarian & filter status aktif/arsip tersedia di `ProjectsView.tsx`. |
-| PRJ-5 | Impor proyek dari ZIP atau repository Git | P1 | PARTIAL | Impor ZIP terimplementasi lengkap dengan perlindungan ZIP Slip, control/bidi char, & notifikasi `scrubbedFiles` (`G8`). Impor langsung dari URL Git belum tersedia. |
+| PRJ-5 | Impor proyek dari ZIP atau repository Git | P1 | PASS | Impor ZIP (`POST /api/projects/import-zip`) dengan perlindungan ZIP Slip/bomb & `scrubbedFiles`, serta impor repositori GitHub (`POST /api/projects/import-github` + modal Impor GitHub di `ProjectsView.tsx`, shallow clone confined + secret scrub). |
 
 ### 3.4 Workspace (`WS-*`)
 
 | ID | Deskripsi PRD | Prioritas | Status | Bukti & Catatan Jujur |
 | --- | --- | --- | --- | --- |
 | WS-1 | Panel Chat dengan AI (streaming SSE) | P0 | PASS | SSE streaming (`text_delta`, `text_reset`, `tool_event`, `status`, `error`, `done`) + reconnect polling (`A3`, `A10`). |
-| WS-2 | Panel Kode: file tree + Monaco editor | P0 | PASS | `CodePane.tsx` dengan Monaco Editor, file tree, create/edit/delete, dan validasi path aman. |
-| WS-3 | Panel Preview iframe + desktop/tablet/mobile | P0 | PASS | `PreviewPane.tsx` + `server/runtime/preview.ts` dengan origin terisolasi/token HMAC terpisah (`S5`), allowlist header, dan binary/base64 (`A11`). |
+| WS-2 | Panel Kode: file tree + Monaco editor | P0 | PASS | `CodePane.tsx` dengan Monaco Editor, file tree, create/edit/rename/delete, pencarian & Global Find-and-Replace, dan validasi path aman. |
+| WS-3 | Panel Preview iframe + desktop/tablet/mobile | P0 | PASS | `PreviewPane.tsx` + `server/runtime/preview.ts` dengan origin terisolasi/token HMAC terpisah (`S5`), allowlist header, binary/base64 (`A11`), dan Visual Element Inspector nonce-terautentikasi. |
 | WS-4 | Terminal log output & input perintah | P0 | PASS | `TerminalPane.tsx` & `/api/projects/:id/terminal/run` dengan lock terhadap agent aktif (`A4`) dan isolasi sandbox (`S1`). |
 | WS-5 | Tampilan aksi AI dengan status | P0 | PASS | Kartu aksi per tool (`running`/`success`/`error`) di `ChatPanel.tsx`. |
 | WS-6 | Tombol Stop menghentikan generasi | P0 | PASS | `POST /api/projects/:id/chat/stop` membatalkan sesi aktif dengan aman tanpa memicu abort saat sekadar disconnect SSE (`A3`). |
 | WS-7 | Riwayat versi & Kembalikan ke versi ini | P0 | PASS | Snapshot dengan deduplikasi content-addressed blob (`A9`), label status verifikasi (`A2`), dan restore penuh. |
-| WS-8 | Diff viewer sebelum/sesudah perubahan AI | P1 | PASS | `/api/projects/:id/versions/:vid/diff` & tampilan diff di workspace. |
-| WS-9 | Auto-fix error build/runtime | P0 | PASS | Auto-verifikasi pasca-mutasi + loop perbaikan otomatis maksimal 3 siklus (`A1`) serta tombol Perbaiki dengan AI di preview/chat. |
-| WS-10 | Mode Diskusi vs Mode Bangun | P1 | PASS | Mode `plan` (read-only) dan `build` (full tool) di `orchestrator.ts` & `ChatPanel.tsx`. |
+| WS-8 | Diff viewer sebelum/sesudah perubahan AI | P1 | PASS | `/api/projects/:id/versions/:vid/diff`, diff Git (`GET /api/projects/:id/git/diff`), & tampilan diff di workspace. |
+| WS-9 | Auto-fix error build/runtime | P0 | PASS | Auto-verifikasi pasca-mutasi + loop perbaikan otomatis dengan rollback-on-regression (`preRepairSnapshot`) serta tombol Perbaiki dengan AI di preview/chat. |
+| WS-10 | Mode Diskusi vs Mode Bangun | P1 | PASS | Mode `discuss` (read-only) dan `build` (full tool) di `orchestrator.ts` & `ChatPanel.tsx`. |
 | WS-11 | Lampirkan gambar ke prompt (model visi) | P1 | PASS | `imageBase64` divalidasi ukuran/tipenya (`S3`) dan diteruskan ke adapter visi. |
 | WS-12 | File Aturan Proyek persisten | P1 | PASS | `project_rules` / project memory & custom rules terintegrasi di system prompt. |
-| WS-13 | Penguncian file/folder agar tidak diubah AI | P2 | PARTIAL | `locked_paths` tersedia di skema DB (`projects.locked_paths`) dan diperiksa backend di `orchestrator.ts` (`write_file`/`edit_file`/`delete_file`), tetapi UI toggle lock file/folder di workspace belum diekspos. |
+| WS-13 | Penguncian file/folder agar tidak diubah AI | P2 | PASS | Migrasi `011_git_and_locked_paths` (`projects.locked_paths_json`), penegakan backend `FILE_LOCKED` di `orchestrator.ts` (`write_file`/`edit_file`/`delete_file`), persistensi `PATCH /api/projects/:id`, dan UI toggle Lock/Unlock di `CodePane.tsx` (terverifikasi di `server/git/gitService.test.ts`). |
 
 ### 3.5 Pembuatan Web Fullstack (`WEB-*`) & Template (`TPL-*`)
 
@@ -144,11 +144,11 @@ Status jujur berdasarkan kode aktual (`docs/aistudio/PRD_CARMEN_bcc157dc.pdf`):
 | --- | --- | --- | --- | --- |
 | WEB-1 | Generate frontend (React + Vite + Tailwind) | P0 | PASS | Didukung penuh melalui template, system prompt modular (`A8`), dan preview/build sandbox. |
 | WEB-2 | Generate backend (Node.js + API routes) | P0 | PASS | `server/runtime/backendRuntime.ts` menjalankan backend proyek terisolasi dan diproksi aman melalui preview bridge (`A11`). |
-| WEB-3 | Database SQLite default; opsi Postgres eksternal | P0/P1 | PARTIAL | SQLite berjalan dan teruji penuh; skema & migrasi PostgreSQL (`010`) + tes unit paritas (`server/db/postgres.test.ts`) lulus di `test:unit`, namun integrasi server PostgreSQL live (`server/db/postgres.integration.test.ts`, CI Gate 8) berstatus `NOT RUN` di kontainer ini. |
+| WEB-3 | Database SQLite default; opsi Postgres eksternal | P0/P1 | PARTIAL | SQLite berjalan dan teruji penuh; skema & migrasi PostgreSQL (`001`–`011`) + tes unit paritas (`server/db/postgres.test.ts`) lulus di `test:unit`, namun integrasi server PostgreSQL live (`server/db/postgres.integration.test.ts`, CI Gate 8) berstatus `NOT RUN` di kontainer ini (`DATABASE_URL` tidak disetel). |
 | WEB-4 | Autentikasi bawaan untuk aplikasi hasil generate | P1 | PASS | Didukung lewat prompt/template/skill auth dan panduan keamanan di Runtime Contract (`A8`). |
 | WEB-5 | Manajemen environment variable proyek terenkripsi | P0 | PASS | `/api/projects/:id/env` mengenkripsi secret dengan AES-256-GCM Vault dan memvalidasi tipe input (`S3`, `S5`). |
 | WEB-6 | Deploy satu klik ke hosting | P1 | PASS | `server/deploy/adapters.ts` (Vercel, Netlify, Cloudflare Pages, Self-Hosted Docker): build `dist/` di sandbox, menolak backend kustom pada target statis, dan polling hingga `READY`/`ERROR` (`D3`). |
-| WEB-7 | Ekspor ZIP dan push ke GitHub | P0/P1 | PARTIAL | Ekspor ZIP (`GET /api/projects/:id/export.zip`) lulus & membersihkan rahasia; push langsung ke GitHub OAuth belum tersedia (`Out of Scope`). |
+| WEB-7 | Ekspor ZIP dan push ke GitHub | P0/P1 | PASS | Ekspor ZIP (`GET /api/projects/:id/export.zip`) lulus & membersihkan rahasia; integrasi Git & GitHub penuh (`server/git/gitService.ts`, `/api/projects/:id/git/*`, `GitModal.tsx`, vault PAT terenkripsi, commit/branch/diff/rollback/pull/push terkonfirmasi/PR) teruji lokal (`test:git` 5/5); push/PR live ke github.com membutuhkan PAT pengguna. |
 | APK-1–7 | Pembuatan Aplikasi Android (APK/AAB) | P0–P2 | N/A (Web-Only) | Tidak ada di repositori ini (`type` dikunci `'web'`, tidak ada rute `/api/builds/*` maupun worker Android). Dokumentasi & UI telah diselaraskan jujur (`F0-DOCS`). |
 | TPL-1 | Template awal | P1 | PASS | 7 template web (SaaS Dashboard, Todo Fullstack, E-Commerce, Blog CMS, Landing Page, Portfolio, Chat App) di `server/templates/projectTemplates.ts`. |
 | TPL-2 | Suggestion chips di halaman utama | P0 | PASS | Tersedia di `HomeView.tsx` dalam ID & EN. |
