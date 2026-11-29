@@ -49,6 +49,15 @@ export function getSessionToken(): string | null {
   return inMemorySessionToken;
 }
 
+function isRunningInIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
 export function getAuthHeaders(): Record<string, string> {
   return inMemorySessionToken ? { Authorization: `Bearer ${inMemorySessionToken}` } : {};
 }
@@ -80,11 +89,13 @@ export class ApiError extends Error {
 }
 
 async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const embeddedHeaders: Record<string, string> = isRunningInIframe() ? { 'X-Carmen-Embedded': '1' } : {};
   const res = await fetch(url, {
     credentials: 'include',
     ...options,
     headers: {
       'Content-Type': 'application/json',
+      ...embeddedHeaders,
       ...getAuthHeaders(),
       ...(options.headers || {}),
     },

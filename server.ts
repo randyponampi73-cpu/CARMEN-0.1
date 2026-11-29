@@ -585,26 +585,50 @@ function isHttpsRequest(req: Request): boolean {
 
   const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase();
   const host = (forwardedHost || String(req.headers.host || '')).toLowerCase();
-  const isLocalHost =
-    !host || host.startsWith('localhost') || host.startsWith('127.0.0.1') || host.startsWith('0.0.0.0');
+  const cleanHost = host.split(':')[0].trim();
+  const isLocalOrIpHost =
+    !cleanHost ||
+    cleanHost === 'localhost' ||
+    cleanHost === '127.0.0.1' ||
+    cleanHost === '0.0.0.0' ||
+    cleanHost === '::1' ||
+    cleanHost === '[::1]' ||
+    /^\d{1,3}(?:\.\d{1,3}){3}$/.test(cleanHost);
 
-  if (forwardedProto === 'http' && isLocalHost) return false;
-
-  const origin = String(req.headers.origin || '');
+  const origin = String(req.headers.origin || '').trim().toLowerCase();
   if (origin.startsWith('https://')) return true;
-  const referer = String(req.headers.referer || '');
-  if (referer.startsWith('https://')) return true;
+  if (origin.startsWith('http://')) return false;
 
-  const appUrl = process.env.APP_URL || '';
-  if ((process.env.NODE_ENV === 'production' || appUrl.startsWith('https://')) && !isLocalHost) {
+  const referer = String(req.headers.referer || '').trim().toLowerCase();
+  if (referer.startsWith('https://')) return true;
+  if (referer.startsWith('http://')) return false;
+
+  if (forwardedProto === 'http' && isLocalOrIpHost) return false;
+
+  const appUrl = (process.env.APP_URL || '').trim();
+  if (appUrl.startsWith('https://')) {
+    const appHost = extractUrlHost(appUrl);
+    if (appHost && appHost === cleanHost && !isLocalOrIpHost) {
+      return true;
+    }
+  }
+  if (process.env.NODE_ENV === 'production' && !isLocalOrIpHost && forwardedProto !== 'http') {
     return true;
   }
   return false;
 }
 
-function isAiStudioPreviewHost(host: string): boolean {
+function isEmbeddedPreviewHost(host: string): boolean {
   const cleanHost = host.split(':')[0].trim().toLowerCase();
-  return /^ais-(?:dev|pre)-[a-z0-9-]+(?:\.[a-z0-9-]+)*\.run\.app$/i.test(cleanHost);
+  if (!cleanHost) return false;
+  return (
+    /^ais-(?:dev|pre)-[a-z0-9-]+(?:\.[a-z0-9-]+)*\.run\.app$/i.test(cleanHost) ||
+    /\.scf\.usercontent\.com$/i.test(cleanHost) ||
+    /\.usercontent\.goog$/i.test(cleanHost) ||
+    /\.aistudio\.google\.com$/i.test(cleanHost) ||
+    /\.cloudworkstations\.dev$/i.test(cleanHost) ||
+    /\.webcontainer\.io$/i.test(cleanHost)
+  );
 }
 
 function extractUrlHost(rawUrl: unknown): string {
@@ -616,25 +640,40 @@ function extractUrlHost(rawUrl: unknown): string {
   }
 }
 
-function isEmbeddedMode(req?: Request): boolean {
+function isServerVerifiedEmbeddedMode(req?: Request): boolean {
   if (process.env.CARMEN_EMBEDDED === '1') return true;
   if (process.env.CARMEN_EMBEDDED === '0') return false;
   if (!req || !isHttpsRequest(req)) return false;
 
-  // Auto-detect AI Studio cross-site preview iframe hosts over HTTPS so session auth works
-  // inside the preview iframe without weakening SameSite=Lax on standard deployments (S4).
+  // Auto-detect cross-site preview iframe hosts over HTTPS so session auth works
+  // inside embedded previews without weakening SameSite=Lax on standard deployments (S4).
   const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
   const rawHost = forwardedHost || String(req.headers.host || '').trim();
-  if (isAiStudioPreviewHost(rawHost)) return true;
+  if (isEmbeddedPreviewHost(rawHost)) return true;
 
   const appHost = extractUrlHost(process.env.APP_URL);
-  if (appHost && isAiStudioPreviewHost(appHost)) {
+  if (appHost && isEmbeddedPreviewHost(appHost)) {
     const originHost = extractUrlHost(req.headers.origin);
     const refererHost = extractUrlHost(req.headers.referer);
     if (originHost === appHost || refererHost === appHost) {
       return true;
     }
   }
+  return false;
+}
+
+function isEmbeddedMode(req?: Request): boolean {
+  if (process.env.CARMEN_EMBEDDED === '1') return true;
+  if (process.env.CARMEN_EMBEDDED === '0') return false;
+  if (isServerVerifiedEmbeddedMode(req)) return true;
+  if (!req) return false;
+
+  // Frontend detects window.self !== window.top and sends X-Carmen-Embedded: 1 on auth mutations
+  // so login/register work inside any iframe even when third-party cookies are blocked.
+  const embeddedHint = String(req.headers['x-carmen-embedded'] || '').trim();
+  if (embeddedHint === '1') return true;
+  const fetchDest = String(req.headers['sec-fetch-dest'] || '').trim().toLowerCase();
+  if (fetchDest === 'iframe') return true;
   return false;
 }
 
@@ -1109,7 +1148,7 @@ app.post('/api/auth/logout', asyncHandler(async (req, res) => {
 app.get('/api/auth/session', asyncHandler(async (req, res) => {
   const demoEnabled = isDemoLoginEnabled();
   const emailEnabled = false;
-  const embedded = isEmbeddedMode(req);
+  const embedded = isServerVerifiedEmbeddedMode(req);
   const token = extractSessionToken(req);
   if (!token) {
     return res.json(embedded ? { user: null, sessionToken: null, demoEnabled, emailEnabled } : { user: null, demoEnabled, emailEnabled });

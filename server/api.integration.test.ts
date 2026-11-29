@@ -1688,6 +1688,97 @@ test('Session cookie defaults to SameSite=Lax (no Partitioned/sessionToken), ena
     else process.env.CARMEN_EMBEDDED = prevEmbedded2;
   }
 
+  // 2d) Plain HTTP login on LAN/VPS IP even when NODE_ENV=production & APP_URL=https://localhost
+  // MUST NOT set Secure cookie flag (otherwise browsers silently drop the cookie and bounce back with 401)
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevAppUrl = process.env.APP_URL;
+  process.env.NODE_ENV = 'production';
+  process.env.APP_URL = 'https://localhost';
+  try {
+    const httpLanLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://192.168.1.50:3000',
+        'X-Forwarded-Host': '192.168.1.50:3000',
+      },
+      body: JSON.stringify({
+        email: 'session.activity.usera@gmail.com',
+        password: 'password123',
+      }),
+    });
+    assert.equal(httpLanLogin.status, 200);
+    const httpLanCookie = httpLanLogin.headers.get('set-cookie') || '';
+    assert.match(httpLanCookie, /HttpOnly/i);
+    assert.match(httpLanCookie, /SameSite=Lax/i);
+    assert.doesNotMatch(httpLanCookie, /;\s*Secure(?:;|$)/i, 'Plain HTTP LAN/VPS login must not set Secure cookie');
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = prevAppUrl;
+  }
+
+  // 2e) Any iframe sending X-Carmen-Embedded: 1 on login receives SameSite=None; Partitioned (on HTTPS) + sessionToken,
+  // *.scf.usercontent.com auto-enables embedded mode, AND GET /api/auth/session never leaks sessionToken via spoofed header
+  const prevEmbedded3 = process.env.CARMEN_EMBEDDED;
+  delete process.env.CARMEN_EMBEDDED;
+  try {
+    const iframeLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'https',
+        'X-Carmen-Embedded': '1',
+      },
+      body: JSON.stringify({
+        email: 'session.activity.usera@gmail.com',
+        password: 'password123',
+      }),
+    });
+    assert.equal(iframeLogin.status, 200);
+    const iframeCookie = iframeLogin.headers.get('set-cookie') || '';
+    assert.match(iframeCookie, /SameSite=None/i);
+    assert.match(iframeCookie, /Partitioned/i);
+    const iframeJson = (await iframeLogin.json()) as { sessionToken?: string };
+    assert.ok(typeof iframeJson.sessionToken === 'string' && iframeJson.sessionToken.length > 20);
+
+    // Spoofing X-Carmen-Embedded: 1 against GET /api/auth/session on a normal host must NOT expose HttpOnly cookie token
+    const spoofedSessionRes = await fetch(`${baseUrl}/api/auth/session`, {
+      headers: {
+        Cookie: cookiePair,
+        'X-Forwarded-Proto': 'https',
+        'X-Carmen-Embedded': '1',
+      },
+    });
+    assert.equal(spoofedSessionRes.status, 200);
+    const spoofedSessionJson = (await spoofedSessionRes.json()) as { user: { id: string } | null; sessionToken?: string };
+    assert.equal(spoofedSessionJson.user?.id, userAId);
+    assert.equal(spoofedSessionJson.sessionToken, undefined, 'S4: GET /api/auth/session must not leak token from client header');
+
+    // *.scf.usercontent.com HTTPS preview host auto-enables embedded cookies + token
+    const scfLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'demo-preview.scf.usercontent.com',
+      },
+      body: JSON.stringify({
+        email: 'session.activity.usera@gmail.com',
+        password: 'password123',
+      }),
+    });
+    assert.equal(scfLogin.status, 200);
+    const scfCookie = scfLogin.headers.get('set-cookie') || '';
+    assert.match(scfCookie, /SameSite=None/i);
+    const scfJson = (await scfLogin.json()) as { sessionToken?: string };
+    assert.ok(typeof scfJson.sessionToken === 'string' && scfJson.sessionToken.length > 20);
+  } finally {
+    if (prevEmbedded3 === undefined) delete process.env.CARMEN_EMBEDDED;
+    else process.env.CARMEN_EMBEDDED = prevEmbedded3;
+  }
+
   const meReloadRes = await fetch(`${baseUrl}/api/auth/me`, {
     headers: { Cookie: cookiePair },
   });
