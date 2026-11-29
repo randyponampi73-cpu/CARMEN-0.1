@@ -706,13 +706,22 @@ export async function executeTool(
     const issues: string[] = [];
     const checks: string[] = [];
 
-    const indexFile = files.find((f) => f.path === 'index.html');
-    if (!indexFile) {
-      issues.push('index.html tidak ditemukan.');
-    } else if (indexFile.content.includes('<!-- carmen:blank-starter -->')) {
-      issues.push('index.html masih berupa template kosong.');
+    const indexFile =
+      files.find((f) => f.path === 'index.html') ||
+      files.find((f) =>
+        /^(?:client|frontend|web|public|apps\/[^/]+|packages\/[^/]+)\/index\.html$/i.test(f.path)
+      );
+    const hasBackendEntry = files.some((f) =>
+      /^(?:server|api|backend)\/(?:index|app|server|main)\.[tj]s$/i.test(f.path)
+    );
+    if (!indexFile && !hasBackendEntry) {
+      issues.push('Entry point index.html (atau client/index.html / server entrypoint) tidak ditemukan.');
+    } else if (indexFile && indexFile.content.includes('<!-- carmen:blank-starter -->')) {
+      issues.push(`${indexFile.path} masih berupa template kosong.`);
+    } else if (indexFile) {
+      checks.push(`${indexFile.path} OK (${indexFile.content.length} byte)`);
     } else {
-      checks.push(`index.html OK (${indexFile.content.length} byte)`);
+      checks.push('Backend-only entrypoint terdeteksi');
     }
 
     const pkgFile = files.find((f) => f.path === 'package.json');
@@ -869,8 +878,8 @@ export async function executeTool(
   }
 
   if (name === 'query_code_index') {
-    const query = typeof args.query === 'string' ? args.query.trim() : '';
-    const rawKind = typeof args.kind === 'string' ? args.kind.trim().toLowerCase() : 'all';
+    const query = typeof safeArgs.query === 'string' ? safeArgs.query.trim() : '';
+    const rawKind = typeof safeArgs.kind === 'string' ? safeArgs.kind.trim().toLowerCase() : 'all';
     const allowedKinds = new Set<CodeIndexQueryKind>([
       'all', 'symbol', 'route', 'table', 'dependency', 'call', 'type', 'package', 'impact',
     ]);
@@ -1679,6 +1688,7 @@ export async function buildOrchestratorContextAppendixAsync(params: {
   activeSecrets?: string[];
   maxChars?: number;
   signal?: AbortSignal;
+  cachedMemory?: Awaited<ReturnType<typeof getEngineeringMemoryAsync>> | null;
 }): Promise<{
   appendix: string;
   usedFallback: boolean;
@@ -1686,6 +1696,7 @@ export async function buildOrchestratorContextAppendixAsync(params: {
   impactedPackages: string[];
   relatedTestFiles: string[];
   estimatedTokens: number;
+  memory: Awaited<ReturnType<typeof getEngineeringMemoryAsync>>;
 }> {
   const {
     projectId,
@@ -1696,9 +1707,10 @@ export async function buildOrchestratorContextAppendixAsync(params: {
     activeSecrets = [],
     maxChars = 2400,
     signal,
+    cachedMemory,
   } = params;
 
-  let engMemory = await getEngineeringMemoryAsync(projectId);
+  let engMemory = cachedMemory ?? (await getEngineeringMemoryAsync(projectId));
   let usedFallback = false;
 
   if (engMemory.codeIndex.fileCount === 0 && fileCountHint > 0) {
@@ -1726,6 +1738,7 @@ export async function buildOrchestratorContextAppendixAsync(params: {
       impactedPackages: [],
       relatedTestFiles: [],
       estimatedTokens: 0,
+      memory: engMemory,
     };
   }
 
@@ -1751,6 +1764,7 @@ export async function buildOrchestratorContextAppendixAsync(params: {
     impactedPackages: retrieved.impactedPackages,
     relatedTestFiles: retrieved.relatedTestFiles,
     estimatedTokens: retrieved.estimatedTokens,
+    memory: engMemory,
   };
 }
 
@@ -1791,6 +1805,9 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
   if (!project) {
     throw new Error('Proyek tidak ditemukan.');
+  }
+  if (userId && userId !== project.user_id) {
+    throw new Error('Akses ditolak: pengguna tidak memiliki proyek ini.');
   }
   const effectiveUserId = userId || project.user_id;
 
@@ -2019,6 +2036,8 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   ]);
   const forcedStructuredRoutes = new Set<string>();
   const compactedRoutes = new Set<string>();
+  let cachedEngMemory: Awaited<ReturnType<typeof getEngineeringMemoryAsync>> | null = null;
+  let cachedEngMemoryMutationIdx = -2;
 
   const getActiveSystemPrompt = async (route: RouteCandidate): Promise<{
     systemPrompt: string;
@@ -2049,6 +2068,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       skillInstructions: skillPreflight.promptInstructions,
       maxAutoFixCycles: MAX_AUTO_FIX_CYCLES,
     });
+    const memoryIsFresh = cachedEngMemory !== null && cachedEngMemoryMutationIdx === lastMutationEventIdx;
     const contextResult = await buildOrchestratorContextAppendixAsync({
       projectId,
       query: `${prompt} ${executionPlan.objective}`,
@@ -2058,7 +2078,10 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       activeSecrets: Array.from(activeSecrets),
       maxChars: 2400,
       signal: abortController.signal,
+      cachedMemory: memoryIsFresh ? cachedEngMemory : null,
     });
+    cachedEngMemory = contextResult.memory;
+    cachedEngMemoryMutationIdx = lastMutationEventIdx;
     const memoryAppendix = contextResult.appendix ? `\n\n${contextResult.appendix}` : '';
     const planAppendix = executionPlan.requiresHeavyPlanning
       ? `\n\nRencana Eksekusi Terstruktur:\n${formatPlanMarkdown(executionPlan)}`
@@ -2300,7 +2323,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     }
     const alreadyVerifiedPostMutation = toolEvents
       .slice(Math.max(0, lastMutationEventIdx + 1))
-      .some((ev) => VERIFICATION_TOOL_NAMES.has(ev.tool) && (ev.status === 'success' || ev.status === 'error'));
+      .some((ev) => VERIFICATION_TOOL_NAMES.has(ev.tool) && ev.status === 'success');
     if (alreadyVerifiedPostMutation) {
       return 'done';
     }

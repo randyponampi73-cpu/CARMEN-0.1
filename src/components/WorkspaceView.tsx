@@ -722,6 +722,12 @@ export function WorkspaceView({
                         ? prev.map((x) => (x.skillName === deniedItem.skillName ? deniedItem : x))
                         : [...prev, deniedItem];
                     });
+                    setLastTurnSkillTrace((prev) => {
+                      const exists = prev.some((x) => x.skillName === deniedItem.skillName);
+                      return exists
+                        ? prev.map((x) => (x.skillName === deniedItem.skillName ? deniedItem : x))
+                        : [...prev, deniedItem];
+                    });
                   } else if (currentEvent === 'skill_execution' && payload.skillName) {
                     const status: SkillTurnTraceItem['status'] =
                       payload.status === 'success'
@@ -776,7 +782,22 @@ export function WorkspaceView({
                       setStreamWarning(payload.warning);
                     }
                     if (typeof payload.stage === 'string' && payload.stage) {
-                      setStreamingTaskState(payload.stage as AgentTaskState);
+                      const stageMap: Record<string, AgentTaskState> = {
+                        thinking: 'planning',
+                        inspecting: 'planning',
+                        planning: 'planning',
+                        coding: 'executing',
+                        executing: 'executing',
+                        verifying: 'verifying',
+                        repairing: 'repairing',
+                        completed: 'completed',
+                        failed: 'failed',
+                        cancelled: 'cancelled',
+                      };
+                      const mappedStage = stageMap[payload.stage.toLowerCase()];
+                      if (mappedStage) {
+                        setStreamingTaskState(mappedStage);
+                      }
                     }
                     if (typeof payload.target === 'string' && payload.target.trim()) {
                       setStreamingStageTarget(payload.target.trim());
@@ -1042,6 +1063,7 @@ export function WorkspaceView({
       streamingTaskState={streamingTaskState}
       streamingStageTarget={streamingStageTarget}
       lastVerificationGate={lastVerificationGate}
+      agentActive={Boolean(data.agentActive)}
     />
   );
 
@@ -1054,7 +1076,7 @@ export function WorkspaceView({
       previewOrigin={data.previewOrigin}
       runtimeError={previewHealth?.lastError ?? data.runtimeError}
       isEmptyApp={isEmptyApp}
-      isAiWorking={streaming}
+      isAiWorking={streaming || Boolean(data.agentActive)}
       installingDependencies={isInstallingDeps}
       installPackageManager={previewHealth?.installPackageManager}
       missingPackages={previewHealth?.missingPackages}
@@ -1104,6 +1126,8 @@ export function WorkspaceView({
       onRunCommand={async (cmd) => {
         const res = await api.runTerminalCommand(projectId, cmd);
         setData((prev) => (prev ? { ...prev, logs: res.logs } : prev));
+        void loadWorkspace();
+        void handleRefreshPreview();
         return { ok: res.ok, exitCode: res.exitCode };
       }}
       onStopProcess={async () => {
@@ -1621,7 +1645,10 @@ export function WorkspaceView({
           projectId={projectId}
           projectName={data.project.name}
           locale={locale}
-          onClose={() => setModal('none')}
+          onClose={() => {
+            setModal('none');
+            void loadWorkspace();
+          }}
         />
       )}
 

@@ -122,8 +122,8 @@ export function translateSqliteToPostgres(sql: string): string {
   out = rewriteOutsideLiterals(out, (segment) =>
     segment
       .replace(/\bINSERT\s+OR\s+IGNORE\s+INTO\b/gi, 'INSERT INTO')
-      .replace(/\b(archived|is_server_env)\s*=\s*0\b/gi, '$1 = FALSE')
-      .replace(/\b(archived|is_server_env)\s*=\s*1\b/gi, '$1 = TRUE')
+      .replace(/\b(archived|is_server_env|enabled|fallback_used)\s*=\s*0\b/gi, '$1 = FALSE')
+      .replace(/\b(archived|is_server_env|enabled|fallback_used)\s*=\s*1\b/gi, '$1 = TRUE')
       .replace(/,\s*(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?rowid\s+(?:ASC|DESC)\b/gi, '')
       .replace(/\bORDER\s+BY\s+([a-zA-Z_][a-zA-Z0-9_]*\.)?rowid\s+(ASC|DESC)\b/gi, 'ORDER BY $1created_at $2')
   );

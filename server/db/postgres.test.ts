@@ -586,7 +586,7 @@ describe('PostgreSQL Compatibility Layer & Dual-Mode Repositories', () => {
     assert.doesNotMatch(dockerfile, /bun\.lock/i, 'Dockerfile must use package-lock.json, not bun.lock');
     assert.match(dockerfile, /USER\s+node/);
     assert.match(dockerfile, /VOLUME\s+\["\/app\/data"\]/);
-    assert.match(dockerfile, /CMD\s+\["npm",\s*"start"\]/);
+    assert.match(dockerfile, /CMD\s+\["\.\/node_modules\/\.bin\/tsx",\s*"server\.ts"\]/);
 
     // F-04: Explicit Postgres selection fails fast when DATABASE_URL is missing
     const { createAsyncDbClient, buildPgPoolConfig } = await import('./client');

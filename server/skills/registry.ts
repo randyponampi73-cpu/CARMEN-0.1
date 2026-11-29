@@ -366,6 +366,7 @@ function rowToMetadata(
   const scripts = parseJsonColumn<Record<string, string>>(row.scripts_json, {});
   const assets = parseJsonColumn<Record<string, string>>(row.assets_json, {});
 
+  const trustLevel = (row.trust_level as SkillTrustLevel) || 'BUILTIN';
   const baseEnabled = toBooleanFlag(row.enabled);
   const hasUserPref = row.pref_enabled !== undefined && row.pref_enabled !== null;
   const hasProjCfg = row.proj_enabled !== undefined && row.proj_enabled !== null;
@@ -373,11 +374,11 @@ function rowToMetadata(
   const projEnabled = hasProjCfg ? toBooleanFlag(row.proj_enabled) : undefined;
   const effectiveEnabled = hasProjCfg ? Boolean(userEnabled && projEnabled) : userEnabled;
 
+  const hasProjPerms = row.proj_perms !== undefined && row.proj_perms !== null;
   const approvedPerms = Array.from(
-    new Set<SkillPermission>([
-      ...sanitizePermissionList(row.pref_perms),
-      ...sanitizePermissionList(row.proj_perms),
-    ])
+    new Set<SkillPermission>(
+      hasProjPerms ? sanitizePermissionList(row.proj_perms) : sanitizePermissionList(row.pref_perms)
+    )
   );
 
   return {
@@ -387,7 +388,7 @@ function rowToMetadata(
     category,
     description: row.description,
     source: (row.source as SkillSource) || 'builtin',
-    trustLevel: (row.trust_level as SkillTrustLevel) || 'BUILTIN',
+    trustLevel,
     enabled: effectiveEnabled,
     ...(projEnabled !== undefined ? { projectEnabled: projEnabled } : {}),
     approvedPermissions: approvedPerms,
@@ -661,6 +662,11 @@ export async function setUserSkillEnabled(
 ): Promise<SkillMetadata | null> {
   const pkg = await getSkillPackage(skillId, { userId });
   if (!pkg) return null;
+  if (enabled && pkg.trustLevel !== 'BUILTIN' && pkg.trustLevel !== 'APPROVED') {
+    throw new Error(
+      `Skill berstatus ${pkg.trustLevel} tidak dapat diaktifkan sebelum disetujui melalui alur persetujuan (approve).`
+    );
+  }
 
   await asyncDb.run(
     `INSERT INTO user_skill_preferences (user_id, skill_id, enabled, approved_permissions_json, updated_at)
@@ -881,10 +887,11 @@ export async function saveUserSkillPackage(params: {
       scope_key: string;
       category: string;
       trust_level: string;
+      checksum: string;
       manifest_json: unknown;
       scripts_json: unknown;
     }>(
-      'SELECT id, owner_user_id, scope_key, category, trust_level, manifest_json, scripts_json FROM skills WHERE id = ?',
+      'SELECT id, owner_user_id, scope_key, category, trust_level, checksum, manifest_json, scripts_json FROM skills WHERE id = ?',
       params.skillId
     );
     if (!existing) {
@@ -894,7 +901,8 @@ export async function saveUserSkillPackage(params: {
       return { ok: false, error: 'Skill bawaan atau milik pengguna lain tidak dapat dimodifikasi.' };
     }
 
-    // Security: if an APPROVED skill is edited to add/modify scripts or request newly escalated permissions/tools,
+    // Security: if an APPROVED skill has ANY content modification (SKILL.md instructions, references,
+    // scripts, assets, permissions, or tools — detected via package checksum change),
     // automatically demote trust_level back to DRAFT and disable until the user explicitly re-approves.
     let nextTrustLevel: SkillTrustLevel = params.trustLevel;
     let nextEnabled: boolean = params.enabled;
@@ -902,6 +910,7 @@ export async function saveUserSkillPackage(params: {
       const prevManifest = normalizeManifest(existing.manifest_json, existing.category as SkillCategory);
       const prevScripts = parseJsonColumn<Record<string, string>>(existing.scripts_json, {});
       const scriptsChanged = JSON.stringify(prevScripts) !== JSON.stringify(scripts);
+      const checksumChanged = Boolean(existing.checksum) && existing.checksum !== checksum;
       const elevatedSet = new Set<SkillPermission>(['WRITE', 'EXECUTE', 'NETWORK', 'DEPLOY']);
       const prevPerms = new Set<SkillPermission>(prevManifest.permissions);
       const prevTools = new Set<string>(prevManifest.tools);
@@ -909,7 +918,7 @@ export async function saveUserSkillPackage(params: {
         (p) => elevatedSet.has(p) && !prevPerms.has(p)
       );
       const newToolAdded = parsed.manifest.tools.some((t) => !prevTools.has(t));
-      if (scriptsChanged || newElevatedPerm || newToolAdded) {
+      if (checksumChanged || scriptsChanged || newElevatedPerm || newToolAdded) {
         nextTrustLevel = 'DRAFT';
         nextEnabled = false;
       }
@@ -939,6 +948,18 @@ export async function saveUserSkillPackage(params: {
         existing.id,
         params.userId
       );
+      if (existing.trust_level === 'APPROVED' && nextTrustLevel !== 'APPROVED') {
+        await tx.run(
+          `UPDATE user_skill_preferences SET enabled = ?, updated_at = datetime('now') WHERE skill_id = ?`,
+          false,
+          existing.id
+        );
+        await tx.run(
+          `UPDATE project_skill_configs SET enabled = ?, updated_at = datetime('now') WHERE skill_id = ?`,
+          false,
+          existing.id
+        );
+      }
       await tx.run(
         `INSERT INTO skill_versions (
            id, skill_id, version, skill_md, manifest_json, references_json, scripts_json, assets_json, checksum, changelog, created_by_user_id
@@ -1034,10 +1055,11 @@ export async function rollbackSkillVersion(
     category: string;
     trust_level: SkillTrustLevel;
     enabled: unknown;
+    checksum: string;
     manifest_json: unknown;
     scripts_json: unknown;
   }>(
-    'SELECT id, owner_user_id, scope_key, category, trust_level, enabled, manifest_json, scripts_json FROM skills WHERE id = ?',
+    'SELECT id, owner_user_id, scope_key, category, trust_level, enabled, checksum, manifest_json, scripts_json FROM skills WHERE id = ?',
     skillId
   );
   if (!existing) return { ok: false, error: 'Skill tidak ditemukan.' };
@@ -1081,6 +1103,7 @@ export async function rollbackSkillVersion(
     const prevManifest = normalizeManifest(existing.manifest_json, existing.category as SkillCategory);
     const prevScripts = parseJsonColumn<Record<string, string>>(existing.scripts_json, {});
     const scriptsChanged = JSON.stringify(prevScripts) !== JSON.stringify(scripts);
+    const checksumChanged = Boolean(existing.checksum) && existing.checksum !== ver.checksum;
     const elevatedSet = new Set<SkillPermission>(['WRITE', 'EXECUTE', 'NETWORK', 'DEPLOY']);
     const prevPerms = new Set<SkillPermission>(prevManifest.permissions);
     const prevTools = new Set<string>(prevManifest.tools);
@@ -1088,7 +1111,7 @@ export async function rollbackSkillVersion(
       (p) => elevatedSet.has(p) && !prevPerms.has(p)
     );
     const newToolAdded = validation.parsed.manifest.tools.some((t) => !prevTools.has(t));
-    if (scriptsChanged || newElevatedPerm || newToolAdded) {
+    if (checksumChanged || scriptsChanged || newElevatedPerm || newToolAdded) {
       nextTrustLevel = 'DRAFT';
       nextEnabled = false;
     }
@@ -1115,6 +1138,18 @@ export async function rollbackSkillVersion(
       existing.id,
       userId
     );
+    if (existing.trust_level === 'APPROVED' && nextTrustLevel !== 'APPROVED') {
+      await tx.run(
+        `UPDATE user_skill_preferences SET enabled = ?, updated_at = datetime('now') WHERE skill_id = ?`,
+        false,
+        existing.id
+      );
+      await tx.run(
+        `UPDATE project_skill_configs SET enabled = ?, updated_at = datetime('now') WHERE skill_id = ?`,
+        false,
+        existing.id
+      );
+    }
     await tx.run(
       `INSERT INTO skill_versions (
         id, skill_id, version, skill_md, manifest_json, references_json, scripts_json, assets_json, checksum, changelog, created_by_user_id

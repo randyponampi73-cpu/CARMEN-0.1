@@ -67,6 +67,7 @@ interface ChatPanelProps {
   streamingTaskState?: AgentTaskState;
   streamingStageTarget?: string | null;
   lastVerificationGate?: VerificationGateSummary | null;
+  agentActive?: boolean;
 }
 
 function renderInlineMarkdown(text: string): React.ReactNode[] {
@@ -252,6 +253,7 @@ export function ChatPanel({
   streamingTaskState = 'idle',
   streamingStageTarget = null,
   lastVerificationGate = null,
+  agentActive = false,
 }: ChatPanelProps) {
   const t = COPY[locale];
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -310,7 +312,7 @@ export function ChatPanel({
     !streaming && !!lastMessage && lastMessage.role === 'assistant' && STEP_LIMIT_NOTICE_PATTERN.test(lastMessage.content);
 
   function submit() {
-    if (!inputValue.trim() || streaming) return;
+    if (!inputValue.trim() || streaming || agentActive) return;
     const text = inputValue.trim();
     onInputChange('');
     setIsNearBottom(true);
@@ -549,6 +551,28 @@ export function ChatPanel({
           </div>
         )}
 
+        {/* Background active agent state after reconnect/reload */}
+        {!streaming && agentActive && (
+          <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2 flex items-center justify-between gap-2 text-[12px] text-[var(--text-muted)]">
+            <div className="flex items-center gap-2 min-w-0">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)] shrink-0" strokeWidth={1.5} />
+              <span className="truncate">
+                {locale === 'id'
+                  ? 'Agen AI masih bekerja di latar belakang...'
+                  : 'AI agent is still working in the background...'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onStop}
+              className="h-7 px-2 rounded-[6px] border border-[var(--error)] text-[var(--error-text)] text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer"
+            >
+              <Square className="w-3 h-3 fill-current" />
+              <span>{t.stop}</span>
+            </button>
+          </div>
+        )}
+
         {/* Active streaming state */}
         {streaming && (
           <div className="space-y-2 border-t border-[var(--border)] pt-3">
@@ -577,7 +601,9 @@ export function ChatPanel({
                               ? t.agentStageCompleted
                               : streamingTaskState === 'failed'
                                 ? t.agentStageFailed
-                                : t.agentStageCancelled}
+                                : streamingTaskState === 'cancelled'
+                                  ? t.agentStageCancelled
+                                  : t.agentStageExecuting}
                   </span>
                 )}
               </div>
@@ -657,6 +683,11 @@ export function ChatPanel({
                       <div className="min-w-0">
                         <span className="font-mono font-medium text-[var(--text)]">/{item.skillName}</span>
                         <span className="text-[var(--text-muted)] ml-1.5">{item.reason}</span>
+                        {item.missingPermissions && item.missingPermissions.length > 0 && (
+                          <span className="text-[var(--error-text)] ml-1.5 font-mono text-[11px]">
+                            [{item.missingPermissions.join(', ')}]
+                          </span>
+                        )}
                       </div>
                       <span
                         className={`shrink-0 font-mono text-[11px] ${
@@ -752,13 +783,21 @@ export function ChatPanel({
           <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-[11px] flex flex-wrap items-center gap-x-3 gap-y-1">
             <span className="font-medium text-[var(--text-muted)]">{t.skillsActiveTraceTitle}:</span>
             {lastTurnSkillTrace.map((item) => (
-              <span key={item.skillName} className="font-mono text-[var(--text)]" title={item.reason}>
-                /{item.skillName} ({item.status})
+              <span
+                key={item.skillName}
+                className={`font-mono ${item.status === 'denied' ? 'text-[var(--error-text)]' : 'text-[var(--text)]'}`}
+                title={item.reason}
+              >
+                /{item.skillName} ({item.status}
+                {item.missingPermissions && item.missingPermissions.length > 0
+                  ? `: ${item.missingPermissions.join(', ')}`
+                  : ''}
+                )
               </span>
             ))}
           </div>
         )}
-        {slashSuggestions.length > 0 && !streaming && (
+        {slashSuggestions.length > 0 && !streaming && !agentActive && (
           <div
             role="listbox"
             aria-label={t.skillsSlashHint}
@@ -794,7 +833,7 @@ export function ChatPanel({
             ref={textareaRef}
             id="workspace-chat-input"
             rows={2}
-            readOnly={streaming}
+            readOnly={streaming || agentActive}
             value={inputValue}
             onChange={(e) => onInputChange(e.target.value)}
             onKeyDown={(e) => {
@@ -825,7 +864,7 @@ export function ChatPanel({
               {activeModel && <TierBadge tier={activeModel.tier} locale={locale} note={activeModel.tierNote} />}
             </div>
 
-            {streaming ? (
+            {streaming || agentActive ? (
               <button
                 type="button"
                 onClick={onStop}

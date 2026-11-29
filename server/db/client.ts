@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { Pool, type PoolConfig, type QueryResult } from 'pg';
 import { translateSqliteToPostgres } from './dialect';
@@ -62,9 +63,8 @@ function toPostgresParam(val: unknown): unknown {
   return val;
 }
 
-export class SqliteAsyncDbClient implements AsyncDbClient {
+class SqliteTxExecutor implements DbExecutor {
   readonly dialect: DbDialect = 'sqlite';
-  private txQueue: Promise<void> = Promise.resolve();
 
   constructor(private readonly database: DatabaseSync) {}
 
@@ -90,19 +90,113 @@ export class SqliteAsyncDbClient implements AsyncDbClient {
   async exec(sql: string): Promise<void> {
     this.database.exec(sql);
   }
+}
 
-  async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
-    const prev = this.txQueue;
+export class SqliteAsyncDbClient implements AsyncDbClient {
+  readonly dialect: DbDialect = 'sqlite';
+  private opQueue: Promise<void> = Promise.resolve();
+  private readonly txStorage = new AsyncLocalStorage<{ executor: SqliteTxExecutor; depth: number }>();
+  private savepointSeq = 0;
+
+  constructor(private readonly database: DatabaseSync) {}
+
+  /**
+   * Serializes all top-level SQLite operations (queries and transactions) through a single FIFO queue
+   * so concurrent requests NEVER interleave queries inside an active uncommitted `BEGIN IMMEDIATE`
+   * transaction on the shared `DatabaseSync` handle. Re-entrant calls within the active transaction's
+   * AsyncLocalStorage context execute directly on the active `SqliteTxExecutor` without deadlocking.
+   */
+  private async runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.opQueue;
     let releaseQueue!: () => void;
-    this.txQueue = new Promise<void>((resolve) => {
+    this.opQueue = new Promise<void>((resolve) => {
       releaseQueue = resolve;
     });
 
     await prev;
     try {
+      return await fn();
+    } finally {
+      releaseQueue();
+    }
+  }
+
+  async get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined> {
+    const activeTx = this.txStorage.getStore();
+    if (activeTx) {
+      return await activeTx.executor.get<T>(sql, ...params);
+    }
+    return await this.runSerialized(async () => {
+      const normalized = params.map(toSqliteParam);
+      return this.database.prepare(sql).get(...normalized) as T | undefined;
+    });
+  }
+
+  async all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]> {
+    const activeTx = this.txStorage.getStore();
+    if (activeTx) {
+      return await activeTx.executor.all<T>(sql, ...params);
+    }
+    return await this.runSerialized(async () => {
+      const normalized = params.map(toSqliteParam);
+      return this.database.prepare(sql).all(...normalized) as T[];
+    });
+  }
+
+  async run(sql: string, ...params: unknown[]): Promise<DbRunResult> {
+    const activeTx = this.txStorage.getStore();
+    if (activeTx) {
+      return await activeTx.executor.run(sql, ...params);
+    }
+    return await this.runSerialized(async () => {
+      const normalized = params.map(toSqliteParam);
+      const info = this.database.prepare(sql).run(...normalized);
+      return {
+        changes: Number(info.changes || 0),
+        lastInsertRowid: info.lastInsertRowid,
+      };
+    });
+  }
+
+  async exec(sql: string): Promise<void> {
+    const activeTx = this.txStorage.getStore();
+    if (activeTx) {
+      return await activeTx.executor.exec(sql);
+    }
+    return await this.runSerialized(async () => {
+      this.database.exec(sql);
+    });
+  }
+
+  async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
+    const activeTx = this.txStorage.getStore();
+    if (activeTx) {
+      // Re-entrant nested transaction inside the same async context -> use SQLite SAVEPOINT (zero deadlock!)
+      const spName = `carmen_sp_${++this.savepointSeq}`;
+      this.database.exec(`SAVEPOINT ${spName}`);
+      try {
+        const result = await this.txStorage.run(
+          { executor: activeTx.executor, depth: activeTx.depth + 1 },
+          () => fn(activeTx.executor)
+        );
+        this.database.exec(`RELEASE SAVEPOINT ${spName}`);
+        return result;
+      } catch (err) {
+        try {
+          this.database.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+          this.database.exec(`RELEASE SAVEPOINT ${spName}`);
+        } catch {
+          // Ignore secondary rollback error
+        }
+        throw err;
+      }
+    }
+
+    return await this.runSerialized(async () => {
+      const txExecutor = new SqliteTxExecutor(this.database);
       this.database.exec('BEGIN IMMEDIATE');
       try {
-        const result = await fn(this);
+        const result = await this.txStorage.run({ executor: txExecutor, depth: 1 }, () => fn(txExecutor));
         this.database.exec('COMMIT');
         return result;
       } catch (err) {
@@ -113,9 +207,7 @@ export class SqliteAsyncDbClient implements AsyncDbClient {
         }
         throw err;
       }
-    } finally {
-      releaseQueue();
-    }
+    });
   }
 
   async healthCheck(): Promise<{ ok: boolean; dialect: DbDialect; detail: string; latencyMs?: number }> {

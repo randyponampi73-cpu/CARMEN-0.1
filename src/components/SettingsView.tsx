@@ -42,6 +42,7 @@ interface SettingsViewProps {
   user: UserProfile;
   keys: ProviderKeyRecord[];
   masterKeyConfigured?: boolean;
+  decryptionWarning?: string | null;
   models: ProviderModel[];
   modelWarnings: string[];
   accentColor?: AccentColorId;
@@ -57,6 +58,7 @@ export function SettingsView({
   user,
   keys,
   masterKeyConfigured = true,
+  decryptionWarning = null,
   models,
   modelWarnings,
   accentColor = 'crimson',
@@ -451,6 +453,16 @@ export function SettingsView({
                       <p className="mt-1 font-mono text-[12px] text-[var(--text)]">{t.masterKeyDetailText}</p>
                     </details>
                   </div>
+                </div>
+              )}
+
+              {decryptionWarning && (
+                <div
+                  role="alert"
+                  className="rounded-[8px] border border-[var(--error)] bg-[var(--surface-2)] p-3.5 text-[13px] text-[var(--error-text)] flex items-start gap-2.5"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.6} />
+                  <span>{decryptionWarning}</span>
                 </div>
               )}
 

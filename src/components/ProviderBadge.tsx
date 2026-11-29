@@ -34,6 +34,7 @@ interface TierBadgeProps {
   tier: ModelTier;
   locale: Locale;
   note?: string;
+  nonInteractive?: boolean;
 }
 
 /**
@@ -41,7 +42,7 @@ interface TierBadgeProps {
  * - Free uses semantic success border/text + keyboard/touch-accessible tooltip
  * - Paid / Unknown uses neutral muted border/text (no loud fills)
  */
-export function TierBadge({ tier, locale, note }: TierBadgeProps) {
+export function TierBadge({ tier, locale, note, nonInteractive = false }: TierBadgeProps) {
   const [showTip, setShowTip] = useState(false);
   const tipId = useId();
   const label = formatTierLabel(tier, locale);
@@ -57,9 +58,10 @@ export function TierBadge({ tier, locale, note }: TierBadgeProps) {
       ? 'border-[var(--success)] text-[var(--success-text)]'
       : 'border-[var(--border)] text-[var(--text-muted)]';
 
-  if (!title) {
+  if (!title || nonInteractive) {
     return (
       <span
+        title={title}
         className={`inline-flex items-center rounded-[6px] border px-1.5 py-0 text-[12px] leading-[18px] font-medium whitespace-nowrap shrink-0 ${colorClass}`}
       >
         {label}

@@ -92,6 +92,7 @@ export default function App() {
 
   const [keys, setKeys] = useState<ProviderKeyRecord[]>([]);
   const [masterKeyConfigured, setMasterKeyConfigured] = useState<boolean>(true);
+  const [keysDecryptionWarning, setKeysDecryptionWarning] = useState<string | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [modelWarnings, setModelWarnings] = useState<string[]>([]);
@@ -285,6 +286,7 @@ export default function App() {
       if (typeof keysRes.masterKeyConfigured === 'boolean') {
         setMasterKeyConfigured(keysRes.masterKeyConfigured);
       }
+      setKeysDecryptionWarning(keysRes.decryptionWarning ?? null);
       setModels(mergedModels);
       setModelWarnings(mergedWarnings);
 
@@ -582,6 +584,14 @@ export default function App() {
               await Promise.all([loadProjects(), loadActivity()]);
             }}
             onOpenProject={(id) => setActiveProjectId(id)}
+            onImportWarning={(warning) =>
+              pushToast({
+                id: `zip_scrub_${Date.now()}`,
+                type: 'error',
+                title: user.locale === 'id' ? 'Peringatan Impor ZIP' : 'ZIP Import Warning',
+                message: warning,
+              })
+            }
           />
         </Suspense>
       )}
@@ -610,6 +620,7 @@ export default function App() {
             user={user}
             keys={keys}
             masterKeyConfigured={masterKeyConfigured}
+            decryptionWarning={keysDecryptionWarning}
             models={models}
             modelWarnings={modelWarnings}
             accentColor={accentColor}

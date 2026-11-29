@@ -299,7 +299,10 @@ export async function initDatabaseAsync(): Promise<void> {
       }
       await cleanupExpiredSessionsAsync();
       await seedDemoWorkspaceAsync();
-    })();
+    })().catch((err) => {
+      dbInitPromise = null;
+      throw err;
+    });
   }
   return await dbInitPromise;
 }

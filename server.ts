@@ -579,12 +579,22 @@ function mapUserRow(row: Record<string, unknown>): UserProfile {
   };
 }
 
+function isTrustProxyEnabled(): boolean {
+  const setting = app.get('trust proxy');
+  return Boolean(setting);
+}
+
+function getTrustedForwardedHeader(req: Request, headerName: 'x-forwarded-proto' | 'x-forwarded-host'): string {
+  if (!isTrustProxyEnabled()) return '';
+  return String(req.headers[headerName] || '').split(',')[0].trim();
+}
+
 function isHttpsRequest(req: Request): boolean {
-  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const forwardedProto = getTrustedForwardedHeader(req, 'x-forwarded-proto').toLowerCase();
   if (forwardedProto === 'https') return true;
   if (req.secure) return true;
 
-  const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase();
+  const forwardedHost = getTrustedForwardedHeader(req, 'x-forwarded-host').toLowerCase();
   const host = (forwardedHost || String(req.headers.host || '')).toLowerCase();
   const cleanHost = host.split(':')[0].trim();
   const isLocalOrIpHost =
@@ -648,7 +658,7 @@ function isServerVerifiedEmbeddedMode(req?: Request): boolean {
 
   // Auto-detect cross-site preview iframe hosts over HTTPS so session auth works
   // inside embedded previews without weakening SameSite=Lax on standard deployments (S4).
-  const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+  const forwardedHost = getTrustedForwardedHeader(req, 'x-forwarded-host');
   const rawHost = forwardedHost || String(req.headers.host || '').trim();
   if (isEmbeddedPreviewHost(rawHost)) return true;
 
@@ -757,7 +767,7 @@ function csrfOriginCheck(req: Request, res: Response, next: NextFunction): void 
 
   try {
     const sourceHost = new URL(sourceHeader).host.toLowerCase();
-    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    const requestHost = (getTrustedForwardedHeader(req, 'x-forwarded-host') || String(req.headers.host || ''))
       .split(',')[0]
       .trim()
       .toLowerCase();
@@ -782,6 +792,10 @@ function csrfOriginCheck(req: Request, res: Response, next: NextFunction): void 
   next();
 }
 
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
 app.use('/api', csrfOriginCheck);
 
 async function createSession(userId: string, req: Request, res: Response): Promise<string> {
@@ -1285,7 +1299,7 @@ app.delete('/api/auth/account', requireAuth, asyncHandler(async (req: AuthedRequ
   for (const p of ownedProjects) {
     stopAgentSession(p.id);
     clearProjectCheckpoint(p.id);
-    await backendRuntimeManager.stopBackend(p.id);
+    backendRuntimeManager.removeProject(p.id);
     previewLifecycleManager.removeProjectSession(p.id);
     projectRuntime.cleanupProjectSandbox(p.id);
     cleanupProjectArtifactsBestEffort(p.id);
@@ -1305,8 +1319,21 @@ app.delete('/api/auth/account', requireAuth, asyncHandler(async (req: AuthedRequ
 // SYSTEM STATUS & HEALTH (Health, Provider Health, Sandbox)
 // ============================================================
 const SERVER_STARTED_AT = Date.now();
+let isServerShuttingDown = false;
+
+app.get('/api/ready', asyncHandler(async (_req, res) => {
+  if (isServerShuttingDown) {
+    return res.status(503).json({ ok: false, ready: false, shuttingDown: true });
+  }
+  const dbHealth = await asyncDb.healthCheck();
+  const ready = dbHealth.ok;
+  return res.status(ready ? 200 : 503).json({ ok: ready, ready });
+}));
 
 app.get('/api/health', asyncHandler(async (req, res) => {
+  if (isServerShuttingDown) {
+    return res.status(503).json({ ok: false, shuttingDown: true });
+  }
   const integrity = ACTIVE_DB_DRIVER === 'sqlite' ? checkSqliteIntegrity(db) : await asyncDb.healthCheck();
   const ok = integrity.ok;
   // S2: Unauthenticated /api/health returns only minimal liveness boolean
@@ -1891,9 +1918,9 @@ app.post('/api/providers/models/ephemeral', requireAuth, asyncHandler(async (req
   } catch (err) {
     const msg = scrubSecrets(err instanceof Error ? err.message : String(err), getSecretsToScrub(config));
     const fallbackModels: ProviderModel[] = [];
-    if (provider === 'custom' && customModels?.length) {
+    if (provider === 'custom' && safeCustomModels?.length) {
       const { tier } = resolveModelTier({ provider: 'custom', tierDeclared });
-      for (const mid of customModels) {
+      for (const mid of safeCustomModels) {
         fallbackModels.push({
           id: mid,
           name: mid,
@@ -2685,7 +2712,8 @@ app.post('/api/projects/import-zip', requireAuth, importRateLimiter, importZipJs
           : null,
     });
   } catch (err) {
-    return res.status(400).json({ error: `Gagal membaca arsip ZIP: ${err instanceof Error ? err.message : String(err)}` });
+    const safeMsg = scrubSecrets(err instanceof Error ? err.message : String(err), await getAllUserSecrets(req.user!.id));
+    return res.status(400).json({ error: `Gagal membaca arsip ZIP: ${safeMsg}` });
   }
 }));
 
@@ -2782,7 +2810,7 @@ app.post('/api/projects/:id/duplicate', requireAuth, requireProjectOwner, asyncH
 app.delete('/api/projects/:id', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
   stopAgentSession(req.params.id);
   clearProjectCheckpoint(req.params.id);
-  await backendRuntimeManager.stopBackend(req.params.id);
+  backendRuntimeManager.removeProject(req.params.id);
   previewLifecycleManager.removeProjectSession(req.params.id);
   projectRuntime.cleanupProjectSandbox(req.params.id);
   cleanupProjectArtifactsBestEffort(req.params.id);
@@ -2900,6 +2928,18 @@ app.put('/api/projects/:id/files', requireAuth, requireProjectOwner, asyncHandle
   const { path: rawPath, content } = req.body as { path?: string; content?: string };
   const norm = normalizeProjectPath(rawPath || '');
   if (!norm) return res.status(400).json({ error: 'Path file tidak valid.' });
+  const baseName = path.posix.basename(norm).toLowerCase();
+  if (
+    (baseName === '.env' || baseName.startsWith('.env.')) &&
+    baseName !== '.env.example' &&
+    baseName !== '.env.sample' &&
+    baseName !== '.env.template'
+  ) {
+    return res.status(400).json({
+      error: 'File .env tidak diizinkan disimpan di kode proyek. Gunakan tab Env Vars untuk menyimpan secret secara terenkripsi.',
+      code: 'ENV_FILE_FORBIDDEN',
+    });
+  }
 
   const rawContent = String(content ?? '');
   if (Buffer.byteLength(rawContent, 'utf8') > MAX_PROJECT_FILE_BYTES) {
@@ -3493,7 +3533,8 @@ app.post('/api/projects/:id/terminal/run', requireAuth, requireProjectOwner, asy
   } catch (err) {
     res.off('close', onDisconnect);
     if (!res.writableEnded) {
-      return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menjalankan perintah sandbox.' });
+      const safeErr = scrubSecrets(err instanceof Error ? err.message : 'Gagal menjalankan perintah sandbox.', await getAllUserSecrets(req.user!.id));
+      return res.status(500).json({ error: safeErr });
     }
   }
 }));
@@ -3845,7 +3886,7 @@ app.get('/api/deployments/:deployId', requireAuth, asyncHandler(async (req: Auth
     req.user!.id
   );
   if (!owned) {
-    return res.status(403).json({ error: 'Anda tidak memiliki akses ke deployment ini.' });
+    return res.status(404).json({ error: 'Riwayat deployment tidak ditemukan.' });
   }
   return res.json({ deployment });
 }));
@@ -4147,11 +4188,18 @@ app.delete('/api/skills/:id', requireAuth, skillWriteRateLimiter, asyncHandler(a
 
 app.post('/api/skills/:id/toggle', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const { enabled } = req.body as { enabled?: boolean };
-  const updated = await setUserSkillEnabled(req.params.id, req.user!.id, Boolean(enabled));
-  if (!updated) {
-    return res.status(404).json({ error: 'Skill tidak ditemukan.' });
+  try {
+    const updated = await setUserSkillEnabled(req.params.id, req.user!.id, Boolean(enabled));
+    if (!updated) {
+      return res.status(404).json({ error: 'Skill tidak ditemukan.' });
+    }
+    return res.json({ skill: updated });
+  } catch (err) {
+    return res.status(403).json({
+      error: err instanceof Error ? err.message : 'Skill belum disetujui untuk diaktifkan.',
+      code: 'SKILL_APPROVAL_REQUIRED',
+    });
   }
-  return res.json({ skill: updated });
 }));
 
 app.post('/api/projects/:id/skills/:skillId/toggle', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
@@ -4226,7 +4274,8 @@ app.get('/api/projects/:id/export.zip', requireAuth, requireProjectOwner, asyncH
     res.setHeader('Content-Disposition', `attachment; filename="${sanitizeDownloadFilename(filename)}"`);
     return res.send(buffer);
   } catch (err) {
-    return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal mengekspor ZIP.' });
+    const safeErr = scrubSecrets(err instanceof Error ? err.message : 'Gagal mengekspor ZIP.', await getAllUserSecrets(req.user!.id));
+    return res.status(500).json({ error: safeErr });
   }
 }));
 
@@ -4243,7 +4292,7 @@ function getPreviewCookieName(projectId: string): string {
 
 function getPreviewOriginBase(req: Request): { proto: string; host: string; origin: string } {
   const proto = isHttpsRequest(req) ? 'https' : 'http';
-  const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000')
+  const rawHost = (getTrustedForwardedHeader(req, 'x-forwarded-host') || String(req.headers.host || 'localhost:3000'))
     .split(',')[0]
     .trim();
   const host = /^[a-zA-Z0-9._:-]+$/.test(rawHost) ? rawHost : 'localhost:3000';
@@ -4528,7 +4577,63 @@ function rejectUrlTokenPreview(_req: Request, res: Response, projectId: string) 
   return res.status(403).json({ error: errMsg, code: 'URL_TOKEN_FORBIDDEN' });
 }
 
+function previewCsrfOriginCheck(req: Request, res: Response, next: NextFunction): void {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    next();
+    return;
+  }
+
+  const hasExplicitPreviewToken =
+    typeof req.headers['x-carmen-preview-token'] === 'string' &&
+    req.headers['x-carmen-preview-token'].trim().length > 0;
+  const hasBearer =
+    typeof req.headers.authorization === 'string' && /^Bearer\s+\S+/i.test(req.headers.authorization.trim());
+  if (hasExplicitPreviewToken || hasBearer) {
+    next();
+    return;
+  }
+
+  const hasAnyAuthCookie =
+    (typeof req.cookies?.[SESSION_COOKIE] === 'string' && req.cookies[SESSION_COOKIE].trim().length > 0) ||
+    Object.keys(req.cookies || {}).some(
+      (k) => k.startsWith('carmen_preview_') && typeof req.cookies[k] === 'string' && req.cookies[k].trim().length > 0
+    );
+  if (!hasAnyAuthCookie) {
+    next();
+    return;
+  }
+
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+  const sourceHeader = originHeader || refererHeader;
+  if (!sourceHeader) {
+    const fetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+    if (fetchSite === 'cross-site') {
+      res.status(403).json({ error: 'Permintaan pratinjau lintas situs ditolak (perlindungan CSRF).', code: 'CSRF_FORBIDDEN' });
+      return;
+    }
+    next();
+    return;
+  }
+
+  try {
+    const sourceOrigin = new URL(sourceHeader).origin;
+    const trusted = getTrustedPreviewOrigins(req);
+    if (!trusted.has(sourceOrigin)) {
+      res.status(403).json({ error: 'Permintaan pratinjau lintas origin ditolak (perlindungan CSRF).', code: 'CSRF_FORBIDDEN' });
+      return;
+    }
+  } catch {
+    res.status(403).json({ error: 'Header Origin/Referer pratinjau tidak valid (perlindungan CSRF).', code: 'CSRF_FORBIDDEN' });
+    return;
+  }
+
+  next();
+}
+
 app.use('/preview', previewRateLimiter);
+app.use('/preview', previewCsrfOriginCheck);
 
 app.options(['/preview/:projectId/session', '/preview/:projectId/api/*', '/preview/:projectId/api'], (req, res) => {
   setPreviewCorsHeaders(req, res, true);
@@ -4938,6 +5043,9 @@ export function removeStyle(id) {
     app.use(vite.middlewares);
   }
 
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+
   httpServer.on('error', (err: NodeJS.ErrnoException) => {
     console.error(`[CARMEN] Failed to bind http://${HOST}:${PORT}:`, err.message);
     process.exit(1);
@@ -4960,26 +5068,26 @@ export function removeStyle(id) {
   const shutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    isServerShuttingDown = true;
     previewLifecycleManager.stopReaper();
     stopAllAgentSessions();
-    void closeSharedQuotaRedis();
-    void closeRateLimiterRedis();
     projectRuntime.stopAllProcesses();
     closeAllSandboxDbs();
     void viteServer?.close().catch(() => {});
     clearInterval(cleanupTimer);
     server.closeIdleConnections?.();
-    const forceTimer = setTimeout(() => {
-      void closeDatabaseAsync()
-        .catch(() => {})
-        .finally(() => process.exit(0));
-    }, 8000);
+    const closeBackendsAndExit = () => {
+      void Promise.allSettled([
+        closeSharedQuotaRedis(),
+        closeRateLimiterRedis(),
+        closeDatabaseAsync(),
+      ]).finally(() => process.exit(0));
+    };
+    const forceTimer = setTimeout(closeBackendsAndExit, 8000);
     forceTimer.unref();
     server.close(() => {
       clearTimeout(forceTimer);
-      void closeDatabaseAsync()
-        .catch(() => {})
-        .finally(() => process.exit(0));
+      closeBackendsAndExit();
     });
   };
   process.once('SIGINT', shutdown);

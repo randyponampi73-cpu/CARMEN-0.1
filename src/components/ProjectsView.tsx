@@ -23,9 +23,10 @@ interface ProjectsViewProps {
   loading: boolean;
   onRefresh: () => Promise<void>;
   onOpenProject: (id: string) => void;
+  onImportWarning?: (warning: string) => void;
 }
 
-export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProject }: ProjectsViewProps) {
+export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProject, onImportWarning }: ProjectsViewProps) {
   const t = COPY[locale];
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'archived'>('all');
@@ -104,6 +105,9 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
           type: 'web',
           zipBase64: base64,
         });
+        if (res.warning) {
+          onImportWarning?.(res.warning);
+        }
         await onRefresh();
         onOpenProject(res.projectId);
       } catch (err) {

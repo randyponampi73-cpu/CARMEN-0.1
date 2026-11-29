@@ -446,7 +446,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       typeof modelCaps.maxOutput === 'number' && Number.isFinite(modelCaps.maxOutput) && modelCaps.maxOutput > 0
         ? Math.max(1024, Math.min(32_768, Math.floor(modelCaps.maxOutput)))
         : 8192;
-    const useMaxCompletionTokens = config.provider === 'openai' && /^o[134](?:-|$)/i.test(modelId.trim());
+    const useMaxCompletionTokens = config.provider === 'openai' && /^(?:o[134]|gpt-5)(?:-|$)/i.test(modelId.trim());
 
     const payload: Record<string, unknown> = {
       model: modelId,
@@ -526,6 +526,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     const pendingTools = new Map<number, { id: string; name: string; args: string }>();
     const streamCallPrefix = `call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     let streamDone = false;
+    let hasUsage = false;
+    let latestTokensIn = 0;
+    let latestTokensOut = 0;
 
     try {
       while (true) {
@@ -591,11 +594,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
               yield { type: 'truncated', reason: 'length' };
             }
             if (evt.usage) {
-              yield {
-                type: 'usage',
-                tokensIn: evt.usage.prompt_tokens || 0,
-                tokensOut: evt.usage.completion_tokens || 0,
-              };
+              hasUsage = true;
+              latestTokensIn = Math.max(latestTokensIn, Number(evt.usage.prompt_tokens) || 0);
+              latestTokensOut = Math.max(latestTokensOut, Number(evt.usage.completion_tokens) || 0);
             }
           } catch {
             // Ignore partial SSE comment lines
@@ -614,6 +615,14 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         await reader.cancel().catch(() => {});
       }
       reader.releaseLock();
+    }
+
+    if (hasUsage) {
+      yield {
+        type: 'usage',
+        tokensIn: latestTokensIn,
+        tokensOut: latestTokensOut,
+      };
     }
 
     if (signal?.aborted) {

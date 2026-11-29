@@ -350,7 +350,13 @@ export const api = {
   createProject: (body: { name?: string; type?: ProjectType; templateId?: string; initialPrompt?: string }) =>
     request<{ project: ProjectSummary }>('/api/projects', { method: 'POST', body: JSON.stringify(body) }),
   importZipProject: (body: { name: string; type: ProjectType; zipBase64: string }) =>
-    request<{ projectId: string; fileCount: number; installingDependencies?: boolean }>('/api/projects/import-zip', {
+    request<{
+      projectId: string;
+      fileCount: number;
+      installingDependencies?: boolean;
+      scrubbedFiles?: string[];
+      warning?: string | null;
+    }>('/api/projects/import-zip', {
       method: 'POST',
       body: JSON.stringify(body),
     }),

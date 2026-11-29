@@ -578,6 +578,12 @@ export class BackendRuntimeManager {
     }
   }
 
+  removeProject(projectId: string): void {
+    this.stopBackend(projectId);
+    activeBackends.delete(projectId);
+    inflightStarts.delete(projectId);
+  }
+
   async invalidateOnFilesChanged(projectId: string, changedPaths: string[]): Promise<void> {
     const rec = activeBackends.get(projectId);
     if (!rec || rec.status === 'stopped') return;
@@ -797,6 +803,15 @@ export class BackendRuntimeManager {
     rec.port = port;
     rec.bridgeDir = bridgeDir;
     rec.socketPath = hostSockPath;
+
+    if (rec.stopping || activeBackends.get(projectId) !== rec) {
+      cleanupBridgeDir(bridgeDir);
+      rec.bridgeDir = null;
+      rec.socketPath = null;
+      rec.port = null;
+      rec.status = 'stopped';
+      return toPublicStatus(rec);
+    }
 
     const limits = getSandboxResourceLimits();
     const maxProcs = getSandboxProcessLimit();

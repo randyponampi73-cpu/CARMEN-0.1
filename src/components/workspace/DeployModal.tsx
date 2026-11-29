@@ -351,6 +351,8 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
               <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--text)]">
                 {latestDeployment.status === 'failed' ? (
                   <AlertCircle className="w-4 h-4 text-[var(--error-text)]" strokeWidth={1.6} />
+                ) : latestDeployment.status === 'pending' ? (
+                  <Loader2 className="w-4 h-4 text-[var(--accent-text)] animate-spin" strokeWidth={1.6} />
                 ) : (
                   <CheckCircle2 className="w-4 h-4 text-[var(--success-text)]" strokeWidth={1.6} />
                 )}

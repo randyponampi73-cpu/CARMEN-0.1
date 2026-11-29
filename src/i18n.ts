@@ -175,6 +175,12 @@ export function formatActionVerb(tool: ToolActionEvent['tool'], locale: Locale):
       return id ? 'Memvalidasi proyek' : 'Validate project';
     case 'read_logs':
       return id ? 'Membaca log' : 'Read logs';
+    case 'query_code_index':
+      return id ? 'Menelusuri indeks kode' : 'Query code index';
+    case 'inspect_runtime':
+      return id ? 'Memeriksa runtime' : 'Inspect runtime';
+    case 'check_migrations':
+      return id ? 'Memeriksa migrasi DB' : 'Check DB migrations';
     default:
       return String(tool);
   }

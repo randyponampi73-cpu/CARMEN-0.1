@@ -943,7 +943,7 @@ export function selectModelRouteForRole(params: {
       score -= Math.min(40, entry.consecutiveFailures * 12);
     }
     if (typeof candidate.priority === 'number') {
-      score += Math.max(-20, Math.min(20, 10 - candidate.priority));
+      score += Math.max(-20, Math.min(20, candidate.priority));
     }
     // Gentle tie-breaker preserving caller's primary ordering when scores tie
     score -= index * 0.5;

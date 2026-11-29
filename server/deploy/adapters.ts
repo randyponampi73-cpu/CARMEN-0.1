@@ -53,7 +53,13 @@ export function generateSelfHostedArtifacts(
 ): Record<string, string> {
   const slug = sanitizeDeploySlug(projectName);
   const rawEntry = architecture?.hasCustomBackend ? architecture.backendEntry || 'server.ts' : null;
-  const backendEntry = rawEntry ? normalizeProjectPath(rawEntry) || 'server.ts' : null;
+  const normalizedEntry = rawEntry ? normalizeProjectPath(rawEntry) : null;
+  if (rawEntry && (!normalizedEntry || !/^[a-zA-Z0-9._/-]+$/.test(normalizedEntry))) {
+    throw new Error(
+      `INVALID_BACKEND_ENTRY: Nama file entry backend "${rawEntry}" mengandung karakter tidak aman untuk build Dockerfile.`
+    );
+  }
+  const backendEntry = normalizedEntry;
 
   let pkgParsed: { type?: string; scripts?: Record<string, unknown> } | null = null;
   if (options?.packageJsonContent) {
@@ -78,6 +84,7 @@ export function generateSelfHostedArtifacts(
     const compiledRel = `dist-server/server.${outExt}`;
     const formatFlag = outExt === 'mjs' ? '--format=esm' : '--format=cjs';
     const runtimeEntry = isTsEntry ? compiledRel : backendEntry;
+    const shellSafeEntry = `'${backendEntry}'`;
 
     dockerfile = [
       'FROM node:22-alpine AS builder',
@@ -88,8 +95,8 @@ export function generateSelfHostedArtifacts(
       'RUN rm -f .env .env.local .env.*.local || true',
       hasBuildScript ? 'RUN npm run build' : 'RUN echo "No frontend build script; keeping static assets"',
       isTsEntry
-        ? `RUN if [ -x ./node_modules/.bin/esbuild ]; then ESB=./node_modules/.bin/esbuild; else npm install --no-save --ignore-scripts esbuild && ESB=./node_modules/.bin/esbuild; fi && "$ESB" ${JSON.stringify(backendEntry)} --bundle --platform=node --target=node22 --packages=external ${formatFlag} --outfile=${compiledRel}`
-        : `RUN test -f ${JSON.stringify(backendEntry)}`,
+        ? `RUN if [ -x ./node_modules/.bin/esbuild ]; then ESB=./node_modules/.bin/esbuild; else npm install --no-save --ignore-scripts esbuild && ESB=./node_modules/.bin/esbuild; fi && "$ESB" ${shellSafeEntry} --bundle --platform=node --target=node22 --packages=external ${formatFlag} --outfile=${compiledRel}`
+        : `RUN test -f ${shellSafeEntry}`,
       '',
       'FROM node:22-alpine AS runtime',
       'ENV NODE_ENV=production PORT=8080',

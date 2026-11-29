@@ -1218,14 +1218,17 @@ export function isSensitiveHostResourcePath(candidatePath: string): boolean {
     lower.includes('/etc/shadow') ||
     lower.includes('/etc/passwd') ||
     lower.includes('carmen.db') ||
-    lower.startsWith('/app/data') ||
-    lower.includes('/app/data/')
+    ((lower.startsWith('/app/data') || lower.includes('/app/data/')) && !lower.includes('/app/data/sandboxes/'))
   ) {
     return true;
   }
   const configuredDb = (process.env.CARMEN_DB_PATH || '').trim().replace(/\\/g, '/').toLowerCase();
-  if (configuredDb && (lower === configuredDb || lower.startsWith(`${path.posix.dirname(configuredDb)}/`))) {
-    return true;
+  if (configuredDb) {
+    const dbDir = path.posix.dirname(configuredDb);
+    const sandboxPrefix = `${dbDir}/sandboxes/`;
+    if (lower === configuredDb || (lower.startsWith(`${dbDir}/`) && !lower.startsWith(sandboxPrefix))) {
+      return true;
+    }
   }
   return false;
 }

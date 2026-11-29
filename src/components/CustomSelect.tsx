@@ -518,7 +518,7 @@ export function ModelSelect({
                 <ProviderLogo provider={activeModel.provider} size={12} />
               </span>
             )}
-            {!compact && <TierBadge tier={activeModel.tier} locale={locale} note={activeModel.tierNote} />}
+            {!compact && <TierBadge tier={activeModel.tier} locale={locale} note={activeModel.tierNote} nonInteractive />}
           </span>
         ) : (
           <span className="truncate text-[var(--text-muted)]">{allowEmptyLabel || t.noModelLabel}</span>

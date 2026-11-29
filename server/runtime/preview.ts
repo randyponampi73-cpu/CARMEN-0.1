@@ -6,11 +6,11 @@ import * as esbuild from 'esbuild';
 import type { ProjectArchitectureInfo } from '../../src/types';
 import { asyncDb, db, SANDBOX_DIR } from '../db';
 import { normalizeProjectPath, scrubSecrets } from '../security';
-import { stopProjectContainers } from './isolation';
 import {
   ensureProjectDependenciesInstalled,
   getDependencyInstallState,
   inspectMissingDependencies,
+  projectRuntime,
   triggerProjectDependenciesInstallIfNeededAsync,
 } from './sandbox';
 
@@ -334,7 +334,7 @@ class PreviewLifecycleManager {
       existing.state = 'sleeping';
       existing.sleepAt = nowMs;
       invalidatePreviewCache(projectId);
-      stopProjectContainers(projectId);
+      projectRuntime.stopRunningProcess(projectId);
       return true;
     }
     return false;
@@ -706,6 +706,90 @@ async function extractTailwindCandidatesAsync(projectId: string, workspaceDir: s
   return Array.from(tokenSet);
 }
 
+const HOST_TAILWIND_PKG_DIR = path.resolve(process.cwd(), 'node_modules/tailwindcss');
+
+const ALLOWED_TAILWIND_SUBPATHS: Record<string, string> = {
+  tailwindcss: 'index.css',
+  'tailwindcss/index.css': 'index.css',
+  'tailwindcss/preflight': 'preflight.css',
+  'tailwindcss/preflight.css': 'preflight.css',
+  'tailwindcss/theme': 'theme.css',
+  'tailwindcss/theme.css': 'theme.css',
+  'tailwindcss/utilities': 'utilities.css',
+  'tailwindcss/utilities.css': 'utilities.css',
+};
+
+/**
+ * Compiles untrusted project Tailwind CSS strictly inside a fail-closed sandbox:
+ * - Blocks ALL `@plugin` / `@config` JS/TS module execution (prevents host RCE via jiti/import).
+ * - Restricts `@import` stylesheets strictly to built-in `tailwindcss` package CSS files or
+ *   `.css` files confined inside `workspaceDir` (prevents arbitrary host file read e.g. `/etc/passwd`).
+ * - Strips `@source` directives that could reference host paths outside workspace.
+ */
+export async function compileTailwindCssSandboxed(
+  tailwindInput: string,
+  workspaceDir: string,
+  cssPath = 'src/index.css',
+  candidates: string[] = []
+): Promise<string> {
+  const realWorkspaceDir = fs.existsSync(workspaceDir)
+    ? fs.realpathSync(workspaceDir)
+    : path.resolve(workspaceDir);
+  const cssAbsDir = path.dirname(path.resolve(realWorkspaceDir, cssPath));
+
+  // Strip @source directives pointing outside workspace (we extract candidates safely via DB/confined reader)
+  const safeInput = tailwindInput.replace(/@source\s+[^;]+;/gi, '');
+
+  const { compile } = await import('tailwindcss');
+  const compiler = await compile(safeInput, {
+    base: cssAbsDir,
+    loadModule: async (id, _base, resourceHint) => {
+      throw new Error(
+        `TAILWIND_PLUGIN_BLOCKED: Eksekusi modul ${resourceHint} ("${id}") dinonaktifkan pada sandbox preview demi keamanan host.`
+      );
+    },
+    loadStylesheet: async (id, base) => {
+      const trimmed = String(id || '').trim();
+      const mapped = ALLOWED_TAILWIND_SUBPATHS[trimmed];
+      if (mapped) {
+        const target = path.join(HOST_TAILWIND_PKG_DIR, mapped);
+        const content = fs.readFileSync(target, 'utf8');
+        return { path: target, base: HOST_TAILWIND_PKG_DIR, content };
+      }
+
+      // Allow tailwindcss internal relative imports (e.g. ./theme.css, ./preflight.css, ./utilities.css)
+      const normBase = path.resolve(base || '');
+      if (
+        normBase === HOST_TAILWIND_PKG_DIR &&
+        /^\.\/(?:index|preflight|theme|utilities)\.css$/.test(trimmed)
+      ) {
+        const target = path.join(HOST_TAILWIND_PKG_DIR, trimmed.slice(2));
+        const content = fs.readFileSync(target, 'utf8');
+        return { path: target, base: HOST_TAILWIND_PKG_DIR, content };
+      }
+
+      // Allow ONLY relative or workspace-rooted `.css` imports strictly confined inside realWorkspaceDir
+      if (trimmed.startsWith('.') || trimmed.startsWith('/')) {
+        const importerDir = normBase.startsWith(realWorkspaceDir) ? normBase : realWorkspaceDir;
+        const resolved = resolveInsideWorkspace(realWorkspaceDir, importerDir, trimmed);
+        if (resolved && /\.css$/i.test(resolved) && fs.existsSync(resolved)) {
+          const stat = fs.statSync(resolved);
+          if (stat.isFile() && stat.size <= 512 * 1024) {
+            const content = fs.readFileSync(resolved, 'utf8');
+            return { path: resolved, base: path.dirname(resolved), content };
+          }
+        }
+      }
+
+      throw new Error(
+        `TAILWIND_IMPORT_BLOCKED: Stylesheet "${trimmed}" di luar ruang kerja proyek ditolak demi keamanan host.`
+      );
+    },
+  });
+
+  return compiler.build(candidates);
+}
+
 async function compileCssForPreview(
   projectId: string,
   cssPath: string,
@@ -728,15 +812,8 @@ async function compileCssForPreview(
         ? rawCss.replace(/@tailwind\s+(base|components|utilities)\s*;?/g, '')
         : rawCss;
       const tailwindInput = usesTailwindV3 ? `@import "tailwindcss";\n${normalizedCss}` : normalizedCss;
-      const { compile } = await import('@tailwindcss/node');
-      const compiler = await compile(tailwindInput, {
-        base: process.cwd(),
-        onDependency() {
-          // Tracked via sourceHash
-        },
-      });
       const candidates = await extractTailwindCandidatesAsync(projectId, workspaceDir);
-      processed = compiler.build(candidates);
+      processed = await compileTailwindCssSandboxed(tailwindInput, workspaceDir, cssPath, candidates);
     } catch (err) {
       const msg = scrubSecrets(err instanceof Error ? err.message : String(err));
       const res = { ok: false, error: `Gagal mengompilasi CSS (${cssPath}): ${msg}` };

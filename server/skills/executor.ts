@@ -378,32 +378,66 @@ export async function runSkillSandboxScript(params: {
       args,
       workspaceDir: workDir,
       tmpDir,
-      env: { PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin' },
+      env: {
+        PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+        NODE_OPTIONS: '--max-old-space-size=256',
+      },
       timeoutMs,
       allowNetwork: false,
       label: `skill:${skill.slug}:${scriptPath}`,
     });
 
+    const MAX_SKILL_OUTPUT_BYTES = 128 * 1024;
     const outputChunks: string[] = [];
-    handle.child.stdout?.on('data', (d) => outputChunks.push(String(d)));
-    handle.child.stderr?.on('data', (d) => outputChunks.push(String(d)));
+    let capturedBytes = 0;
+    let outputTruncated = false;
+    const appendChunk = (chunk: Buffer | string) => {
+      if (outputTruncated) return;
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      const remaining = MAX_SKILL_OUTPUT_BYTES - capturedBytes;
+      if (remaining <= 0) {
+        outputTruncated = true;
+        return;
+      }
+      if (Buffer.byteLength(text, 'utf8') > remaining) {
+        outputChunks.push(text.slice(0, remaining));
+        capturedBytes = MAX_SKILL_OUTPUT_BYTES;
+        outputTruncated = true;
+      } else {
+        outputChunks.push(text);
+        capturedBytes += Buffer.byteLength(text, 'utf8');
+      }
+    };
+    handle.child.stdout?.on('data', appendChunk);
+    handle.child.stderr?.on('data', appendChunk);
 
-    const exitCode = await new Promise<number>((resolve) => {
-      const timer = setTimeout(() => {
-        handle.terminate('Timeout script skill');
-        resolve(-1);
-      }, timeoutMs);
-      handle.child.once('close', (code) => {
-        clearTimeout(timer);
-        resolve(typeof code === 'number' ? code : -1);
+    let exitCode = -1;
+    try {
+      exitCode = await new Promise<number>((resolve) => {
+        const timer = setTimeout(() => {
+          handle.terminate('Timeout script skill');
+          resolve(-1);
+        }, timeoutMs);
+        handle.child.once('close', (code) => {
+          clearTimeout(timer);
+          resolve(typeof code === 'number' ? code : -1);
+        });
+        handle.child.once('error', () => {
+          clearTimeout(timer);
+          resolve(-1);
+        });
       });
-      handle.child.once('error', () => {
-        clearTimeout(timer);
-        resolve(-1);
-      });
-    });
+    } finally {
+      try {
+        handle.cleanup();
+      } catch {
+        // Best-effort isolated handle cleanup
+      }
+    }
 
-    const cleanedOutput = scrubSecrets(outputChunks.join('').slice(0, 8000));
+    const rawJoined = outputChunks.join('');
+    const truncatedSuffix = outputTruncated ? '\n[output truncated at 128KB]' : '';
+    const cleanedOutput = scrubSecrets((rawJoined.slice(0, 8000) + truncatedSuffix).trim());
     return {
       ok: exitCode === 0,
       exitCode,

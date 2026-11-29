@@ -347,7 +347,11 @@ export async function runPostgresMigrations(
 
     await client.transaction(async (tx) => {
       await tx.exec(mig.upSql);
-      await tx.run('INSERT INTO schema_migrations (version, name) VALUES ($1, $2)', mig.version, mig.name);
+      await tx.run(
+        'INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING',
+        mig.version,
+        mig.name
+      );
     });
     newlyApplied.push(mig.version);
   }
@@ -382,6 +386,8 @@ export async function rollbackLastPostgresMigration(
   return { rolledBack: mig.version };
 }
 
+const POSTGRES_BOOTSTRAP_LOCK_KEY = 42026001;
+
 export async function bootstrapPostgresDatabase(
   client: AsyncDbClient,
   schemaFilePath = path.resolve(process.cwd(), 'server/db/postgres-schema.sql')
@@ -389,9 +395,40 @@ export async function bootstrapPostgresDatabase(
   if (!fs.existsSync(schemaFilePath)) {
     throw new Error(`File skema PostgreSQL tidak ditemukan: ${schemaFilePath}`);
   }
-  const schemaSql = fs.readFileSync(schemaFilePath, 'utf8');
-  await client.transaction(async (tx) => {
-    await tx.exec(schemaSql);
-  });
-  return await runPostgresMigrations(client, POSTGRES_MIGRATIONS);
+
+  let advisoryLockHeld = false;
+  try {
+    await client.get('SELECT pg_advisory_lock($1)', POSTGRES_BOOTSTRAP_LOCK_KEY);
+    advisoryLockHeld = true;
+  } catch {
+    // Graceful fallback for lightweight mock clients without pg_advisory_lock
+  }
+
+  try {
+    // Only apply fresh baseline postgres-schema.sql when neither `users` nor `schema_migrations` exists yet.
+    // On existing databases, running postgres-schema.sql first would fail on newer indexes (e.g. email_canonical)
+    // and prematurely stamp schema_migrations, skipping ALTER TABLE upgrade migrations!
+    let hasExistingSchema = false;
+    try {
+      const probe = await client.get<{ has_users?: unknown; has_migs?: unknown }>(
+        `SELECT to_regclass('public.users') AS has_users, to_regclass('public.schema_migrations') AS has_migs`
+      );
+      hasExistingSchema = Boolean(probe?.has_users || probe?.has_migs);
+    } catch {
+      hasExistingSchema = false;
+    }
+
+    if (!hasExistingSchema) {
+      const schemaSql = fs.readFileSync(schemaFilePath, 'utf8');
+      await client.transaction(async (tx) => {
+        await tx.exec(schemaSql);
+      });
+    }
+
+    return await runPostgresMigrations(client, POSTGRES_MIGRATIONS);
+  } finally {
+    if (advisoryLockHeld) {
+      await client.get('SELECT pg_advisory_unlock($1)', POSTGRES_BOOTSTRAP_LOCK_KEY).catch(() => {});
+    }
+  }
 }

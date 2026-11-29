@@ -25,10 +25,32 @@ function unquoteYaml(val: string): string {
 function parseInlineArray(raw: string): string[] {
   const inner = raw.slice(1, -1).trim();
   if (!inner) return [];
-  return inner
-    .split(',')
-    .map((item) => unquoteYaml(item))
-    .filter(Boolean);
+  const items: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < inner.length) {
+        current += inner[++i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ',') {
+      const cleaned = unquoteYaml(current);
+      if (cleaned) items.push(cleaned);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  const trailing = unquoteYaml(current);
+  if (trailing) items.push(trailing);
+  return items;
 }
 
 export function extractFrontmatter(markdown: string): {
