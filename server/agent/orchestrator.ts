@@ -13,7 +13,14 @@ import {
 import { backendRuntimeManager } from '../runtime/backendRuntime';
 import { inspectPreviewEntryHealth } from '../runtime/preview';
 import { projectRuntime } from '../runtime/sandbox';
-import { normalizeProjectPath, scrubSecrets, sha256 } from '../security';
+import { normalizeProjectPath, scrubSecrets, sha256, validateSqlSchemaSafe } from '../security';
+import {
+  extractSqlTablesFromContent,
+  getEngineeringMemoryAsync,
+  queryCodeIndex,
+  refreshProjectCodeIndexAsync,
+  retrieveTaskContext,
+} from './codeMemory';
 import { buildAgentSystemPrompt, parseStructuredActions } from './parser';
 import { advancePlanForTool, buildExecutionPlan, formatPlanMarkdown, type AgentExecutionPlan } from './planner';
 import {
@@ -32,6 +39,7 @@ import {
   type ProviderHealthMonitor,
   type RouteCandidate,
 } from './router';
+import { diagnoseFailure, formatDiagnosisForPrompt } from './selfHealing';
 import { CANONICAL_AGENT_TOOLS, isParallelReadOnlyTool, validateToolArguments } from './toolRegistry';
 import {
   prepareSkillsForAgentTurn,
@@ -263,7 +271,7 @@ function captureWorkspaceSnapshotMap(projectId: string): Record<string, string> 
   return map;
 }
 
-async function captureWorkspaceSnapshotMapAsync(projectId: string): Promise<Record<string, string>> {
+export async function captureWorkspaceSnapshotMapAsync(projectId: string): Promise<Record<string, string>> {
   const rows = await asyncDb.all<{ path: string; content: string }>(
     'SELECT path, content FROM project_files WHERE project_id = ? ORDER BY path',
     projectId
@@ -273,7 +281,7 @@ async function captureWorkspaceSnapshotMapAsync(projectId: string): Promise<Reco
   return map;
 }
 
-async function restoreWorkspaceSnapshotMapAsync(projectId: string, snapshot: Record<string, string>): Promise<void> {
+export async function restoreWorkspaceSnapshotMapAsync(projectId: string, snapshot: Record<string, string>): Promise<void> {
   await asyncDb.transaction(async (tx) => {
     await tx.run('DELETE FROM project_files WHERE project_id = ?', projectId);
     for (const [filePath, content] of Object.entries(snapshot)) {
@@ -832,6 +840,93 @@ export async function executeTool(
     const logs = (await projectRuntime.getLogsAsync(projectId)).slice(-30);
     const out = logs.map((l) => `[${l.timestamp}] [${l.process}:${l.level}] ${l.message}`).join('\n');
     return { ok: true, target: 'terminal', result: out || '(tidak ada log)', mutated: false };
+  }
+
+  if (name === 'query_code_index') {
+    const query = typeof args.query === 'string' ? args.query.trim() : '';
+    const rawKind = typeof args.kind === 'string' ? args.kind.trim().toLowerCase() : 'all';
+    const kind =
+      rawKind === 'symbol' || rawKind === 'route' || rawKind === 'table' || rawKind === 'dependency'
+        ? rawKind
+        : 'all';
+    const codeIndex = await refreshProjectCodeIndexAsync(projectId, activeSecrets);
+    const hits = queryCodeIndex(codeIndex, query, kind);
+    const summary =
+      hits.length > 0
+        ? hits.map((h) => `[${h.kind}] ${h.file} -> ${h.detail}`).join('\n')
+        : `Tidak ada kecocokan untuk "${query}" (${kind}) pada ${codeIndex.fileCount} file terindeks.`;
+    return { ok: true, target: query || kind, result: summary, mutated: false };
+  }
+
+  if (name === 'inspect_runtime') {
+    await projectRuntime.ensureReadyAsync(projectId);
+    const entryHealth = await inspectPreviewEntryHealth(projectId).catch((err) => ({
+      ok: false,
+      installing: false,
+      error: err instanceof Error ? err.message : 'Preview health check failed',
+    }));
+    const hasBackend = await backendRuntimeManager.hasRunnableBackend(projectId);
+    const curBackend = backendRuntimeManager.getStatus(projectId);
+    const backendStatus =
+      hasBackend && curBackend.status === 'running'
+        ? await backendRuntimeManager.checkHealth(projectId)
+        : curBackend;
+    const tables = await projectRuntime.inspectDatabaseAsync(projectId).catch(() => []);
+    const lastError = projectRuntime.getLastError(projectId);
+    const previewDetail = entryHealth.ok
+      ? 'OK'
+      : `ERROR (${entryHealth.error || (entryHealth.installing ? 'installing dependencies' : 'unhealthy')})`;
+    const report = [
+      `Preview entry: ${previewDetail}`,
+      `Backend kustom: ${hasBackend ? `${backendStatus.status} (healthy=${backendStatus.healthy}, entry=${backendStatus.entryPoint || 'n/a'})` : 'tidak ada'}`,
+      `Tabel SQLite aktif (${tables.length}): ${tables.length > 0 ? tables.map((t) => `${t.name}(${t.rows.length})`).join(', ') : '(kosong)'}`,
+      `Error runtime terakhir: ${lastError ? scrubSecrets(lastError, activeSecrets) : 'tidak ada'}`,
+    ].join('\n');
+    return { ok: Boolean(entryHealth.ok && !lastError), target: 'runtime', result: report, mutated: false };
+  }
+
+  if (name === 'check_migrations') {
+    const schemaRow = await asyncDb.get<{ content: string }>(
+      'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
+      projectId,
+      'schema.sql'
+    );
+    if (!schemaRow?.content?.trim()) {
+      return {
+        ok: true,
+        target: 'schema.sql',
+        result: 'Tidak ada file schema.sql pada proyek ini.',
+        mutated: false,
+      };
+    }
+    const safety = validateSqlSchemaSafe(schemaRow.content);
+    if (!safety.safe) {
+      return {
+        ok: false,
+        target: 'schema.sql',
+        result: `schema.sql ditolak oleh kebijakan keamanan: ${safety.reason}`,
+        mutated: false,
+        errorClass: 'permission',
+      };
+    }
+    const destructiveMatch = schemaRow.content.match(/\b(DROP\s+TABLE|DROP\s+COLUMN|TRUNCATE\s+TABLE)\b/i);
+    const declaredTables = extractSqlTablesFromContent(schemaRow.content);
+    const liveTables = await projectRuntime.inspectDatabaseAsync(projectId).catch(() => []);
+    const liveNames = new Set(liveTables.map((t) => t.name.toLowerCase()));
+    const pendingTables = declaredTables.filter((t) => !liveNames.has(t.name.toLowerCase())).map((t) => t.name);
+    const lines = [
+      `Keamanan schema.sql: AMAN`,
+      `DDL destruktif: ${destructiveMatch ? `TERDETEKSI (${destructiveMatch[1]}) — gunakan migrasi aditif tanpa DROP destruktif` : 'tidak ada (aditif aman)'}`,
+      `Tabel dideklarasikan (${declaredTables.length}): ${declaredTables.map((t) => `${t.name}[${t.columns.length} kolom]`).join(', ') || '(tidak ada)'}`,
+      `Tabel aktif di SQLite (${liveTables.length}): ${liveTables.map((t) => `${t.name}(${t.rows.length} baris)`).join(', ') || '(belum tersinkron)'}`,
+      ...(pendingTables.length > 0 ? [`Tabel belum tersinkron: ${pendingTables.join(', ')} (jalankan db:sync)`] : ['Sinkronisasi tabel: sesuai']),
+    ];
+    return {
+      ok: !destructiveMatch,
+      target: 'schema.sql',
+      result: lines.join('\n'),
+      mutated: false,
+    };
   }
 
   return { ok: false, target: name, result: `Tool tidak dikenal: ${name}`, mutated: false };
@@ -1831,11 +1926,21 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       skillInstructions: skillPreflight.promptInstructions,
       maxAutoFixCycles: MAX_AUTO_FIX_CYCLES,
     });
+    const engMemory = await getEngineeringMemoryAsync(projectId);
+    const retrievedContext =
+      engMemory.codeIndex.fileCount > 0 || engMemory.decisions.length > 0 || engMemory.errorFixes.length > 0
+        ? retrieveTaskContext(engMemory, {
+            query: `${prompt} ${executionPlan.objective}`,
+            targetFiles: executionPlan.relevantFiles,
+            maxChars: 2200,
+          })
+        : '';
+    const memoryAppendix = retrievedContext ? `\n\n${retrievedContext}` : '';
     const planAppendix = executionPlan.requiresHeavyPlanning
       ? `\n\nRencana Eksekusi Terstruktur:\n${formatPlanMarkdown(executionPlan)}`
       : '';
     return {
-      systemPrompt: `${basePrompt}${planAppendix}`,
+      systemPrompt: `${basePrompt}${memoryAppendix}${planAppendix}`,
       useStructuredFallback,
       toolCallingCapability: caps.toolCalling,
       maxContext: caps.maxContext,
@@ -2115,9 +2220,12 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     }
 
     if (failedReports.length > 0 && stepCount < maxSteps && !abortController.signal.aborted) {
+      const currentSnapshot = await captureWorkspaceSnapshotMapAsync(projectId);
+      const diagnosis = diagnoseFailure(failedReports.join('\n\n'), currentSnapshot);
+      const formattedDiag = formatDiagnosisForPrompt(diagnosis);
       emit('status', {
         stage: 'repairing',
-        warning: `Verifikasi otomatis pasca-perubahan mendeteksi kegagalan (${failedReports.length}); meminta model memperbaiki (siklus ${failedVerificationCycles}/${MAX_AUTO_FIX_CYCLES}).`,
+        warning: `Verifikasi otomatis pasca-perubahan mendeteksi kegagalan (${failedReports.length}, kategori=${diagnosis.category}); meminta model memperbaiki (siklus ${failedVerificationCycles}/${MAX_AUTO_FIX_CYCLES}).`,
       });
       if (assistantStepSummary.trim()) {
         loopMessages.push({ role: 'assistant', content: assistantStepSummary.trim() });
@@ -2125,8 +2233,8 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       loopMessages.push({
         role: 'user',
         content:
-          `Verifikasi otomatis setelah perubahan terakhirmu GAGAL:\n\n${failedReports.join('\n\n')}\n\n` +
-          `Perbaiki akar masalahnya sekarang dengan tool file yang sesuai, lalu verifikasi ulang sampai lulus.`,
+          `Verifikasi otomatis setelah perubahan terakhirmu GAGAL:\n\n${formattedDiag}\n\nDetail output:\n${failedReports.join('\n\n')}\n\n` +
+          `Perbaiki akar masalahnya secara minimal dan terarah (jangan menimpa file membabi buta), lalu verifikasi ulang sampai seluruh pengujian lulus.`,
       });
       return 'retry';
     }
@@ -2562,6 +2670,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     backendRuntimeManager.stopBackend(projectId);
     projectRuntime.clearError(projectId);
     await projectRuntime.ensureReadyAsync(projectId);
+    await refreshProjectCodeIndexAsync(projectId, Array.from(activeSecrets)).catch(() => {});
   }
 
   // Tool-Evidence Verification Gate: track latest post-mutation outcome per check so any failing check blocks verified_pass

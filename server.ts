@@ -31,10 +31,20 @@ import {
   hydrateVersionSnapshotAsync,
   MAX_PROJECT_FILE_BYTES,
   MAX_PROJECT_FILES,
+  restoreWorkspaceSnapshotMapAsync,
   runAgentTurn,
   stopAgentSession,
   stopAllAgentSessions,
 } from './server/agent/orchestrator';
+import { getEngineeringMemoryAsync, refreshProjectCodeIndexAsync } from './server/agent/codeMemory';
+import { listEngineeringRoles } from './server/agent/roles';
+import {
+  createEngineeringWorkflowAsync,
+  getEngineeringWorkflowAsync,
+  listEngineeringWorkflowsAsync,
+  resumeEngineeringWorkflowAsync,
+  updateWorkflowStateAsync,
+} from './server/agent/workflowEngine';
 import { providerHealthMonitor, type RouteCandidate } from './server/agent/router';
 import { validateRedisConfiguration } from './server/runtime/redisConfig';
 import {
@@ -3627,6 +3637,80 @@ app.get('/api/projects/:id/database', requireAuth, requireProjectOwner, asyncHan
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal membaca SQLite.' });
   }
+}));
+
+// ============================================================
+// ENGINEERING WORKFLOWS & STRUCTURED CODE MEMORY (Phases 1-6)
+// ============================================================
+app.get('/api/projects/:id/workflows', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  const workflows = await listEngineeringWorkflowsAsync(req.params.id);
+  return res.json({ workflows, roles: listEngineeringRoles() });
+}));
+
+app.post('/api/projects/:id/workflows', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  const { prompt } = req.body as { prompt?: unknown };
+  if (typeof prompt !== 'string' || prompt.trim().length < 6) {
+    return res.status(400).json({ error: 'Deskripsi kebutuhan proyek (prompt) wajib diisi minimal 6 karakter.' });
+  }
+  const checkpointVersionId = await createVersionSnapshotAsync(
+    req.params.id,
+    null,
+    `Workflow checkpoint: ${prompt.trim().slice(0, 60)}`
+  );
+  const workflow = await createEngineeringWorkflowAsync({
+    projectId: req.params.id,
+    prompt: prompt.trim(),
+    checkpointVersionId,
+  });
+  return res.status(201).json({ workflow });
+}));
+
+app.post('/api/projects/:id/workflows/:workflowId/resume', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  const workflow = await resumeEngineeringWorkflowAsync(req.params.id, req.params.workflowId);
+  if (!workflow) {
+    return res.status(404).json({ error: 'Workflow proyek tidak ditemukan.' });
+  }
+  return res.json({ workflow });
+}));
+
+app.post('/api/projects/:id/workflows/:workflowId/rollback', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  const wf = await getEngineeringWorkflowAsync(req.params.id, req.params.workflowId);
+  if (!wf) {
+    return res.status(404).json({ error: 'Workflow proyek tidak ditemukan.' });
+  }
+  if (!wf.checkpointVersionId) {
+    return res.status(400).json({ error: 'Workflow tidak memiliki checkpoint versi untuk rollback.' });
+  }
+  const verRow = await asyncDb.get<{ snapshot_json: unknown }>(
+    'SELECT snapshot_json FROM project_versions WHERE id = ? AND project_id = ?',
+    wf.checkpointVersionId,
+    req.params.id
+  );
+  if (!verRow) {
+    return res.status(404).json({ error: 'Snapshot checkpoint versi tidak ditemukan.' });
+  }
+  const snapshot = await hydrateVersionSnapshotAsync(req.params.id, verRow.snapshot_json);
+  if (!snapshot) {
+    return res.status(500).json({ error: 'Gagal memulihkan isi snapshot checkpoint.' });
+  }
+  await restoreWorkspaceSnapshotMapAsync(req.params.id, snapshot);
+  await updateWorkflowStateAsync({
+    workflowId: wf.id,
+    projectId: req.params.id,
+    status: 'rolled_back',
+  });
+  await refreshProjectCodeIndexAsync(req.params.id).catch(() => {});
+  const updated = await getEngineeringWorkflowAsync(req.params.id, wf.id);
+  return res.json({ ok: true, restoredFiles: Object.keys(snapshot).length, workflow: updated });
+}));
+
+app.get('/api/projects/:id/engineering-memory', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  if (refresh) {
+    await refreshProjectCodeIndexAsync(req.params.id);
+  }
+  const memory = await getEngineeringMemoryAsync(req.params.id);
+  return res.json({ memory });
 }));
 
 // ============================================================

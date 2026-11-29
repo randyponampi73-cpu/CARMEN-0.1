@@ -496,13 +496,13 @@ test('HTTP Integration: Skill APIs enforce Auth, RBAC/IDOR, ADMIN rejection, Cre
   const unauth = await apiJson('/api/skills');
   assert.equal(unauth.status, 401);
 
-  // Authenticated list returns 71 built-ins + 17 tools
+  // Authenticated list returns 71 built-ins + all canonical registered tools
   const listRes = await apiJson('/api/skills', { token: tokenA });
   assert.equal(listRes.status, 200);
   const skillsArr = listRes.json.skills as Array<{ id: string; slug: string }>;
   const toolsArr = listRes.json.tools as Array<{ name: string }>;
   assert.equal(skillsArr.length, 71);
-  assert.equal(toolsArr.length, 17);
+  assert.equal(toolsArr.length, 20);
 
   // ADMIN permission rejected via API
   const adminCreate = await apiJson('/api/skills', {

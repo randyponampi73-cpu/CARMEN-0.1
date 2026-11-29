@@ -252,6 +252,71 @@ export const POSTGRES_MIGRATIONS: DbMigration[] = [
       ALTER TABLE users DROP COLUMN IF EXISTS email_canonical;
     `,
   },
+  {
+    version: '010_engineering_workflows_and_memory',
+    name: 'Add persisted engineering workflows, DAG workflow tasks, and structured project architecture/code/error memory tables',
+    upSql: `
+      CREATE TABLE IF NOT EXISTS project_workflows (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        objective TEXT NOT NULL,
+        stage TEXT NOT NULL DEFAULT 'REQUIREMENTS',
+        status TEXT NOT NULL DEFAULT 'planned',
+        prd_json TEXT NOT NULL DEFAULT '{}',
+        architecture_json TEXT NOT NULL DEFAULT '{}',
+        metrics_json TEXT NOT NULL DEFAULT '{}',
+        checkpoint_version_id TEXT,
+        last_error TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS project_workflow_tasks (
+        id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL REFERENCES project_workflows(id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        stage TEXT NOT NULL DEFAULT 'IMPLEMENTATION',
+        assigned_role TEXT NOT NULL DEFAULT 'backend_engineer',
+        status TEXT NOT NULL DEFAULT 'pending',
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        owned_files_json TEXT NOT NULL DEFAULT '[]',
+        acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+        milestone TEXT NOT NULL DEFAULT 'M1',
+        complexity TEXT NOT NULL DEFAULT 'medium',
+        risk TEXT NOT NULL DEFAULT 'medium',
+        result_summary TEXT,
+        error_message TEXT,
+        checkpoint_version_id TEXT,
+        started_at TIMESTAMPTZ,
+        completed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS project_architecture_memory (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        architecture_json TEXT NOT NULL DEFAULT '{}',
+        decisions_json TEXT NOT NULL DEFAULT '[]',
+        error_fixes_json TEXT NOT NULL DEFAULT '[]',
+        code_index_json TEXT NOT NULL DEFAULT '{}',
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_project_workflows_project ON project_workflows(project_id, updated_at);
+      CREATE INDEX IF NOT EXISTS idx_project_workflow_tasks_workflow ON project_workflow_tasks(workflow_id, status);
+      CREATE INDEX IF NOT EXISTS idx_project_workflow_tasks_project ON project_workflow_tasks(project_id);
+    `,
+    downSql: `
+      DROP INDEX IF EXISTS idx_project_workflow_tasks_project;
+      DROP INDEX IF EXISTS idx_project_workflow_tasks_workflow;
+      DROP INDEX IF EXISTS idx_project_workflows_project;
+      DROP TABLE IF EXISTS project_architecture_memory;
+      DROP TABLE IF EXISTS project_workflow_tasks;
+      DROP TABLE IF EXISTS project_workflows;
+    `,
+  },
 ];
 
 export async function runPostgresMigrations(

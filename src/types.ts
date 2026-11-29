@@ -131,7 +131,10 @@ export interface ToolActionEvent {
     | 'run_tests'
     | 'build_project'
     | 'validate_project'
-    | 'read_logs';
+    | 'read_logs'
+    | 'query_code_index'
+    | 'inspect_runtime'
+    | 'check_migrations';
   target: string;
   status: 'running' | 'success' | 'error';
   detail?: string;

@@ -19,8 +19,9 @@
     "test:reliability": "tsx --test server/reliability.test.ts",
     "test:concurrency": "tsx --test server/concurrency.test.ts",
     "test:integration": "tsx --test server/api.integration.test.ts",
+    "test:acceptance": "tsx --test server/agent/enterpriseWorkflow.acceptance.test.ts",
     "test:e2e": "tsx --test scripts/e2e.playwright.test.ts",
-    "test": "npm run test:unit && npm run test:skills && npm run test:security && npm run test:benchmark && npm run test:reliability && npm run test:concurrency && npm run test:integration",
+    "test": "npm run test:unit && npm run test:skills && npm run test:security && npm run test:benchmark && npm run test:reliability && npm run test:concurrency && npm run test:integration && npm run test:acceptance",
     "export:zip": "tsx scripts/export-release-zip.ts"
   },
   "dependencies": {

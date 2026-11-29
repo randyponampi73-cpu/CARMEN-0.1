@@ -417,6 +417,9 @@ export function advancePlanForTool(
     build_project: 'verify',
     run_command: 'verify',
     read_logs: 'inspect',
+    query_code_index: 'inspect',
+    inspect_runtime: 'verify',
+    check_migrations: 'verify',
     rollback_checkpoint: 'repair',
   };
 

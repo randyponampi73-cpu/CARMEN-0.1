@@ -58,10 +58,10 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.equal(integrity.ok, true);
 
     const rolled = rollbackLastSqliteMigration(dbMod.db);
-    assert.equal(rolled.rolledBack, '008_auth_email_canonical_and_indexes');
+    assert.equal(rolled.rolledBack, '009_engineering_workflows_and_memory');
 
     const reapplied = runSqliteMigrations(dbMod.db);
-    assert.deepEqual(reapplied.applied, ['008_auth_email_canonical_and_indexes']);
+    assert.deepEqual(reapplied.applied, ['009_engineering_workflows_and_memory']);
   });
 
   it('validates PostgreSQL pool configuration and schema readiness without fabricating active PG connection', () => {

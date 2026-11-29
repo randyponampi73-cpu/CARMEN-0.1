@@ -259,6 +259,54 @@ CREATE TABLE IF NOT EXISTS project_version_blobs (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS project_workflows (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  objective TEXT NOT NULL,
+  stage TEXT NOT NULL DEFAULT 'REQUIREMENTS',
+  status TEXT NOT NULL DEFAULT 'planned',
+  prd_json TEXT NOT NULL DEFAULT '{}',
+  architecture_json TEXT NOT NULL DEFAULT '{}',
+  metrics_json TEXT NOT NULL DEFAULT '{}',
+  checkpoint_version_id TEXT,
+  last_error TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS project_workflow_tasks (
+  id TEXT PRIMARY KEY,
+  workflow_id TEXT NOT NULL REFERENCES project_workflows(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  stage TEXT NOT NULL DEFAULT 'IMPLEMENTATION',
+  assigned_role TEXT NOT NULL DEFAULT 'backend_engineer',
+  status TEXT NOT NULL DEFAULT 'pending',
+  depends_on_json TEXT NOT NULL DEFAULT '[]',
+  owned_files_json TEXT NOT NULL DEFAULT '[]',
+  acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+  milestone TEXT NOT NULL DEFAULT 'M1',
+  complexity TEXT NOT NULL DEFAULT 'medium',
+  risk TEXT NOT NULL DEFAULT 'medium',
+  result_summary TEXT,
+  error_message TEXT,
+  checkpoint_version_id TEXT,
+  started_at TIMESTAMPTZ,
+  completed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS project_architecture_memory (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  architecture_json TEXT NOT NULL DEFAULT '{}',
+  decisions_json TEXT NOT NULL DEFAULT '[]',
+  error_fixes_json TEXT NOT NULL DEFAULT '[]',
+  code_index_json TEXT NOT NULL DEFAULT '{}',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE INDEX IF NOT EXISTS idx_users_email_canonical ON users(email_canonical);
 CREATE INDEX IF NOT EXISTS idx_provider_keys_user_id ON provider_keys(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
@@ -277,6 +325,9 @@ CREATE INDEX IF NOT EXISTS idx_skill_executions_project ON skill_executions(proj
 CREATE INDEX IF NOT EXISTS idx_skill_executions_user ON skill_executions(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_skill_install_history_user ON skill_install_history(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_skill_install_history_skill ON skill_install_history(skill_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_project_workflows_project ON project_workflows(project_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_project_workflow_tasks_workflow ON project_workflow_tasks(workflow_id, status);
+CREATE INDEX IF NOT EXISTS idx_project_workflow_tasks_project ON project_workflow_tasks(project_id);
 
 INSERT INTO schema_migrations (version, name)
 VALUES
@@ -288,7 +339,8 @@ VALUES
   ('006_shared_key_usage_metering', 'Add tokens_used and estimated_cost_usd metering columns to shared_key_usage'),
   ('007_skills_system', 'Add CARMEN Skill Intelligence System tables'),
   ('008_skill_install_history', 'Add skill_install_history audit table'),
-  ('009_auth_email_canonical_and_indexes', 'Add indexed email_canonical column on users, missing provider_keys/sessions indexes, and version blob deduplication table')
+  ('009_auth_email_canonical_and_indexes', 'Add indexed email_canonical column on users, missing provider_keys/sessions indexes, and version blob deduplication table'),
+  ('010_engineering_workflows_and_memory', 'Add persisted engineering workflows, DAG workflow tasks, and structured project architecture/code/error memory tables')
 ON CONFLICT (version) DO NOTHING;
 
 -- Core platform tables remain strictly in the platform schema (`users`, `sessions`, `projects`, `provider_keys`).

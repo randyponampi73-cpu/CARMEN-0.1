@@ -199,6 +199,36 @@ export const CANONICAL_AGENT_TOOLS: AdapterToolDefinition[] = [
       required: [],
     },
   },
+  {
+    name: 'query_code_index',
+    description: 'Mencari simbol ekspor, rute API, tabel SQL, dan grafik dependensi antar modul dari indeks kode proyek tanpa membaca seluruh repositori.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Kata kunci simbol, rute, tabel, atau nama modul (kosongkan untuk ringkasan).' },
+        kind: { type: 'string', description: 'Filter jenis: all, symbol, route, table, atau dependency (opsional).' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'inspect_runtime',
+    description: 'Memeriksa status runtime proyek secara nyata: kesehatan entry preview, status & health backend kustom, tabel SQLite aktif, dan error terakhir.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      required: [],
+    },
+  },
+  {
+    name: 'check_migrations',
+    description: 'Memvalidasi keamanan schema.sql, mendeteksi DDL destruktif (DROP/TRUNCATE), dan membandingkan tabel schema.sql dengan database SQLite proyek aktif.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      required: [],
+    },
+  },
 ];
 
 const TOOL_METADATA: Record<
@@ -227,6 +257,9 @@ const TOOL_METADATA: Record<
   workspace_diff: { category: 'analysis', requiredPermission: 'READ', mutating: false, parallelSafe: true },
   rollback_checkpoint: { category: 'recovery', requiredPermission: 'WRITE', mutating: true, parallelSafe: false },
   read_logs: { category: 'analysis', requiredPermission: 'READ', mutating: false, parallelSafe: false },
+  query_code_index: { category: 'analysis', requiredPermission: 'READ', mutating: false, parallelSafe: true },
+  inspect_runtime: { category: 'verification', requiredPermission: 'READ', mutating: false, parallelSafe: true },
+  check_migrations: { category: 'verification', requiredPermission: 'DATABASE', mutating: false, parallelSafe: true },
 };
 
 const REGISTERED_MAP = new Map<string, RegisteredToolSpec>(
