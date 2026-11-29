@@ -127,8 +127,9 @@ function idbPut<T>(db: IDBDatabase, storeName: string, key: string, value: T): P
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readwrite');
     const req = tx.objectStore(storeName).put(value, key);
-    req.onsuccess = () => resolve();
-    req.onerror = () => reject(req.error || new Error('IndexedDB put failed'));
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || req.error || new Error('IndexedDB put failed'));
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
   });
 }
 

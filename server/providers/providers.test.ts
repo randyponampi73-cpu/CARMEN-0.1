@@ -624,6 +624,7 @@ test('Group B1 & B2: Anthropic raises max_tokens >= 16384, emits truncated on ma
   assert.equal(antBadJsonEvents.some((e) => e.type === 'tool_call'), false, 'Malformed JSON must NOT emit empty {} tool_call');
   const antErr = antBadJsonEvents.find((e) => e.type === 'error');
   assert.ok(antErr && antErr.type === 'error');
+  assert.equal(antErr.code, 'TOOL_ARGS_TRUNCATED');
   assert.match(antErr.message, /write_file.*rusak atau terpotong/i);
 
   // OpenAI-compatible & Coarena finish_reason === 'length' and invalid tool JSON

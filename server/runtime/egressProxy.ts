@@ -100,6 +100,9 @@ export async function startRegistryEgressProxy(options?: {
 
     void (async () => {
       const check = await validateAndPinEgressTarget(host, port, allowedHosts, lookupFn);
+      if (clientSocket.destroyed) {
+        return;
+      }
       if (!check.ok) {
         try {
           clientSocket.write(`HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n${check.reason}\n`);
@@ -112,9 +115,16 @@ export async function startRegistryEgressProxy(options?: {
 
       const upstream = net.connect({ host: check.ip, port, family: check.family });
       openSockets.add(upstream);
-      upstream.once('close', () => openSockets.delete(upstream));
+      upstream.once('close', () => {
+        openSockets.delete(upstream);
+        if (!clientSocket.destroyed) clientSocket.destroy();
+      });
 
       upstream.once('connect', () => {
+        if (clientSocket.destroyed) {
+          upstream.destroy();
+          return;
+        }
         try {
           clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
           if (head && head.length > 0) upstream.write(head);
@@ -128,7 +138,9 @@ export async function startRegistryEgressProxy(options?: {
 
       upstream.once('error', () => {
         try {
-          clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+          if (!clientSocket.destroyed) {
+            clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+          }
         } catch {
           // ignore
         }
@@ -137,6 +149,9 @@ export async function startRegistryEgressProxy(options?: {
 
       clientSocket.once('error', () => {
         upstream.destroy();
+      });
+      clientSocket.once('close', () => {
+        if (!upstream.destroyed) upstream.destroy();
       });
     })();
   });

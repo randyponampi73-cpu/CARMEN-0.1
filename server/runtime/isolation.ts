@@ -300,6 +300,49 @@ export function chownDirectorySafe(dirPath: string, uid: number, gid: number, ro
 }
 
 /**
+ * Recursively removes symlinks inside a workspace directory that escape the workspace root,
+ * dangle, or cannot be resolved, without requiring root privileges (no chown).
+ * Safe intra-workspace symlinks (e.g. node_modules/.bin/vite) are preserved.
+ */
+export function stripEscapingSymlinks(dirPath: string, rootReal?: string): void {
+  let root = rootReal;
+  if (!root) {
+    try {
+      root = fs.realpathSync(dirPath);
+    } catch {
+      return;
+    }
+  }
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const ent of entries) {
+    const full = path.join(dirPath, ent.name);
+    try {
+      if (ent.isSymbolicLink()) {
+        let keep = false;
+        try {
+          const real = fs.realpathSync(full);
+          keep = real === root || real.startsWith(root + path.sep);
+        } catch {
+          keep = false;
+        }
+        if (!keep) {
+          fs.unlinkSync(full);
+        }
+      } else if (ent.isDirectory()) {
+        stripEscapingSymlinks(full, root);
+      }
+    } catch {
+      // Best-effort
+    }
+  }
+}
+
+/**
  * Walks /proc on Linux to count descendant processes and sum resident memory (VmRSS in KB)
  * belonging to a detached process tree (by PPID lineage and PGID).
  */
@@ -761,11 +804,19 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
     containerName = `carmen-sbx-${safeProject}-${runId}`;
     const image = opts.containerImage || process.env.CARMEN_SANDBOX_IMAGE || 'node:22-alpine';
     const { userSpec, uid, gid } = resolveNonRootContainerUser();
+    sandboxUid = uid;
+    if (opts.hostBridgeDir) {
+      fs.mkdirSync(opts.hostBridgeDir, { recursive: true });
+    }
     if (typeof process.getuid === 'function' && process.getuid() === 0 && typeof uid === 'number' && typeof gid === 'number') {
       chownDirectorySafe(opts.workspaceDir, uid, gid);
       if (opts.hostBridgeDir) {
-        fs.mkdirSync(opts.hostBridgeDir, { recursive: true });
         chownDirectorySafe(opts.hostBridgeDir, uid, gid);
+      }
+    } else {
+      stripEscapingSymlinks(opts.workspaceDir);
+      if (opts.hostBridgeDir) {
+        stripEscapingSymlinks(opts.hostBridgeDir);
       }
     }
     const containerArgs = buildContainerRunArgs({
@@ -926,6 +977,11 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
       });
     } else {
       // Unprivileged user-namespace fallback (when server itself runs as non-root)
+      stripEscapingSymlinks(resolvedWorkspace);
+      if (opts.hostBridgeDir) {
+        fs.mkdirSync(opts.hostBridgeDir, { recursive: true });
+        stripEscapingSymlinks(opts.hostBridgeDir);
+      }
       const setupScript = [
         'set -e',
         `mount --bind ${sq(resolvedWorkspace)} ${sq(jailDir)}`,

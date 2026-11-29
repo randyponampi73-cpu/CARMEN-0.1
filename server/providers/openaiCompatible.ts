@@ -525,6 +525,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     let buffer = '';
     const pendingTools = new Map<number, { id: string; name: string; args: string }>();
     const streamCallPrefix = `call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    let streamDone = false;
 
     try {
       while (true) {
@@ -532,6 +533,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         const { value, done } = await reader.read();
         let lines: string[];
         if (done) {
+          streamDone = true;
           buffer += decoder.decode();
           if (!buffer.trim()) break;
           lines = buffer.split('\n');
@@ -608,6 +610,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         return;
       }
     } finally {
+      if (!streamDone) {
+        await reader.cancel().catch(() => {});
+      }
       reader.releaseLock();
     }
 
@@ -616,7 +621,11 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       return;
     }
 
-    for (const tool of pendingTools.values()) {
+    const orderedTools = Array.from(pendingTools.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([, t]) => t);
+
+    for (const tool of orderedTools) {
       if (!tool.name) continue;
       let parsedArgs: Record<string, unknown> = {};
       const trimmedArgs = tool.args.trim();

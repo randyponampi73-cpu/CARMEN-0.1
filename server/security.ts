@@ -353,13 +353,15 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
         return isPrivateOrReservedIp(rest);
       }
       const hexParts = rest.split(':');
-      if (hexParts.length === 2) {
+      if (
+        hexParts.length === 2 &&
+        /^[0-9a-f]{1,4}$/i.test(hexParts[0]) &&
+        /^[0-9a-f]{1,4}$/i.test(hexParts[1])
+      ) {
         const hi = parseInt(hexParts[0], 16);
         const lo = parseInt(hexParts[1], 16);
-        if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
-          const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-          return isPrivateOrReservedIp(v4);
-        }
+        const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        return isPrivateOrReservedIp(v4);
       }
       return true;
     }
@@ -437,7 +439,7 @@ export function validateCustomBaseUrl(rawUrl: string): { valid: boolean; normali
     return { valid: false, error: 'Base URL tidak boleh memuat kredensial di dalam URL.' };
   }
 
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (
     !host ||
     host === 'localhost' ||

@@ -1150,6 +1150,32 @@ app.patch('/api/auth/profile', requireAuth, asyncHandler(async (req: AuthedReque
     }
   }
 
+  const safeName = typeof name === 'string' ? name.trim().slice(0, 80) || u.name : u.name;
+  const safeDefaultKeyId =
+    defaultProviderKeyId === undefined
+      ? u.defaultProviderKeyId
+      : typeof defaultProviderKeyId === 'string'
+        ? defaultProviderKeyId
+        : null;
+  const safeDefaultModelId =
+    defaultModelId === undefined
+      ? u.defaultModelId
+      : typeof defaultModelId === 'string'
+        ? defaultModelId.slice(0, 200)
+        : null;
+  const safeFallbackKeyId =
+    fallbackProviderKeyId === undefined
+      ? u.fallbackProviderKeyId
+      : typeof fallbackProviderKeyId === 'string'
+        ? fallbackProviderKeyId
+        : null;
+  const safeFallbackModelId =
+    fallbackModelId === undefined
+      ? u.fallbackModelId
+      : typeof fallbackModelId === 'string'
+        ? fallbackModelId.slice(0, 200)
+        : null;
+
   await asyncDb.run(
     `UPDATE users SET
       name = ?,
@@ -1160,13 +1186,13 @@ app.patch('/api/auth/profile', requireAuth, asyncHandler(async (req: AuthedReque
       fallback_provider_key_id = ?,
       fallback_model_id = ?
      WHERE id = ?`,
-    (name ?? u.name).trim().slice(0, 80) || u.name,
+    safeName,
     locale === 'en' || locale === 'id' ? locale : u.locale,
     theme === 'light' || theme === 'dark' ? theme : u.theme,
-    defaultProviderKeyId !== undefined ? defaultProviderKeyId : u.defaultProviderKeyId,
-    defaultModelId !== undefined ? defaultModelId : u.defaultModelId,
-    fallbackProviderKeyId !== undefined ? fallbackProviderKeyId : u.fallbackProviderKeyId,
-    fallbackModelId !== undefined ? fallbackModelId : u.fallbackModelId,
+    safeDefaultKeyId,
+    safeDefaultModelId,
+    safeFallbackKeyId,
+    safeFallbackModelId,
     u.id
   );
   const updatedRow = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', u.id);
@@ -1369,7 +1395,7 @@ app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequ
   if (!provider || !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'custom'].includes(provider)) {
     return res.status(400).json({ error: 'Provider tidak valid.' });
   }
-  if (!apiKey || apiKey.trim().length < 4) {
+  if (typeof apiKey !== 'string' || apiKey.trim().length < 4) {
     return res.status(400).json({ error: 'API key wajib diisi.' });
   }
   if (!['free', 'paid', 'unknown'].includes(tierDeclared)) {
@@ -1384,12 +1410,12 @@ app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequ
 
   let normalizedBaseUrl: string | null = null;
   if (provider === 'custom') {
-    const check = validateCustomBaseUrl(baseUrl || '');
+    const check = validateCustomBaseUrl(typeof baseUrl === 'string' ? baseUrl : '');
     if (!check.valid) {
       return res.status(400).json({ error: check.error });
     }
     normalizedBaseUrl = check.normalized ?? null;
-  } else if (provider === 'coarena' && baseUrl && baseUrl.trim()) {
+  } else if (provider === 'coarena' && typeof baseUrl === 'string' && baseUrl.trim()) {
     const check = validateCustomBaseUrl(baseUrl);
     if (!check.valid) {
       return res.status(400).json({ error: check.error });
@@ -1398,7 +1424,7 @@ app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequ
   }
 
   let normalizedAuthHeader: string | null = null;
-  if (authHeader !== undefined && authHeader.trim()) {
+  if (typeof authHeader === 'string' && authHeader.trim()) {
     const authCheck = validateProviderHeaderName(authHeader);
     if (!authCheck.valid) {
       return res.status(400).json({ error: authCheck.error });
@@ -1406,7 +1432,7 @@ app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequ
     normalizedAuthHeader = authCheck.normalized ?? null;
   }
 
-  const chatPathCheck = validateProviderChatPath(chatPath ?? '/chat/completions');
+  const chatPathCheck = validateProviderChatPath(typeof chatPath === 'string' ? chatPath : '/chat/completions');
   if (!chatPathCheck.valid) {
     return res.status(400).json({ error: chatPathCheck.error });
   }
@@ -1418,7 +1444,7 @@ app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequ
 
   const keyId = `key_${crypto.randomUUID().slice(0, 12)}`;
   const cleanLabel =
-    (label || '').trim().slice(0, 80) ||
+    (typeof label === 'string' ? label : '').trim().slice(0, 80) ||
     (provider === 'coarena'
       ? 'Coarena AI'
       : provider === 'custom'
@@ -1437,6 +1463,10 @@ app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequ
       ? encryptSecret(JSON.stringify(extraHeadersCheck.normalized))
       : null;
 
+  const safeCustomModels = Array.isArray(customModels)
+    ? customModels.filter((m): m is string => typeof m === 'string').map((m) => m.trim()).filter(Boolean)
+    : [];
+
   await asyncDb.run(
     `INSERT INTO provider_keys (
       id, user_id, provider, label, encrypted_key, key_last4, tier_declared,
@@ -1453,7 +1483,7 @@ app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequ
     normalizedBaseUrl,
     normalizedAuthHeader,
     chatPathCheck.normalized || '/chat/completions',
-    JSON.stringify((customModels || []).map((m) => m.trim()).filter(Boolean)),
+    JSON.stringify(safeCustomModels),
     extraHeadersEnc,
     supportsTools,
     supportsVision
@@ -1507,11 +1537,12 @@ app.patch('/api/providers/keys/:id', requireAuth, asyncHandler(async (req: Authe
 
   let nextBaseUrl = row.base_url as string | null;
   if (row.provider === 'custom' && baseUrl !== undefined) {
+    if (typeof baseUrl !== 'string') return res.status(400).json({ error: 'Base URL harus berupa teks.' });
     const check = validateCustomBaseUrl(baseUrl);
     if (!check.valid) return res.status(400).json({ error: check.error });
     nextBaseUrl = check.normalized ?? null;
   } else if (row.provider === 'coarena' && baseUrl !== undefined) {
-    if (!baseUrl.trim()) {
+    if (typeof baseUrl !== 'string' || !baseUrl.trim()) {
       nextBaseUrl = null;
     } else {
       const check = validateCustomBaseUrl(baseUrl);
@@ -1522,7 +1553,7 @@ app.patch('/api/providers/keys/:id', requireAuth, asyncHandler(async (req: Authe
 
   let nextAuthHeader = row.auth_header as string | null;
   if (authHeader !== undefined) {
-    if (!authHeader.trim()) {
+    if (typeof authHeader !== 'string' || !authHeader.trim()) {
       nextAuthHeader = null;
     } else {
       const authCheck = validateProviderHeaderName(authHeader);
@@ -1533,6 +1564,7 @@ app.patch('/api/providers/keys/:id', requireAuth, asyncHandler(async (req: Authe
 
   let nextChatPath = row.chat_path as string | null;
   if (chatPath !== undefined) {
+    if (typeof chatPath !== 'string') return res.status(400).json({ error: 'Chat path harus berupa teks.' });
     const pathCheck = validateProviderChatPath(chatPath);
     if (!pathCheck.valid) return res.status(400).json({ error: pathCheck.error });
     nextChatPath = pathCheck.normalized || '/chat/completions';
@@ -1559,15 +1591,16 @@ app.patch('/api/providers/keys/:id', requireAuth, asyncHandler(async (req: Authe
     }
   }
 
-  if (apiKey && apiKey.trim().length >= 4) {
+  const trimmedApiKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (trimmedApiKey.length >= 4) {
     const keyConfigErr = getMasterKeyConfigurationError();
     if (keyConfigErr) {
       return res.status(503).json({ error: keyConfigErr });
     }
   }
 
-  const nextEncKey = apiKey && apiKey.trim().length >= 4 ? encryptSecret(apiKey.trim()) : String(row.encrypted_key);
-  const nextLast4 = apiKey && apiKey.trim().length >= 4 ? maskSecretLast4(apiKey.trim()) : String(row.key_last4);
+  const nextEncKey = trimmedApiKey.length >= 4 ? encryptSecret(trimmedApiKey) : String(row.encrypted_key);
+  const nextLast4 = trimmedApiKey.length >= 4 ? maskSecretLast4(trimmedApiKey) : String(row.key_last4);
 
   await asyncDb.run(
     `UPDATE provider_keys SET
@@ -1575,15 +1608,15 @@ app.patch('/api/providers/keys/:id', requireAuth, asyncHandler(async (req: Authe
       base_url = ?, auth_header = ?, chat_path = ?, custom_models_json = ?,
       extra_headers_enc = ?, supports_tools = ?, supports_vision = ?
      WHERE id = ? AND user_id = ?`,
-    label?.trim().slice(0, 80) || String(row.label),
+    (typeof label === 'string' ? label.trim().slice(0, 80) : '') || String(row.label),
     nextEncKey,
     nextLast4,
     tierDeclared || String(row.tier_declared),
     nextBaseUrl,
     nextAuthHeader,
     nextChatPath,
-    customModels !== undefined
-      ? JSON.stringify(customModels.map((m) => m.trim()).filter(Boolean))
+    Array.isArray(customModels)
+      ? JSON.stringify(customModels.filter((m): m is string => typeof m === 'string').map((m) => m.trim()).filter(Boolean))
       : (row.custom_models_json as string | null),
     nextExtraHeadersEnc,
     supportsTools || String(row.supports_tools),
@@ -1675,37 +1708,43 @@ app.post('/api/providers/test-ephemeral', requireAuth, asyncHandler(async (req: 
   if (!provider || !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'custom'].includes(provider)) {
     return res.status(400).json({ ok: false, message: 'Provider tidak valid.' });
   }
-  if (!apiKey) {
+  if (typeof apiKey !== 'string' || !apiKey.trim()) {
     return res.status(400).json({ ok: false, message: 'Provider dan API key wajib diisi.' });
   }
+  let normalizedBaseUrl: string | undefined;
   if (provider === 'custom') {
-    const check = validateCustomBaseUrl(baseUrl || '');
+    const check = validateCustomBaseUrl(typeof baseUrl === 'string' ? baseUrl : '');
     if (!check.valid) return res.status(400).json({ ok: false, message: check.error });
-  } else if (provider === 'coarena' && baseUrl && baseUrl.trim()) {
+    normalizedBaseUrl = check.normalized;
+  } else if (provider === 'coarena' && typeof baseUrl === 'string' && baseUrl.trim()) {
     const check = validateCustomBaseUrl(baseUrl);
     if (!check.valid) return res.status(400).json({ ok: false, message: check.error });
+    normalizedBaseUrl = check.normalized;
   }
   let normalizedAuthHeader: string | undefined;
-  if (authHeader !== undefined && authHeader.trim()) {
+  if (typeof authHeader === 'string' && authHeader.trim()) {
     const authCheck = validateProviderHeaderName(authHeader);
     if (!authCheck.valid) return res.status(400).json({ ok: false, message: authCheck.error });
     normalizedAuthHeader = authCheck.normalized;
   }
-  const chatPathCheck = validateProviderChatPath(chatPath ?? '/chat/completions');
+  const chatPathCheck = validateProviderChatPath(typeof chatPath === 'string' ? chatPath : '/chat/completions');
   if (!chatPathCheck.valid) return res.status(400).json({ ok: false, message: chatPathCheck.error });
   const extraHeadersCheck = validateProviderExtraHeaders(extraHeaders);
   if (!extraHeadersCheck.valid) return res.status(400).json({ ok: false, message: extraHeadersCheck.error });
+  const safeCustomModels = Array.isArray(customModels)
+    ? customModels.filter((m): m is string => typeof m === 'string').map((m) => m.trim()).filter(Boolean)
+    : undefined;
 
   const ephemeralConfig: ProviderAdapterConfig = {
     providerKeyId: 'ephemeral',
     provider,
-    label: label || provider,
+    label: (typeof label === 'string' ? label.trim().slice(0, 80) : '') || provider,
     apiKey: apiKey.trim(),
     tierDeclared,
-    baseUrl,
+    baseUrl: normalizedBaseUrl,
     authHeader: normalizedAuthHeader,
     chatPath: chatPathCheck.normalized,
-    customModels,
+    customModels: safeCustomModels,
     extraHeaders: extraHeadersCheck.normalized,
   };
   const adapter = getProviderAdapter(provider);
@@ -1753,38 +1792,44 @@ app.post('/api/providers/models/ephemeral', requireAuth, asyncHandler(async (req
   if (!provider || !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'custom'].includes(provider)) {
     return res.status(400).json({ error: 'Provider tidak valid.' });
   }
-  if (!apiKey || !apiKey.trim()) {
+  if (typeof apiKey !== 'string' || !apiKey.trim()) {
     return res.status(400).json({ error: 'API key wajib diisi.' });
   }
+  let normalizedBaseUrl: string | undefined;
   if (provider === 'custom') {
-    const check = validateCustomBaseUrl(baseUrl || '');
+    const check = validateCustomBaseUrl(typeof baseUrl === 'string' ? baseUrl : '');
     if (!check.valid) return res.status(400).json({ error: check.error });
-  } else if (provider === 'coarena' && baseUrl && baseUrl.trim()) {
+    normalizedBaseUrl = check.normalized;
+  } else if (provider === 'coarena' && typeof baseUrl === 'string' && baseUrl.trim()) {
     const check = validateCustomBaseUrl(baseUrl);
     if (!check.valid) return res.status(400).json({ error: check.error });
+    normalizedBaseUrl = check.normalized;
   }
   let normalizedAuthHeader: string | undefined;
-  if (authHeader !== undefined && authHeader.trim()) {
+  if (typeof authHeader === 'string' && authHeader.trim()) {
     const authCheck = validateProviderHeaderName(authHeader);
     if (!authCheck.valid) return res.status(400).json({ error: authCheck.error });
     normalizedAuthHeader = authCheck.normalized;
   }
-  const chatPathCheck = validateProviderChatPath(chatPath ?? '/chat/completions');
+  const chatPathCheck = validateProviderChatPath(typeof chatPath === 'string' ? chatPath : '/chat/completions');
   if (!chatPathCheck.valid) return res.status(400).json({ error: chatPathCheck.error });
   const extraHeadersCheck = validateProviderExtraHeaders(extraHeaders);
   if (!extraHeadersCheck.valid) return res.status(400).json({ error: extraHeadersCheck.error });
+  const safeCustomModels = Array.isArray(customModels)
+    ? customModels.filter((m): m is string => typeof m === 'string').map((m) => m.trim()).filter(Boolean)
+    : undefined;
 
   const resolvedKeyId = String(keyId || 'local_device').slice(0, 64);
   const config: ProviderAdapterConfig = {
     providerKeyId: resolvedKeyId,
     provider,
-    label: label?.trim().slice(0, 80) || provider,
+    label: (typeof label === 'string' ? label.trim().slice(0, 80) : '') || provider,
     apiKey: apiKey.trim(),
     tierDeclared,
-    baseUrl,
+    baseUrl: normalizedBaseUrl,
     authHeader: normalizedAuthHeader,
     chatPath: chatPathCheck.normalized,
-    customModels,
+    customModels: safeCustomModels,
     extraHeaders: extraHeadersCheck.normalized,
     supportsTools,
     supportsVision,
@@ -2215,17 +2260,18 @@ app.post('/api/projects', requireAuth, asyncHandler(async (req: AuthedRequest, r
     initialPrompt?: string;
   };
 
-  const tpl = templateId ? PROJECT_TEMPLATES.find((t) => t.id === templateId) : undefined;
+  const tpl = typeof templateId === 'string' ? PROJECT_TEMPLATES.find((t) => t.id === templateId) : undefined;
   const projectType: ProjectType = 'web';
+  const safeInitialPrompt = typeof initialPrompt === 'string' ? initialPrompt : undefined;
   const cleanName =
-    (name || '').trim().slice(0, 80) ||
+    (typeof name === 'string' ? name : '').trim().slice(0, 80) ||
     tpl?.name ||
-    (initialPrompt ? initialPrompt.trim().slice(0, 42) : 'Proyek Web Baru');
+    (safeInitialPrompt ? safeInitialPrompt.trim().slice(0, 42) : 'Proyek Web Baru');
 
   const stack = tpl?.stack || 'React + Vite + Tailwind + Node API + SQLite';
 
   const projectId = `prj_${crypto.randomUUID().slice(0, 10)}`;
-  const files = tpl ? tpl.files : buildBlankProjectFiles(cleanName, projectType, initialPrompt);
+  const files = tpl ? tpl.files : buildBlankProjectFiles(cleanName, projectType, safeInitialPrompt);
   const newBytes = Object.values(files).reduce((sum, c) => sum + Buffer.byteLength(c, 'utf8'), 0);
   const storageQuota = await checkUserStorageQuota(req.user!.id, newBytes);
   if (!storageQuota.ok) {
@@ -2355,7 +2401,7 @@ app.post('/api/projects/import-zip', requireAuth, importRateLimiter, importZipJs
       return res.status(400).json({ error: 'Berkas bukan arsip ZIP yang valid.' });
     }
     const zip = await JSZip.loadAsync(buffer);
-    const projectName = (name || 'Proyek Impor ZIP').trim().slice(0, 80);
+    const projectName = (typeof name === 'string' && name.trim() ? name.trim() : 'Proyek Impor ZIP').slice(0, 80);
     const projectType: ProjectType = 'web';
     const projectId = `prj_${crypto.randomUUID().slice(0, 10)}`;
 
@@ -2608,8 +2654,8 @@ app.patch('/api/projects/:id', requireAuth, requireProjectOwner, asyncHandler(as
       rules = ?,
       updated_at = datetime('now')
      WHERE id = ? AND user_id = ?`,
-    name !== undefined ? name.trim().slice(0, 80) || String(existing.name) : String(existing.name),
-    dbBool(asyncDb.dialect, archived !== undefined ? archived : toBooleanFlag(existing.archived)),
+    typeof name === 'string' ? name.trim().slice(0, 80) || String(existing.name) : String(existing.name),
+    dbBool(asyncDb.dialect, archived !== undefined ? Boolean(archived) : toBooleanFlag(existing.archived)),
     rules !== undefined ? String(rules).slice(0, 10_000) : String(existing.rules || ''),
     req.params.id,
     req.user!.id
@@ -2960,39 +3006,73 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
   }
 
   let adapterConfig: ProviderAdapterConfig | null = null;
-  if (localProviderConfig && localProviderConfig.apiKey) {
+  if (localProviderConfig && typeof localProviderConfig === 'object' && typeof localProviderConfig.apiKey === 'string' && localProviderConfig.apiKey.trim()) {
+    if (
+      !localProviderConfig.provider ||
+      !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'custom'].includes(localProviderConfig.provider)
+    ) {
+      return res.status(400).json({ error: 'Provider lokal tidak valid.' });
+    }
+    let normalizedLocalBaseUrl: string | undefined;
     if (localProviderConfig.provider === 'custom') {
-      const check = validateCustomBaseUrl(localProviderConfig.baseUrl || '');
+      const check = validateCustomBaseUrl(typeof localProviderConfig.baseUrl === 'string' ? localProviderConfig.baseUrl : '');
       if (!check.valid) {
         return res.status(400).json({ error: check.error || 'Base URL Custom Provider tidak valid.' });
       }
-    } else if (localProviderConfig.provider === 'coarena' && localProviderConfig.baseUrl?.trim()) {
+      normalizedLocalBaseUrl = check.normalized;
+    } else if (
+      localProviderConfig.provider === 'coarena' &&
+      typeof localProviderConfig.baseUrl === 'string' &&
+      localProviderConfig.baseUrl.trim()
+    ) {
       const check = validateCustomBaseUrl(localProviderConfig.baseUrl);
       if (!check.valid) {
         return res.status(400).json({ error: check.error || 'Base URL Coarena AI tidak valid.' });
       }
+      normalizedLocalBaseUrl = check.normalized;
     }
     let normalizedLocalAuthHeader: string | undefined;
-    if (localProviderConfig.authHeader !== undefined && localProviderConfig.authHeader.trim()) {
+    if (typeof localProviderConfig.authHeader === 'string' && localProviderConfig.authHeader.trim()) {
       const authCheck = validateProviderHeaderName(localProviderConfig.authHeader);
       if (!authCheck.valid) {
         return res.status(400).json({ error: authCheck.error });
       }
       normalizedLocalAuthHeader = authCheck.normalized;
     }
-    const localChatPathCheck = validateProviderChatPath(localProviderConfig.chatPath ?? '/chat/completions');
+    const localChatPathCheck = validateProviderChatPath(
+      typeof localProviderConfig.chatPath === 'string' ? localProviderConfig.chatPath : '/chat/completions'
+    );
     if (!localChatPathCheck.valid) {
       return res.status(400).json({ error: localChatPathCheck.error });
     }
+    const localRaw = localProviderConfig as Record<string, unknown>;
+    const localCustomModels = Array.isArray(localRaw.customModels)
+      ? localRaw.customModels.filter((m): m is string => typeof m === 'string').map((m) => m.trim()).filter(Boolean)
+      : undefined;
+    const localSupportsTools =
+      localRaw.supportsTools === 'yes' || localRaw.supportsTools === 'no' || localRaw.supportsTools === 'unknown'
+        ? localRaw.supportsTools
+        : undefined;
+    const localSupportsVision =
+      localRaw.supportsVision === 'yes' || localRaw.supportsVision === 'no' || localRaw.supportsVision === 'unknown'
+        ? localRaw.supportsVision
+        : undefined;
+
     adapterConfig = {
       providerKeyId: 'local_device',
       provider: localProviderConfig.provider,
-      label: localProviderConfig.label,
-      apiKey: localProviderConfig.apiKey,
-      tierDeclared: localProviderConfig.tierDeclared,
-      baseUrl: localProviderConfig.baseUrl,
+      label: (typeof localProviderConfig.label === 'string' ? localProviderConfig.label.trim().slice(0, 80) : '') || localProviderConfig.provider,
+      apiKey: localProviderConfig.apiKey.trim(),
+      tierDeclared:
+        localProviderConfig.tierDeclared === 'free' || localProviderConfig.tierDeclared === 'paid' || localProviderConfig.tierDeclared === 'unknown'
+          ? localProviderConfig.tierDeclared
+          : 'unknown',
+      baseUrl: normalizedLocalBaseUrl,
       authHeader: normalizedLocalAuthHeader,
       chatPath: localChatPathCheck.normalized,
+      customModels: localCustomModels,
+      supportsTools: localSupportsTools,
+      supportsVision: localSupportsVision,
     };
   } else {
     const userByokConfigs = await getUserByokAdapterConfigs(req.user!.id);
@@ -3033,7 +3113,7 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
     adapterConfig.customModels?.[0] ||
     loadModelCatalog().find((e) => e.provider === adapterConfig.provider)?.modelId ||
     '';
-  const chosenModel = (modelId || '').trim() || defaultModelForProvider;
+  const chosenModel = (typeof modelId === 'string' ? modelId : '').trim() || defaultModelForProvider;
   if (!chosenModel) {
     return res.status(400).json({
       error: 'Model AI belum dipilih. Pilih model pada pemilih model atau Pengaturan terlebih dahulu.',
@@ -3292,7 +3372,7 @@ app.get('/api/projects/:id/versions/:vid/diff', requireAuth, requireProjectOwner
 // Env Vars (WEB-5)
 app.post('/api/projects/:id/env', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
   const { key, value } = req.body as { key?: string; value?: string };
-  const cleanKey = (key || '').trim().toUpperCase();
+  const cleanKey = (typeof key === 'string' ? key : '').trim().toUpperCase();
   if (!/^[A-Z_][A-Z0-9_]*$/.test(cleanKey)) {
     return res
       .status(400)
@@ -3571,7 +3651,11 @@ app.post('/api/projects/:id/deployments', requireAuth, requireProjectOwner, asyn
     return res.status(400).json({ error: 'Target deployment tidak valid. Pilih vercel, netlify, cloudflare-pages, atau self-hosted.' });
   }
 
-  const resolvedName = (projectName || String(req.project!.name || 'carmen-app')).trim();
+  const resolvedName = (
+    typeof projectName === 'string' && projectName.trim()
+      ? projectName.trim()
+      : String(req.project!.name || 'carmen-app').trim()
+  ) || 'carmen-app';
   const deployment = await executeDeployment({
     projectId: req.params.id,
     target,

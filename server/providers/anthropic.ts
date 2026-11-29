@@ -326,6 +326,7 @@ export class AnthropicAdapter implements ProviderAdapter {
     let activeToolJson = '';
     let tokensIn = 0;
     let tokensOut = 0;
+    let streamDone = false;
 
     try {
       while (true) {
@@ -333,6 +334,7 @@ export class AnthropicAdapter implements ProviderAdapter {
         const { value, done } = await reader.read();
         let lines: string[];
         if (done) {
+          streamDone = true;
           buffer += decoder.decode();
           if (!buffer.trim()) break;
           lines = buffer.split('\n');
@@ -373,7 +375,7 @@ export class AnthropicAdapter implements ProviderAdapter {
                   const errMsg = parseErr instanceof Error ? parseErr.message : 'JSON tidak valid';
                   yield {
                     type: 'error',
-                    code: 'UNKNOWN',
+                    code: 'TOOL_ARGS_TRUNCATED',
                     message: `Argumen JSON untuk tool "${activeToolName}" rusak atau terpotong (${errMsg}).`,
                   };
                   return;
@@ -434,7 +436,19 @@ export class AnthropicAdapter implements ProviderAdapter {
         return;
       }
     } finally {
+      if (!streamDone) {
+        await reader.cancel().catch(() => {});
+      }
       reader.releaseLock();
+    }
+
+    if (!signal?.aborted && activeToolName) {
+      yield {
+        type: 'error',
+        code: 'TOOL_ARGS_TRUNCATED',
+        message: `Argumen JSON untuk tool "${activeToolName}" terpotong sebelum blok selesai.`,
+      };
+      return;
     }
 
     if (tokensIn || tokensOut) {

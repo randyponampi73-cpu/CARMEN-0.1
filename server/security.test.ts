@@ -81,6 +81,7 @@ test('isPrivateOrReservedIp blocks IPv4, IPv6, CGNAT, metadata, and IPv4-mapped 
     '::ffff:169.254.169.254',
     '::ffff:7f00:1',
     '::ffff:a9fe:a9fe',
+    '::ffff:100:127.0.0.1',
   ]) {
     assert.equal(isPrivateOrReservedIp(ip), true, `Expected ${ip} to be blocked`);
   }
@@ -92,6 +93,8 @@ test('isPrivateOrReservedIp blocks IPv4, IPv6, CGNAT, metadata, and IPv4-mapped 
 test('SSRF and Base URL validator rejects private, loopback, non-HTTPS, non-443 ports, and web paths', () => {
   assert.equal(validateCustomBaseUrl('http://api.example.com/v1').valid, false);
   assert.equal(validateCustomBaseUrl('https://localhost:8080/v1').valid, false);
+  assert.equal(validateCustomBaseUrl('https://localhost./v1').valid, false);
+  assert.equal(validateCustomBaseUrl('https://metadata.google.internal./v1').valid, false);
   assert.equal(validateCustomBaseUrl('https://api.example.com:8443/v1').valid, false);
   assert.equal(validateCustomBaseUrl('https://127.0.0.1/v1').valid, false);
   assert.equal(validateCustomBaseUrl('https://10.0.0.5/v1').valid, false);

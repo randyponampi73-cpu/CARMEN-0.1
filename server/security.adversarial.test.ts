@@ -117,15 +117,24 @@ test('Adversarial: Linux Namespace enforces real process-count limit (RLIMIT_NPR
     });
 
     if (caps.privilegeDropped) {
-      assert.ok(res.sandboxUid && res.sandboxUid >= 60000, 'Must drop privileges to ephemeral unprivileged UID');
+      if (caps.driver === 'docker' || caps.driver === 'podman') {
+        assert.ok(res.sandboxUid && res.sandboxUid > 0, `Container must drop privileges to non-root UID (got ${res.sandboxUid})`);
+      } else {
+        assert.ok(res.sandboxUid && res.sandboxUid >= 60000, 'Must drop privileges to ephemeral unprivileged UID');
+      }
       if (res.stdout.trim()) {
         const parsed = JSON.parse(res.stdout.trim()) as { uid: number; pid: number; spawned: number; blocked: number };
-        assert.equal(parsed.uid, res.sandboxUid, 'Child process must run under unprivileged ephemeral UID');
-        assert.equal(parsed.pid, 1, 'Child process must run in isolated PID namespace');
-        assert.ok(parsed.blocked > 0, `Kernel RLIMIT_NPROC must block fork-bomb spawns (got spawned=${parsed.spawned}, blocked=${parsed.blocked})`);
+        assert.equal(parsed.uid, res.sandboxUid, 'Child process must run under unprivileged sandbox UID');
+        if (caps.driver === 'docker' || caps.driver === 'podman') {
+          // Container runs with --init (docker-init/tini owns PID 1 inside container PID namespace)
+          assert.ok(parsed.pid >= 1 && parsed.pid <= 16, `Container process must run in isolated PID namespace (got pid=${parsed.pid})`);
+        } else {
+          assert.equal(parsed.pid, 1, 'Child process must run in isolated PID namespace');
+        }
+        assert.ok(parsed.blocked > 0, `Kernel RLIMIT_NPROC/pids-limit must block fork-bomb spawns (got spawned=${parsed.spawned}, blocked=${parsed.blocked})`);
         assert.ok(parsed.spawned <= 16, `Spawned children (${parsed.spawned}) must never exceed maxProcs=16`);
       } else {
-        // Killed by process-limit watchdog — also proves containment!
+        // Killed by process-limit watchdog or container pids-limit — also proves containment!
         assert.equal(res.ok, false);
       }
     } else {
