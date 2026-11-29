@@ -35,7 +35,7 @@ export function extractFrontmatter(markdown: string): {
   rawFrontmatter: Record<string, string | string[]>;
   body: string;
 } {
-  const normalized = markdown.replace(/\r\n/g, '\n');
+  const normalized = markdown.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   const match = normalized.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
   if (!match) {
     throw new Error('SKILL.md harus diawali YAML frontmatter yang diapit tanda ---.');

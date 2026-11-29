@@ -1420,7 +1420,11 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
         killed = true;
         handle.terminate('Aborted');
       };
-      options.signal?.addEventListener('abort', onAbort, { once: true });
+      if (options.signal?.aborted) {
+        onAbort();
+      } else {
+        options.signal?.addEventListener('abort', onAbort, { once: true });
+      }
 
       const appendChunk = (target: 'stdout' | 'stderr', chunk: Buffer) => {
         if (stdout.length + stderr.length >= MAX_OUTPUT_BYTES) {

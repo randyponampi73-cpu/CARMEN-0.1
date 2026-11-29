@@ -17,7 +17,7 @@
       (function () {
         try {
           var saved = localStorage.getItem('carmen_theme');
-          var useDark = saved === 'dark' || (saved !== 'light' && (!window.matchMedia || window.matchMedia('(prefers-color-scheme: dark)').matches || !saved));
+          var useDark = saved === 'dark' || (saved !== 'light' && (!window.matchMedia || !window.matchMedia('(prefers-color-scheme: light)').matches));
           document.documentElement.classList.toggle('dark', Boolean(useDark));
           var themeMeta = document.querySelector('meta[name="theme-color"]');
           if (themeMeta) themeMeta.setAttribute('content', useDark ? '#0E0F11' : '#F8F9FB');

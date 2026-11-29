@@ -586,7 +586,10 @@ export async function executeDeployment(
             { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
             { timeoutMs: 15_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
           );
-          if (!pollRes.ok) continue;
+          if (!pollRes.ok) {
+            await pollRes.body?.cancel().catch(() => {});
+            continue;
+          }
           const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
           try {
             const pollJson = JSON.parse(pollText) as { url?: string; readyState?: string; errorMessage?: string };
@@ -711,7 +714,10 @@ export async function executeDeployment(
             { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
             { timeoutMs: 15_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
           );
-          if (!pollRes.ok) continue;
+          if (!pollRes.ok) {
+            await pollRes.body?.cancel().catch(() => {});
+            continue;
+          }
           const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
           try {
             const pollJson = JSON.parse(pollText) as { state?: string; ssl_url?: string; deploy_ssl_url?: string; url?: string; error_message?: string };
@@ -809,11 +815,15 @@ export async function executeDeployment(
       }
 
       const manifest: Record<string, string> = {};
+      const seenHashes = new Set<string>();
       const form = new FormData();
       for (const f of filesToUpload) {
         const hash = crypto.createHash('sha256').update(f.buffer).digest('hex').slice(0, 32);
         manifest[`/${f.path.replace(/^\/+/, '')}`] = hash;
-        form.append(hash, new Blob([new Uint8Array(f.buffer)], { type: 'application/octet-stream' }), f.path);
+        if (!seenHashes.has(hash)) {
+          seenHashes.add(hash);
+          form.append(hash, new Blob([new Uint8Array(f.buffer)], { type: 'application/octet-stream' }), f.path);
+        }
       }
       form.append('manifest', JSON.stringify(manifest));
 
@@ -872,7 +882,10 @@ export async function executeDeployment(
             { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
             { timeoutMs: 15_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
           );
-          if (!pollRes.ok) continue;
+          if (!pollRes.ok) {
+            await pollRes.body?.cancel().catch(() => {});
+            continue;
+          }
           const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
           try {
             const pollJson = JSON.parse(pollText) as {

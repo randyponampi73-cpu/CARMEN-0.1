@@ -230,7 +230,7 @@ export const api = {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
   addKey: (body: {
     provider: ProviderType;
@@ -255,6 +255,7 @@ export const api = {
       authHeader: string;
       chatPath: string;
       customModels: string[];
+      extraHeaders: Record<string, string> | null;
       supportsTools: TriState;
       supportsVision: TriState;
     }>
@@ -547,7 +548,7 @@ export const api = {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
   getSkillMarketplace: (projectId?: string) =>
     request<MarketplaceCatalogData>(

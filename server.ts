@@ -4584,13 +4584,14 @@ async function handlePreviewCustomBackendProxy(
   projectId: string
 ) {
   setPreviewCorsHeaders(req, res, true);
+  const auth = await authorizePreviewRequest(req, projectId);
+  if (!auth.ok) return res.status(auth.status).json({ error: auth.error, code: auth.code });
+  if (auth.userId) previewLifecycleManager.touchPreviewSession(projectId, auth.userId);
+
   const architecture = await detectProjectArchitectureAsync(projectId);
   if (!architecture.hasCustomBackend || !(await backendRuntimeManager.hasRunnableBackend(projectId))) {
     return next();
   }
-  const auth = await authorizePreviewRequest(req, projectId);
-  if (!auth.ok) return res.status(auth.status).json({ error: auth.error, code: auth.code });
-  if (auth.userId) previewLifecycleManager.touchPreviewSession(projectId, auth.userId);
 
   const sub = ((req.params as Record<string, string>)['0'] || '').replace(/^\/+/, '');
   const apiPathname = sub ? `/api/${sub}` : '/api';
@@ -4720,8 +4721,8 @@ async function startServer() {
     if (!isMasterKeyConfigured()) {
       console.warn('[CARMEN] WARNING: CARMEN_MASTER_KEY is not set; encrypted server-side BYOK storage will return 503.');
     }
-    if (!process.env.SESSION_SECRET?.trim()) {
-      console.warn('[CARMEN] WARNING: SESSION_SECRET is not set; signed preview tokens will invalidate on instance restart.');
+    if (!process.env.PREVIEW_TOKEN_SECRET?.trim() && !process.env.SESSION_SECRET?.trim()) {
+      console.warn('[CARMEN] WARNING: PREVIEW_TOKEN_SECRET/SESSION_SECRET is not set; signed preview tokens will invalidate on instance restart.');
     }
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));

@@ -156,7 +156,7 @@ async function readSkillZipEntryStreaming(params: {
     });
 
     stream.on('error', (err: unknown) => {
-      abort(err instanceof Error ? err : new Error('Gagal mendekompression entri arsip ZIP.'));
+      abort(err instanceof Error ? err : new Error('Gagal mendekompresi entri arsip ZIP.'));
     });
   });
 }

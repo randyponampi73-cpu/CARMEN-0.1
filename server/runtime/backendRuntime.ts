@@ -1010,7 +1010,13 @@ export class BackendRuntimeManager {
           bodyPayload = req.body;
         } else if (typeof req.body === 'string') {
           bodyPayload = Buffer.from(req.body, 'utf8');
-        } else if (typeof req.body === 'object' && Object.keys(req.body as Record<string, unknown>).length > 0) {
+        } else if (
+          req.body !== null &&
+          typeof req.body === 'object' &&
+          (Array.isArray(req.body) ||
+            Object.keys(req.body as Record<string, unknown>).length > 0 ||
+            String(forwardHeaders['content-type'] || '').toLowerCase().includes('application/json'))
+        ) {
           bodyPayload = Buffer.from(JSON.stringify(req.body), 'utf8');
           if (!forwardHeaders['content-type']) {
             forwardHeaders['content-type'] = 'application/json';
@@ -1028,6 +1034,7 @@ export class BackendRuntimeManager {
       const done = () => {
         if (settled) return;
         settled = true;
+        res.off('close', onClientClose);
         resolve();
       };
 
@@ -1048,8 +1055,24 @@ export class BackendRuntimeManager {
               if (
                 lower === 'transfer-encoding' ||
                 lower === 'connection' ||
-                lower === 'content-security-policy'
+                lower === 'keep-alive' ||
+                lower === 'upgrade' ||
+                lower === 'content-security-policy' ||
+                lower === 'content-security-policy-report-only' ||
+                lower.startsWith('access-control-allow-') ||
+                lower === 'access-control-expose-headers'
               ) {
+                continue;
+              }
+              if (lower === 'set-cookie') {
+                const cookies = Array.isArray(hv) ? hv : [String(hv)];
+                const safeCookies = cookies.filter((cookieStr) => {
+                  const name = cookieStr.split('=')[0]?.trim().toLowerCase() || '';
+                  return name !== 'carmen_session' && !name.startsWith('carmen_preview_');
+                });
+                if (safeCookies.length > 0) {
+                  res.setHeader(hk, safeCookies);
+                }
                 continue;
               }
               res.setHeader(hk, hv);
@@ -1063,6 +1086,14 @@ export class BackendRuntimeManager {
           });
         }
       );
+
+      const onClientClose = () => {
+        if (!res.writableEnded) {
+          proxyReq.destroy();
+          done();
+        }
+      };
+      res.once('close', onClientClose);
 
       proxyReq.once('timeout', () => {
         proxyReq.destroy(new Error('Proxy request timeout'));

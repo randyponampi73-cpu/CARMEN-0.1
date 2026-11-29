@@ -130,6 +130,22 @@ export class ProviderHealthMonitor {
     return `${provider}:${modelId}:${fp}`;
   }
 
+  private static readonly MAX_ENTRIES = 1000;
+
+  private pruneIfNeeded(nowMs = Date.now()): void {
+    if (this.entries.size < ProviderHealthMonitor.MAX_ENTRIES) return;
+    for (const [k, entry] of this.entries) {
+      if (entry.cooldownUntilMs <= nowMs) {
+        this.entries.delete(k);
+        if (this.entries.size < ProviderHealthMonitor.MAX_ENTRIES) return;
+      }
+    }
+    const oldestKey = this.entries.keys().next().value;
+    if (oldestKey !== undefined) {
+      this.entries.delete(oldestKey);
+    }
+  }
+
   recordSuccess(
     provider: ProviderType,
     modelId: string,
@@ -139,6 +155,7 @@ export class ProviderHealthMonitor {
     const fp = credentialFingerprint || 'global';
     const key = this.makeKey(provider, modelId, fp);
     const prev = this.entries.get(key);
+    if (!prev) this.pruneIfNeeded();
     const successes = (prev?.successes ?? 0) + 1;
     const avgLatencyMs = prev
       ? Math.round((prev.avgLatencyMs * prev.successes + Math.max(0, latencyMs)) / successes)
@@ -169,6 +186,7 @@ export class ProviderHealthMonitor {
     const fp = credentialFingerprint || 'global';
     const key = this.makeKey(provider, modelId, fp);
     const prev = this.entries.get(key);
+    if (!prev) this.pruneIfNeeded(nowMs);
     const decision = classifyFallbackEligibility(errorCode);
     const consecutive = (prev?.consecutiveFailures ?? 0) + 1;
     // Cap backoff multiplier at 3x to keep cooldowns bounded
