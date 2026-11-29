@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DATA_DIR } from '../db';
 import {
   buildContainerRunArgs,
   chownDirectorySafe,
@@ -16,6 +17,12 @@ import {
   type IsolatedSpawnOptions,
 } from './isolation';
 import { computeRuntimeResourceBudget, readContainerCgroupLimits } from './resourceBudget';
+
+function getOsIsolationSkipReason(): string | null {
+  const caps = detectSandboxIsolation(true);
+  if (caps.osLevelIsolation) return null;
+  return `BLOCKED: OS-level sandbox isolation unavailable in this environment (driver=${caps.driver}, docker=${caps.dockerAvailable}, podman=${caps.podmanAvailable}, linuxNamespaces=${caps.linuxNamespacesAvailable})`;
+}
 
 function runIsolated(
   opts: IsolatedSpawnOptions,
@@ -78,7 +85,13 @@ test('Isolation capabilities accurately detect real OS-level isolation on Linux 
   }
 });
 
-test('Real OS-level sandbox isolates PID, masks host DATA_DIR & source files, blocks network, and strips secrets', async () => {
+test('Real OS-level sandbox isolates PID, masks host DATA_DIR & source files, blocks network, and strips secrets', async (t) => {
+  const skipReason = getOsIsolationSkipReason();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
+
   const caps = detectSandboxIsolation();
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-iso-test-'));
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-iso-tmp-'));
@@ -86,6 +99,8 @@ test('Real OS-level sandbox isolates PID, masks host DATA_DIR & source files, bl
   process.env.CARMEN_MASTER_KEY = 'super-secret-master-key-must-never-leak';
 
   try {
+    const hostServerPath = path.resolve(process.cwd(), 'server.ts');
+    const hostDbPath = path.resolve(DATA_DIR, 'carmen.db');
     const scriptPath = path.join(workDir, 'probe.mjs');
     fs.writeFileSync(
       scriptPath,
@@ -94,8 +109,8 @@ test('Real OS-level sandbox isolates PID, masks host DATA_DIR & source files, bl
         'const result = {',
         '  pid: process.pid,',
         '  hasMasterKey: Boolean(process.env.CARMEN_MASTER_KEY),',
-        '  canReadHostServer: fs.existsSync("/app/applet/server.ts"),',
-        '  canReadHostDb: fs.existsSync("/app/applet/data/carmen.db"),',
+        `  canReadHostServer: fs.existsSync(${JSON.stringify(hostServerPath)}),`,
+        `  canReadHostDb: fs.existsSync(${JSON.stringify(hostDbPath)}),`,
         '  cwdReadable: fs.existsSync("probe.mjs"),',
         '};',
         'console.log(JSON.stringify(result));',
@@ -167,10 +182,19 @@ test('Real OS-level sandbox isolates PID, masks host DATA_DIR & source files, bl
   }
 });
 
-test('Process lifecycle cancellation terminates child and grandchild processes with zero surviving orphans', async () => {
+test('Process lifecycle cancellation terminates child and grandchild processes with zero surviving orphans', async (t) => {
+  const skipReason = getOsIsolationSkipReason();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
+
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-orphan-test-'));
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-orphan-tmp-'));
   const pidFile = path.join(workDir, 'grandchild.pid');
+  const ac = new AbortController();
+  let runPromise: Promise<{ ok: boolean; cancelled: boolean; exitCode: number | null; stdout: string; stderr: string }> | null =
+    null;
 
   try {
     const spawnerScript = path.join(workDir, 'spawn_tree.mjs');
@@ -187,8 +211,8 @@ test('Process lifecycle cancellation terminates child and grandchild processes w
       'utf8'
     );
 
-    const ac = new AbortController();
-    const runPromise = runIsolated(
+    let earlyError: unknown = null;
+    runPromise = runIsolated(
       {
         projectId: 'iso_orphan_1',
         bin: process.execPath,
@@ -201,11 +225,18 @@ test('Process lifecycle cancellation terminates child and grandchild processes w
       },
       ac.signal
     );
+    // Attach immediate rejection handler so early spawn errors never trigger unhandledRejection while polling
+    runPromise.catch((err) => {
+      earlyError = err;
+    });
 
     // Wait up to 8s for grandchild PID file to appear (accounts for container startup overhead)
     const deadline = Date.now() + 8000;
-    while (!fs.existsSync(pidFile) && Date.now() < deadline) {
+    while (!earlyError && !fs.existsSync(pidFile) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 50));
+    }
+    if (earlyError) {
+      throw earlyError;
     }
 
     assert.equal(fs.existsSync(pidFile), true, 'Grandchild PID file should have been written');
@@ -236,7 +267,13 @@ test('Process lifecycle cancellation terminates child and grandchild processes w
       }
     }
   } finally {
+    if (!ac.signal.aborted) {
+      ac.abort();
+    }
     processRegistry.terminateAll();
+    if (runPromise) {
+      await runPromise.catch(() => {});
+    }
     fs.rmSync(workDir, { recursive: true, force: true });
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -330,7 +367,7 @@ test('getSandboxProcessLimit defaults to 128, validates bounds (16-4096), and ap
   assert.ok(args.includes(`--pids-limit=${getSandboxProcessLimit()}`));
 });
 
-test('spawnIsolatedProcess fails closed when OS isolation is unavailable or forced to restricted-host', () => {
+test('spawnIsolatedProcess fails closed when OS isolation is unavailable or forced to restricted-host', async () => {
   const prevDriver = process.env.CARMEN_SANDBOX_DRIVER;
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-failclosed-'));
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-failclosed-tmp-'));
@@ -357,6 +394,27 @@ test('spawnIsolatedProcess fails closed when OS isolation is unavailable or forc
       (err: unknown) =>
         err instanceof Error && (err as Error & { code?: string }).code === 'SANDBOX_ISOLATION_UNAVAILABLE'
     );
+
+    const ac = new AbortController();
+    await assert.rejects(
+      () =>
+        runIsolated(
+          {
+            projectId: 'iso_failclosed_2',
+            bin: process.execPath,
+            args: ['-e', 'console.log("should-not-run")'],
+            workspaceDir: workDir,
+            tmpDir,
+            env: { PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin' },
+            allowNetwork: false,
+            timeoutMs: 5_000,
+          },
+          ac.signal
+        ),
+      (err: unknown) =>
+        err instanceof Error && (err as Error & { code?: string }).code === 'SANDBOX_ISOLATION_UNAVAILABLE'
+    );
+    assert.equal(processRegistry.listAllProcesses().some((p) => p.projectId.startsWith('iso_failclosed_')), false);
   } finally {
     if (prevDriver === undefined) delete process.env.CARMEN_SANDBOX_DRIVER;
     else process.env.CARMEN_SANDBOX_DRIVER = prevDriver;

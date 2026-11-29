@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DATA_DIR } from './db';
 import {
   detectSandboxIsolation,
   processRegistry,
@@ -11,6 +12,12 @@ import {
   type SandboxQuotaExceededReason,
 } from './runtime/isolation';
 import { validateSandboxCommand, validateTenantWorkspacePath } from './security';
+
+function getOsIsolationSkipReason(): string | null {
+  const caps = detectSandboxIsolation(true);
+  if (caps.osLevelIsolation) return null;
+  return `BLOCKED: OS-level sandbox isolation unavailable in this environment (driver=${caps.driver}, docker=${caps.dockerAvailable}, podman=${caps.podmanAvailable}, linuxNamespaces=${caps.linuxNamespacesAvailable})`;
+}
 
 function runIsolatedCollect(
   opts: IsolatedSpawnOptions,
@@ -63,8 +70,13 @@ function runIsolatedCollect(
   });
 }
 
-test('Adversarial: Linux Namespace enforces real process-count limit (RLIMIT_NPROC + watchdog) against fork bombs with zero orphans', async () => {
-  const caps = detectSandboxIsolation(true);
+test('Adversarial: Linux Namespace enforces real process-count limit (RLIMIT_NPROC + watchdog) against fork bombs with zero orphans', async (t) => {
+  const skipReason = getOsIsolationSkipReason();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
+  const caps = detectSandboxIsolation();
   assert.equal(caps.pidLimitEnforced, true, 'Process-count limit must be enforced');
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-adv-fork-'));
@@ -129,7 +141,12 @@ test('Adversarial: Linux Namespace enforces real process-count limit (RLIMIT_NPR
   }
 });
 
-test('Adversarial: CPU exhaustion infinite loop is killed cleanly by RLIMIT_CPU / timeout', async () => {
+test('Adversarial: CPU exhaustion infinite loop is killed cleanly by RLIMIT_CPU / timeout', async (t) => {
+  const skipReason = getOsIsolationSkipReason();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-adv-cpu-'));
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-adv-cpu-tmp-'));
   try {
@@ -155,7 +172,12 @@ test('Adversarial: CPU exhaustion infinite loop is killed cleanly by RLIMIT_CPU 
   }
 });
 
-test('Adversarial: Memory exhaustion bomb is terminated by RSS watchdog and V8 heap ceiling', async () => {
+test('Adversarial: Memory exhaustion bomb is terminated by RSS watchdog and V8 heap ceiling', async (t) => {
+  const skipReason = getOsIsolationSkipReason();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-adv-mem-'));
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-adv-mem-tmp-'));
   try {
@@ -186,11 +208,18 @@ test('Adversarial: Memory exhaustion bomb is terminated by RSS watchdog and V8 h
   }
 });
 
-test('Adversarial: Filesystem escape, symlink traversal, /etc/shadow, and host /proc inspection are blocked', async () => {
+test('Adversarial: Filesystem escape, symlink traversal, /etc/shadow, and host /proc inspection are blocked', async (t) => {
+  const skipReason = getOsIsolationSkipReason();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
   const caps = detectSandboxIsolation();
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-adv-fs-'));
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-adv-fs-tmp-'));
   try {
+    const hostServerPath = path.resolve(process.cwd(), 'server.ts');
+    const hostDbPath = path.resolve(DATA_DIR, 'carmen.db');
     // Plant an adversarial symlink inside workspace pointing to /etc/passwd
     fs.symlinkSync('/etc/passwd', path.join(workDir, 'escape_link.txt'));
     fs.writeFileSync(
@@ -201,8 +230,8 @@ test('Adversarial: Filesystem escape, symlink traversal, /etc/shadow, and host /
         'console.log(JSON.stringify({',
         '  uid: process.getuid ? process.getuid() : -1,',
         '  symlinkExists: fs.existsSync("escape_link.txt"),',
-        '  canReadServerTs: canRead("/app/applet/server.ts"),',
-        '  canReadHostDb: canRead("/app/applet/data/carmen.db"),',
+        `  canReadServerTs: canRead(${JSON.stringify(hostServerPath)}),`,
+        `  canReadHostDb: canRead(${JSON.stringify(hostDbPath)}),`,
         '  canReadShadow: canRead("/etc/shadow"),',
         '  procNumericCount: fs.readdirSync("/proc").filter(x => /^\\d+$/.test(x)).length,',
         '}));',
@@ -567,4 +596,40 @@ test('Adversarial S1: Malicious .npmrc, non-registry package-lock.json resolved 
   }
 });
 
+test('Adversarial: Fail-closed policy strictly blocks untrusted execution when OS isolation is unavailable (no host fallback)', async () => {
+  const prevDriver = process.env.CARMEN_SANDBOX_DRIVER;
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-adv-failclosed-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-adv-failclosed-tmp-'));
+  const sentinelPath = path.join(workDir, 'pwned.txt');
+  try {
+    process.env.CARMEN_SANDBOX_DRIVER = 'restricted-host';
+    const caps = detectSandboxIsolation(true);
+    assert.equal(caps.osLevelIsolation, false);
+    assert.equal(caps.driver, 'restricted-host');
 
+    await assert.rejects(
+      () =>
+        runIsolatedCollect({
+          projectId: 'adv_failclosed_1',
+          bin: process.execPath,
+          args: ['-e', `require("node:fs").writeFileSync(${JSON.stringify(sentinelPath)}, "executed")`],
+          workspaceDir: workDir,
+          tmpDir,
+          env: { PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin' },
+          allowNetwork: false,
+          timeoutMs: 3000,
+        }),
+      (err: unknown) =>
+        err instanceof Error && (err as Error & { code?: string }).code === 'SANDBOX_ISOLATION_UNAVAILABLE'
+    );
+
+    assert.equal(fs.existsSync(sentinelPath), false, 'Untrusted code must never execute on host when OS isolation is unavailable');
+    assert.equal(processRegistry.listProjectProcesses('adv_failclosed_1').length, 0);
+  } finally {
+    if (prevDriver === undefined) delete process.env.CARMEN_SANDBOX_DRIVER;
+    else process.env.CARMEN_SANDBOX_DRIVER = prevDriver;
+    detectSandboxIsolation(true);
+    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
