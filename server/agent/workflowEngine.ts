@@ -22,8 +22,25 @@ import {
   type WorkflowTaskSpec,
 } from './projectIntelligence';
 import { formatRoleContextForPrompt, type EngineeringRole } from './roles';
+import {
+  cancelWorkflowStateMachine,
+  createWorkflowStateMachineSnapshot,
+  prepareStateMachineResume,
+  runWorkflowStateMachineAsync,
+  type EngineeringWorkflowState,
+  type PersistedStateMachineSnapshot,
+  type StateHandlerFn,
+  type WorkflowRetryPolicy,
+} from './workflowStateMachine';
 
-export type PersistedWorkflowStatus = 'planned' | 'running' | 'paused' | 'completed' | 'failed' | 'rolled_back';
+export type PersistedWorkflowStatus =
+  | 'planned'
+  | 'running'
+  | 'paused'
+  | 'cancelled'
+  | 'completed'
+  | 'failed'
+  | 'rolled_back';
 export type PersistedTaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
 
 export interface WorkflowMetrics {
@@ -67,6 +84,7 @@ export interface PersistedWorkflow {
   prd: ProjectPrd;
   architecture: ArchitecturePlan;
   metrics: WorkflowMetrics;
+  stateMachine?: PersistedStateMachineSnapshot;
   checkpointVersionId: string | null;
   lastError: string | null;
   createdAt: string;
@@ -181,11 +199,55 @@ function mapTaskRow(row: Record<string, unknown>): PersistedWorkflowTask {
   };
 }
 
+type StoredMetricsEnvelope = Partial<WorkflowMetrics> & {
+  __stateMachine?: PersistedStateMachineSnapshot;
+};
+
+function serializeWorkflowMetricsJson(
+  metrics: WorkflowMetrics,
+  stateMachine?: PersistedStateMachineSnapshot
+): string {
+  const payload: StoredMetricsEnvelope = stateMachine
+    ? { ...metrics, __stateMachine: stateMachine }
+    : { ...metrics };
+  return JSON.stringify(payload);
+}
+
+function mapStateMachineToLegacyStage(state: EngineeringWorkflowState): WorkflowStage {
+  switch (state) {
+    case 'REQUEST_RECEIVED':
+    case 'REQUEST_UNDERSTANDING':
+    case 'PROJECT_INSPECTION':
+    case 'CONTEXT_RETRIEVAL':
+    case 'REQUIREMENTS_ANALYSIS':
+      return 'REQUIREMENTS';
+    case 'ENGINEERING_PLANNING':
+      return 'ARCHITECTURE';
+    case 'PLAN_VALIDATION':
+      return 'TASK_DECOMPOSITION';
+    case 'IMPLEMENTATION':
+    case 'TOOL_EXECUTION':
+      return 'IMPLEMENTATION';
+    case 'BUILD_VERIFICATION':
+      return 'BUILD';
+    case 'TEST_VERIFICATION':
+      return 'TEST';
+    case 'SECURITY_REVIEW':
+      return 'REVIEW';
+    case 'REGRESSION_REVIEW':
+      return 'REGRESSION_TEST';
+    case 'RESULT_REPORTING':
+      return 'RELEASE';
+  }
+}
+
 function mapWorkflowRow(row: Record<string, unknown>, tasks: PersistedWorkflowTask[]): PersistedWorkflow {
   const progress = computeMilestoneProgress(tasks);
-  const metrics = {
+  const rawMetrics = parseJsonColumn<StoredMetricsEnvelope>(row.metrics_json, {});
+  const { __stateMachine, ...metricFields } = rawMetrics;
+  const metrics: WorkflowMetrics = {
     ...createInitialWorkflowMetrics(),
-    ...parseJsonColumn<Partial<WorkflowMetrics>>(row.metrics_json, {}),
+    ...metricFields,
     taskCompletionRate: progress.completionRate,
   };
   return {
@@ -197,6 +259,7 @@ function mapWorkflowRow(row: Record<string, unknown>, tasks: PersistedWorkflowTa
     prd: parseJsonColumn<ProjectPrd>(row.prd_json, {} as ProjectPrd),
     architecture: parseJsonColumn<ArchitecturePlan>(row.architecture_json, {} as ArchitecturePlan),
     metrics,
+    ...(__stateMachine ? { stateMachine: __stateMachine } : {}),
     checkpointVersionId: row.checkpoint_version_id ? String(row.checkpoint_version_id) : null,
     lastError: row.last_error ? String(row.last_error) : null,
     createdAt: String(row.created_at),
@@ -254,9 +317,10 @@ export async function createEngineeringWorkflowAsync(params: {
   projectId: string;
   prompt: string;
   checkpointVersionId?: string | null;
+  retryPolicy?: Partial<WorkflowRetryPolicy>;
   activeSecrets?: string[];
 }): Promise<PersistedWorkflow> {
-  const { projectId, prompt, checkpointVersionId = null, activeSecrets = [] } = params;
+  const { projectId, prompt, checkpointVersionId = null, retryPolicy, activeSecrets = [] } = params;
   const fileRows = await asyncDb.all<{ path: string }>(
     'SELECT path FROM project_files WHERE project_id = ? ORDER BY path ASC',
     projectId
@@ -273,6 +337,14 @@ export async function createEngineeringWorkflowAsync(params: {
 
   const workflowId = `wf_${crypto.randomUUID().slice(0, 10)}`;
   const metrics = createInitialWorkflowMetrics();
+  const stateMachine = createWorkflowStateMachineSnapshot({
+    prompt,
+    targetFiles: existingFiles,
+    hasTests: existingFiles.some((p) => /\.(test|spec)\.(ts|tsx|js|mjs)$/i.test(p)),
+    hasBuildScript: existingFiles.includes('package.json'),
+    checkpointVersionId,
+    retryPolicy,
+  });
   const cleanObjective = scrubSecrets(prd.summary || prompt.slice(0, 200), activeSecrets);
 
   await asyncDb.transaction(async (tx) => {
@@ -287,7 +359,7 @@ export async function createEngineeringWorkflowAsync(params: {
       'planned',
       scrubSecrets(JSON.stringify(prd), activeSecrets),
       scrubSecrets(JSON.stringify(architecture), activeSecrets),
-      JSON.stringify(metrics),
+      scrubSecrets(serializeWorkflowMetricsJson(metrics, stateMachine), activeSecrets),
       checkpointVersionId
     );
 
@@ -384,18 +456,22 @@ export async function updateWorkflowStateAsync(params: {
   stage?: WorkflowStage;
   status?: PersistedWorkflowStatus;
   metrics?: WorkflowMetrics;
+  stateMachine?: PersistedStateMachineSnapshot;
   checkpointVersionId?: string | null;
   lastError?: string | null;
+  activeSecrets?: string[];
 }): Promise<void> {
   const current = await getEngineeringWorkflowAsync(params.projectId, params.workflowId);
   if (!current) return;
+  const nextMetrics = params.metrics ?? current.metrics;
+  const nextStateMachine = params.stateMachine ?? current.stateMachine;
   await asyncDb.run(
     `UPDATE project_workflows
      SET stage = ?, status = ?, metrics_json = ?, checkpoint_version_id = ?, last_error = ?, updated_at = datetime('now')
      WHERE id = ? AND project_id = ?`,
     params.stage ?? current.stage,
     params.status ?? current.status,
-    JSON.stringify(params.metrics ?? current.metrics),
+    scrubSecrets(serializeWorkflowMetricsJson(nextMetrics, nextStateMachine), params.activeSecrets ?? []),
     params.checkpointVersionId !== undefined ? params.checkpointVersionId : current.checkpointVersionId,
     params.lastError !== undefined ? params.lastError : current.lastError,
     params.workflowId,
@@ -404,8 +480,8 @@ export async function updateWorkflowStateAsync(params: {
 }
 
 /**
- * Resumes an interrupted or paused workflow by preserving all completed tasks and
- * resetting any interrupted 'running' tasks back to 'pending'.
+ * Resumes an interrupted, paused, failed, or cancelled workflow by preserving all completed
+ * tasks and state machine records while resetting interrupted/failed entries cleanly.
  */
 export async function resumeEngineeringWorkflowAsync(
   projectId: string,
@@ -426,15 +502,115 @@ export async function resumeEngineeringWorkflowAsync(
     ...wf.metrics,
     resumedCount: (wf.metrics.resumedCount || 0) + 1,
   };
+  const nextStateMachine = wf.stateMachine ? prepareStateMachineResume(wf.stateMachine) : undefined;
   await updateWorkflowStateAsync({
     workflowId,
     projectId,
+    stage: nextStateMachine ? mapStateMachineToLegacyStage(nextStateMachine.currentState) : wf.stage,
     status: 'running',
     lastError: null,
     metrics: nextMetrics,
+    stateMachine: nextStateMachine,
   });
 
   return await getEngineeringWorkflowAsync(projectId, workflowId);
+}
+
+/**
+ * Persistently cancels a workflow and marks any active state/task as cancelled while preserving
+ * all previously completed work and transition history.
+ */
+export async function cancelEngineeringWorkflowAsync(
+  projectId: string,
+  workflowId: string,
+  reason = 'Cancelled by user'
+): Promise<PersistedWorkflow | null> {
+  const wf = await getEngineeringWorkflowAsync(projectId, workflowId);
+  if (!wf) return null;
+
+  await asyncDb.run(
+    `UPDATE project_workflow_tasks
+     SET status = 'skipped', error_message = ?, updated_at = datetime('now')
+     WHERE workflow_id = ? AND project_id = ? AND status = 'running'`,
+    reason,
+    workflowId,
+    projectId
+  );
+
+  const nextStateMachine = wf.stateMachine ? cancelWorkflowStateMachine(wf.stateMachine, reason) : undefined;
+  await updateWorkflowStateAsync({
+    workflowId,
+    projectId,
+    status: 'cancelled',
+    lastError: reason,
+    stateMachine: nextStateMachine,
+  });
+
+  return await getEngineeringWorkflowAsync(projectId, workflowId);
+}
+
+/**
+ * Executes the explicit 14-state engineering workflow state machine against a persisted workflow row,
+ * persisting every state transition, checkpoint, retry, recovery cycle, and failure record into DB.
+ */
+export async function executePersistedStateMachineAsync(params: {
+  projectId: string;
+  workflowId: string;
+  handlers?: Partial<Record<EngineeringWorkflowState, StateHandlerFn>>;
+  defaultHandler?: StateHandlerFn;
+  onCheckpoint?: (state: EngineeringWorkflowState, label: string) => Promise<string | null>;
+  stopAfterState?: EngineeringWorkflowState;
+  stateTimeouts?: Partial<Record<EngineeringWorkflowState, number>>;
+  signal?: AbortSignal;
+  activeSecrets?: string[];
+}): Promise<PersistedWorkflow> {
+  const wf = await getEngineeringWorkflowAsync(params.projectId, params.workflowId);
+  if (!wf) {
+    throw new Error(`Workflow "${params.workflowId}" tidak ditemukan.`);
+  }
+
+  const snapshot: PersistedStateMachineSnapshot =
+    wf.stateMachine ??
+    createWorkflowStateMachineSnapshot({
+      prompt: wf.objective,
+      checkpointVersionId: wf.checkpointVersionId,
+    });
+
+  const updatedSnapshot = await runWorkflowStateMachineAsync({
+    snapshot,
+    handlers: params.handlers,
+    defaultHandler: params.defaultHandler,
+    onCheckpoint: params.onCheckpoint,
+    stopAfterState: params.stopAfterState,
+    stateTimeouts: params.stateTimeouts,
+    signal: params.signal,
+    activeSecrets: params.activeSecrets,
+    onPersist: async (snap) => {
+      await updateWorkflowStateAsync({
+        workflowId: params.workflowId,
+        projectId: params.projectId,
+        stage: mapStateMachineToLegacyStage(snap.currentState),
+        status: snap.status,
+        stateMachine: snap,
+        checkpointVersionId: snap.checkpointVersionId,
+        lastError: snap.lastError,
+        activeSecrets: params.activeSecrets,
+      });
+    },
+  });
+
+  await updateWorkflowStateAsync({
+    workflowId: params.workflowId,
+    projectId: params.projectId,
+    stage: mapStateMachineToLegacyStage(updatedSnapshot.currentState),
+    status: updatedSnapshot.status,
+    stateMachine: updatedSnapshot,
+    checkpointVersionId: updatedSnapshot.checkpointVersionId,
+    lastError: updatedSnapshot.lastError,
+    activeSecrets: params.activeSecrets,
+  });
+
+  return (await getEngineeringWorkflowAsync(params.projectId, params.workflowId))!;
 }
 
 export interface WorkflowTaskExecutionInput {

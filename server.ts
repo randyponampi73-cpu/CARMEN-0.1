@@ -39,6 +39,7 @@ import {
 import { getEngineeringMemoryAsync, refreshProjectCodeIndexAsync } from './server/agent/codeMemory';
 import { listEngineeringRoles } from './server/agent/roles';
 import {
+  cancelEngineeringWorkflowAsync,
   createEngineeringWorkflowAsync,
   getEngineeringWorkflowAsync,
   listEngineeringWorkflowsAsync,
@@ -3704,12 +3705,30 @@ app.post('/api/projects/:id/workflows', requireAuth, requireProjectOwner, asyncH
   return res.status(201).json({ workflow });
 }));
 
+app.get('/api/projects/:id/workflows/:workflowId', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  const workflow = await getEngineeringWorkflowAsync(req.params.id, req.params.workflowId);
+  if (!workflow) {
+    return res.status(404).json({ error: 'Workflow proyek tidak ditemukan.' });
+  }
+  return res.json({ workflow });
+}));
+
 app.post('/api/projects/:id/workflows/:workflowId/resume', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
   const workflow = await resumeEngineeringWorkflowAsync(req.params.id, req.params.workflowId);
   if (!workflow) {
     return res.status(404).json({ error: 'Workflow proyek tidak ditemukan.' });
   }
   return res.json({ workflow });
+}));
+
+app.post('/api/projects/:id/workflows/:workflowId/cancel', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  const { reason } = (req.body || {}) as { reason?: unknown };
+  const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 240) : 'Dibatalkan oleh pengguna.';
+  const workflow = await cancelEngineeringWorkflowAsync(req.params.id, req.params.workflowId, cleanReason);
+  if (!workflow) {
+    return res.status(404).json({ error: 'Workflow proyek tidak ditemukan.' });
+  }
+  return res.json({ ok: true, workflow });
 }));
 
 app.post('/api/projects/:id/workflows/:workflowId/rollback', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
