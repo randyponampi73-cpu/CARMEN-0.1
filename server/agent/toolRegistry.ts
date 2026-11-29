@@ -201,12 +201,12 @@ export const CANONICAL_AGENT_TOOLS: AdapterToolDefinition[] = [
   },
   {
     name: 'query_code_index',
-    description: 'Mencari simbol ekspor, rute API, tabel SQL, dan grafik dependensi antar modul dari indeks kode proyek tanpa membaca seluruh repositori.',
+    description: 'Mencari simbol AST (function/class/interface/type/enum), rute API, tabel SQL, grafik dependensi, relasi pemanggilan (call graph), relasi tipe, paket monorepo, atau analisis dampak perubahan tanpa membaca seluruh repositori.',
     parameters: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Kata kunci simbol, rute, tabel, atau nama modul (kosongkan untuk ringkasan).' },
-        kind: { type: 'string', description: 'Filter jenis: all, symbol, route, table, atau dependency (opsional).' },
+        query: { type: 'string', description: 'Kata kunci simbol, rute, tabel, paket, atau path file (kosongkan untuk ringkasan).' },
+        kind: { type: 'string', description: 'Filter jenis: all, symbol, route, table, dependency, call, type, package, atau impact (opsional).' },
       },
       required: [],
     },

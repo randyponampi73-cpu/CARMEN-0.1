@@ -2,7 +2,35 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { asyncDb } from '../db';
 import { parseJsonColumn } from '../db/dialect';
-import { scrubSecrets, sha256 } from '../security';
+import { normalizeProjectPath, scrubSecrets, sha256 } from '../security';
+import {
+  analyzeChangeImpact,
+  buildProjectArchitectureMap,
+  type ImpactAnalysisReport,
+  type ProjectArchitectureMap,
+} from './architectureMap';
+import {
+  buildProjectAstGraph,
+  resolveModuleSpecifier,
+  type ProjectAstGraph,
+} from './astGraph';
+import {
+  DEFAULT_MAX_AST_FILE_BYTES,
+  parseFileAst,
+  type AstCallSite,
+  type AstFileAnalysis,
+  type AstFrontendApiCallEvidence,
+  type AstImportRecord,
+  type AstParserStatus,
+  type AstSymbolRecord,
+  type AstSyntaxDiagnostic,
+  type AstTypeReference,
+} from './astIndexer';
+import {
+  detectMonorepoTopology,
+  findOwningPackage,
+  type MonorepoTopology,
+} from './monorepo';
 
 export interface IndexedSqlTable {
   name: string;
@@ -12,6 +40,7 @@ export interface IndexedSqlTable {
 export interface IndexedApiRoute {
   method: string;
   path: string;
+  line?: number;
 }
 
 export interface IndexedFileEntry {
@@ -24,6 +53,18 @@ export interface IndexedFileEntry {
   importedBy: string[];
   sqlTables: IndexedSqlTable[];
   apiRoutes: IndexedApiRoute[];
+  // Phase 2 AST & architectural provenance fields (optional for backward compatibility with older rows)
+  parserStatus?: AstParserStatus;
+  indexedAt?: string;
+  packageName?: string;
+  symbols?: AstSymbolRecord[];
+  astImports?: AstImportRecord[];
+  callSites?: AstCallSite[];
+  typeReferences?: AstTypeReference[];
+  frontendApiCalls?: AstFrontendApiCallEvidence[];
+  sqlTableRefs?: string[];
+  syntaxErrors?: AstSyntaxDiagnostic[];
+  localDeclarations?: string[];
 }
 
 export interface ProjectCodeIndex {
@@ -33,14 +74,63 @@ export interface ProjectCodeIndex {
   truncated?: boolean;
   reusedCount?: number;
   batchCount?: number;
+  astParsedCount?: number;
+  syntaxErrorFileCount?: number;
   files: Record<string, IndexedFileEntry>;
+  monorepo?: MonorepoTopology;
+  astGraph?: ProjectAstGraph;
+  architectureMap?: ProjectArchitectureMap;
 }
 
 export interface IndexProjectFilesOptions {
   maxFiles?: number;
   batchSize?: number;
+  maxFileBytes?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
   previousIndex?: ProjectCodeIndex | null;
   preferredPaths?: string[];
+}
+
+export interface ContextBudget {
+  maxFiles?: number;
+  maxSymbols?: number;
+  maxTokensEstimated?: number;
+  maxChars?: number;
+  maxExcerptChars?: number;
+  maxDependencyDepth?: number;
+}
+
+export interface IntelligentContextQuery {
+  query: string;
+  targetFiles?: string[];
+  errorOutput?: string | null;
+  changedFiles?: string[];
+  budget?: ContextBudget;
+  maxChars?: number;
+  activeSecrets?: string[];
+}
+
+export interface RetrievedContextFile {
+  file: string;
+  score: number;
+  reasons: string[];
+  packageName?: string;
+}
+
+export interface RetrievedContextResult {
+  text: string;
+  selectedFiles: RetrievedContextFile[];
+  impactedPackages: string[];
+  relatedTestFiles: string[];
+  estimatedTokens: number;
+  isTokenCountEstimated: true;
+  budgetEnforced: {
+    maxFiles: number;
+    maxSymbols: number;
+    maxTokensEstimated: number;
+    maxDependencyDepth: number;
+  };
 }
 
 export interface ArchitectureDecisionRecord {
@@ -71,6 +161,17 @@ export interface ProjectEngineeringMemory {
   updatedAt: string;
 }
 
+export type CodeIndexQueryKind =
+  | 'all'
+  | 'symbol'
+  | 'route'
+  | 'table'
+  | 'dependency'
+  | 'call'
+  | 'type'
+  | 'package'
+  | 'impact';
+
 const MAX_DECISIONS = 50;
 const MAX_ERROR_FIXES = 80;
 const DEFAULT_INDEX_BATCH_SIZE = 200;
@@ -78,6 +179,7 @@ const MIN_PROJECT_FILES_LIMIT = 20;
 const DEFAULT_PROJECT_FILES_LIMIT = 500;
 const MAX_PROJECT_FILES_LIMIT = 5000;
 const MAX_INDEXED_FILES_CEILING = 10000;
+const DEFAULT_INDEX_TIMEOUT_MS = 15_000;
 
 export function resolveMaxProjectFilesLimit(env: NodeJS.ProcessEnv = process.env): number {
   const raw = Number(env.CARMEN_MAX_PROJECT_FILES);
@@ -127,7 +229,7 @@ export function computeFileIndexPriority(filePath: string, preferredSet?: Set<st
     score += 200;
   }
 
-  if (/^(server|src|shared|api|lib|app|backend|frontend|packages\/[^/]+\/src)\//.test(lower)) {
+  if (/^(server|src|shared|api|lib|app|backend|frontend|apps\/[^/]+\/src|packages\/[^/]+\/src|services\/[^/]+\/src)\//.test(lower)) {
     score += 90;
   }
 
@@ -165,146 +267,89 @@ export function computeFileIndexPriority(filePath: string, preferredSet?: Set<st
   return score;
 }
 
-function detectLanguage(filePath: string): string {
-  const ext = path.posix.extname(filePath).toLowerCase();
-  switch (ext) {
-    case '.ts':
-    case '.tsx':
-      return 'typescript';
-    case '.js':
-    case '.jsx':
-    case '.mjs':
-    case '.cjs':
-      return 'javascript';
-    case '.sql':
-      return 'sql';
-    case '.html':
-    case '.htm':
-      return 'html';
-    case '.css':
-      return 'css';
-    case '.json':
-      return 'json';
-    case '.md':
-      return 'markdown';
-    default:
-      return ext.slice(1) || 'text';
-  }
-}
-
-function extractExports(content: string): string[] {
-  const out = new Set<string>();
-  const patterns: RegExp[] = [
-    /\bexport\s+(?:async\s+)?(?:function|class|interface|type|enum|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g,
-    /\bexport\s+default\s+(?:async\s+)?(?:function|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g,
-    /\bexport\s*\{([^}]+)\}/g,
-  ];
-  for (const re of patterns) {
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(content))) {
-      if (re.source.includes('\\{')) {
-        for (const item of m[1].split(',')) {
-          const name = item.trim().split(/\s+as\s+/i).pop()?.trim();
-          if (name && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) out.add(name);
-        }
-      } else if (m[1]) {
-        out.add(m[1]);
-      }
-      if (out.size >= 60) break;
-    }
-  }
-  return Array.from(out);
-}
-
-function extractImports(content: string): string[] {
-  const out = new Set<string>();
-  const patterns: RegExp[] = [
-    /\bimport\s+(?:[^'"]+?\s+from\s+)?['"]([^'"]+)['"]/g,
-    /\bexport\s+[^'"]+?\s+from\s+['"]([^'"]+)['"]/g,
-    /\brequire\(\s*['"]([^'"]+)['"]\s*\)/g,
-  ];
-  for (const re of patterns) {
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(content))) {
-      const spec = m[1]?.trim();
-      if (spec) out.add(spec);
-      if (out.size >= 60) break;
-    }
-  }
-  return Array.from(out);
-}
-
 export function extractSqlTablesFromContent(content: string): IndexedSqlTable[] {
   const tables: IndexedSqlTable[] = [];
-  const createRe = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?\s*\(([\s\S]*?)\)\s*;/gi;
+  const createRe = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?\s*\(([\s\S]*?)\)\s*;/gi;
   let m: RegExpExecArray | null;
-  while ((m = createRe.exec(content))) {
-    const tableName = m[1];
+  while ((m = createRe.exec(content)) !== null) {
+    const name = m[1];
     const body = m[2] || '';
     const columns: string[] = [];
-    for (const rawLine of body.split('\n')) {
-      const line = rawLine.trim().replace(/--.*$/, '').trim();
-      if (!line || /^(PRIMARY|UNIQUE|FOREIGN|CHECK|CONSTRAINT|\))/i.test(line)) continue;
-      const colMatch = line.match(/^[`"']?([A-Za-z_][A-Za-z0-9_]*)[`"']?\s+/);
-      if (colMatch) columns.push(colMatch[1]);
+    for (const rawLine of body.split(/\r?\n/)) {
+      const line = rawLine.trim().replace(/,$/, '');
+      if (!line || line.startsWith('--')) continue;
+      if (/^(PRIMARY|FOREIGN|UNIQUE|CHECK|CONSTRAINT)\b/i.test(line)) continue;
+      const colMatch = line.match(/^["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?\s+[A-Z]/i);
+      if (colMatch?.[1]) columns.push(colMatch[1]);
     }
-    tables.push({ name: tableName, columns });
+    tables.push({ name, columns: columns.slice(0, 24) });
   }
   return tables;
 }
 
-function extractApiRoutes(content: string): IndexedApiRoute[] {
-  const routes: IndexedApiRoute[] = [];
-  const seen = new Set<string>();
-  const routeRe = /\b(?:app|router)\.(get|post|put|patch|delete|all)\s*\(\s*['"`]([^'"`]+)['"`]/gi;
+function extractSqlTableQueryRefs(content: string): string[] {
+  const refs = new Set<string>();
+  const queryRe = /\b(?:FROM|JOIN|INTO|UPDATE)\s+["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?/gi;
   let m: RegExpExecArray | null;
-  while ((m = routeRe.exec(content))) {
-    const method = m[1].toUpperCase();
-    const routePath = m[2].trim();
-    const key = `${method} ${routePath}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      routes.push({ method, path: routePath });
+  while ((m = queryRe.exec(content)) !== null) {
+    const name = m[1];
+    if (name && name.length >= 2 && !/^(select|where|set|values|null|true|false|default)$/i.test(name)) {
+      refs.add(name);
     }
-    if (routes.length >= 60) break;
   }
-  return routes;
+  return Array.from(refs).slice(0, 24);
 }
 
-function resolveRelativeImportPath(importerPath: string, spec: string, allFilePaths: Set<string>): string | null {
-  if (!spec.startsWith('.')) return null;
-  const dir = path.posix.dirname(importerPath);
-  const rawJoined = path.posix.normalize(path.posix.join(dir, spec));
-  const candidates = [
-    rawJoined,
-    `${rawJoined}.ts`,
-    `${rawJoined}.tsx`,
-    `${rawJoined}.js`,
-    `${rawJoined}.mjs`,
-    `${rawJoined}/index.ts`,
-    `${rawJoined}/index.tsx`,
-    `${rawJoined}/index.js`,
-  ];
-  for (const c of candidates) {
-    if (allFilePaths.has(c)) return c;
+function isWorkspaceManifestFile(filePath: string): boolean {
+  const base = path.posix.basename(filePath).toLowerCase();
+  return base === 'package.json' || filePath === 'pnpm-workspace.yaml';
+}
+
+function checkIndexingGuard(signal: AbortSignal | undefined, deadlineMs: number): void {
+  if (signal?.aborted) {
+    throw new Error('INDEXING_ABORTED: Indexing job was cancelled via AbortSignal');
   }
-  // Handle TS ESM imports written as `.js` pointing to `.ts`
-  if (rawJoined.endsWith('.js')) {
-    const tsCand = rawJoined.slice(0, -3) + '.ts';
-    if (allFilePaths.has(tsCand)) return tsCand;
-    const tsxCand = rawJoined.slice(0, -3) + '.tsx';
-    if (allFilePaths.has(tsxCand)) return tsxCand;
+  if (Date.now() > deadlineMs) {
+    throw new Error('INDEXING_TIMEOUT: Indexing exceeded configured time budget');
   }
-  return null;
+}
+
+function entryToAstFileAnalysis(entry: IndexedFileEntry): AstFileAnalysis {
+  return {
+    sourceFile: entry.path,
+    language: entry.language,
+    contentHash: entry.hash,
+    indexedAt: entry.indexedAt || new Date(0).toISOString(),
+    lineCount: entry.lineCount,
+    parserStatus: entry.parserStatus || 'non_ast',
+    symbols: entry.symbols || [],
+    exports: entry.exports,
+    imports: entry.astImports || [],
+    callSites: entry.callSites || [],
+    typeReferences: entry.typeReferences || [],
+    apiRoutes: entry.apiRoutes.map((r) => ({ method: r.method, path: r.path, line: r.line ?? 1 })),
+    frontendApiCalls: entry.frontendApiCalls || [],
+    syntaxErrors: entry.syntaxErrors || [],
+    localDeclarations: entry.localDeclarations || [],
+  };
 }
 
 function buildIndexedFileEntry(
   file: { path: string; content: string; hash?: string },
-  previousEntry?: IndexedFileEntry
+  previousEntry: IndexedFileEntry | undefined,
+  maxFileBytes: number,
+  indexedAt: string
 ): { entry: IndexedFileEntry; reused: boolean } {
   const content = String(file.content || '');
   const hash = file.hash || sha256(content);
-  if (previousEntry && previousEntry.hash === hash && previousEntry.path === file.path) {
+
+  // Incremental reuse ONLY when hash matches AND previous entry already holds Phase 2 AST metadata
+  if (
+    previousEntry &&
+    previousEntry.hash === hash &&
+    previousEntry.path === file.path &&
+    previousEntry.parserStatus !== undefined
+  ) {
     return {
       entry: {
         ...previousEntry,
@@ -313,42 +358,106 @@ function buildIndexedFileEntry(
       reused: true,
     };
   }
-  const language = detectLanguage(file.path);
-  const isCode = language === 'typescript' || language === 'javascript';
+
+  const ast = parseFileAst(file.path, content, { hash, maxFileBytes, indexedAt });
+  const isCode = ast.language === 'typescript' || ast.language === 'javascript';
+  const sqlTables =
+    ast.language === 'sql' || isCode ? extractSqlTablesFromContent(content) : [];
+  const sqlTableRefs =
+    isCode ? extractSqlTableQueryRefs(content) : [];
+  const importSpecifiers = Array.from(new Set(ast.imports.map((i) => i.specifier)));
+
+  const entry: IndexedFileEntry = {
+    path: file.path,
+    language: ast.language,
+    lineCount: ast.lineCount,
+    hash,
+    exports: ast.exports,
+    imports: importSpecifiers,
+    importedBy: [],
+    sqlTables,
+    apiRoutes: ast.apiRoutes.map((r) => ({ method: r.method, path: r.path, line: r.line })),
+    parserStatus: ast.parserStatus,
+    indexedAt,
+    ...(ast.symbols.length > 0 ? { symbols: ast.symbols } : {}),
+    ...(ast.imports.length > 0 ? { astImports: ast.imports } : {}),
+    ...(ast.callSites.length > 0 ? { callSites: ast.callSites } : {}),
+    ...(ast.typeReferences.length > 0 ? { typeReferences: ast.typeReferences } : {}),
+    ...(ast.frontendApiCalls.length > 0 ? { frontendApiCalls: ast.frontendApiCalls } : {}),
+    ...(sqlTableRefs.length > 0 ? { sqlTableRefs } : {}),
+    ...(ast.syntaxErrors.length > 0 ? { syntaxErrors: ast.syntaxErrors } : {}),
+    ...(ast.localDeclarations.length > 0 ? { localDeclarations: ast.localDeclarations } : {}),
+  };
+
+  return { entry, reused: false };
+}
+
+function finalizeIndexedGraphAndMaps(
+  entries: Record<string, IndexedFileEntry>,
+  monorepo: MonorepoTopology,
+  allFilePaths: Set<string>,
+  meta: {
+    indexedAt: string;
+    totalProjectFiles: number;
+    reusedCount: number;
+    batchCount: number;
+  }
+): ProjectCodeIndex {
+  const astAnalyses: AstFileAnalysis[] = [];
+  let astParsedCount = 0;
+  let syntaxErrorFileCount = 0;
+
+  for (const entry of Object.values(entries)) {
+    entry.importedBy = [];
+    const ownerPkg = findOwningPackage(entry.path, monorepo);
+    if (ownerPkg) {
+      entry.packageName = ownerPkg.name;
+    } else {
+      delete entry.packageName;
+    }
+
+    if (entry.parserStatus === 'parsed' || entry.parserStatus === 'parsed_with_errors') {
+      astParsedCount += 1;
+      if (entry.parserStatus === 'parsed_with_errors') {
+        syntaxErrorFileCount += 1;
+      }
+      astAnalyses.push(entryToAstFileAnalysis(entry));
+    }
+  }
+
+  // Build cross-file AST graph (import edges, symbol refs, type edges, conservative call graph, cycles)
+  const astGraph = buildProjectAstGraph(astAnalyses, allFilePaths, monorepo);
+
+  // Populate reverse dependency graph (`importedBy`) from resolved internal + workspace edges
+  for (const edge of astGraph.importEdges) {
+    if (edge.targetFile && entries[edge.targetFile] && !entries[edge.targetFile].importedBy.includes(edge.sourceFile)) {
+      entries[edge.targetFile].importedBy.push(edge.sourceFile);
+    }
+  }
+
+  const architectureMap = buildProjectArchitectureMap(entries, astGraph, monorepo);
+  const fileCount = Object.keys(entries).length;
+
   return {
-    entry: {
-      path: file.path,
-      language,
-      lineCount: content ? content.split('\n').length : 0,
-      hash,
-      exports: isCode ? extractExports(content) : [],
-      imports: isCode ? extractImports(content) : [],
-      importedBy: [],
-      sqlTables: language === 'sql' || isCode ? extractSqlTablesFromContent(content) : [],
-      apiRoutes: isCode ? extractApiRoutes(content) : [],
-    },
-    reused: false,
+    indexedAt: meta.indexedAt,
+    fileCount,
+    totalProjectFiles: meta.totalProjectFiles,
+    truncated: fileCount < meta.totalProjectFiles,
+    reusedCount: meta.reusedCount,
+    batchCount: Math.max(1, meta.batchCount),
+    astParsedCount,
+    syntaxErrorFileCount,
+    files: entries,
+    monorepo,
+    astGraph,
+    architectureMap,
   };
 }
 
-function populateReverseDependencies(entries: Record<string, IndexedFileEntry>): void {
-  const indexedPaths = new Set(Object.keys(entries));
-  for (const entry of Object.values(entries)) {
-    entry.importedBy = [];
-  }
-  for (const entry of Object.values(entries)) {
-    for (const spec of entry.imports) {
-      const target = resolveRelativeImportPath(entry.path, spec, indexedPaths);
-      if (target && entries[target] && !entries[target].importedBy.includes(entry.path)) {
-        entries[target].importedBy.push(entry.path);
-      }
-    }
-  }
-}
-
 /**
- * Deterministically indexes project files into symbols, module dependencies, SQL tables, and API routes.
- * Supports incremental hash reuse, batch processing, priority ranking, and dependency pull-in for large repos.
+ * Deterministically indexes project files using the TypeScript Compiler API AST parser for TS/JS,
+ * real monorepo topology detection, cross-file symbol/type/call-graph resolution, incremental hash reuse,
+ * batch processing, priority ranking, dependency pull-in, and AbortSignal/timeout safeguards.
  */
 export function indexProjectFiles(
   files: Array<{ path: string; content: string; hash?: string }>,
@@ -359,15 +468,30 @@ export function indexProjectFiles(
     Math.min(MAX_INDEXED_FILES_CEILING, Math.floor(options.maxFiles ?? resolveMaxIndexedFilesLimit()))
   );
   const batchSize = Math.max(10, Math.min(1000, Math.floor(options.batchSize ?? DEFAULT_INDEX_BATCH_SIZE)));
+  const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_AST_FILE_BYTES;
+  const deadlineMs = Date.now() + Math.max(500, options.timeoutMs ?? DEFAULT_INDEX_TIMEOUT_MS);
   const preferredSet = options.preferredPaths?.length ? new Set(options.preferredPaths) : undefined;
   const previousFiles = options.previousIndex?.files ?? {};
+  const indexedAt = new Date().toISOString();
 
+  // Sanitize & validate paths (reject path traversal, null bytes, bidi overrides)
   const byPath = new Map<string, { path: string; content: string; hash?: string }>();
   for (const f of files) {
-    byPath.set(f.path, f);
+    const safePath = normalizeProjectPath(f.path);
+    if (!safePath) continue;
+    byPath.set(safePath, { ...f, path: safePath });
   }
   const allFilePaths = new Set(byPath.keys());
   const totalProjectFiles = byPath.size;
+
+  checkIndexingGuard(options.signal, deadlineMs);
+
+  // Detect real monorepo topology using all manifests & file path listing
+  const manifestInputs = Array.from(byPath.values()).map((f) => ({
+    path: f.path,
+    content: isWorkspaceManifestFile(f.path) ? f.content : '',
+  }));
+  const monorepo = detectMonorepoTopology(manifestInputs);
 
   // Prioritize by architectural importance when repository exceeds maxFiles
   const ordered = Array.from(byPath.values());
@@ -388,10 +512,11 @@ export function indexProjectFiles(
   let batchCount = 0;
 
   for (let i = 0; i < selected.length; i += batchSize) {
+    checkIndexingGuard(options.signal, deadlineMs);
     batchCount += 1;
     const batch = selected.slice(i, i + batchSize);
     for (const f of batch) {
-      const { entry, reused } = buildIndexedFileEntry(f, previousFiles[f.path]);
+      const { entry, reused } = buildIndexedFileEntry(f, previousFiles[f.path], maxFileBytes, indexedAt);
       entries[f.path] = entry;
       if (reused) reusedCount += 1;
     }
@@ -404,14 +529,16 @@ export function indexProjectFiles(
     let pulled = 0;
     const queue = Object.values(entries);
     for (let qi = 0; qi < queue.length && pulled < depReserve; qi += 1) {
+      if (qi % 50 === 0) checkIndexingGuard(options.signal, deadlineMs);
       const entry = queue[qi];
       for (const spec of entry.imports) {
         if (pulled >= depReserve) break;
-        const target = resolveRelativeImportPath(entry.path, spec, allFilePaths);
+        const mod = resolveModuleSpecifier(entry.path, spec, allFilePaths, monorepo);
+        const target = mod.targetFile;
         if (!target || entries[target]) continue;
         const targetFile = byPath.get(target);
         if (!targetFile) continue;
-        const { entry: depEntry, reused } = buildIndexedFileEntry(targetFile, previousFiles[target]);
+        const { entry: depEntry, reused } = buildIndexedFileEntry(targetFile, previousFiles[target], maxFileBytes, indexedAt);
         entries[target] = depEntry;
         if (reused) reusedCount += 1;
         queue.push(depEntry);
@@ -420,38 +547,110 @@ export function indexProjectFiles(
     }
   }
 
-  populateReverseDependencies(entries);
+  checkIndexingGuard(options.signal, deadlineMs);
 
-  const fileCount = Object.keys(entries).length;
-  return {
-    indexedAt: new Date().toISOString(),
-    fileCount,
+  return finalizeIndexedGraphAndMaps(entries, monorepo, allFilePaths, {
+    indexedAt,
     totalProjectFiles,
-    truncated: fileCount < totalProjectFiles,
     reusedCount,
-    batchCount: Math.max(1, batchCount),
-    files: entries,
-  };
+    batchCount,
+  });
 }
 
 export function queryCodeIndex(
   codeIndex: ProjectCodeIndex,
   query: string,
-  kind: 'all' | 'symbol' | 'route' | 'table' | 'dependency' = 'all'
+  kind: CodeIndexQueryKind = 'all'
 ): Array<{ file: string; kind: string; match: string; detail: string }> {
   const q = query.trim().toLowerCase();
   const hits: Array<{ file: string; kind: string; match: string; detail: string }> = [];
 
+  if (kind === 'impact') {
+    const matchingFiles = Object.keys(codeIndex.files).filter((p) => !q || p.toLowerCase().includes(q));
+    const impact = analyzeChangeImpact(matchingFiles.slice(0, 5), codeIndex.files, codeIndex.astGraph, codeIndex.monorepo);
+    for (const dep of impact.transitiveDependents) {
+      hits.push({
+        file: dep,
+        kind: 'impact',
+        match: dep,
+        detail: `Impacted dependent (${impact.directDependents.includes(dep) ? 'direct' : 'transitive'})`,
+      });
+    }
+    for (const t of impact.relatedTestFiles) {
+      hits.push({ file: t, kind: 'impact', match: t, detail: 'Related test file to execute' });
+    }
+    return hits.slice(0, 40);
+  }
+
+  if (kind === 'all' || kind === 'package') {
+    for (const pkg of codeIndex.monorepo?.packages || []) {
+      const hay = `${pkg.name} ${pkg.rootDir} ${pkg.role} ${pkg.frameworks.join(' ')}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        hits.push({
+          file: pkg.packageJsonPath,
+          kind: 'package',
+          match: pkg.name,
+          detail: `Package ${pkg.name} (${pkg.role}, frameworks=[${pkg.frameworks.join(', ')}], deps=[${pkg.internalDependencies.join(', ')}], entries=[${pkg.entryPoints.join(', ')}])`,
+        });
+      }
+    }
+  }
+
+  if (kind === 'all' || kind === 'call') {
+    for (const edge of codeIndex.astGraph?.callGraph || []) {
+      const label = `${edge.callerSymbol} -> ${edge.calleeSymbol}`;
+      const hay = `${edge.callerFile} ${edge.calleeFile} ${label}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        hits.push({
+          file: edge.callerFile,
+          kind: 'call',
+          match: label,
+          detail: `${edge.callerFile}:${edge.line} ${edge.callerSymbol} calls ${edge.calleeFile}::${edge.calleeSymbol} (${edge.resolutionKind})`,
+        });
+      }
+    }
+  }
+
+  if (kind === 'all' || kind === 'type') {
+    for (const rel of codeIndex.astGraph?.typeRelationships || []) {
+      const label = `${rel.ownerSymbol} ${rel.relationship} ${rel.targetType}`;
+      const hay = `${rel.sourceFile} ${rel.targetFile || ''} ${label}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        hits.push({
+          file: rel.sourceFile,
+          kind: 'type',
+          match: label,
+          detail: `${rel.sourceFile}:${rel.line} ${label} -> ${rel.targetFile || 'unresolved'} [${rel.status}]`,
+        });
+      }
+    }
+  }
+
   for (const entry of Object.values(codeIndex.files)) {
     if (kind === 'all' || kind === 'symbol') {
-      for (const exp of entry.exports) {
-        if (!q || exp.toLowerCase().includes(q) || entry.path.toLowerCase().includes(q)) {
-          hits.push({
-            file: entry.path,
-            kind: 'symbol',
-            match: exp,
-            detail: `export ${exp} (${entry.lineCount} lines${entry.importedBy.length ? `, imported by ${entry.importedBy.join(', ')}` : ''})`,
-          });
+      if (entry.symbols && entry.symbols.length > 0) {
+        for (const sym of entry.symbols) {
+          if (sym.parentSymbol && !q) continue;
+          const display = sym.parentSymbol ? `${sym.parentSymbol}.${sym.name}` : sym.name;
+          if (!q || display.toLowerCase().includes(q) || entry.path.toLowerCase().includes(q)) {
+            hits.push({
+              file: entry.path,
+              kind: 'symbol',
+              match: display,
+              detail: `${sym.exported ? 'export ' : ''}${sym.kind} ${display} @ ${entry.path}:${sym.location.line}${entry.importedBy.length ? ` (usedBy ${entry.importedBy.slice(0, 3).join(', ')})` : ''}`,
+            });
+          }
+        }
+      } else {
+        for (const exp of entry.exports) {
+          if (!q || exp.toLowerCase().includes(q) || entry.path.toLowerCase().includes(q)) {
+            hits.push({
+              file: entry.path,
+              kind: 'symbol',
+              match: exp,
+              detail: `export ${exp} (${entry.lineCount} lines${entry.importedBy.length ? `, imported by ${entry.importedBy.join(', ')}` : ''})`,
+            });
+          }
         }
       }
     }
@@ -459,7 +658,12 @@ export function queryCodeIndex(
       for (const r of entry.apiRoutes) {
         const label = `${r.method} ${r.path}`;
         if (!q || label.toLowerCase().includes(q) || entry.path.toLowerCase().includes(q)) {
-          hits.push({ file: entry.path, kind: 'route', match: label, detail: `API route ${label}` });
+          hits.push({
+            file: entry.path,
+            kind: 'route',
+            match: label,
+            detail: `API route ${label}${r.line ? ` @ ${entry.path}:${r.line}` : ''}`,
+          });
         }
       }
     }
@@ -492,57 +696,283 @@ export function queryCodeIndex(
   return hits.slice(0, 40);
 }
 
+function extractFilesFromErrorText(errorOutput: string | null | undefined, allFiles: Set<string>): string[] {
+  if (!errorOutput) return [];
+  const found = new Set<string>();
+  const matches = errorOutput.matchAll(/([A-Za-z0-9_./-]+\.(?:ts|tsx|mts|js|jsx|mjs|cjs|sql|json|html|css))(?::\d+)?/g);
+  for (const m of matches) {
+    const raw = m[1].replace(/^\/+/, '');
+    if (allFiles.has(raw)) {
+      found.add(raw);
+      continue;
+    }
+    for (const known of allFiles) {
+      if (raw.endsWith(`/${known}`) || raw === known) {
+        found.add(known);
+        break;
+      }
+    }
+  }
+  return Array.from(found);
+}
+
+function estimateTokenCount(text: string): number {
+  return text ? Math.ceil(text.length / 4) : 0;
+}
+
 /**
- * Retrieves concise, task-relevant architectural context (symbols, dependency neighbors, SQL tables,
- * API routes, ADRs, and matching past error fixes) without sending the entire repository to the LLM.
+ * Intelligent, multi-factor, budgeted context retrieval backed by AST symbols,
+ * verified cross-file call/dependency graphs, monorepo boundaries, architecture map,
+ * error stack trace locations, ADRs, and verified error-fix history.
  */
-export function retrieveTaskContext(
+export function retrieveIntelligentContext(
   memory: ProjectEngineeringMemory,
-  params: { query: string; targetFiles?: string[]; maxChars?: number }
-): string {
-  const { query, targetFiles = [], maxChars = 2800 } = params;
+  params: IntelligentContextQuery
+): RetrievedContextResult {
+  const budget = params.budget ?? {};
+  const maxFiles = Math.max(1, Math.min(30, budget.maxFiles ?? 10));
+  const maxSymbols = Math.max(4, Math.min(120, budget.maxSymbols ?? 36));
+  const maxDependencyDepth = Math.max(1, Math.min(4, budget.maxDependencyDepth ?? 2));
+  const maxTokensEstimated = Math.max(120, Math.min(8000, budget.maxTokensEstimated ?? 900));
+  const explicitMaxChars = budget.maxChars ?? params.maxChars;
+  const effectiveMaxChars = Math.min(
+    explicitMaxChars ?? maxTokensEstimated * 4,
+    maxTokensEstimated * 4
+  );
+  const activeSecrets = params.activeSecrets ?? [];
+
+  const filesMap = memory.codeIndex.files;
+  const allFileSet = new Set(Object.keys(filesMap));
+  const targetFiles = (params.targetFiles ?? []).filter((f) => allFileSet.has(f));
+  const changedFiles = (params.changedFiles ?? []).filter((f) => allFileSet.has(f));
+  const errorFiles = extractFilesFromErrorText(params.errorOutput, allFileSet);
+
   const tokens = Array.from(
     new Set(
-      query
+      `${params.query} ${params.errorOutput || ''}`
         .toLowerCase()
         .split(/[^a-z0-9_/-]+/)
         .filter((t) => t.length >= 3)
     )
   );
-  const targetSet = new Set(targetFiles);
-  const scoredFiles: Array<{ entry: IndexedFileEntry; score: number }> = [];
 
-  for (const entry of Object.values(memory.codeIndex.files)) {
-    let score = 0;
-    if (targetSet.has(entry.path)) score += 20;
-    if (entry.importedBy.some((p) => targetSet.has(p))) score += 10;
-    if (entry.imports.some((imp) => targetFiles.some((tf) => tf.includes(imp.replace(/^\.\//, ''))))) score += 6;
-    const hay = `${entry.path} ${entry.exports.join(' ')} ${entry.apiRoutes.map((r) => r.path).join(' ')} ${entry.sqlTables.map((t) => t.name).join(' ')}`.toLowerCase();
-    for (const tok of tokens) {
-      if (hay.includes(tok)) score += 3;
-    }
-    if (score > 0) scoredFiles.push({ entry, score });
+  const targetSet = new Set(targetFiles);
+  const changedSet = new Set(changedFiles);
+  const errorSet = new Set(errorFiles);
+
+  // Seed files for transitive dependency & call-graph expansion
+  const seedFiles = Array.from(new Set([...targetFiles, ...errorFiles, ...changedFiles]));
+  const targetPackages = new Set<string>();
+  for (const sf of seedFiles) {
+    const pkg = findOwningPackage(sf, memory.codeIndex.monorepo);
+    if (pkg) targetPackages.add(pkg.name);
   }
 
-  scoredFiles.sort((a, b) => b.score - a.score);
-  const topFiles = scoredFiles.slice(0, 10);
+  // BFS transitive dependency proximity (both reverse dependents and forward imports)
+  const proximityDepth = new Map<string, number>();
+  const bfsQueue: Array<{ file: string; depth: number }> = seedFiles.map((file) => ({ file, depth: 0 }));
+  for (const sf of seedFiles) proximityDepth.set(sf, 0);
 
+  const forwardEdges = new Map<string, string[]>();
+  for (const edge of memory.codeIndex.astGraph?.importEdges || []) {
+    if (!edge.targetFile) continue;
+    const list = forwardEdges.get(edge.sourceFile) ?? [];
+    if (!list.includes(edge.targetFile)) list.push(edge.targetFile);
+    forwardEdges.set(edge.sourceFile, list);
+  }
+
+  while (bfsQueue.length > 0) {
+    const cur = bfsQueue.shift()!;
+    if (cur.depth >= maxDependencyDepth) continue;
+    const entry = filesMap[cur.file];
+    if (!entry) continue;
+    const neighbors = [...entry.importedBy, ...(forwardEdges.get(cur.file) || [])];
+    for (const n of neighbors) {
+      if (!filesMap[n]) continue;
+      if (!proximityDepth.has(n)) {
+        proximityDepth.set(n, cur.depth + 1);
+        bfsQueue.push({ file: n, depth: cur.depth + 1 });
+      }
+    }
+  }
+
+  // Verified call-graph neighbors of seed files
+  const callNeighbors = new Set<string>();
+  for (const edge of memory.codeIndex.astGraph?.callGraph || []) {
+    if (targetSet.has(edge.callerFile) || errorSet.has(edge.callerFile)) {
+      callNeighbors.add(edge.calleeFile);
+    }
+    if (targetSet.has(edge.calleeFile) || errorSet.has(edge.calleeFile)) {
+      callNeighbors.add(edge.callerFile);
+    }
+  }
+
+  // Compute impact report for seed files (used for related tests & package scope)
+  const impact: ImpactAnalysisReport = analyzeChangeImpact(
+    seedFiles,
+    filesMap,
+    memory.codeIndex.astGraph,
+    memory.codeIndex.monorepo,
+    maxDependencyDepth
+  );
+  const relatedTestSet = new Set(impact.relatedTestFiles);
+
+  // Score every candidate file deterministically across all 10 relevance signals
+  const scored: Array<{ entry: IndexedFileEntry; score: number; reasons: string[] }> = [];
+  for (const entry of Object.values(filesMap)) {
+    let score = 0;
+    const reasons: string[] = [];
+
+    if (errorSet.has(entry.path)) {
+      score += 35;
+      reasons.push('error_stack');
+    }
+    if (targetSet.has(entry.path)) {
+      score += 30;
+      reasons.push('target_file');
+    }
+    if (changedSet.has(entry.path)) {
+      score += 18;
+      reasons.push('recently_changed');
+    }
+    if (callNeighbors.has(entry.path) && !targetSet.has(entry.path)) {
+      score += 14;
+      reasons.push('call_graph_neighbor');
+    }
+    const depDepth = proximityDepth.get(entry.path);
+    if (depDepth !== undefined && depDepth > 0) {
+      score += depDepth === 1 ? 12 : 6;
+      reasons.push(`dep_depth_${depDepth}`);
+    }
+    if (relatedTestSet.has(entry.path)) {
+      score += 9;
+      reasons.push('related_test');
+    }
+    if (entry.packageName && targetPackages.has(entry.packageName) && score > 0) {
+      score += 5;
+      reasons.push(`pkg:${entry.packageName}`);
+    }
+
+    // AST symbol relevance
+    let symMatches = 0;
+    const symNames = entry.symbols?.length ? entry.symbols.map((s) => s.name) : entry.exports;
+    for (const symName of symNames) {
+      const lowerSym = symName.toLowerCase();
+      for (const tok of tokens) {
+        if (lowerSym === tok) {
+          score += 12;
+          symMatches += 1;
+        } else if (lowerSym.includes(tok)) {
+          score += 5;
+          symMatches += 1;
+        }
+      }
+    }
+    if (symMatches > 0) reasons.push('symbol_match');
+
+    // Route / SQL table / path lexical relevance
+    const routeHay = entry.apiRoutes.map((r) => `${r.method} ${r.path}`).join(' ').toLowerCase();
+    const tableHay = entry.sqlTables.map((t) => t.name).join(' ').toLowerCase();
+    const pathLower = entry.path.toLowerCase();
+    let lexHits = 0;
+    for (const tok of tokens) {
+      if (pathLower.includes(tok)) {
+        score += 4;
+        lexHits += 1;
+      }
+      if (routeHay.includes(tok) || tableHay.includes(tok)) {
+        score += 6;
+        lexHits += 1;
+      }
+    }
+    if (lexHits > 0) reasons.push('lexical_match');
+
+    if (score > 0) {
+      scored.push({ entry, score, reasons });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.entry.path.localeCompare(b.entry.path));
+  const topScored = scored.slice(0, maxFiles);
+  const selectedFileSet = new Set(topScored.map((s) => s.entry.path));
+
+  // Build deduplicated, budget-respecting prompt text
   const lines: string[] = [];
-  if (topFiles.length > 0) {
-    lines.push('Indeks Modul & Simbol Relevan (retrieved context):');
-    for (const { entry } of topFiles) {
-      const parts: string[] = [`- ${entry.path} (${entry.lineCount}L)`];
-      if (entry.exports.length > 0) parts.push(`exports=[${entry.exports.slice(0, 8).join(', ')}]`);
-      if (entry.apiRoutes.length > 0) parts.push(`routes=[${entry.apiRoutes.slice(0, 6).map((r) => `${r.method} ${r.path}`).join(', ')}]`);
-      if (entry.sqlTables.length > 0) parts.push(`tables=[${entry.sqlTables.map((t) => t.name).join(', ')}]`);
-      if (entry.importedBy.length > 0) parts.push(`usedBy=[${entry.importedBy.slice(0, 4).join(', ')}]`);
+  const archMap = memory.codeIndex.architectureMap;
+
+  if (memory.codeIndex.monorepo?.isMonorepo) {
+    const pkgSummary = memory.codeIndex.monorepo.packages
+      .slice(0, 8)
+      .map((p) => `${p.name}(${p.role}${p.frameworks.length ? `:${p.frameworks.slice(0, 2).join('+')}` : ''})`)
+      .join(', ');
+    lines.push(`Monorepo (${memory.codeIndex.monorepo.workspaceKind}): ${pkgSummary}`);
+  }
+
+  let symbolsUsed = 0;
+  if (topScored.length > 0) {
+    lines.push('Indeks AST & Modul Relevan (budgeted context):');
+    for (const { entry, reasons } of topScored) {
+      const parts: string[] = [
+        `- ${entry.path}${entry.packageName ? ` [${entry.packageName}]` : ''} (${entry.lineCount}L, ${reasons.slice(0, 2).join('+')})`,
+      ];
+      if (symbolsUsed < maxSymbols) {
+        const remainingSyms = Math.min(8, maxSymbols - symbolsUsed);
+        const symList = entry.symbols?.length
+          ? entry.symbols
+              .filter((s) => !s.parentSymbol)
+              .slice(0, remainingSyms)
+              .map((s) => `${s.kind}:${s.name}@L${s.location.line}`)
+          : entry.exports.slice(0, remainingSyms);
+        if (symList.length > 0) {
+          symbolsUsed += symList.length;
+          parts.push(`symbols=[${symList.join(', ')}]`);
+        }
+      }
+      if (entry.apiRoutes.length > 0) {
+        parts.push(`routes=[${entry.apiRoutes.slice(0, 5).map((r) => `${r.method} ${r.path}`).join(', ')}]`);
+      }
+      if (entry.sqlTables.length > 0) {
+        parts.push(`tables=[${entry.sqlTables.slice(0, 5).map((t) => t.name).join(', ')}]`);
+      }
+      if (entry.importedBy.length > 0) {
+        parts.push(`usedBy=[${entry.importedBy.slice(0, 4).join(', ')}]`);
+      }
+      if (entry.syntaxErrors && entry.syntaxErrors.length > 0) {
+        parts.push(`syntaxErrors=${entry.syntaxErrors.length}`);
+      }
       lines.push(parts.join(' | '));
     }
   }
 
+  // Verified call graph edges touching selected files
+  const relevantCalls = (memory.codeIndex.astGraph?.callGraph || [])
+    .filter((e) => selectedFileSet.has(e.callerFile) || selectedFileSet.has(e.calleeFile))
+    .slice(0, 8);
+  if (relevantCalls.length > 0) {
+    lines.push('Relasi Pemanggilan Terverifikasi (Call Graph):');
+    for (const c of relevantCalls) {
+      lines.push(`- ${c.callerFile}::${c.callerSymbol} -> ${c.calleeFile}::${c.calleeSymbol} (L${c.line})`);
+    }
+  }
+
+  // Frontend-to-backend links & related tests from architecture map
+  const relevantLinks = (archMap?.frontendBackendLinks || [])
+    .filter((l) => selectedFileSet.has(l.frontendFile) || (l.matchedBackendFile && selectedFileSet.has(l.matchedBackendFile)))
+    .slice(0, 4);
+  if (relevantLinks.length > 0) {
+    lines.push('Koneksi Frontend-Backend:');
+    for (const l of relevantLinks) {
+      lines.push(`- ${l.frontendFile}:${l.line} ${l.method} ${l.calledPath} -> ${l.matchedBackendFile || 'unmatched'}`);
+    }
+  }
+
+  if (impact.relatedTestFiles.length > 0) {
+    lines.push(`Test Terkait: ${impact.relatedTestFiles.slice(0, 6).join(', ')}`);
+  }
+
   if (memory.decisions.length > 0) {
     lines.push('Keputusan Arsitektur (ADR):');
-    for (const d of memory.decisions.slice(-5)) {
+    for (const d of memory.decisions.slice(-4)) {
       lines.push(`- ${d.title}: ${d.decision}`);
     }
   }
@@ -550,7 +980,7 @@ export function retrieveTaskContext(
   const relevantFixes = memory.errorFixes
     .filter((f) => {
       if (!f.verified) return false;
-      if (f.failingFile && targetSet.has(f.failingFile)) return true;
+      if (f.failingFile && (targetSet.has(f.failingFile) || errorSet.has(f.failingFile))) return true;
       const hay = `${f.errorSignature} ${f.rootCause} ${f.failingFile || ''}`.toLowerCase();
       return tokens.some((tok) => hay.includes(tok));
     })
@@ -562,8 +992,57 @@ export function retrieveTaskContext(
     }
   }
 
-  const joined = lines.join('\n');
-  return joined.length > maxChars ? `${joined.slice(0, maxChars - 16).trimEnd()}\n...(ringkas)` : joined;
+  const rawJoined = scrubSecrets(lines.join('\n'), activeSecrets);
+  const text =
+    rawJoined.length > effectiveMaxChars
+      ? `${rawJoined.slice(0, Math.max(32, effectiveMaxChars - 16)).trimEnd()}\n...(ringkas)`
+      : rawJoined;
+
+  const impactedPackages = Array.from(
+    new Set([
+      ...impact.impactedPackages,
+      ...topScored.map((s) => s.entry.packageName).filter((p): p is string => Boolean(p)),
+    ])
+  ).sort();
+
+  return {
+    text,
+    selectedFiles: topScored.map((s) => ({
+      file: s.entry.path,
+      score: s.score,
+      reasons: s.reasons,
+      ...(s.entry.packageName ? { packageName: s.entry.packageName } : {}),
+    })),
+    impactedPackages,
+    relatedTestFiles: impact.relatedTestFiles,
+    estimatedTokens: estimateTokenCount(text),
+    isTokenCountEstimated: true,
+    budgetEnforced: {
+      maxFiles,
+      maxSymbols,
+      maxTokensEstimated,
+      maxDependencyDepth,
+    },
+  };
+}
+
+/**
+ * Backward-compatible string context helper delegating to `retrieveIntelligentContext`.
+ */
+export function retrieveTaskContext(
+  memory: ProjectEngineeringMemory,
+  params: { query: string; targetFiles?: string[]; errorOutput?: string | null; maxChars?: number }
+): string {
+  return retrieveIntelligentContext(memory, {
+    query: params.query,
+    targetFiles: params.targetFiles,
+    errorOutput: params.errorOutput,
+    maxChars: params.maxChars ?? 2800,
+    budget: {
+      maxTokensEstimated: Math.ceil((params.maxChars ?? 2800) / 4),
+      maxChars: params.maxChars ?? 2800,
+    },
+  }).text;
 }
 
 export async function getEngineeringMemoryAsync(projectId: string): Promise<ProjectEngineeringMemory> {
@@ -623,11 +1102,14 @@ async function saveEngineeringMemoryAsync(
 async function fetchFileContentsBatchAsync(
   projectId: string,
   paths: string[],
-  batchSize: number
+  batchSize: number,
+  signal: AbortSignal | undefined,
+  deadlineMs: number
 ): Promise<{ rows: Array<{ path: string; content: string; hash: string }>; batches: number }> {
   const rows: Array<{ path: string; content: string; hash: string }> = [];
   let batches = 0;
   for (let i = 0; i < paths.length; i += batchSize) {
+    checkIndexingGuard(signal, deadlineMs);
     const chunk = paths.slice(i, i + batchSize);
     if (chunk.length === 0) continue;
     batches += 1;
@@ -642,6 +1124,11 @@ async function fetchFileContentsBatchAsync(
   return { rows, batches };
 }
 
+/**
+ * Incrementally refreshes a project's AST code index, monorepo map, and architecture map in staged memory
+ * before atomically persisting to `project_architecture_memory`. If cancelled or an error occurs,
+ * the previously persisted valid index remains untouched.
+ */
 export async function refreshProjectCodeIndexAsync(
   projectId: string,
   activeSecrets: string[] = [],
@@ -655,16 +1142,36 @@ export async function refreshProjectCodeIndexAsync(
     Math.min(MAX_INDEXED_FILES_CEILING, Math.floor(options.maxFiles ?? resolveMaxIndexedFilesLimit()))
   );
   const batchSize = Math.max(10, Math.min(500, Math.floor(options.batchSize ?? DEFAULT_INDEX_BATCH_SIZE)));
+  const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_AST_FILE_BYTES;
+  const deadlineMs = Date.now() + Math.max(500, options.timeoutMs ?? DEFAULT_INDEX_TIMEOUT_MS);
   const preferredSet = options.preferredPaths?.length ? new Set(options.preferredPaths) : undefined;
+  const indexedAt = new Date().toISOString();
+
+  checkIndexingGuard(options.signal, deadlineMs);
 
   // Step 1: Fetch lightweight (path, hash) metadata only so unchanged files never load content into RAM.
-  const metaRows = await asyncDb.all<{ path: string; hash: string }>(
+  const rawMetaRows = await asyncDb.all<{ path: string; hash: string }>(
     'SELECT path, hash FROM project_files WHERE project_id = ? ORDER BY path ASC',
     projectId
   );
+  const metaRows = rawMetaRows
+    .map((r) => ({ path: normalizeProjectPath(r.path) || '', hash: r.hash }))
+    .filter((r) => Boolean(r.path));
+
   const totalProjectFiles = metaRows.length;
   const allPathsSet = new Set(metaRows.map((r) => r.path));
   const hashByPath = new Map(metaRows.map((r) => [r.path, r.hash]));
+
+  // Fetch workspace manifests (package.json, pnpm-workspace.yaml) so monorepo detection is always complete
+  const manifestPaths = metaRows.filter((r) => isWorkspaceManifestFile(r.path)).map((r) => r.path);
+  const fetchedManifests =
+    manifestPaths.length > 0
+      ? await fetchFileContentsBatchAsync(projectId, manifestPaths, batchSize, options.signal, deadlineMs)
+      : { rows: [], batches: 0 };
+  const manifestContentByPath = new Map(fetchedManifests.rows.map((r) => [r.path, r.content]));
+  const monorepo = detectMonorepoTopology(
+    metaRows.map((r) => ({ path: r.path, content: manifestContentByPath.get(r.path) || '' }))
+  );
 
   // Step 2: Prioritize paths when project exceeds maxFiles or preferredPaths are provided.
   const orderedMeta = metaRows.slice();
@@ -686,7 +1193,7 @@ export async function refreshProjectCodeIndexAsync(
 
   for (const row of selectedMeta) {
     const prev = previousFiles[row.path];
-    if (prev && prev.hash === row.hash && prev.path === row.path) {
+    if (prev && prev.hash === row.hash && prev.path === row.path && prev.parserStatus !== undefined) {
       entries[row.path] = { ...prev, importedBy: [] };
       reusedCount += 1;
     } else {
@@ -695,14 +1202,21 @@ export async function refreshProjectCodeIndexAsync(
   }
 
   // Step 3: Fetch content in paginated SQL batches ONLY for new or modified paths.
-  const fetchedChanged = await fetchFileContentsBatchAsync(projectId, changedPaths, batchSize);
+  const fetchedChanged = await fetchFileContentsBatchAsync(
+    projectId,
+    changedPaths,
+    batchSize,
+    options.signal,
+    deadlineMs
+  );
   let batchCount = fetchedChanged.batches;
   for (const row of fetchedChanged.rows) {
-    const { entry } = buildIndexedFileEntry(row, previousFiles[row.path]);
+    checkIndexingGuard(options.signal, deadlineMs);
+    const { entry } = buildIndexedFileEntry(row, previousFiles[row.path], maxFileBytes, indexedAt);
     entries[row.path] = entry;
   }
 
-  // Step 4: Dependency pull-in for any relative imports pointing outside the initial slice.
+  // Step 4: Dependency pull-in for any relative or workspace imports pointing outside the initial slice.
   if (totalProjectFiles > selectedMeta.length) {
     const depReserve = Math.min(250, Math.max(10, Math.floor(maxFiles * 0.1)));
     const missingDepPaths: string[] = [];
@@ -710,12 +1224,13 @@ export async function refreshProjectCodeIndexAsync(
     for (const entry of Object.values(entries)) {
       for (const spec of entry.imports) {
         if (missingDepPaths.length >= depReserve) break;
-        const target = resolveRelativeImportPath(entry.path, spec, allPathsSet);
+        const mod = resolveModuleSpecifier(entry.path, spec, allPathsSet, monorepo);
+        const target = mod.targetFile;
         if (!target || entries[target] || seenMissing.has(target)) continue;
         seenMissing.add(target);
         const prev = previousFiles[target];
         const curHash = hashByPath.get(target);
-        if (prev && curHash && prev.hash === curHash) {
+        if (prev && curHash && prev.hash === curHash && prev.parserStatus !== undefined) {
           entries[target] = { ...prev, importedBy: [] };
           reusedCount += 1;
         } else {
@@ -724,31 +1239,35 @@ export async function refreshProjectCodeIndexAsync(
       }
     }
     if (missingDepPaths.length > 0) {
-      const fetchedDeps = await fetchFileContentsBatchAsync(projectId, missingDepPaths, batchSize);
+      const fetchedDeps = await fetchFileContentsBatchAsync(
+        projectId,
+        missingDepPaths,
+        batchSize,
+        options.signal,
+        deadlineMs
+      );
       batchCount += fetchedDeps.batches;
       for (const row of fetchedDeps.rows) {
-        const { entry } = buildIndexedFileEntry(row, previousFiles[row.path]);
+        checkIndexingGuard(options.signal, deadlineMs);
+        const { entry } = buildIndexedFileEntry(row, previousFiles[row.path], maxFileBytes, indexedAt);
         entries[row.path] = entry;
       }
     }
   }
 
-  populateReverseDependencies(entries);
+  checkIndexingGuard(options.signal, deadlineMs);
 
-  const fileCount = Object.keys(entries).length;
-  const codeIndex: ProjectCodeIndex = {
-    indexedAt: new Date().toISOString(),
-    fileCount,
+  // Step 5: Build complete staged index before committing to DB (protects prior valid index on failure)
+  const stagedIndex = finalizeIndexedGraphAndMaps(entries, monorepo, allPathsSet, {
+    indexedAt,
     totalProjectFiles,
-    truncated: fileCount < totalProjectFiles,
     reusedCount,
-    batchCount: Math.max(1, batchCount),
-    files: entries,
-  };
+    batchCount,
+  });
 
-  mem.codeIndex = codeIndex;
+  mem.codeIndex = stagedIndex;
   await saveEngineeringMemoryAsync(mem, activeSecrets);
-  return codeIndex;
+  return stagedIndex;
 }
 
 export async function saveProjectArchitectureSnapshotAsync(

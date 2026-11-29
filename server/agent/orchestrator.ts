@@ -20,7 +20,8 @@ import {
   queryCodeIndex,
   refreshProjectCodeIndexAsync,
   resolveMaxProjectFilesLimit,
-  retrieveTaskContext,
+  retrieveIntelligentContext,
+  type CodeIndexQueryKind,
 } from './codeMemory';
 import { buildAgentSystemPrompt, parseStructuredActions } from './parser';
 import { advancePlanForTool, buildExecutionPlan, formatPlanMarkdown, type AgentExecutionPlan } from './planner';
@@ -846,11 +847,19 @@ export async function executeTool(
   if (name === 'query_code_index') {
     const query = typeof args.query === 'string' ? args.query.trim() : '';
     const rawKind = typeof args.kind === 'string' ? args.kind.trim().toLowerCase() : 'all';
-    const kind =
-      rawKind === 'symbol' || rawKind === 'route' || rawKind === 'table' || rawKind === 'dependency'
-        ? rawKind
-        : 'all';
-    const codeIndex = await refreshProjectCodeIndexAsync(projectId, activeSecrets);
+    const allowedKinds = new Set<CodeIndexQueryKind>([
+      'all', 'symbol', 'route', 'table', 'dependency', 'call', 'type', 'package', 'impact',
+    ]);
+    const kind: CodeIndexQueryKind = allowedKinds.has(rawKind as CodeIndexQueryKind)
+      ? (rawKind as CodeIndexQueryKind)
+      : 'all';
+    let codeIndex;
+    try {
+      codeIndex = await refreshProjectCodeIndexAsync(projectId, activeSecrets, { signal, timeoutMs: 8000 });
+    } catch {
+      // Fallback safely to previously persisted index if incremental refresh failed or timed out
+      codeIndex = (await getEngineeringMemoryAsync(projectId)).codeIndex;
+    }
     const hits = queryCodeIndex(codeIndex, query, kind);
     const summary =
       hits.length > 0
@@ -1632,6 +1641,95 @@ export interface RunAgentTurnParams {
   emit: (event: string, payload: unknown) => void;
 }
 
+/**
+ * Builds the budgeted Project Intelligence context appendix for the orchestrator prompt.
+ * Automatically attempts a bounded incremental AST index refresh when cold, and falls back
+ * gracefully to existing memory or empty context if indexing fails, cancels, or times out.
+ */
+export async function buildOrchestratorContextAppendixAsync(params: {
+  projectId: string;
+  query: string;
+  targetFiles?: string[];
+  errorOutput?: string | null;
+  fileCountHint?: number;
+  activeSecrets?: string[];
+  maxChars?: number;
+  signal?: AbortSignal;
+}): Promise<{
+  appendix: string;
+  usedFallback: boolean;
+  selectedFiles: string[];
+  impactedPackages: string[];
+  relatedTestFiles: string[];
+  estimatedTokens: number;
+}> {
+  const {
+    projectId,
+    query,
+    targetFiles = [],
+    errorOutput = null,
+    fileCountHint = 0,
+    activeSecrets = [],
+    maxChars = 2400,
+    signal,
+  } = params;
+
+  let engMemory = await getEngineeringMemoryAsync(projectId);
+  let usedFallback = false;
+
+  if (engMemory.codeIndex.fileCount === 0 && fileCountHint > 0) {
+    try {
+      const refreshed = await refreshProjectCodeIndexAsync(projectId, activeSecrets, {
+        signal,
+        timeoutMs: 3000,
+        preferredPaths: targetFiles,
+      });
+      engMemory = { ...engMemory, codeIndex: refreshed };
+    } catch {
+      usedFallback = true;
+    }
+  }
+
+  if (
+    engMemory.codeIndex.fileCount === 0 &&
+    engMemory.decisions.length === 0 &&
+    engMemory.errorFixes.length === 0
+  ) {
+    return {
+      appendix: '',
+      usedFallback: usedFallback || fileCountHint > 0,
+      selectedFiles: [],
+      impactedPackages: [],
+      relatedTestFiles: [],
+      estimatedTokens: 0,
+    };
+  }
+
+  const retrieved = retrieveIntelligentContext(engMemory, {
+    query,
+    targetFiles,
+    errorOutput,
+    activeSecrets,
+    maxChars,
+    budget: {
+      maxFiles: 10,
+      maxSymbols: 36,
+      maxTokensEstimated: Math.ceil(maxChars / 4),
+      maxChars,
+      maxDependencyDepth: 2,
+    },
+  });
+
+  return {
+    appendix: retrieved.text,
+    usedFallback,
+    selectedFiles: retrieved.selectedFiles.map((f) => f.file),
+    impactedPackages: retrieved.impactedPackages,
+    relatedTestFiles: retrieved.relatedTestFiles,
+    estimatedTokens: retrieved.estimatedTokens,
+  };
+}
+
 export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMessage> {
   const {
     projectId,
@@ -1927,16 +2025,17 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       skillInstructions: skillPreflight.promptInstructions,
       maxAutoFixCycles: MAX_AUTO_FIX_CYCLES,
     });
-    const engMemory = await getEngineeringMemoryAsync(projectId);
-    const retrievedContext =
-      engMemory.codeIndex.fileCount > 0 || engMemory.decisions.length > 0 || engMemory.errorFixes.length > 0
-        ? retrieveTaskContext(engMemory, {
-            query: `${prompt} ${executionPlan.objective}`,
-            targetFiles: executionPlan.relevantFiles,
-            maxChars: 2200,
-          })
-        : '';
-    const memoryAppendix = retrievedContext ? `\n\n${retrievedContext}` : '';
+    const contextResult = await buildOrchestratorContextAppendixAsync({
+      projectId,
+      query: `${prompt} ${executionPlan.objective}`,
+      targetFiles: executionPlan.relevantFiles,
+      errorOutput: currentLastError,
+      fileCountHint: currentFilePaths.length,
+      activeSecrets: Array.from(activeSecrets),
+      maxChars: 2400,
+      signal: abortController.signal,
+    });
+    const memoryAppendix = contextResult.appendix ? `\n\n${contextResult.appendix}` : '';
     const planAppendix = executionPlan.requiresHeavyPlanning
       ? `\n\nRencana Eksekusi Terstruktur:\n${formatPlanMarkdown(executionPlan)}`
       : '';
