@@ -284,6 +284,7 @@ test('3.1 Evidence Gate rejects spoofed verifiedByTool, cross-workflow replay, u
     projectId,
     workflowId: 'wf_failed_tool',
     state: 'TOOL_EXECUTION',
+    role: 'frontend_engineer',
     toolName: 'read_file',
     args: { path: 'does/not/exist.ts' },
   });
@@ -361,11 +362,16 @@ test('3.1 Retry policy, abort-aware per-state timeout, bounded recovery loop, se
     retryPolicy: { maxRetries: 2, retryDelayMs: 5, maxRecoveryCycles: 2, defaultStateTimeoutMs: 5000 },
   });
 
-  const makeRealEvidence = async (state: (typeof ENGINEERING_WORKFLOW_STATES)[number], toolName = 'validate_project') => {
+  const makeRealEvidence = async (
+    state: (typeof ENGINEERING_WORKFLOW_STATES)[number],
+    role: Parameters<typeof executeWorkflowToolWithEvidenceAsync>[0]['role'],
+    toolName = 'validate_project'
+  ) => {
     const res = await executeWorkflowToolWithEvidenceAsync({
       projectId,
       workflowId: snap.workflowId,
       state,
+      role,
       toolName,
       activeSecrets: [secretToken],
     });
@@ -390,21 +396,22 @@ test('3.1 Retry policy, abort-aware per-state timeout, bounded recovery loop, se
           },
         };
       },
-      BUILD_VERIFICATION: async () => {
+      BUILD_VERIFICATION: async ({ role }) => {
         buildAttempts += 1;
         return {
           ok: true,
           summary: 'Build verified via real tool',
-          evidence: await makeRealEvidence('BUILD_VERIFICATION', 'validate_project'),
+          evidence: await makeRealEvidence('BUILD_VERIFICATION', role, 'validate_project'),
         };
       },
-      TEST_VERIFICATION: async ({ recoveryCycle }) => {
+      TEST_VERIFICATION: async ({ recoveryCycle, role }) => {
         testAttempts += 1;
         if (recoveryCycle === 0) {
           const failRes = await executeWorkflowToolWithEvidenceAsync({
             projectId,
             workflowId: snap.workflowId,
             state: 'TEST_VERIFICATION',
+            role,
             toolName: 'read_file',
             args: { path: 'missing-test-file.ts' },
           });
@@ -418,15 +425,15 @@ test('3.1 Retry policy, abort-aware per-state timeout, bounded recovery loop, se
         return {
           ok: true,
           summary: 'All tests passed after recovery',
-          evidence: await makeRealEvidence('TEST_VERIFICATION', 'check_migrations'),
+          evidence: await makeRealEvidence('TEST_VERIFICATION', role, 'validate_project'),
         };
       },
     },
-    defaultHandler: async ({ state }) => ({
+    defaultHandler: async ({ state, role }) => ({
       ok: true,
       summary: `${state} completed`,
       ...(STATE_SPECS[state].requiresToolEvidence
-        ? { evidence: await makeRealEvidence(state, state === 'SECURITY_REVIEW' ? 'check_migrations' : 'list_files') }
+        ? { evidence: await makeRealEvidence(state, role, state === 'SECURITY_REVIEW' ? 'check_migrations' : 'list_files') }
         : {}),
     }),
   });
@@ -602,9 +609,11 @@ test('3.1 Pause/resume, crash recovery, checkpoint restore hook, evidence re-ver
 
   const makeRealHandler = (executedLog: string[]) => async ({
     state,
+    role,
     snapshot,
   }: {
     state: (typeof ENGINEERING_WORKFLOW_STATES)[number];
+    role: Parameters<typeof executeWorkflowToolWithEvidenceAsync>[0]['role'];
     snapshot: { workflowId: string };
   }) => {
     executedLog.push(state);
@@ -619,6 +628,7 @@ test('3.1 Pause/resume, crash recovery, checkpoint restore hook, evidence re-ver
         projectId,
         workflowId: snapshot.workflowId,
         state,
+        role,
         toolName,
       });
       return { ok: ev.ok, summary: `Verified ${state} via ${toolName}`, evidence: ev.evidence };
@@ -748,7 +758,7 @@ test('3.1 Concurrency and atomicity: dual workers and simultaneous CAS transitio
     executePersistedStateMachineAsync({
       projectId,
       workflowId: wf.id,
-      defaultHandler: async ({ state, snapshot }) => {
+      defaultHandler: async ({ state, role, snapshot }) => {
         executions.push(`${workerName}:${state}`);
         await new Promise((r) => setTimeout(r, 15));
         if (STATE_SPECS[state].requiresToolEvidence) {
@@ -756,6 +766,7 @@ test('3.1 Concurrency and atomicity: dual workers and simultaneous CAS transitio
             projectId,
             workflowId: snapshot.workflowId,
             state,
+            role,
             toolName: 'validate_project',
           });
           return { ok: ev.ok, summary: `${state} verified`, evidence: ev.evidence };
@@ -832,12 +843,13 @@ test('3.1 Legacy workflows without stateMachine remain backward-compatible and A
   const ranLegacy = await executePersistedStateMachineAsync({
     projectId,
     workflowId: legacyId,
-    defaultHandler: async ({ state, snapshot }) => {
+    defaultHandler: async ({ state, role, snapshot }) => {
       if (STATE_SPECS[state].requiresToolEvidence) {
         const ev = await executeWorkflowToolWithEvidenceAsync({
           projectId,
           workflowId: snapshot.workflowId,
           state,
+          role,
           toolName: 'validate_project',
         });
         return { ok: ev.ok, summary: `${state} ok`, evidence: ev.evidence };

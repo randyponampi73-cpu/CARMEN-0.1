@@ -1,6 +1,14 @@
 import crypto from 'node:crypto';
 import { scrubSecrets } from '../security';
 import { isKnownAgentTool } from './toolRegistry';
+import {
+  createRoleHandoffPacket,
+  getAllowedToolsForRoleInState,
+  MAX_ROLE_HANDOFFS,
+  resolveRoleForWorkflowState,
+  type EngineeringRole,
+  type RoleHandoffPacket,
+} from './roles';
 
 export const ENGINEERING_WORKFLOW_STATES = [
   'REQUEST_RECEIVED',
@@ -59,6 +67,7 @@ export interface WorkflowClassification {
   requiredReviews: string[];
   activeStates: EngineeringWorkflowState[];
   skippedStates: Array<{ state: EngineeringWorkflowState; reason: string }>;
+  targetFiles?: string[];
   projectEvidence?: {
     projectFileCount: number;
     hasPackageJson: boolean;
@@ -72,6 +81,7 @@ export interface StateVerificationEvidence {
   executionId: string;
   workflowId: string;
   state: EngineeringWorkflowState;
+  executedByRole?: EngineeringRole;
   toolName: string;
   exitCode: number;
   executedAt: string;
@@ -91,10 +101,18 @@ export interface StateExecutionOutput {
   error?: string;
   retryable?: boolean;
   checkpointVersionId?: string | null;
+  handoff?: {
+    ownedFiles?: string[];
+    producedArtifacts?: string[];
+    constraints?: string[];
+    openRisks?: string[];
+    acceptanceCriteria?: string[];
+  };
 }
 
 export interface StateExecutionRecord {
   state: EngineeringWorkflowState;
+  assignedRole?: EngineeringRole;
   status: StateExecutionStatus;
   attempts: number;
   startedAt: string | null;
@@ -142,6 +160,7 @@ export interface PersistedStateMachineSnapshot {
   stateRecords: Record<EngineeringWorkflowState, StateExecutionRecord>;
   transitions: StateTransitionRecord[];
   compactedTransitionsCount: number;
+  roleHandoffs?: RoleHandoffPacket[];
   updatedAt: string;
 }
 
@@ -375,6 +394,7 @@ function buildEvidenceSigningPayload(fields: {
   executionId: string;
   workflowId: string;
   state: EngineeringWorkflowState;
+  executedByRole?: EngineeringRole;
   toolName: string;
   exitCode: number;
   executedAt: string;
@@ -387,6 +407,7 @@ function buildEvidenceSigningPayload(fields: {
     fields.executionId,
     fields.workflowId,
     fields.state,
+    fields.executedByRole ?? '',
     fields.toolName,
     String(fields.exitCode),
     fields.executedAt,
@@ -416,18 +437,19 @@ export interface RealToolExecutionResult {
 /**
  * Only sanctioned runtime bridge for producing attested `StateVerificationEvidence`.
  * Executes a real tool callback, inspects its actual exit code / pass counters, hashes
- * the raw output, binds workflowId + state + timestamp, and signs the attestation ONLY
+ * the raw output, binds workflowId + state + executedByRole + timestamp, and signs the attestation ONLY
  * if the tool genuinely succeeded (`ok === true && exitCode === 0 && (checksFailed ?? 0) === 0`).
  */
 export async function executeVerifiedToolForWorkflowStateAsync(params: {
   workflowId: string;
   state: EngineeringWorkflowState;
+  executedByRole?: EngineeringRole;
   toolName: string;
   runTool: (ctx: { signal?: AbortSignal }) => Promise<RealToolExecutionResult>;
   signal?: AbortSignal;
   activeSecrets?: string[];
 }): Promise<{ ok: boolean; evidence: StateVerificationEvidence; rawOutput: string }> {
-  const { workflowId, state, toolName, runTool, signal, activeSecrets = [] } = params;
+  const { workflowId, state, executedByRole, toolName, runTool, signal, activeSecrets = [] } = params;
 
   if (!workflowId || !workflowId.trim()) {
     throw new Error('INVALID_WORKFLOW_ID: workflowId is required to execute verified workflow tool.');
@@ -453,6 +475,7 @@ export async function executeVerifiedToolForWorkflowStateAsync(params: {
         executionId,
         workflowId,
         state,
+        ...(executedByRole ? { executedByRole } : {}),
         toolName,
         exitCode: 1,
         executedAt,
@@ -486,6 +509,7 @@ export async function executeVerifiedToolForWorkflowStateAsync(params: {
         executionId,
         workflowId,
         state,
+        executedByRole,
         toolName,
         exitCode,
         executedAt,
@@ -503,6 +527,7 @@ export async function executeVerifiedToolForWorkflowStateAsync(params: {
       executionId,
       workflowId,
       state,
+      ...(executedByRole ? { executedByRole } : {}),
       toolName,
       exitCode,
       executedAt,
@@ -519,11 +544,11 @@ export async function executeVerifiedToolForWorkflowStateAsync(params: {
 /**
  * Cryptographically and structurally verifies `StateVerificationEvidence`.
  * Rejects plain-boolean spoofing (`verifiedByTool: true` without valid HMAC attestation),
- * unknown tools, non-zero exit codes, failed checks, invalid timestamps, or cross-workflow/state replay.
+ * unknown tools, non-zero exit codes, failed checks, invalid timestamps, or cross-workflow/state/role replay.
  */
 export function verifyStateEvidence(
   evidence: StateVerificationEvidence | undefined,
-  expected: { workflowId: string; state: EngineeringWorkflowState }
+  expected: { workflowId: string; state: EngineeringWorkflowState; expectedRole?: EngineeringRole }
 ): { valid: true } | { valid: false; code: string; reason: string } {
   if (!evidence || typeof evidence !== 'object') {
     return {
@@ -558,6 +583,13 @@ export function verifyStateEvidence(
       valid: false,
       code: 'EVIDENCE_STATE_MISMATCH',
       reason: `Evidence state "${String(evidence.state || '')}" does not match "${expected.state}".`,
+    };
+  }
+  if (expected.expectedRole && evidence.executedByRole && evidence.executedByRole !== expected.expectedRole) {
+    return {
+      valid: false,
+      code: 'EVIDENCE_ROLE_MISMATCH',
+      reason: `Evidence executedByRole "${evidence.executedByRole}" does not match expected role "${expected.expectedRole}".`,
     };
   }
   if (typeof evidence.exitCode !== 'number' || evidence.exitCode !== 0) {
@@ -601,6 +633,7 @@ export function verifyStateEvidence(
     executionId: evidence.executionId,
     workflowId: evidence.workflowId,
     state: evidence.state,
+    executedByRole: evidence.executedByRole,
     toolName: evidence.toolName,
     exitCode: evidence.exitCode,
     executedAt: evidence.executedAt,
@@ -866,6 +899,7 @@ export function classifyWorkflowProfile(params: {
     requiredReviews,
     activeStates,
     skippedStates,
+    ...(targetFiles.length > 0 ? { targetFiles: targetFiles.slice(0, 64) } : {}),
     projectEvidence: {
       projectFileCount: projectFiles.length,
       hasPackageJson: pkgEvidence.hasPackageJson || projectFiles.includes('package.json'),
@@ -1305,6 +1339,9 @@ export function prepareStateMachineResume(snapshot: PersistedStateMachineSnapsho
 
 export type StateHandlerFn = (ctx: {
   state: EngineeringWorkflowState;
+  role: EngineeringRole;
+  allowedTools: string[];
+  incomingHandoff: RoleHandoffPacket | null;
   snapshot: PersistedStateMachineSnapshot;
   attempt: number;
   recoveryCycle: number;
@@ -1313,6 +1350,14 @@ export type StateHandlerFn = (ctx: {
   checkpointVersionId: string | null;
   signal: AbortSignal;
 }) => Promise<StateExecutionOutput>;
+
+function appendRoleHandoffCapped(snapshot: PersistedStateMachineSnapshot, packet: RoleHandoffPacket): void {
+  if (!snapshot.roleHandoffs) snapshot.roleHandoffs = [];
+  snapshot.roleHandoffs.push(packet);
+  if (snapshot.roleHandoffs.length > MAX_ROLE_HANDOFFS) {
+    snapshot.roleHandoffs.splice(0, snapshot.roleHandoffs.length - MAX_ROLE_HANDOFFS);
+  }
+}
 
 class StateAbortError extends Error {
   readonly reasonText: string;
@@ -1404,7 +1449,8 @@ async function executeWithTimeoutAndAbort<T>(
 /**
  * Runs the engineering workflow state machine from its current active state until completion,
  * pause (`stopAfterState`), real-time cancellation (`AbortSignal`), or unrecoverable failure.
- * Persists snapshot after every state transition and enforces attested tool evidence & retry/recovery policies.
+ * Persists snapshot after every state transition, enforces attested tool evidence, assigns
+ * logical roles per state, and records validated RoleHandoffPacket transfers.
  */
 export async function runWorkflowStateMachineAsync(params: {
   snapshot: PersistedStateMachineSnapshot;
@@ -1457,6 +1503,7 @@ export async function runWorkflowStateMachineAsync(params: {
   }
 
   let previousFailure: { state: EngineeringWorkflowState; error: string } | null = null;
+  let lastHandoffMeta: StateExecutionOutput['handoff'] | undefined;
   const active = snapshot.classification.activeStates;
 
   while (true) {
@@ -1478,6 +1525,17 @@ export async function runWorkflowStateMachineAsync(params: {
 
     const rec = snapshot.stateRecords[currentState];
     const spec = STATE_SPECS[currentState];
+    const activeRole = resolveRoleForWorkflowState(
+      currentState,
+      snapshot.classification,
+      snapshot.recoveryCycles,
+      snapshot.classification.targetFiles ?? []
+    );
+    const allowedTools = getAllowedToolsForRoleInState(activeRole, currentState);
+    const incomingHandoff =
+      snapshot.roleHandoffs && snapshot.roleHandoffs.length > 0
+        ? snapshot.roleHandoffs[snapshot.roleHandoffs.length - 1]
+        : null;
 
     // If current state is already completed (with valid evidence if required), advance cleanly
     let alreadyCompletedValid = rec.status === 'completed';
@@ -1485,6 +1543,7 @@ export async function runWorkflowStateMachineAsync(params: {
       const evCheck = verifyStateEvidence(rec.evidence, {
         workflowId: snapshot.workflowId,
         state: currentState,
+        expectedRole: activeRole,
       });
       if (!evCheck.valid) {
         alreadyCompletedValid = false;
@@ -1493,9 +1552,12 @@ export async function runWorkflowStateMachineAsync(params: {
       }
     }
 
+    lastHandoffMeta = undefined;
+
     if (!alreadyCompletedValid) {
       const handler = handlers[currentState] ?? defaultHandler;
       if (!handler) {
+        rec.assignedRole = activeRole;
         rec.status = 'failed';
         rec.error = `No handler registered for workflow state "${currentState}"`;
         snapshot.status = 'failed';
@@ -1535,6 +1597,7 @@ export async function runWorkflowStateMachineAsync(params: {
         }
 
         const attemptStart = Date.now();
+        rec.assignedRole = activeRole;
         rec.status = 'running';
         rec.attempts += 1;
         if (!rec.startedAt) rec.startedAt = new Date().toISOString();
@@ -1547,6 +1610,9 @@ export async function runWorkflowStateMachineAsync(params: {
             (attemptSignal) =>
               handler({
                 state: currentState,
+                role: activeRole,
+                allowedTools,
+                incomingHandoff,
                 snapshot,
                 attempt,
                 recoveryCycle: snapshot.recoveryCycles,
@@ -1574,6 +1640,7 @@ export async function runWorkflowStateMachineAsync(params: {
             const evCheck = verifyStateEvidence(out.evidence, {
               workflowId: snapshot.workflowId,
               state: currentState,
+              expectedRole: activeRole,
             });
             if (!evCheck.valid) {
               finalOutput = {
@@ -1648,13 +1715,33 @@ export async function runWorkflowStateMachineAsync(params: {
           : undefined;
         rec.completedAt = new Date().toISOString();
 
-        // Check if bounded failure recovery loop back to IMPLEMENTATION is allowed
+        // Check if bounded failure recovery loop back to IMPLEMENTATION (handled by `debugger`) is allowed
         if (
           VERIFICATION_STATES.has(currentState) &&
           active.includes('IMPLEMENTATION') &&
           snapshot.recoveryCycles < snapshot.retryPolicy.maxRecoveryCycles
         ) {
           previousFailure = { state: currentState, error: cleanErr };
+          const recoveryRole = resolveRoleForWorkflowState(
+            'IMPLEMENTATION',
+            snapshot.classification,
+            snapshot.recoveryCycles + 1,
+            snapshot.classification.targetFiles ?? []
+          );
+          appendRoleHandoffCapped(
+            snapshot,
+            createRoleHandoffPacket({
+              workflowId: snapshot.workflowId,
+              fromRole: activeRole,
+              toRole: recoveryRole,
+              fromState: currentState,
+              toState: 'IMPLEMENTATION',
+              summary: `Verification failed at ${currentState}; escalating to ${recoveryRole} for minimal surgical fix.`,
+              openRisks: [cleanErr],
+              evidenceSummary: finalOutput?.evidence?.summary,
+              activeSecrets,
+            })
+          );
           transitionWorkflowState(
             snapshot,
             'IMPLEMENTATION',
@@ -1673,6 +1760,7 @@ export async function runWorkflowStateMachineAsync(params: {
       }
 
       // State succeeded with valid & scrubbed evidence/data
+      rec.assignedRole = activeRole;
       rec.status = 'completed';
       rec.summary = scrubSecrets(finalOutput.summary || 'Completed', activeSecrets).slice(0, MAX_STATE_SUMMARY_CHARS);
       rec.outputData = sanitizeAndCapOutputData(finalOutput.data, activeSecrets);
@@ -1695,6 +1783,7 @@ export async function runWorkflowStateMachineAsync(params: {
       if (finalOutput.checkpointVersionId) {
         rec.checkpointVersionId = finalOutput.checkpointVersionId;
       }
+      lastHandoffMeta = finalOutput.handoff;
       previousFailure = null;
       snapshot.revision += 1;
       await persist();
@@ -1709,9 +1798,36 @@ export async function runWorkflowStateMachineAsync(params: {
     // Controlled pause point (e.g., simulating interruption or human review breakpoint)
     if (stopAfterState && currentState === stopAfterState) {
       if (currentIdx + 1 < active.length) {
+        const nextState = active[currentIdx + 1];
+        const nextRole = resolveRoleForWorkflowState(
+          nextState,
+          snapshot.classification,
+          snapshot.recoveryCycles,
+          snapshot.classification.targetFiles ?? []
+        );
+        if (nextRole !== activeRole || lastHandoffMeta) {
+          appendRoleHandoffCapped(
+            snapshot,
+            createRoleHandoffPacket({
+              workflowId: snapshot.workflowId,
+              fromRole: activeRole,
+              toRole: nextRole,
+              fromState: currentState,
+              toState: nextState,
+              summary: rec.summary || `Completed ${currentState}`,
+              ownedFiles: lastHandoffMeta?.ownedFiles,
+              producedArtifacts: lastHandoffMeta?.producedArtifacts ?? rec.evidence?.artifacts,
+              constraints: lastHandoffMeta?.constraints,
+              openRisks: lastHandoffMeta?.openRisks,
+              acceptanceCriteria: lastHandoffMeta?.acceptanceCriteria,
+              evidenceSummary: rec.evidence?.summary,
+              activeSecrets,
+            })
+          );
+        }
         transitionWorkflowState(
           snapshot,
-          active[currentIdx + 1],
+          nextState,
           `Paused after completing ${currentState}`,
           { nextStatus: 'paused', activeSecrets }
         );
@@ -1732,12 +1848,38 @@ export async function runWorkflowStateMachineAsync(params: {
       return snapshot;
     }
 
-    // Advance to next active state with strict transition validation
+    // Advance to next active state with strict transition validation & structured role handoff
     const nextState = active[currentIdx + 1];
+    const nextRole = resolveRoleForWorkflowState(
+      nextState,
+      snapshot.classification,
+      snapshot.recoveryCycles,
+      snapshot.classification.targetFiles ?? []
+    );
+    if (nextRole !== activeRole || lastHandoffMeta) {
+      appendRoleHandoffCapped(
+        snapshot,
+        createRoleHandoffPacket({
+          workflowId: snapshot.workflowId,
+          fromRole: activeRole,
+          toRole: nextRole,
+          fromState: currentState,
+          toState: nextState,
+          summary: rec.summary || `Completed ${currentState}`,
+          ownedFiles: lastHandoffMeta?.ownedFiles,
+          producedArtifacts: lastHandoffMeta?.producedArtifacts ?? rec.evidence?.artifacts,
+          constraints: lastHandoffMeta?.constraints,
+          openRisks: lastHandoffMeta?.openRisks,
+          acceptanceCriteria: lastHandoffMeta?.acceptanceCriteria,
+          evidenceSummary: rec.evidence?.summary,
+          activeSecrets,
+        })
+      );
+    }
     transitionWorkflowState(
       snapshot,
       nextState,
-      `Completed ${currentState} -> entering ${nextState}`,
+      `Completed ${currentState} (${activeRole}) -> entering ${nextState} (${nextRole})`,
       { nextStatus: 'running', activeSecrets }
     );
     await persist();

@@ -1,6 +1,14 @@
-import type { SkillToolPermission } from './toolRegistry';
+import crypto from 'node:crypto';
+import type { AdapterToolDefinition } from '../providers/types';
+import { normalizeProjectPath, scrubSecrets } from '../security';
+import {
+  CANONICAL_AGENT_TOOLS,
+  getRegisteredTool,
+  type SkillToolPermission,
+} from './toolRegistry';
 import type { ProviderHealthMonitor, RouteCandidate } from './router';
 import { makeCredentialFingerprint, providerHealthMonitor } from './router';
+import type { EngineeringWorkflowState, WorkflowClassification } from './workflowStateMachine';
 
 export type EngineeringRole =
   | 'product_architect'
@@ -20,10 +28,54 @@ export interface EngineeringRoleSpec {
   responsibilities: string[];
   promptDirective: string;
   preferredTools: string[];
+  allowedTools: string[];
+  deniedTools: string[];
   allowedPermissions: SkillToolPermission[];
+  canMutateFiles: boolean;
+  writablePathPatterns?: string[];
+  restrictedPathPatterns?: string[];
+  defaultWorkflowStates: EngineeringWorkflowState[];
+  maxToolCallsPerState: number;
   modelPreference: RoleModelTierPreference;
   requiresTools: boolean;
 }
+
+const FILE_MUTATING_TOOLS = new Set([
+  'write_file',
+  'edit_file',
+  'delete_file',
+  'create_directory',
+  'rollback_checkpoint',
+]);
+
+const PATH_REQUIRED_MUTATING_TOOLS = new Set([
+  'write_file',
+  'edit_file',
+  'delete_file',
+  'create_directory',
+]);
+
+const MUTATION_ALLOWED_STATES = new Set<EngineeringWorkflowState>([
+  'IMPLEMENTATION',
+  'TOOL_EXECUTION',
+]);
+
+const VALID_WORKFLOW_STATES = new Set<EngineeringWorkflowState>([
+  'REQUEST_RECEIVED',
+  'REQUEST_UNDERSTANDING',
+  'PROJECT_INSPECTION',
+  'CONTEXT_RETRIEVAL',
+  'REQUIREMENTS_ANALYSIS',
+  'ENGINEERING_PLANNING',
+  'PLAN_VALIDATION',
+  'IMPLEMENTATION',
+  'TOOL_EXECUTION',
+  'BUILD_VERIFICATION',
+  'TEST_VERIFICATION',
+  'SECURITY_REVIEW',
+  'REGRESSION_REVIEW',
+  'RESULT_REPORTING',
+]);
 
 export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
   product_architect: {
@@ -35,9 +87,42 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'Decompose large systems into non-overlapping modules with explicit contracts and ADRs',
     ],
     promptDirective:
-      'ROLE: Product Architect. Fokus pada dekomposisi modul yang koheren, kontrak API/skema yang eksplisit, batas tanggung jawab antar modul, dan pencatatan keputusan arsitektur (ADR).',
+      'ROLE: Product Architect. Fokus pada dekomposisi modul yang koheren, kontrak API/skema yang eksplisit, batas tanggung jawab antar modul, dan pencatatan keputusan arsitektur (ADR). Dilarang memodifikasi file kode aplikasi secara langsung.',
     preferredTools: ['list_files', 'read_file', 'search_files', 'query_code_index', 'inspect_dependencies', 'update_project_memory'],
+    allowedTools: [
+      'list_files',
+      'read_file',
+      'search_files',
+      'query_code_index',
+      'inspect_dependencies',
+      'inspect_runtime',
+      'workspace_diff',
+      'validate_project',
+      'read_logs',
+      'update_project_memory',
+    ],
+    deniedTools: [
+      'write_file',
+      'edit_file',
+      'delete_file',
+      'create_directory',
+      'run_command',
+      'install_dependencies',
+      'rollback_checkpoint',
+    ],
     allowedPermissions: ['READ', 'WRITE'],
+    canMutateFiles: false,
+    defaultWorkflowStates: [
+      'REQUEST_RECEIVED',
+      'REQUEST_UNDERSTANDING',
+      'PROJECT_INSPECTION',
+      'CONTEXT_RETRIEVAL',
+      'REQUIREMENTS_ANALYSIS',
+      'ENGINEERING_PLANNING',
+      'PLAN_VALIDATION',
+      'RESULT_REPORTING',
+    ],
+    maxToolCallsPerState: 12,
     modelPreference: 'reasoning_heavy',
     requiresTools: false,
   },
@@ -52,7 +137,32 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     promptDirective:
       'ROLE: Database Engineer. Rancang skema relasional yang bersih dengan foreign key, indeks, isolasi tenant_id bila multi-tenant, dan migrasi aditif aman tanpa DROP destruktif. Verifikasi via check_migrations dan validate_project.',
     preferredTools: ['read_file', 'write_file', 'edit_file', 'query_code_index', 'check_migrations', 'run_command', 'validate_project'],
+    allowedTools: [
+      'list_files',
+      'read_file',
+      'search_files',
+      'query_code_index',
+      'write_file',
+      'edit_file',
+      'create_directory',
+      'check_migrations',
+      'validate_project',
+      'run_tests',
+      'build_project',
+      'run_command',
+      'workspace_diff',
+      'read_logs',
+      'inspect_runtime',
+    ],
+    deniedTools: ['delete_file', 'install_dependencies', 'rollback_checkpoint'],
     allowedPermissions: ['READ', 'WRITE', 'DATABASE', 'EXECUTE'],
+    canMutateFiles: true,
+    restrictedPathPatterns: [
+      '^(?:Dockerfile|docker-compose.*\\.ya?ml|Caddyfile|\\.github/workflows/)',
+      '^src/components/',
+    ],
+    defaultWorkflowStates: ['IMPLEMENTATION', 'TOOL_EXECUTION'],
+    maxToolCallsPerState: 20,
     modelPreference: 'coding_balanced',
     requiresTools: true,
   },
@@ -67,7 +177,31 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     promptDirective:
       'ROLE: Backend Engineer. Implementasikan layanan bisnis dan endpoint REST modular di server/* memakai node:sqlite dan validasi input ketat. Hindari native C++ addon. Pastikan /api/health aktif.',
     preferredTools: ['list_files', 'read_file', 'write_file', 'edit_file', 'query_code_index', 'inspect_runtime', 'run_tests', 'build_project'],
+    allowedTools: [
+      'list_files',
+      'read_file',
+      'search_files',
+      'query_code_index',
+      'write_file',
+      'edit_file',
+      'delete_file',
+      'create_directory',
+      'inspect_dependencies',
+      'inspect_runtime',
+      'workspace_diff',
+      'read_logs',
+      'validate_project',
+      'check_migrations',
+      'run_tests',
+      'build_project',
+      'run_command',
+    ],
+    deniedTools: ['rollback_checkpoint'],
     allowedPermissions: ['READ', 'WRITE', 'DATABASE', 'EXECUTE'],
+    canMutateFiles: true,
+    restrictedPathPatterns: ['^(?:Dockerfile|docker-compose.*\\.ya?ml|Caddyfile|\\.github/workflows/)'],
+    defaultWorkflowStates: ['IMPLEMENTATION', 'TOOL_EXECUTION'],
+    maxToolCallsPerState: 25,
     modelPreference: 'coding_balanced',
     requiresTools: true,
   },
@@ -82,7 +216,31 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     promptDirective:
       'ROLE: Frontend Engineer. Bangun antarmuka modular dan responsif yang terhubung ke endpoint ./api/* aktual, lengkap dengan state loading/error/empty dan validasi klien.',
     preferredTools: ['list_files', 'read_file', 'write_file', 'edit_file', 'query_code_index', 'build_project', 'validate_project', 'inspect_runtime'],
+    allowedTools: [
+      'list_files',
+      'read_file',
+      'search_files',
+      'query_code_index',
+      'write_file',
+      'edit_file',
+      'delete_file',
+      'create_directory',
+      'inspect_dependencies',
+      'inspect_runtime',
+      'workspace_diff',
+      'read_logs',
+      'validate_project',
+      'build_project',
+      'run_tests',
+    ],
+    deniedTools: ['run_command', 'install_dependencies', 'check_migrations', 'rollback_checkpoint'],
     allowedPermissions: ['READ', 'WRITE', 'EXECUTE'],
+    canMutateFiles: true,
+    restrictedPathPatterns: [
+      '^(?:schema\\.sql|migrations?/|server/db|Dockerfile|docker-compose.*\\.ya?ml|Caddyfile|\\.env(?:\\.|$))',
+    ],
+    defaultWorkflowStates: ['IMPLEMENTATION', 'TOOL_EXECUTION'],
+    maxToolCallsPerState: 25,
     modelPreference: 'coding_balanced',
     requiresTools: true,
   },
@@ -95,9 +253,29 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'Eliminate injection, broken access control, and privilege escalation paths',
     ],
     promptDirective:
-      'ROLE: Security Engineer. Terapkan autentikasi (node:crypto scrypt + timingSafeEqual), RBAC, isolasi kepemilikan tenant di setiap query, query berparameter, dan pastikan nol rahasia hardcoded.',
-    preferredTools: ['read_file', 'search_files', 'query_code_index', 'write_file', 'edit_file', 'validate_project', 'run_tests'],
-    allowedPermissions: ['READ', 'WRITE', 'EXECUTE'],
+      'ROLE: Security Engineer. Terapkan autentikasi (node:crypto scrypt + timingSafeEqual), RBAC, isolasi kepemilikan tenant di setiap query, query berparameter, dan pastikan nol rahasia hardcoded. Pada tahap SECURITY_REVIEW, hanya inspeksi dan verifikasi (dilarang memodifikasi kode secara diam-diam).',
+    preferredTools: ['read_file', 'search_files', 'query_code_index', 'write_file', 'edit_file', 'validate_project', 'check_migrations', 'run_tests'],
+    allowedTools: [
+      'list_files',
+      'read_file',
+      'search_files',
+      'query_code_index',
+      'inspect_dependencies',
+      'inspect_runtime',
+      'workspace_diff',
+      'read_logs',
+      'validate_project',
+      'check_migrations',
+      'write_file',
+      'edit_file',
+      'run_tests',
+      'build_project',
+    ],
+    deniedTools: ['delete_file', 'install_dependencies', 'run_command', 'rollback_checkpoint'],
+    allowedPermissions: ['READ', 'WRITE', 'DATABASE', 'EXECUTE'],
+    canMutateFiles: true,
+    defaultWorkflowStates: ['SECURITY_REVIEW'],
+    maxToolCallsPerState: 20,
     modelPreference: 'reasoning_heavy',
     requiresTools: true,
   },
@@ -110,9 +288,32 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'Execute validate_project, build_project, and run_tests with zero hidden failures',
     ],
     promptDirective:
-      'ROLE: QA Engineer. Tulis dan jalankan pengujian nyata (node:test) untuk integrasi API, aturan bisnis, RBAC 401/403, dan regresi. Jangan pernah memalsukan PASS atau menyembunyikan kegagalan.',
+      'ROLE: QA Engineer. Tulis dan jalankan pengujian nyata (node:test) untuk integrasi API, aturan bisnis, RBAC 401/403, dan regresi. Hanya boleh menulis file uji (tests/*, *.test.*, *.spec.*) dan dilarang mengubah kode produksi untuk memalsukan kelulusan.',
     preferredTools: ['read_file', 'write_file', 'edit_file', 'query_code_index', 'run_tests', 'build_project', 'validate_project', 'inspect_runtime', 'read_logs'],
+    allowedTools: [
+      'list_files',
+      'read_file',
+      'search_files',
+      'query_code_index',
+      'inspect_runtime',
+      'workspace_diff',
+      'read_logs',
+      'validate_project',
+      'write_file',
+      'edit_file',
+      'create_directory',
+      'run_tests',
+      'build_project',
+    ],
+    deniedTools: ['delete_file', 'run_command', 'install_dependencies', 'rollback_checkpoint'],
     allowedPermissions: ['READ', 'WRITE', 'EXECUTE'],
+    canMutateFiles: true,
+    writablePathPatterns: [
+      '(?:^|/)(?:tests?|__tests__|e2e|specs?)/',
+      '\\.(?:test|spec)\\.(?:ts|tsx|js|jsx|mjs|cjs)$',
+    ],
+    defaultWorkflowStates: ['TEST_VERIFICATION', 'REGRESSION_REVIEW'],
+    maxToolCallsPerState: 20,
     modelPreference: 'fast_verify',
     requiresTools: true,
   },
@@ -127,7 +328,29 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     promptDirective:
       'ROLE: Debugger. Inspeksi stack trace, log, dan baris kode sumber yang gagal untuk menentukan akar masalah. Terapkan patch minimal dengan edit_file lalu verifikasi ulang dengan uji target dan regresi.',
     preferredTools: ['read_file', 'search_files', 'query_code_index', 'read_logs', 'inspect_runtime', 'edit_file', 'run_tests', 'build_project', 'rollback_checkpoint'],
-    allowedPermissions: ['READ', 'WRITE', 'EXECUTE'],
+    allowedTools: [
+      'list_files',
+      'read_file',
+      'search_files',
+      'query_code_index',
+      'inspect_dependencies',
+      'inspect_runtime',
+      'workspace_diff',
+      'read_logs',
+      'validate_project',
+      'check_migrations',
+      'edit_file',
+      'write_file',
+      'run_tests',
+      'build_project',
+      'run_command',
+      'rollback_checkpoint',
+    ],
+    deniedTools: ['delete_file', 'install_dependencies'],
+    allowedPermissions: ['READ', 'WRITE', 'DATABASE', 'EXECUTE'],
+    canMutateFiles: true,
+    defaultWorkflowStates: ['IMPLEMENTATION', 'TOOL_EXECUTION'],
+    maxToolCallsPerState: 25,
     modelPreference: 'reasoning_heavy',
     requiresTools: true,
   },
@@ -142,7 +365,29 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     promptDirective:
       'ROLE: DevOps Engineer. Pastikan build produksi lulus, .env.example lengkap tanpa nilai rahasia, endpoint /api/health valid, dan artefak rilis bersih. Jangan pernah melakukan deploy eksternal tanpa kredensial dan otorisasi eksplisit.',
     preferredTools: ['read_file', 'write_file', 'edit_file', 'inspect_dependencies', 'build_project', 'validate_project', 'inspect_runtime', 'workspace_diff'],
+    allowedTools: [
+      'list_files',
+      'read_file',
+      'search_files',
+      'query_code_index',
+      'inspect_dependencies',
+      'inspect_runtime',
+      'workspace_diff',
+      'read_logs',
+      'validate_project',
+      'write_file',
+      'edit_file',
+      'create_directory',
+      'build_project',
+      'run_tests',
+      'install_dependencies',
+      'run_command',
+    ],
+    deniedTools: ['delete_file', 'rollback_checkpoint'],
     allowedPermissions: ['READ', 'WRITE', 'EXECUTE', 'DEPLOY'],
+    canMutateFiles: true,
+    defaultWorkflowStates: ['BUILD_VERIFICATION'],
+    maxToolCallsPerState: 20,
     modelPreference: 'fast_verify',
     requiresTools: true,
   },
@@ -154,6 +399,500 @@ export function getEngineeringRoleSpec(role: EngineeringRole): EngineeringRoleSp
 
 export function listEngineeringRoles(): EngineeringRoleSpec[] {
   return Object.values(ENGINEERING_ROLES);
+}
+
+// ============================================================================
+// PHASE 3.2 — STATE-TO-ROLE MAPPING & TOOL AUTHORIZATION ENFORCEMENT
+// ============================================================================
+
+export type RoleDenialCode =
+  | 'UNKNOWN_ROLE'
+  | 'UNKNOWN_TOOL'
+  | 'TOOL_EXPLICITLY_DENIED'
+  | 'TOOL_NOT_ALLOWED_FOR_ROLE'
+  | 'MISSING_ROLE_PERMISSION'
+  | 'MUTATION_FORBIDDEN_FOR_ROLE'
+  | 'MUTATION_FORBIDDEN_IN_STATE'
+  | 'PATH_OUTSIDE_OWNED_FILES'
+  | 'PATH_RESTRICTED_FOR_ROLE'
+  | 'TOOL_CALL_BUDGET_EXCEEDED'
+  | 'DEPLOY_APPROVAL_REQUIRED';
+
+export type RoleToolAuthorizationResult =
+  | {
+      allowed: true;
+      role: EngineeringRole;
+      state?: EngineeringWorkflowState;
+      toolName: string;
+      requiredPermission: SkillToolPermission;
+    }
+  | {
+      allowed: false;
+      code: RoleDenialCode;
+      reason: string;
+      role: EngineeringRole;
+      state?: EngineeringWorkflowState;
+      toolName: string;
+    };
+
+export class RoleAuthorizationError extends Error {
+  readonly code: RoleDenialCode;
+  readonly role: EngineeringRole;
+  readonly toolName: string;
+  readonly status = 403;
+
+  constructor(result: Extract<RoleToolAuthorizationResult, { allowed: false }>) {
+    super(`[ROLE_DENIED:${result.code}] ${result.reason}`);
+    this.name = 'RoleAuthorizationError';
+    this.code = result.code;
+    this.role = result.role;
+    this.toolName = result.toolName;
+  }
+}
+
+export interface RoleExecutionGuardContext {
+  role: EngineeringRole;
+  state?: EngineeringWorkflowState;
+  ownedFiles?: string[];
+  enforceOwnedFiles?: boolean;
+  deployAuthorized?: boolean;
+  currentStateToolCalls?: number;
+}
+
+/**
+ * Deterministically assigns the right logical engineering role to a workflow state
+ * based on state responsibility, workflow classification, and recovery cycle state.
+ */
+export function resolveRoleForWorkflowState(
+  state: EngineeringWorkflowState,
+  classification?: Pick<
+    WorkflowClassification,
+    'kind' | 'touchesDatabase' | 'touchesAuthOrSecurity' | 'touchesDependencies' | 'touchesDeployment'
+  >,
+  recoveryCycle = 0,
+  targetFiles: string[] = []
+): EngineeringRole {
+  switch (state) {
+    case 'REQUEST_RECEIVED':
+    case 'REQUEST_UNDERSTANDING':
+    case 'PROJECT_INSPECTION':
+    case 'CONTEXT_RETRIEVAL':
+    case 'REQUIREMENTS_ANALYSIS':
+    case 'ENGINEERING_PLANNING':
+    case 'PLAN_VALIDATION':
+    case 'RESULT_REPORTING':
+      return 'product_architect';
+
+    case 'BUILD_VERIFICATION':
+      return 'devops_engineer';
+
+    case 'TEST_VERIFICATION':
+    case 'REGRESSION_REVIEW':
+      return 'qa_engineer';
+
+    case 'SECURITY_REVIEW':
+      return 'security_engineer';
+
+    case 'IMPLEMENTATION':
+    case 'TOOL_EXECUTION': {
+      // Failure recovery loops are always handled by the specialized `debugger` role
+      if (recoveryCycle > 0) return 'debugger';
+      if (!classification) return 'backend_engineer';
+      if (classification.kind === 'database_change') return 'database_engineer';
+      if (classification.kind === 'auth_security') return 'security_engineer';
+      if (classification.kind === 'deployment' || classification.kind === 'dependency_change') {
+        return 'devops_engineer';
+      }
+      if (classification.kind === 'simple_text') return 'frontend_engineer';
+      if (
+        targetFiles.length > 0 &&
+        targetFiles.every((f) => /^(?:src\/|public\/|index\.html|styles?\/|.*\.(?:tsx|jsx|css|scss|html)$)/i.test(f))
+      ) {
+        return 'frontend_engineer';
+      }
+      return 'backend_engineer';
+    }
+  }
+}
+
+/**
+ * Checks whether a given tool is allowed for a logical role (and optional workflow state + path scope).
+ * Enforces fail-closed role separation:
+ * - Planning/Architect roles NEVER mutate source files.
+ * - Read-only / review / verification states NEVER allow file mutations (`write_file`, `edit_file`, `delete_file`, etc.).
+ * - QA Engineer can only write/edit test files, never silently edit production code.
+ * - Domain path guardrails and optional `ownedFiles` task boundaries are enforced before tool execution.
+ */
+export function authorizeRoleToolCall(params: {
+  role: EngineeringRole;
+  toolName: string;
+  args?: Record<string, unknown>;
+  state?: EngineeringWorkflowState;
+  ownedFiles?: string[];
+  enforceOwnedFiles?: boolean;
+  deployAuthorized?: boolean;
+  currentStateToolCalls?: number;
+}): RoleToolAuthorizationResult {
+  const {
+    role,
+    toolName,
+    args,
+    state,
+    ownedFiles = [],
+    enforceOwnedFiles = false,
+    deployAuthorized = false,
+    currentStateToolCalls,
+  } = params;
+  const spec = ENGINEERING_ROLES[role];
+  if (!spec) {
+    return {
+      allowed: false,
+      code: 'UNKNOWN_ROLE',
+      reason: `Engineering role "${String(role)}" tidak dikenal.`,
+      role,
+      state,
+      toolName,
+    };
+  }
+
+  const toolSpec = getRegisteredTool(toolName);
+  if (!toolSpec) {
+    return {
+      allowed: false,
+      code: 'UNKNOWN_TOOL',
+      reason: `Tool "${toolName}" tidak terdaftar dalam CANONICAL_AGENT_TOOLS.`,
+      role,
+      state,
+      toolName,
+    };
+  }
+
+  if (
+    typeof currentStateToolCalls === 'number' &&
+    Number.isFinite(currentStateToolCalls) &&
+    currentStateToolCalls >= spec.maxToolCallsPerState
+  ) {
+    return {
+      allowed: false,
+      code: 'TOOL_CALL_BUDGET_EXCEEDED',
+      reason: `Role "${role}" mencapai batas maksimum ${spec.maxToolCallsPerState} pemanggilan tool pada state "${state || 'active'}".`,
+      role,
+      state,
+      toolName: toolSpec.name,
+    };
+  }
+
+  if (spec.deniedTools.includes(toolSpec.name)) {
+    return {
+      allowed: false,
+      code: 'TOOL_EXPLICITLY_DENIED',
+      reason: `Role "${role}" secara eksplisit dilarang memanggil tool "${toolSpec.name}".`,
+      role,
+      state,
+      toolName: toolSpec.name,
+    };
+  }
+
+  if (!spec.allowedTools.includes(toolSpec.name)) {
+    return {
+      allowed: false,
+      code: 'TOOL_NOT_ALLOWED_FOR_ROLE',
+      reason: `Tool "${toolSpec.name}" tidak termasuk dalam daftar tool yang diizinkan untuk role "${role}".`,
+      role,
+      state,
+      toolName: toolSpec.name,
+    };
+  }
+
+  if (!spec.allowedPermissions.includes(toolSpec.requiredPermission)) {
+    return {
+      allowed: false,
+      code: 'MISSING_ROLE_PERMISSION',
+      reason: `Role "${role}" tidak memiliki izin "${toolSpec.requiredPermission}" yang dibutuhkan oleh tool "${toolSpec.name}".`,
+      role,
+      state,
+      toolName: toolSpec.name,
+    };
+  }
+
+  if (toolSpec.requiredPermission === 'DEPLOY' && !deployAuthorized) {
+    return {
+      allowed: false,
+      code: 'DEPLOY_APPROVAL_REQUIRED',
+      reason: `Tool "${toolSpec.name}" memerlukan otorisasi DEPLOY eksplisit.`,
+      role,
+      state,
+      toolName: toolSpec.name,
+    };
+  }
+
+  const isFileMutating = FILE_MUTATING_TOOLS.has(toolSpec.name);
+  if (isFileMutating && !spec.canMutateFiles) {
+    return {
+      allowed: false,
+      code: 'MUTATION_FORBIDDEN_FOR_ROLE',
+      reason: `Role "${role}" bersifat non-mutasi file dan dilarang menjalankan "${toolSpec.name}".`,
+      role,
+      state,
+      toolName: toolSpec.name,
+    };
+  }
+
+  // Enforce strict workflow-state mutation separation (R-01):
+  // Planning, inspection, verification, review, and reporting states are strictly non-mutating:
+  // block ALL file mutations, install_dependencies, AND arbitrary shell `run_command`.
+  if (state && !MUTATION_ALLOWED_STATES.has(state)) {
+    if (isFileMutating || toolSpec.name === 'install_dependencies' || toolSpec.name === 'run_command') {
+      return {
+        allowed: false,
+        code: 'MUTATION_FORBIDDEN_IN_STATE',
+        reason: `Tool mutasi/shell "${toolSpec.name}" dilarang dijalankan pada state non-mutasi "${state}".`,
+        role,
+        state,
+        toolName: toolSpec.name,
+      };
+    }
+  }
+
+  // Enforce path boundaries on file-mutating operations (R-02: fail-closed when runtime `args` is provided)
+  if (PATH_REQUIRED_MUTATING_TOOLS.has(toolSpec.name) && args !== undefined) {
+    const rawPath = typeof args.path === 'string' ? args.path.trim() : '';
+    const hasPathPolicy =
+      Boolean(spec.restrictedPathPatterns?.length) ||
+      Boolean(spec.writablePathPatterns?.length) ||
+      (enforceOwnedFiles && ownedFiles.length > 0);
+
+    if (!rawPath && hasPathPolicy) {
+      return {
+        allowed: false,
+        code: 'PATH_RESTRICTED_FOR_ROLE',
+        reason: `Tool mutasi "${toolSpec.name}" wajib menyertakan path target yang valid untuk pemeriksaan kebijakan role "${role}".`,
+        role,
+        state,
+        toolName: toolSpec.name,
+      };
+    }
+
+    if (rawPath) {
+      const normPath = normalizeProjectPath(rawPath);
+      if (!normPath) {
+        return {
+          allowed: false,
+          code: 'PATH_RESTRICTED_FOR_ROLE',
+          reason: `Path target "${rawPath}" tidak valid atau keluar dari ruang kerja proyek.`,
+          role,
+          state,
+          toolName: toolSpec.name,
+        };
+      }
+
+      if (spec.restrictedPathPatterns && spec.restrictedPathPatterns.length > 0) {
+        for (const pattern of spec.restrictedPathPatterns) {
+          if (new RegExp(pattern, 'i').test(normPath)) {
+            return {
+              allowed: false,
+              code: 'PATH_RESTRICTED_FOR_ROLE',
+              reason: `Role "${role}" dilarang memodifikasi path sensitif/lintas-domain "${normPath}".`,
+              role,
+              state,
+              toolName: toolSpec.name,
+            };
+          }
+        }
+      }
+
+      if (spec.writablePathPatterns && spec.writablePathPatterns.length > 0) {
+        const matched = spec.writablePathPatterns.some((pattern) => new RegExp(pattern, 'i').test(normPath));
+        if (!matched) {
+          return {
+            allowed: false,
+            code: 'PATH_RESTRICTED_FOR_ROLE',
+            reason: `Role "${role}" hanya boleh memodifikasi file dalam domainnya (ditolak untuk "${normPath}").`,
+            role,
+            state,
+            toolName: toolSpec.name,
+          };
+        }
+      }
+
+      if (enforceOwnedFiles && ownedFiles.length > 0) {
+        const normalizedOwned = ownedFiles
+          .map((p) => normalizeProjectPath(p))
+          .filter((p): p is string => Boolean(p));
+        const inOwned = normalizedOwned.some(
+          (owned) => normPath === owned || normPath.startsWith(`${owned}/`)
+        );
+        if (!inOwned) {
+          return {
+            allowed: false,
+            code: 'PATH_OUTSIDE_OWNED_FILES',
+            reason: `Path "${normPath}" berada di luar daftar ownedFiles tugas (${normalizedOwned.join(', ')}).`,
+            role,
+            state,
+            toolName: toolSpec.name,
+          };
+        }
+      }
+    }
+  }
+
+  return {
+    allowed: true,
+    role,
+    state,
+    toolName: toolSpec.name,
+    requiredPermission: toolSpec.requiredPermission,
+  };
+}
+
+/**
+ * Returns the exact list of tool names permitted for `(role, state)` under `authorizeRoleToolCall`.
+ */
+export function getAllowedToolsForRoleInState(
+  role: EngineeringRole,
+  state?: EngineeringWorkflowState
+): string[] {
+  const spec = ENGINEERING_ROLES[role];
+  if (!spec) return [];
+  return spec.allowedTools.filter(
+    (toolName) =>
+      authorizeRoleToolCall({
+        role,
+        toolName,
+        state,
+        deployAuthorized: false,
+      }).allowed
+  );
+}
+
+/**
+ * Returns the filtered `AdapterToolDefinition[]` subset that an LLM acting as `(role, state)`
+ * is allowed to see and invoke.
+ */
+export function getToolDefinitionsForRoleInState(
+  role: EngineeringRole,
+  state?: EngineeringWorkflowState
+): AdapterToolDefinition[] {
+  const allowed = new Set(getAllowedToolsForRoleInState(role, state));
+  return CANONICAL_AGENT_TOOLS.filter((tool) => allowed.has(tool.name));
+}
+
+// ============================================================================
+// STRUCTURED ROLE HANDOFF CONTRACTS (PHASE 3.2)
+// ============================================================================
+
+export const MAX_ROLE_HANDOFFS = 50;
+
+export interface RoleHandoffPacket {
+  id: string;
+  workflowId: string;
+  fromRole: EngineeringRole;
+  toRole: EngineeringRole;
+  fromState: EngineeringWorkflowState;
+  toState: EngineeringWorkflowState;
+  summary: string;
+  ownedFiles: string[];
+  producedArtifacts: string[];
+  constraints: string[];
+  openRisks: string[];
+  acceptanceCriteria: string[];
+  evidenceSummary?: string;
+  timestamp: string;
+}
+
+/**
+ * Creates a validated, secret-scrubbed, size-bounded handoff packet when control moves
+ * between logical engineering roles across workflow states.
+ */
+export function createRoleHandoffPacket(params: {
+  workflowId: string;
+  fromRole: EngineeringRole;
+  toRole: EngineeringRole;
+  fromState: EngineeringWorkflowState;
+  toState: EngineeringWorkflowState;
+  summary: string;
+  ownedFiles?: string[];
+  producedArtifacts?: string[];
+  constraints?: string[];
+  openRisks?: string[];
+  acceptanceCriteria?: string[];
+  evidenceSummary?: string;
+  activeSecrets?: string[];
+}): RoleHandoffPacket {
+  const secrets = params.activeSecrets ?? [];
+  const cleanList = (items: string[] | undefined, cap = 16, maxChars = 220): string[] =>
+    (items ?? [])
+      .filter((s) => typeof s === 'string' && s.trim().length > 0)
+      .slice(0, cap)
+      .map((s) => scrubSecrets(s.trim(), secrets).slice(0, maxChars));
+
+  return {
+    id: `ho_${crypto.randomUUID().slice(0, 8)}`,
+    workflowId: params.workflowId,
+    fromRole: params.fromRole,
+    toRole: params.toRole,
+    fromState: params.fromState,
+    toState: params.toState,
+    summary: scrubSecrets((params.summary || 'Completed state').trim(), secrets).slice(0, 600),
+    ownedFiles: cleanList(params.ownedFiles, 32, 200),
+    producedArtifacts: cleanList(params.producedArtifacts, 24, 200),
+    constraints: cleanList(params.constraints, 12, 220),
+    openRisks: cleanList(params.openRisks, 12, 220),
+    acceptanceCriteria: cleanList(params.acceptanceCriteria, 12, 220),
+    ...(params.evidenceSummary
+      ? { evidenceSummary: scrubSecrets(params.evidenceSummary.trim(), secrets).slice(0, 400) }
+      : {}),
+    timestamp: new Date().toISOString(),
+  };
+}
+
+export function validateRoleHandoffPacket(
+  packet: RoleHandoffPacket | undefined
+): { valid: true } | { valid: false; reason: string } {
+  if (!packet || typeof packet !== 'object') {
+    return { valid: false, reason: 'Handoff packet is missing.' };
+  }
+  if (!packet.workflowId || !packet.id) {
+    return { valid: false, reason: 'Handoff packet requires id and workflowId.' };
+  }
+  if (!ENGINEERING_ROLES[packet.fromRole] || !ENGINEERING_ROLES[packet.toRole]) {
+    return { valid: false, reason: 'Handoff packet references an unknown engineering role.' };
+  }
+  if (!VALID_WORKFLOW_STATES.has(packet.fromState) || !VALID_WORKFLOW_STATES.has(packet.toState)) {
+    return { valid: false, reason: 'Handoff packet references an invalid workflow state.' };
+  }
+  if (!packet.summary || !packet.summary.trim()) {
+    return { valid: false, reason: 'Handoff packet summary cannot be empty.' };
+  }
+  if (!Number.isFinite(Date.parse(packet.timestamp))) {
+    return { valid: false, reason: 'Handoff packet timestamp is invalid.' };
+  }
+  return { valid: true };
+}
+
+export function formatRoleHandoffForPrompt(packet: RoleHandoffPacket): string {
+  const fromSpec = ENGINEERING_ROLES[packet.fromRole];
+  const toSpec = ENGINEERING_ROLES[packet.toRole];
+  const lines: string[] = [
+    `[HANDOFF ${fromSpec.title} (${packet.fromState}) -> ${toSpec.title} (${packet.toState})]`,
+    `Ringkasan: ${packet.summary}`,
+  ];
+  if (packet.ownedFiles.length > 0) {
+    lines.push(`File Target: ${packet.ownedFiles.join(', ')}`);
+  }
+  if (packet.producedArtifacts.length > 0) {
+    lines.push(`Artefak Dihasilkan: ${packet.producedArtifacts.join(', ')}`);
+  }
+  if (packet.constraints.length > 0) {
+    lines.push(`Batasan: ${packet.constraints.join(' | ')}`);
+  }
+  if (packet.openRisks.length > 0) {
+    lines.push(`Risiko Terbuka: ${packet.openRisks.join(' | ')}`);
+  }
+  if (packet.evidenceSummary) {
+    lines.push(`Bukti Verifikasi Sebelumnya: ${packet.evidenceSummary}`);
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -225,6 +964,7 @@ export interface SharedRoleContext {
   acceptanceCriteria: string[];
   completedTaskSummaries: string[];
   relevantContextMarkdown?: string;
+  incomingHandoff?: RoleHandoffPacket | null;
 }
 
 export function formatRoleContextForPrompt(ctx: SharedRoleContext): string {
@@ -233,6 +973,7 @@ export function formatRoleContextForPrompt(ctx: SharedRoleContext): string {
     spec.promptDirective,
     `Workflow Stage: ${ctx.stage} | Tugas Aktif: ${ctx.taskTitle}`,
     `Tujuan Proyek: ${ctx.workflowObjective.slice(0, 220)}`,
+    `Tool Diizinkan (${spec.title}): ${spec.allowedTools.join(', ')}`,
   ];
   if (ctx.taskDescription.trim()) {
     lines.push(`Detail Tugas: ${ctx.taskDescription.slice(0, 500)}`);
@@ -245,6 +986,9 @@ export function formatRoleContextForPrompt(ctx: SharedRoleContext): string {
     for (const ac of ctx.acceptanceCriteria.slice(0, 6)) {
       lines.push(`- ${ac}`);
     }
+  }
+  if (ctx.incomingHandoff) {
+    lines.push(formatRoleHandoffForPrompt(ctx.incomingHandoff));
   }
   if (ctx.completedTaskSummaries.length > 0) {
     lines.push('Konteks Tugas Sebelumnya yang Selesai:');

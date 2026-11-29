@@ -11,7 +11,7 @@
     "clean": "rm -rf dist server.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
-    "test:unit": "tsx --test src/lib/previewState.test.ts src/lib/localKeyVault.test.ts server/security.test.ts server/runtime/isolation.test.ts server/providers/providers.test.ts server/providers/modelIdentity.test.ts server/agent/parser.test.ts server/agent/orchestrator.test.ts server/agent/codeMemory.test.ts server/agent/projectIntelligenceAst.test.ts server/agent/workflowStateMachine.test.ts server/agent/router.test.ts server/deploy/deploy.test.ts server/db/postgres.test.ts",
+    "test:unit": "tsx --test src/lib/previewState.test.ts src/lib/localKeyVault.test.ts server/security.test.ts server/runtime/isolation.test.ts server/providers/providers.test.ts server/providers/modelIdentity.test.ts server/agent/parser.test.ts server/agent/orchestrator.test.ts server/agent/codeMemory.test.ts server/agent/projectIntelligenceAst.test.ts server/agent/workflowStateMachine.test.ts server/agent/roles.test.ts server/agent/router.test.ts server/deploy/deploy.test.ts server/db/postgres.test.ts",
     "test:skills": "tsx --test server/skills/skills.test.ts server/agent/skillOptional.test.ts",
     "test:postgres": "tsx --test server/db/postgres.test.ts server/db/postgres.integration.test.ts",
     "test:security": "tsx --test server/security.adversarial.test.ts",

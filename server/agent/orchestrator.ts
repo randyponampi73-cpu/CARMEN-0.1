@@ -33,6 +33,7 @@ import {
   setProjectMemoryAsync,
   type HandoffTurnStatus,
 } from './projectMemory';
+import { authorizeRoleToolCall, type RoleExecutionGuardContext } from './roles';
 import {
   buildOrderedFallbackChain,
   makeCredentialFingerprint,
@@ -309,7 +310,8 @@ export async function executeTool(
   name: string,
   args: Record<string, unknown>,
   activeSecrets: string[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  roleContext?: RoleExecutionGuardContext
 ): Promise<{
   ok: boolean;
   target: string;
@@ -332,6 +334,28 @@ export async function executeTool(
     };
   }
   const safeArgs = validation.normalizedArgs;
+
+  if (roleContext) {
+    const authz = authorizeRoleToolCall({
+      role: roleContext.role,
+      toolName: name,
+      args: safeArgs,
+      state: roleContext.state,
+      ownedFiles: roleContext.ownedFiles,
+      enforceOwnedFiles: roleContext.enforceOwnedFiles,
+      deployAuthorized: roleContext.deployAuthorized,
+      currentStateToolCalls: roleContext.currentStateToolCalls,
+    });
+    if (!authz.allowed) {
+      return {
+        ok: false,
+        target: String((safeArgs.path || safeArgs.cmd || safeArgs.query || name) ?? name),
+        result: `[ROLE_DENIED:${authz.code}] ${authz.reason}`,
+        mutated: false,
+        errorClass: 'permission',
+      };
+    }
+  }
 
   if (name === 'list_files') {
     const rawDir = String(safeArgs.dir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();

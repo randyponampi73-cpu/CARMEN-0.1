@@ -21,7 +21,13 @@ import {
   type WorkflowStage,
   type WorkflowTaskSpec,
 } from './projectIntelligence';
-import { formatRoleContextForPrompt, type EngineeringRole } from './roles';
+import {
+  authorizeRoleToolCall,
+  formatRoleContextForPrompt,
+  resolveRoleForWorkflowState,
+  type EngineeringRole,
+  type RoleExecutionGuardContext,
+} from './roles';
 import {
   cancelWorkflowStateMachine,
   createWorkflowStateMachineSnapshot,
@@ -873,7 +879,8 @@ export async function cancelEngineeringWorkflowAsync(
 /**
  * Executes a REAL registered CARMEN agent tool or isolated sandbox command and returns
  * cryptographically attested `StateVerificationEvidence` bound to `(workflowId, state)`.
- * Failed tool executions (`!ok` or `exitCode !== 0`) NEVER receive a valid attestation.
+ * Enforces logical role authorization (`authorizeRoleToolCall`) when `role` is provided.
+ * Denied or failed tool executions (`!ok` or `exitCode !== 0`) NEVER receive a valid attestation.
  */
 export async function executeWorkflowToolWithEvidenceAsync(params: {
   projectId: string;
@@ -881,18 +888,59 @@ export async function executeWorkflowToolWithEvidenceAsync(params: {
   state: EngineeringWorkflowState;
   toolName: string;
   args?: Record<string, unknown>;
+  role?: EngineeringRole;
+  ownedFiles?: string[];
+  enforceOwnedFiles?: boolean;
+  deployAuthorized?: boolean;
+  currentStateToolCalls?: number;
   activeSecrets?: string[];
   signal?: AbortSignal;
 }): Promise<{ ok: boolean; evidence: StateVerificationEvidence; rawOutput: string }> {
-  const { projectId, workflowId, state, toolName, args = {}, activeSecrets = [], signal } = params;
+  const {
+    projectId,
+    workflowId,
+    state,
+    toolName,
+    args = {},
+    role,
+    ownedFiles,
+    enforceOwnedFiles = false,
+    deployAuthorized = false,
+    currentStateToolCalls,
+    activeSecrets = [],
+    signal,
+  } = params;
+
+  // Fail-closed: always enforce role & state authorization even when caller omits `role` (R-04)
+  const effectiveRole: EngineeringRole = role ?? resolveRoleForWorkflowState(state);
 
   return await executeVerifiedToolForWorkflowStateAsync({
     workflowId,
     state,
+    executedByRole: effectiveRole,
     toolName,
     signal,
     activeSecrets,
     runTool: async ({ signal: attemptSignal }) => {
+      const authz = authorizeRoleToolCall({
+        role: effectiveRole,
+        toolName,
+        args,
+        state,
+        ownedFiles,
+        enforceOwnedFiles,
+        deployAuthorized,
+        currentStateToolCalls,
+      });
+      if (!authz.allowed) {
+        return {
+          ok: false,
+          exitCode: 1,
+          output: `[ROLE_DENIED:${authz.code}] ${authz.reason}`,
+          summary: `[ROLE_DENIED:${authz.code}] ${toolName} blocked for ${effectiveRole}`,
+        };
+      }
+
       if (toolName === 'run_command' || toolName === 'build_project' || toolName === 'run_tests') {
         const cmd =
           toolName === 'build_project'
@@ -916,7 +964,14 @@ export async function executeWorkflowToolWithEvidenceAsync(params: {
         };
       }
 
-      const toolOut = await executeTool(projectId, toolName, args, activeSecrets, attemptSignal);
+      const toolOut = await executeTool(projectId, toolName, args, activeSecrets, attemptSignal, {
+        role: effectiveRole,
+        state,
+        ownedFiles,
+        enforceOwnedFiles,
+        deployAuthorized,
+        currentStateToolCalls,
+      });
       return {
         ok: toolOut.ok,
         exitCode: toolOut.ok ? 0 : 1,
@@ -1092,6 +1147,7 @@ export interface WorkflowTaskExecutionInput {
   workflow: PersistedWorkflow;
   task: PersistedWorkflowTask;
   rolePromptContext: string;
+  roleContext: RoleExecutionGuardContext;
   lockCoordinator: FileLockCoordinator;
 }
 
@@ -1234,11 +1290,18 @@ export async function executeEngineeringWorkflowAsync(params: {
           relevantContextMarkdown: retrieved,
         });
 
+        const roleContext: RoleExecutionGuardContext = {
+          role: task.assignedRole,
+          ownedFiles: task.ownedFiles,
+          enforceOwnedFiles: task.ownedFiles.length > 0,
+        };
+
         try {
           const outcome = await taskExecutor({
             workflow: wf!,
             task,
             rolePromptContext,
+            roleContext,
             lockCoordinator,
           });
           return { task, outcome };
