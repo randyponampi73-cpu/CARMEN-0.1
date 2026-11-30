@@ -136,15 +136,15 @@ function getAuthSecretsToScrub(token?: string | null): string[] {
 }
 
 const DANGEROUS_GIT_CONFIG_RE =
-  /^\s*(?:fsmonitor|sshcommand|pager|editor|askpass|hooksPath|external|textconv|command|clean|smudge|driver|proxy|insteadof|pushinsteadof|helper|uploadpack|receivepack|include(?:\.path)?)\s*=/im;
+  /^\s*(?:(?:fsmonitor|sshcommand|pager|editor|askpass|hooksPath|external|textconv|command|clean|smudge|driver|proxy|gitproxy|insteadof|pushinsteadof|helper|uploadpack|receivepack|include(?:\.path)?|gpgsign|program|worktree|attributesfile|excludesfile|cookiefile|sharedrepository|alternates)\s*=|bare\s*=\s*(?:true|yes|1)\b)/im;
 
 function assertSafeWorkspaceGitConfig(workspaceDir: string): void {
   const gitDirPath = path.join(workspaceDir, '.git');
   try {
     if (fs.existsSync(gitDirPath)) {
       const gitStat = fs.lstatSync(gitDirPath);
-      if (gitStat.isSymbolicLink()) {
-        throw new Error('Direktori .git berupa symlink tidak diizinkan demi keamanan host.');
+      if (gitStat.isSymbolicLink() || !gitStat.isDirectory()) {
+        throw new Error('Direktori .git harus berupa direktori nyata (bukan symlink atau file gitdir pointer) demi keamanan host.');
       }
       const cfgPath = path.join(gitDirPath, 'config');
       if (fs.existsSync(cfgPath)) {
@@ -153,13 +153,16 @@ function assertSafeWorkspaceGitConfig(workspaceDir: string): void {
           throw new Error('File .git/config tidak valid atau berupa symlink dan diblokir.');
         }
         const cfgText = fs.readFileSync(cfgPath, 'utf8');
-        if (DANGEROUS_GIT_CONFIG_RE.test(cfgText) || /\[\s*(?:filter|diff|credential|include|includeIf|url)\b/i.test(cfgText)) {
+        if (
+          DANGEROUS_GIT_CONFIG_RE.test(cfgText) ||
+          /\[\s*(?:filter|diff|merge|gpg|credential|include|includeIf|url|alias|submodule|http|https|core\.fsmonitor)\b/i.test(cfgText)
+        ) {
           throw new Error('Konfigurasi .git/config mengandung direktif eksekusi/proxy berbahaya dan diblokir.');
         }
       }
     }
   } catch (err) {
-    if (err instanceof Error && /diblokir|tidak diizinkan|berbahaya/.test(err.message)) {
+    if (err instanceof Error && /diblokir|tidak diizinkan|berbahaya|harus berupa direktori nyata/.test(err.message)) {
       throw err;
     }
   }
@@ -187,6 +190,22 @@ async function execConfinedGit(
     'core.sshCommand=false',
     '-c',
     'core.askPass=',
+    '-c',
+    'core.bare=false',
+    '-c',
+    'core.gitProxy=false',
+    '-c',
+    'core.attributesFile=',
+    '-c',
+    'core.excludesFile=',
+    '-c',
+    'commit.gpgSign=false',
+    '-c',
+    'tag.gpgSign=false',
+    '-c',
+    'gpg.program=false',
+    '-c',
+    'gpg.ssh.program=false',
     '-c',
     'credential.helper=',
     '-c',

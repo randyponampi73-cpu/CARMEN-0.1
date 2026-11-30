@@ -4,15 +4,14 @@
 
 # Main CARMEN Workspace & API Reverse Proxy (automatic TLS via Let's Encrypt / internal CA)
 {$CARMEN_DOMAIN:localhost} {
-	encode zstd gzip
-
 	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "strict-origin-when-cross-origin"
 		-Server
 	}
 
-	# SSE endpoint (AI chat streaming) requires flush_interval -1
+	# SSE endpoint (AI chat streaming) requires flush_interval -1 and no response compression buffering
 	@sse {
 		path /api/projects/*/chat
 	}
@@ -26,6 +25,7 @@
 
 	# Isolated live previews (header or HttpOnly session cookie; URL tokens forbidden)
 	handle /preview/* {
+		encode zstd gzip
 		reverse_proxy app:8080 {
 			header_up X-Forwarded-Proto {scheme}
 			header_up X-Forwarded-Host {host}
@@ -33,6 +33,7 @@
 	}
 
 	handle {
+		encode zstd gzip
 		reverse_proxy app:8080 {
 			header_up X-Forwarded-Proto {scheme}
 			header_up X-Forwarded-Host {host}

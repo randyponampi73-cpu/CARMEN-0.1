@@ -796,6 +796,8 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     for (const row of rows) {
       const norm = normalizeProjectPath(row.path);
       if (!norm) continue;
+      const lowerSegs = norm.toLowerCase().split('/');
+      if (lowerSegs.includes('.git') || lowerSegs.includes('.carmen-runtime')) continue;
       const tenantCheck = validateTenantWorkspacePath(resolvedBase, norm, SANDBOX_DIR);
       if (!tenantCheck.valid || !tenantCheck.resolvedPath) continue;
       const target = tenantCheck.resolvedPath;

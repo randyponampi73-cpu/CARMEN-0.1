@@ -210,48 +210,76 @@ export function WorkspaceView({
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [hasUnsavedFiles]);
 
+  const workspaceSeqRef = useRef(0);
+  const healthSeqRef = useRef(0);
+
   const loadWorkspace = useCallback(async () => {
+    const seq = ++workspaceSeqRef.current;
     try {
       const ws = await api.getWorkspace(projectId);
+      if (!isMountedRef.current || workspaceSeqRef.current !== seq) return;
       setData(ws);
       setNameDraft(ws.project.name);
       previewTokenIssuedAtRef.current = Date.now();
       setLoadError(null);
+      const hSeq = ++healthSeqRef.current;
       api
         .getPreviewHealth(projectId)
-        .then((res) => setPreviewHealth(res.health))
+        .then((res) => {
+          if (isMountedRef.current && healthSeqRef.current === hSeq) {
+            setPreviewHealth(res.health);
+          }
+        })
         .catch(() => {});
       api
         .listSkills({ projectId, includeDisabled: false })
-        .then((res) => setAvailableSkills(res.skills))
+        .then((res) => {
+          if (isMountedRef.current && workspaceSeqRef.current === seq) {
+            setAvailableSkills(res.skills);
+          }
+        })
         .catch(() => {});
     } catch (err) {
+      if (!isMountedRef.current || workspaceSeqRef.current !== seq) return;
       setLoadError(err instanceof Error ? err.message : t.workspaceLoadFail);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && workspaceSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [projectId, t.workspaceLoadFail]);
 
   // A3: If an agent turn is still running on the server after reload/reconnect, poll until it completes
   useEffect(() => {
     if (!data?.agentActive || streaming) return;
+    let cancelled = false;
     const timer = window.setInterval(() => {
+      const seq = ++workspaceSeqRef.current;
       void api
         .getWorkspace(projectId)
         .then((ws) => {
+          if (cancelled || !isMountedRef.current || workspaceSeqRef.current !== seq) return;
           setData(ws);
           previewTokenIssuedAtRef.current = Date.now();
           if (!ws.agentActive) {
             setReloadKey((k) => k + 1);
+            const hSeq = ++healthSeqRef.current;
             api
               .getPreviewHealth(projectId)
-              .then((res) => setPreviewHealth(res.health))
+              .then((res) => {
+                if (!cancelled && isMountedRef.current && healthSeqRef.current === hSeq) {
+                  setPreviewHealth(res.health);
+                }
+              })
               .catch(() => {});
           }
         })
         .catch(() => {});
     }, 2500);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [data?.agentActive, streaming, projectId]);
 
   const refreshPreviewTokenIfNeeded = useCallback(async (force = false): Promise<string | null> => {
@@ -390,13 +418,22 @@ export function WorkspaceView({
       return;
     }
     wasInstallingDepsRef.current = true;
+    let cancelled = false;
     const timer = window.setInterval(() => {
+      const hSeq = ++healthSeqRef.current;
       api
         .getPreviewHealth(projectId)
-        .then((res) => setPreviewHealth(res.health))
+        .then((res) => {
+          if (!cancelled && isMountedRef.current && healthSeqRef.current === hSeq) {
+            setPreviewHealth(res.health);
+          }
+        })
         .catch(() => {});
     }, 1500);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [isInstallingDeps, previewHealth?.installStatus, projectId, handleRefreshPreview]);
 
   // Close topbar dropdown menus on outside click or Escape
@@ -994,11 +1031,20 @@ export function WorkspaceView({
 
   const handleStopStream = useCallback(() => {
     userStoppedRef.current = true;
+    const hadActiveClientStream = Boolean(chatAbortRef.current);
     chatAbortRef.current?.abort();
     chatAbortRef.current = null;
-    setStreaming(false);
-    void api.stopChat(projectId).catch(() => {});
-  }, [projectId]);
+    void api
+      .stopChat(projectId)
+      .catch(() => {})
+      .finally(() => {
+        if (!isMountedRef.current) return;
+        if (!hadActiveClientStream) {
+          void loadWorkspace();
+          setStreaming(false);
+        }
+      });
+  }, [projectId, loadWorkspace]);
 
   // Auto-run prompt if navigated directly from Home prompt box
   useEffect(() => {

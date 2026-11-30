@@ -420,7 +420,11 @@ export default function App() {
   }
 
   async function handleLogout() {
-    await api.logout();
+    try {
+      await api.logout();
+    } catch {
+      // Token is already cleared client-side; always complete local sign-out even if server is unreachable
+    }
     setUser(null);
     userRef.current = null;
     setActiveProjectId(null);

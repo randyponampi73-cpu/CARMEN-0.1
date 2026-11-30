@@ -232,7 +232,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
                 : `${activeProjectsCount} ${t.savedProjectsCount}`}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <input ref={zipInputRef} type="file" accept=".zip" onChange={handleImportZip} className="hidden" />
             <button
               type="button"

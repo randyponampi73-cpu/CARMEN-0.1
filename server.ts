@@ -70,6 +70,7 @@ import { providerHealthMonitor, type RouteCandidate } from './server/agent/route
 import { validateRedisConfiguration } from './server/runtime/redisConfig';
 import {
   ACTIVE_DB_DRIVER,
+  ARTIFACT_DIR,
   asyncDb,
   closeDatabaseAsync,
   db,
@@ -1303,7 +1304,7 @@ app.patch('/api/auth/profile', requireAuth, asyncHandler(async (req: AuthedReque
 }));
 
 function cleanupProjectArtifactsBestEffort(projectId: string): void {
-  const artifactRoot = (process.env.ARTIFACT_DIR || '').trim();
+  const artifactRoot = (process.env.ARTIFACT_DIR || '').trim() || ARTIFACT_DIR;
   if (!artifactRoot) return;
   const safeId = projectId.replace(/[^a-zA-Z0-9_-]/g, '');
   if (!safeId) return;
@@ -3054,6 +3055,13 @@ app.put('/api/projects/:id/files', requireAuth, requireProjectOwner, asyncHandle
   const { path: rawPath, content } = req.body as { path?: string; content?: string };
   const norm = normalizeProjectPath(rawPath || '');
   if (!norm) return res.status(400).json({ error: 'Path file tidak valid.' });
+  const lowerSegments = norm.toLowerCase().split('/');
+  if (lowerSegments.includes('.git') || lowerSegments.includes('.carmen-runtime')) {
+    return res.status(400).json({
+      error: 'Path internal (.git / .carmen-runtime) tidak diizinkan dimodifikasi langsung demi keamanan sandbox.',
+      code: 'PROTECTED_INTERNAL_PATH',
+    });
+  }
   const baseName = path.posix.basename(norm).toLowerCase();
   if (
     (baseName === '.env' || baseName.startsWith('.env.')) &&
@@ -3466,7 +3474,7 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
   const sessionId = `sess_${crypto.randomUUID().slice(0, 12)}`;
 
   res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 

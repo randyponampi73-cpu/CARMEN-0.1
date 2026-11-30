@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DATA_DIR } from '../db';
+import { DATA_DIR, SANDBOX_DIR } from '../db';
 
 export type SandboxIsolationDriver = 'docker' | 'podman' | 'linux-namespace' | 'restricted-host';
 export type SandboxQuotaExceededReason = 'process-limit' | 'memory-limit' | null;
@@ -853,6 +853,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
 
     const resolvedWorkspace = path.resolve(opts.workspaceDir);
     const resolvedDataDir = path.resolve(DATA_DIR);
+    const resolvedSandboxDir = path.resolve(SANDBOX_DIR);
     const resolvedHostAppDir = path.resolve(process.cwd());
 
     // Build list of sensitive host directories to overmount with empty read-only tmpfs inside the mount namespace.
@@ -860,6 +861,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
     const rawMaskedCandidates = new Set<string>();
     const candidateMasks = [
       resolvedDataDir,
+      resolvedSandboxDir,
       resolvedHostAppDir,
       ...(opts.additionalMaskedPaths || []).map((p) => path.resolve(p)),
     ];

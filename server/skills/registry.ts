@@ -961,12 +961,12 @@ export async function saveUserSkillPackage(params: {
       );
       if (existing.trust_level === 'APPROVED' && nextTrustLevel !== 'APPROVED') {
         await tx.run(
-          `UPDATE user_skill_preferences SET enabled = ?, updated_at = datetime('now') WHERE skill_id = ?`,
+          `UPDATE user_skill_preferences SET enabled = ?, approved_permissions_json = '[]', updated_at = datetime('now') WHERE skill_id = ?`,
           false,
           existing.id
         );
         await tx.run(
-          `UPDATE project_skill_configs SET enabled = ?, updated_at = datetime('now') WHERE skill_id = ?`,
+          `UPDATE project_skill_configs SET enabled = ?, approved_permissions_json = '[]', updated_at = datetime('now') WHERE skill_id = ?`,
           false,
           existing.id
         );
@@ -1153,12 +1153,12 @@ export async function rollbackSkillVersion(
     );
     if (existing.trust_level === 'APPROVED' && nextTrustLevel !== 'APPROVED') {
       await tx.run(
-        `UPDATE user_skill_preferences SET enabled = ?, updated_at = datetime('now') WHERE skill_id = ?`,
+        `UPDATE user_skill_preferences SET enabled = ?, approved_permissions_json = '[]', updated_at = datetime('now') WHERE skill_id = ?`,
         false,
         existing.id
       );
       await tx.run(
-        `UPDATE project_skill_configs SET enabled = ?, updated_at = datetime('now') WHERE skill_id = ?`,
+        `UPDATE project_skill_configs SET enabled = ?, approved_permissions_json = '[]', updated_at = datetime('now') WHERE skill_id = ?`,
         false,
         existing.id
       );

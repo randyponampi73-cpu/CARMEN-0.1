@@ -126,7 +126,7 @@ export function SettingsView({
     status: string;
     message?: string;
   } | null>(null);
-  const localHealthKey = modalMode && isLocalProvider ? `${formProvider}::${formBaseUrl.trim()}` : '';
+  const localHealthKey = modalMode !== 'none' && isLocalProvider ? `${formProvider}::${formBaseUrl.trim()}` : '';
 
   useEffect(() => {
     if (!localHealthKey) return;
@@ -370,6 +370,7 @@ export function SettingsView({
             authHeader: formProvider === 'custom' ? formAuthHeader.trim() : undefined,
             chatPath: formProvider === 'custom' ? formChatPath.trim() : undefined,
             customModels: parsedCustomModels,
+            ...(extraHeaders ? { extraHeaders } : {}),
             supportsTools: formTools,
             supportsVision: formVision,
           });
@@ -639,20 +640,45 @@ export function SettingsView({
                                             if (k.localOnly) {
                                               const rawLocal = loadLocalOnlyKeys().find((lk) => lk.id === k.id);
                                               if (!rawLocal) throw new Error(t.providerTestFail);
-                                              const testRes = await api.testEphemeralKey({
-                                                provider: rawLocal.provider,
-                                                label: rawLocal.label,
-                                                apiKey: rawLocal.apiKey,
-                                                tierDeclared: rawLocal.tierDeclared,
-                                                baseUrl: rawLocal.baseUrl,
-                                                authHeader: rawLocal.authHeader,
-                                                chatPath: rawLocal.chatPath,
-                                                customModels: rawLocal.customModels,
-                                              });
+                                              const isLocalRuntime = rawLocal.provider === 'ollama' || rawLocal.provider === 'lmstudio';
+                                              let finalOk = false;
+                                              let finalMsg = '';
+                                              try {
+                                                const testRes = await api.testEphemeralKey({
+                                                  provider: rawLocal.provider,
+                                                  label: rawLocal.label,
+                                                  apiKey: rawLocal.apiKey,
+                                                  tierDeclared: rawLocal.tierDeclared,
+                                                  baseUrl: rawLocal.baseUrl,
+                                                  authHeader: rawLocal.authHeader,
+                                                  chatPath: rawLocal.chatPath,
+                                                  customModels: rawLocal.customModels,
+                                                });
+                                                finalOk = testRes.ok;
+                                                finalMsg = testRes.message;
+                                              } catch (serverErr) {
+                                                finalOk = false;
+                                                finalMsg = serverErr instanceof Error ? serverErr.message : t.providerTestFail;
+                                              }
+                                              if (!finalOk && isLocalRuntime) {
+                                                const directUrl =
+                                                  rawLocal.baseUrl?.trim() ||
+                                                  LOCAL_DEFAULT_URL[rawLocal.provider as 'ollama' | 'lmstudio'];
+                                                const direct = await testBrowserLocalConnection(directUrl);
+                                                if (direct.ok) {
+                                                  finalOk = true;
+                                                  finalMsg = `${direct.message[locale]} (${locale === 'id' ? 'Browser-Direct' : 'Browser-Direct'})`;
+                                                } else {
+                                                  finalMsg = `${finalMsg} — ${direct.message[locale]}`;
+                                                }
+                                              }
                                               await updateLocalOnlyKey(k.id, {
-                                                lastTestStatus: testRes.ok ? 'ok' : 'error',
-                                                lastTestMessage: testRes.message,
+                                                lastTestStatus: finalOk ? 'ok' : 'error',
+                                                lastTestMessage: finalMsg,
                                               });
+                                              if (!finalOk) {
+                                                setSettingsError(finalMsg);
+                                              }
                                             } else {
                                               await api.testKey(k.id);
                                             }
@@ -789,60 +815,77 @@ export function SettingsView({
           {/* TAB 2: MODEL DEFAULT, FALLBACK & CATALOG (KEY-4, KEY-5, KEY-6) */}
           {tab === 'models' && (
             <div className="space-y-5">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-4">
-                <div>
-                  <label htmlFor="default-model-select" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
-                    {t.defaultModelLabel}
-                  </label>
-                  <ModelSelect
-                    id="default-model-select"
-                    ariaLabel={t.defaultModelLabel}
-                    locale={user.locale}
-                    models={models}
-                    value={user.defaultProviderKeyId && user.defaultModelId ? `${user.defaultProviderKeyId}::${user.defaultModelId}` : ''}
-                    allowEmptyLabel={t.defaultModelEmpty}
-                    triggerClassName="h-10 sm:h-9"
-                    popoverClassName="w-full min-w-0 sm:min-w-[300px]"
-                    onChange={async (val) => {
-                      setSettingsError(null);
-                      const sepIdx = val.indexOf('::');
-                      const pkId = sepIdx >= 0 ? val.slice(0, sepIdx) : val;
-                      const mid = sepIdx >= 0 ? val.slice(sepIdx + 2) : '';
-                      try {
-                        await onUpdateProfile({ defaultProviderKeyId: pkId || null, defaultModelId: mid || null });
-                      } catch (err) {
-                        setSettingsError(err instanceof Error ? err.message : t.profileUpdateFail);
-                      }
-                    }}
-                  />
-                </div>
-                <div>
-                  <label htmlFor="fallback-model-select" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
-                    {t.fallbackModelLabel}
-                  </label>
-                  <ModelSelect
-                    id="fallback-model-select"
-                    ariaLabel={t.fallbackModelLabel}
-                    locale={user.locale}
-                    models={models}
-                    value={user.fallbackProviderKeyId && user.fallbackModelId ? `${user.fallbackProviderKeyId}::${user.fallbackModelId}` : ''}
-                    allowEmptyLabel={t.fallbackModelEmpty}
-                    triggerClassName="h-10 sm:h-9"
-                    popoverClassName="w-full min-w-0 sm:min-w-[300px]"
-                    onChange={async (val) => {
-                      setSettingsError(null);
-                      const sepIdx = val.indexOf('::');
-                      const pkId = sepIdx >= 0 ? val.slice(0, sepIdx) : val;
-                      const mid = sepIdx >= 0 ? val.slice(sepIdx + 2) : '';
-                      try {
-                        await onUpdateProfile({ fallbackProviderKeyId: pkId || null, fallbackModelId: mid || null });
-                      } catch (err) {
-                        setSettingsError(err instanceof Error ? err.message : t.profileUpdateFail);
-                      }
-                    }}
-                  />
-                </div>
-              </div>
+              {(() => {
+                const serverPersistableModels = models.filter(
+                  (m) => !m.providerKeyId.startsWith('key_local_')
+                );
+                const hasLocalOnlyModels = serverPersistableModels.length < models.length;
+                return (
+                  <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div>
+                        <label htmlFor="default-model-select" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
+                          {t.defaultModelLabel}
+                        </label>
+                        <ModelSelect
+                          id="default-model-select"
+                          ariaLabel={t.defaultModelLabel}
+                          locale={user.locale}
+                          models={serverPersistableModels}
+                          value={user.defaultProviderKeyId && user.defaultModelId ? `${user.defaultProviderKeyId}::${user.defaultModelId}` : ''}
+                          allowEmptyLabel={t.defaultModelEmpty}
+                          triggerClassName="h-10 sm:h-9"
+                          popoverClassName="w-full min-w-0 sm:min-w-[300px]"
+                          onChange={async (val) => {
+                            setSettingsError(null);
+                            const sepIdx = val.indexOf('::');
+                            const pkId = sepIdx >= 0 ? val.slice(0, sepIdx) : val;
+                            const mid = sepIdx >= 0 ? val.slice(sepIdx + 2) : '';
+                            try {
+                              await onUpdateProfile({ defaultProviderKeyId: pkId || null, defaultModelId: mid || null });
+                            } catch (err) {
+                              setSettingsError(err instanceof Error ? err.message : t.profileUpdateFail);
+                            }
+                          }}
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="fallback-model-select" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
+                          {t.fallbackModelLabel}
+                        </label>
+                        <ModelSelect
+                          id="fallback-model-select"
+                          ariaLabel={t.fallbackModelLabel}
+                          locale={user.locale}
+                          models={serverPersistableModels}
+                          value={user.fallbackProviderKeyId && user.fallbackModelId ? `${user.fallbackProviderKeyId}::${user.fallbackModelId}` : ''}
+                          allowEmptyLabel={t.fallbackModelEmpty}
+                          triggerClassName="h-10 sm:h-9"
+                          popoverClassName="w-full min-w-0 sm:min-w-[300px]"
+                          onChange={async (val) => {
+                            setSettingsError(null);
+                            const sepIdx = val.indexOf('::');
+                            const pkId = sepIdx >= 0 ? val.slice(0, sepIdx) : val;
+                            const mid = sepIdx >= 0 ? val.slice(sepIdx + 2) : '';
+                            try {
+                              await onUpdateProfile({ fallbackProviderKeyId: pkId || null, fallbackModelId: mid || null });
+                            } catch (err) {
+                              setSettingsError(err instanceof Error ? err.message : t.profileUpdateFail);
+                            }
+                          }}
+                        />
+                      </div>
+                    </div>
+                    {hasLocalOnlyModels && (
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        {locale === 'id'
+                          ? 'Model dari key Local-Only disimpan hanya di browser ini dan dapat dipilih langsung di pemilih model Home/Workspace (tidak disimpan ke profil server).'
+                          : 'Models from Local-Only keys stay strictly in this browser and can be chosen directly in the Home/Workspace model selector (not stored in server profile defaults).'}
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1277,7 +1320,7 @@ export function SettingsView({
                       effectiveLocalHealth.loading
                         ? 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-muted)]'
                         : effectiveLocalHealth.status === 'healthy'
-                          ? 'border-[var(--success)]/40 bg-[var(--success-soft)] text-[var(--success-text)]'
+                          ? 'border-[var(--success)]/40 bg-[var(--surface-2)] text-[var(--success-text)]'
                           : effectiveLocalHealth.status === 'server_disabled'
                             ? 'border-[var(--warning)]/40 bg-[var(--surface-2)] text-[var(--warning-text)]'
                             : 'border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text-muted)]'

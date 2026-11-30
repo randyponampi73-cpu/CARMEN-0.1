@@ -118,6 +118,8 @@ export function SkillsView({ locale }: SkillsViewProps) {
   // Delete confirmation
   const [deleteTarget, setDeleteTarget] = useState<SkillMetadataItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const inspectSeqRef = useRef(0);
 
   // Create Skill form state
   const [createName, setCreateName] = useState('');
@@ -254,6 +256,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
   }
 
   async function handleInspect(skillIdOrSlug: string) {
+    const seq = ++inspectSeqRef.current;
     setInspectOpen(true);
     setInspectLoading(true);
     setEditingMd(false);
@@ -261,19 +264,31 @@ export function SkillsView({ locale }: SkillsViewProps) {
     setError(null);
     try {
       const detail = await api.getSkillDetail(skillIdOrSlug);
+      if (inspectSeqRef.current !== seq) return;
       setInspectDetail(detail.skill);
       setInspectVersions(detail.versions);
       setInspectValidation(detail.validation);
       setEditMdDraft(detail.skill.skillMd);
       api
         .getSkillInstallHistory(detail.skill.id)
-        .then((histRes) => setInspectHistory(histRes.history || []))
-        .catch(() => setInspectHistory([]));
+        .then((histRes) => {
+          if (inspectSeqRef.current === seq) {
+            setInspectHistory(histRes.history || []);
+          }
+        })
+        .catch(() => {
+          if (inspectSeqRef.current === seq) {
+            setInspectHistory([]);
+          }
+        });
     } catch (err) {
+      if (inspectSeqRef.current !== seq) return;
       setError(err instanceof Error ? err.message : 'Gagal memuat detail skill.');
       setInspectOpen(false);
     } finally {
-      setInspectLoading(false);
+      if (inspectSeqRef.current === seq) {
+        setInspectLoading(false);
+      }
     }
   }
 
@@ -348,12 +363,12 @@ export function SkillsView({ locale }: SkillsViewProps) {
   async function handleImportZipFile(file: File) {
     setError(null);
     setNotice(null);
-    const maxZipBytes = 5 * 1024 * 1024;
+    const maxZipBytes = 2 * 1024 * 1024;
     if (file.size > maxZipBytes) {
       setError(
         locale === 'id'
-          ? 'Ukuran file ZIP skill melebihi batas maksimal 5 MB.'
-          : 'Skill ZIP file exceeds the 5 MB maximum size limit.'
+          ? 'Ukuran file ZIP skill melebihi batas maksimal 2 MB.'
+          : 'Skill ZIP file exceeds the 2 MB maximum size limit.'
       );
       return;
     }
@@ -413,13 +428,13 @@ export function SkillsView({ locale }: SkillsViewProps) {
   async function handleConfirmDelete() {
     if (!deleteTarget) return;
     setDeleting(true);
-    setError(null);
+    setDeleteError(null);
     try {
       await api.deleteSkill(deleteTarget.id);
       setDeleteTarget(null);
       await loadSkillsData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal menghapus skill.');
+      setDeleteError(err instanceof Error ? err.message : 'Gagal menghapus skill.');
     } finally {
       setDeleting(false);
     }
@@ -874,7 +889,6 @@ export function SkillsView({ locale }: SkillsViewProps) {
                 type="button"
                 onClick={() => {
                   setError(null);
-                  setMarketplace(null);
                   void api
                     .getSkillMarketplace()
                     .then(setMarketplace)
@@ -1073,6 +1087,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
         open={inspectOpen}
         onClose={() => setInspectOpen(false)}
         ariaLabelledBy={inspectTitleId}
+        busy={savingMd}
         maxWidthClass="max-w-3xl"
         className="p-5 space-y-4 max-h-[88dvh] overflow-y-auto"
       >
@@ -1350,8 +1365,12 @@ export function SkillsView({ locale }: SkillsViewProps) {
         confirmLabel={t.deleteConfirmButton}
         danger
         busy={deleting}
+        error={deleteError}
         onConfirm={handleConfirmDelete}
-        onClose={() => setDeleteTarget(null)}
+        onClose={() => {
+          setDeleteError(null);
+          setDeleteTarget(null);
+        }}
       />
     </main>
   );

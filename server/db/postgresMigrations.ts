@@ -346,6 +346,38 @@ export const POSTGRES_MIGRATIONS: DbMigration[] = [
       ALTER TABLE projects DROP COLUMN IF EXISTS locked_paths_json;
     `,
   },
+  {
+    version: '012_project_mcp_servers',
+    name: 'Add project_mcp_servers table and project index for persistent MCP server configs',
+    upSql: `
+      CREATE TABLE IF NOT EXISTS project_mcp_servers (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        transport TEXT NOT NULL,
+        enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        url TEXT,
+        command TEXT,
+        args_json TEXT NOT NULL DEFAULT '[]',
+        encrypted_secrets TEXT,
+        timeout_ms INTEGER NOT NULL DEFAULT 15000,
+        approved BOOLEAN NOT NULL DEFAULT FALSE,
+        approved_at TEXT,
+        approved_tools_json TEXT NOT NULL DEFAULT '[]',
+        discovered_tools_json TEXT NOT NULL DEFAULT '[]',
+        last_status TEXT NOT NULL DEFAULT 'untested',
+        last_error TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE(project_id, name)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_project_mcp_servers_project ON project_mcp_servers(project_id);
+    `,
+    downSql: `
+      DROP INDEX IF EXISTS idx_project_mcp_servers_project;
+      DROP TABLE IF EXISTS project_mcp_servers;
+    `,
+  },
 ];
 
 export async function runPostgresMigrations(
@@ -425,21 +457,21 @@ export async function bootstrapPostgresDatabase(
     throw new Error(`File skema PostgreSQL tidak ditemukan: ${schemaFilePath}`);
   }
 
-  let advisoryLockHeld = false;
-  try {
-    await client.get('SELECT pg_advisory_lock($1)', POSTGRES_BOOTSTRAP_LOCK_KEY);
-    advisoryLockHeld = true;
-  } catch {
-    // Graceful fallback for lightweight mock clients without pg_advisory_lock
-  }
+  // Execute bootstrap + migrations inside a single outer transaction pinned to one PoolClient
+  // with transaction-scoped pg_advisory_xact_lock (auto-released on COMMIT/ROLLBACK and safe under PgBouncer).
+  return await client.transaction(async (tx) => {
+    try {
+      await tx.get('SELECT pg_advisory_xact_lock($1)', POSTGRES_BOOTSTRAP_LOCK_KEY);
+    } catch {
+      // Graceful fallback for lightweight mock clients without pg_advisory_xact_lock
+    }
 
-  try {
     // Only apply fresh baseline postgres-schema.sql when neither `users` nor `schema_migrations` exists yet.
     // On existing databases, running postgres-schema.sql first would fail on newer indexes (e.g. email_canonical)
     // and prematurely stamp schema_migrations, skipping ALTER TABLE upgrade migrations!
-    let hasExistingSchema = false;
+    let hasExistingSchema: boolean;
     try {
-      const probe = await client.get<{ has_users?: unknown; has_migs?: unknown }>(
+      const probe = await tx.get<{ has_users?: unknown; has_migs?: unknown }>(
         `SELECT to_regclass('public.users') AS has_users, to_regclass('public.schema_migrations') AS has_migs`
       );
       hasExistingSchema = Boolean(probe?.has_users || probe?.has_migs);
@@ -449,15 +481,9 @@ export async function bootstrapPostgresDatabase(
 
     if (!hasExistingSchema) {
       const schemaSql = fs.readFileSync(schemaFilePath, 'utf8');
-      await client.transaction(async (tx) => {
-        await tx.exec(schemaSql);
-      });
+      await tx.exec(schemaSql);
     }
 
     return await runPostgresMigrations(client, POSTGRES_MIGRATIONS);
-  } finally {
-    if (advisoryLockHeld) {
-      await client.get('SELECT pg_advisory_unlock($1)', POSTGRES_BOOTSTRAP_LOCK_KEY).catch(() => {});
-    }
-  }
+  });
 }

@@ -381,7 +381,8 @@ VALUES
   ('008_skill_install_history', 'Add skill_install_history audit table'),
   ('009_auth_email_canonical_and_indexes', 'Add indexed email_canonical column on users, missing provider_keys/sessions indexes, and version blob deduplication table'),
   ('010_engineering_workflows_and_memory', 'Add persisted engineering workflows, DAG workflow tasks, and structured project architecture/code/error memory tables'),
-  ('011_git_and_locked_paths', 'Add projects.locked_paths_json for AI file locking plus user_github_tokens and project_git_remotes tables')
+  ('011_git_and_locked_paths', 'Add projects.locked_paths_json for AI file locking plus user_github_tokens and project_git_remotes tables'),
+  ('012_project_mcp_servers', 'Add project_mcp_servers table and project index for persistent MCP server configs')
 ON CONFLICT (version) DO NOTHING;
 
 -- Core platform tables remain strictly in the platform schema (`users`, `sessions`, `projects`, `provider_keys`).

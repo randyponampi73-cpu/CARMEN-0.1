@@ -341,85 +341,47 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
   }
 
   if (ipType === 6) {
-    if (ip === '::' || ip === '::1') return true;
-    // Strip IPv6 zone index if present (e.g. fe80::1%eth0)
     const cleanV6 = ip.split('%')[0];
+    const groups = parseIpv6Groups(cleanV6);
+    if (!groups) return true;
 
-    // Normalize full-expanded IPv4-mapped IPv6 e.g. 0:0:0:0:0:ffff:7f00:1 or ::ffff:127.0.0.1
-    const mappedMatch = cleanV6.match(/^(?:::|(?:0{1,4}:){5})ffff:(.+)$/i);
-    if (mappedMatch) {
-      const rest = mappedMatch[1];
-      if (net.isIP(rest) === 4) {
-        return isPrivateOrReservedIp(rest);
-      }
-      const hexParts = rest.split(':');
-      if (
-        hexParts.length === 2 &&
-        /^[0-9a-f]{1,4}$/i.test(hexParts[0]) &&
-        /^[0-9a-f]{1,4}$/i.test(hexParts[1])
-      ) {
-        const hi = parseInt(hexParts[0], 16);
-        const lo = parseInt(hexParts[1], 16);
-        const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-        return isPrivateOrReservedIp(v4);
-      }
-      return true;
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+    const isZeroPrefix5 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+
+    // IPv4-mapped (::ffff:0:0/96) — covers ALL canonical & non-canonical forms like 0::ffff:127.0.0.1
+    if (isZeroPrefix5 && g5 === 0xffff) {
+      const v4 = `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`;
+      return isPrivateOrReservedIp(v4);
     }
 
-    // IPv4-compatible IPv6 ::a.b.c.d or pure hex ::xxxx:xxxx and IPv4-translated ::ffff:0:a.b.c.d
-    const translatedMatch = cleanV6.match(/^(?:::|(?:0{1,4}:){4})ffff:0{1,4}:(.+)$/i);
-    if (translatedMatch) {
-      const rest = translatedMatch[1];
-      if (net.isIP(rest) === 4) return isPrivateOrReservedIp(rest);
+    // RFC 4291 / IANA: the entire remaining 0000::/8 prefix is IETF-reserved
+    // (covers ::, ::1, ::ffff:0:0:0/96, ::ffff:100:127.0.0.1, deprecated IPv4-compatible ::/96, etc.)
+    if ((g0 & 0xff00) === 0) {
       return true;
-    }
-    if (cleanV6.startsWith('::') && cleanV6.includes('.')) {
-      const rest = cleanV6.slice(2);
-      if (net.isIP(rest) === 4) return isPrivateOrReservedIp(rest);
-    }
-    const compatHex = cleanV6.match(/^::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
-    if (compatHex) {
-      const hi = parseInt(compatHex[1], 16);
-      const lo = parseInt(compatHex[2], 16);
-      const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-      if (isPrivateOrReservedIp(v4)) return true;
     }
 
     // NAT64 (64:ff9b::/96, 64:ff9b:1::/48), 6to4 (2002::/16), Teredo (2001:0::/32)
     if (
-      cleanV6.startsWith('64:ff9b:') ||
-      cleanV6.startsWith('0064:ff9b:') ||
-      cleanV6.startsWith('2002:') ||
-      cleanV6.startsWith('2001:0:') ||
-      cleanV6.startsWith('2001:0000:') ||
-      cleanV6.startsWith('2001::')
+      (g0 === 0x0064 && g1 === 0xff9b && ((g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) || g2 === 1)) ||
+      g0 === 0x2002 ||
+      (g0 === 0x2001 && g1 === 0x0000)
     ) {
       return true;
     }
 
-    // Unique local fc00::/7, link-local fe80::/10, deprecated site-local fec0::/10, multicast ff00::/8, discard 100::/64, doc 2001:db8::/32
+    // Unique local fc00::/7, link-local fe80::/10, deprecated site-local fec0::/10,
+    // multicast ff00::/8, discard 100::/64, documentation 2001:db8::/32
     if (
-      cleanV6.startsWith('fc') ||
-      cleanV6.startsWith('fd') ||
-      cleanV6.startsWith('fe8') ||
-      cleanV6.startsWith('fe9') ||
-      cleanV6.startsWith('fea') ||
-      cleanV6.startsWith('feb') ||
-      cleanV6.startsWith('fec') ||
-      cleanV6.startsWith('fed') ||
-      cleanV6.startsWith('fee') ||
-      cleanV6.startsWith('fef') ||
-      cleanV6.startsWith('ff') ||
-      cleanV6.startsWith('100::') ||
-      cleanV6.startsWith('2001:db8:') ||
-      cleanV6.startsWith('2001:0db8:')
+      (g0 & 0xfe00) === 0xfc00 ||
+      (g0 & 0xffc0) === 0xfe80 ||
+      (g0 & 0xffc0) === 0xfec0 ||
+      (g0 & 0xff00) === 0xff00 ||
+      (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) ||
+      (g0 === 0x2001 && g1 === 0x0db8)
     ) {
       return true;
     }
 
-    // Check leading zeros representations of :: and ::1 (e.g. 0:0:0:0:0:0:0:1)
-    const stripped = cleanV6.replace(/0/g, '').replace(/:/g, '');
-    if (stripped === '' || stripped === '1') return true;
     return false;
   }
 
@@ -503,20 +465,58 @@ const ALWAYS_BLOCKED_METADATA_HOSTS = new Set([
   'instance-data',
 ]);
 
+/**
+ * Parses any valid IPv6 literal (including :: shorthand and trailing IPv4 dotted quad)
+ * into 8 canonical 16-bit unsigned integer groups.
+ */
+function parseIpv6Groups(rawV6: string): number[] | null {
+  let clean = rawV6.trim().toLowerCase().split('%')[0];
+  if (!clean) return null;
+
+  // Convert trailing embedded IPv4 (e.g. 0::ffff:127.0.0.1) into two 16-bit hex groups
+  const lastColon = clean.lastIndexOf(':');
+  if (lastColon !== -1 && clean.slice(lastColon + 1).includes('.')) {
+    const v4 = clean.slice(lastColon + 1);
+    if (net.isIP(v4) !== 4) return null;
+    const octets = v4.split('.').map(Number);
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    clean = `${clean.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const dblParts = clean.split('::');
+  if (dblParts.length > 2) return null;
+
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out: number[] = [];
+    for (const tok of tokens) {
+      if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+      out.push(parseInt(tok, 16));
+    }
+    return out;
+  };
+
+  if (dblParts.length === 1) {
+    const groups = parsePart(dblParts[0]);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parsePart(dblParts[0]);
+  const right = parsePart(dblParts[1]);
+  if (!left || !right) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
 function extractMappedIpv4(cleanV6: string): string | null {
-  const mappedMatch = cleanV6.match(/^(?:::|(?:0{1,4}:){5})ffff:(.+)$/i);
-  if (!mappedMatch) return null;
-  const rest = mappedMatch[1];
-  if (net.isIP(rest) === 4) return rest;
-  const hexParts = rest.split(':');
-  if (
-    hexParts.length === 2 &&
-    /^[0-9a-f]{1,4}$/i.test(hexParts[0]) &&
-    /^[0-9a-f]{1,4}$/i.test(hexParts[1])
-  ) {
-    const hi = parseInt(hexParts[0], 16);
-    const lo = parseInt(hexParts[1], 16);
-    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  const groups = parseIpv6Groups(cleanV6);
+  if (!groups) return null;
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`;
   }
   return null;
 }

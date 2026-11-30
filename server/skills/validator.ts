@@ -23,6 +23,9 @@ function hasControlOrBidiChars(value: string): boolean {
       code === 0x000c ||
       (code >= 0x000e && code <= 0x001f) ||
       code === 0x007f ||
+      (code >= 0x200b && code <= 0x200f) ||
+      code === 0x2060 ||
+      code === 0xfeff ||
       (code >= 0x202a && code <= 0x202e) ||
       (code >= 0x2066 && code <= 0x2069)
     ) {

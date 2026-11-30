@@ -128,7 +128,23 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    await waitForHealth(baseUrl);
+    // Drain child stdout/stderr pipes continuously so the 64 KB OS pipe buffer never deadlocks
+    const recentLogs: string[] = [];
+    const recordLog = (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      recentLogs.push(text);
+      if (recentLogs.length > 80) recentLogs.shift();
+    };
+    serverProc.stdout?.on('data', recordLog);
+    serverProc.stderr?.on('data', recordLog);
+
+    try {
+      await waitForHealth(baseUrl);
+    } catch (err) {
+      throw new Error(`${err instanceof Error ? err.message : String(err)}\nRecent server logs:\n${recentLogs.join('')}`, {
+        cause: err,
+      });
+    }
 
     browser = await chromium.launch({
       executablePath: CHROMIUM_EXECUTABLE,

@@ -181,20 +181,23 @@ export async function upsertProjectMcpServerAsync(
   }
 
   const now = new Date().toISOString();
+  const enabledVal = dbBool(asyncDb.dialect, cfg.enabled);
+  const falseVal = dbBool(asyncDb.dialect, false);
   if (existing) {
     await asyncDb.run(
       `UPDATE project_mcp_servers
        SET transport = ?, enabled = ?, url = ?, command = ?, args_json = ?, encrypted_secrets = ?,
-           timeout_ms = ?, approved = 0, approved_at = NULL, approved_tools_json = '[]',
+           timeout_ms = ?, approved = ?, approved_at = NULL, approved_tools_json = '[]',
            discovered_tools_json = '[]', last_status = 'untested', last_error = NULL, updated_at = ?
        WHERE project_id = ? AND name = ?`,
       cfg.transport,
-      cfg.enabled ? 1 : 0,
+      enabledVal,
       cfg.url,
       cfg.command,
       JSON.stringify(cfg.args),
       encryptedSecrets,
       cfg.timeoutMs,
+      falseVal,
       now,
       projectId,
       cfg.name
@@ -203,17 +206,18 @@ export async function upsertProjectMcpServerAsync(
     await asyncDb.run(
       `INSERT INTO project_mcp_servers
         (id, project_id, name, transport, enabled, url, command, args_json, encrypted_secrets, timeout_ms, approved, approved_tools_json, discovered_tools_json, last_status, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '[]', '[]', 'untested', ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', 'untested', ?)`,
       `mcp_${crypto.randomUUID().slice(0, 12)}`,
       projectId,
       cfg.name,
       cfg.transport,
-      cfg.enabled ? 1 : 0,
+      enabledVal,
       cfg.url,
       cfg.command,
       JSON.stringify(cfg.args),
       encryptedSecrets,
       cfg.timeoutMs,
+      falseVal,
       now
     );
   }
@@ -268,8 +272,9 @@ export async function approveProjectMcpServerAsync(
   const now = new Date().toISOString();
   await asyncDb.run(
     `UPDATE project_mcp_servers
-     SET approved = 1, approved_at = COALESCE(approved_at, ?), approved_tools_json = ?, updated_at = ?
+     SET approved = ?, approved_at = COALESCE(approved_at, ?), approved_tools_json = ?, updated_at = ?
      WHERE project_id = ? AND name = ?`,
+    dbBool(asyncDb.dialect, true),
     now,
     JSON.stringify(Array.from(existingApproved)),
     now,

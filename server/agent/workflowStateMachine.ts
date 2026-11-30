@@ -1504,7 +1504,6 @@ export async function runWorkflowStateMachineAsync(params: {
 
   let previousFailure: { state: EngineeringWorkflowState; error: string } | null = null;
   let lastHandoffMeta: StateExecutionOutput['handoff'] | undefined;
-  const active = snapshot.classification.activeStates;
 
   while (true) {
     if (signal?.aborted) {
@@ -1513,6 +1512,7 @@ export async function runWorkflowStateMachineAsync(params: {
       return snapshot;
     }
 
+    const active = snapshot.classification.activeStates;
     const currentState = snapshot.currentState;
     const currentIdx = active.indexOf(currentState);
     if (currentIdx === -1) {

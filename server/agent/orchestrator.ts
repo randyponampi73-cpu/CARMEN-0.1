@@ -2487,7 +2487,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     arguments: Record<string, unknown>;
   }
 
-  const VERIFICATION_TOOL_NAMES = new Set(['validate_project', 'build_project', 'run_tests', 'run_command']);
+  const VERIFICATION_TOOL_NAMES = new Set(['validate_project', 'build_project', 'run_tests']);
   const runWebBudget = createWebCallBudget(DEFAULT_MAX_WEB_CALLS_PER_RUN);
 
   // Shared tool execution & outcome recording helper used by native tool-calls, structured fallback, and auto-verification (A7)
@@ -2624,6 +2624,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       lastMutationEventIdx = toolEvents.indexOf(actionEvent);
       readCache.clear();
       repeatedReadCounts.clear();
+      failedCallCounts.clear();
     }
     if (execRes.ok && (tc.name === 'write_file' || tc.name === 'edit_file')) {
       hasSuccessfulWriteOrEdit = true;

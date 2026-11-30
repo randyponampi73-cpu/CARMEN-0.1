@@ -360,6 +360,8 @@ export class LocalProviderAdapter implements ProviderAdapter {
     const pendingTools = new Map<number, { id: string; name: string; args: string }>();
     let nextUnindexedSlot = 0;
     let sawTruncatedFinish = false;
+    let latestTokensIn = 0;
+    let latestTokensOut = 0;
 
     const processLine = (rawLine: string): StreamEvent[] => {
       const events: StreamEvent[] = [];
@@ -388,10 +390,11 @@ export class LocalProviderAdapter implements ProviderAdapter {
         return events;
       }
       if (chunk.error?.message) {
+        const norm = normalizeProviderError(0, scrubSecrets(chunk.error.message, secrets));
         events.push({
           type: 'error',
-          code: 'PROVIDER_DOWN',
-          message: scrubSecrets(chunk.error.message, secrets),
+          code: norm.code,
+          message: norm.message,
         });
         return events;
       }
@@ -426,7 +429,13 @@ export class LocalProviderAdapter implements ProviderAdapter {
           };
           if (tc.id) current.id = tc.id;
           if (tc.function?.name) {
-            current.name = current.name && !tc.id ? `${current.name}${tc.function.name}` : tc.function.name;
+            if (!current.name) {
+              current.name = tc.function.name;
+            } else if (tc.id || tc.function.name === current.name) {
+              current.name = tc.function.name;
+            } else {
+              current.name = `${current.name}${tc.function.name}`;
+            }
           }
           if (typeof tc.function?.arguments === 'string') {
             current.args += tc.function.arguments;
@@ -438,19 +447,18 @@ export class LocalProviderAdapter implements ProviderAdapter {
         sawTruncatedFinish = true;
       }
       if (chunk.usage && (chunk.usage.prompt_tokens || chunk.usage.completion_tokens)) {
-        events.push({
-          type: 'usage',
-          tokensIn: Number(chunk.usage.prompt_tokens || 0),
-          tokensOut: Number(chunk.usage.completion_tokens || 0),
-        });
+        latestTokensIn = Math.max(latestTokensIn, Number(chunk.usage.prompt_tokens || 0));
+        latestTokensOut = Math.max(latestTokensOut, Number(chunk.usage.completion_tokens || 0));
       }
       return events;
     };
 
     try {
       while (true) {
+        if (req.signal?.aborted) return;
         const { value, done } = await reader.read();
         if (done) break;
+        if (req.signal?.aborted) return;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() || '';
@@ -461,6 +469,7 @@ export class LocalProviderAdapter implements ProviderAdapter {
           }
         }
       }
+      if (req.signal?.aborted) return;
       // Flush remaining UTF-8 decoder bytes and trailing buffered SSE line
       buffer += decoder.decode();
       if (buffer.trim()) {
@@ -471,6 +480,16 @@ export class LocalProviderAdapter implements ProviderAdapter {
           }
         }
       }
+
+      if (latestTokensIn > 0 || latestTokensOut > 0) {
+        yield {
+          type: 'usage',
+          tokensIn: latestTokensIn,
+          tokensOut: latestTokensOut,
+        };
+      }
+
+      if (req.signal?.aborted) return;
 
       // Validate all accumulated tool calls atomically before yielding
       if (pendingTools.size > 0) {
@@ -558,6 +577,7 @@ export interface LocalProviderHealthStatus {
  * `localModelHealthMonitor.ts`. Always fail-closed when `CARMEN_LOCAL_PROVIDER_ALLOWLIST` is empty.
  */
 export class LocalProviderHealthMonitor {
+  private static readonly MAX_CACHED_STATUSES = 64;
   private readonly statuses = new Map<string, LocalProviderHealthStatus>();
   private readonly lookupFn?: DnsLookupFn;
   private readonly transportFn?: PinnedTransportFn;
@@ -571,6 +591,18 @@ export class LocalProviderHealthMonitor {
     return `${provider}::${baseUrl.trim().replace(/\/+$/, '').toLowerCase()}`;
   }
 
+  private setCachedStatus(key: string, value: LocalProviderHealthStatus): void {
+    if (this.statuses.has(key)) {
+      this.statuses.delete(key);
+    } else if (this.statuses.size >= LocalProviderHealthMonitor.MAX_CACHED_STATUSES) {
+      const oldestKey = this.statuses.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.statuses.delete(oldestKey);
+      }
+    }
+    this.statuses.set(key, value);
+  }
+
   async checkHealth(
     provider: LocalProviderId,
     rawBaseUrl?: string | null,
@@ -582,7 +614,7 @@ export class LocalProviderHealthMonitor {
 
     const allowlist = parseLocalProviderAllowlist(env);
     if (allowlist.size === 0) {
-      const disabled: LocalProviderHealthStatus = {
+      return {
         provider,
         baseUrl,
         status: 'disabled',
@@ -591,13 +623,11 @@ export class LocalProviderHealthMonitor {
           'Provider lokal dinonaktifkan (CARMEN_LOCAL_PROVIDER_ALLOWLIST kosong).',
         checkedAt,
       };
-      this.statuses.set(this.cacheKey(provider, baseUrl), disabled);
-      return disabled;
     }
 
     const validation = validateLocalProviderUrl(baseUrl, env);
     if (!validation.valid || !validation.normalized) {
-      const rejected: LocalProviderHealthStatus = {
+      return {
         provider,
         baseUrl,
         status: 'unhealthy',
@@ -605,8 +635,6 @@ export class LocalProviderHealthMonitor {
         error: validation.error || 'Base URL provider lokal ditolak oleh allowlist.',
         checkedAt,
       };
-      this.statuses.set(this.cacheKey(provider, baseUrl), rejected);
-      return rejected;
     }
 
     const start = Date.now();
@@ -641,7 +669,7 @@ export class LocalProviderHealthMonitor {
           error: `HTTP ${res.status}`,
           checkedAt,
         };
-        this.statuses.set(this.cacheKey(provider, validation.normalized), failed);
+        this.setCachedStatus(this.cacheKey(provider, validation.normalized), failed);
         return failed;
       }
 
@@ -666,7 +694,7 @@ export class LocalProviderHealthMonitor {
         availableModels,
         checkedAt,
       };
-      this.statuses.set(this.cacheKey(provider, validation.normalized), healthy);
+      this.setCachedStatus(this.cacheKey(provider, validation.normalized), healthy);
       return healthy;
     } catch (err) {
       const failed: LocalProviderHealthStatus = {
@@ -678,7 +706,7 @@ export class LocalProviderHealthMonitor {
         error: err instanceof Error ? err.message : String(err),
         checkedAt,
       };
-      this.statuses.set(this.cacheKey(provider, validation.normalized), failed);
+      this.setCachedStatus(this.cacheKey(provider, validation.normalized), failed);
       return failed;
     }
   }

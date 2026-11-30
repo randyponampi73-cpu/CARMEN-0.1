@@ -42,14 +42,23 @@ export const CORE_PLATFORM_TABLES = [
   'project_env_vars',
   'project_mcp_servers',
   'project_versions',
+  'project_version_blobs',
   'project_memory',
   'project_handoff',
+  'project_architecture_memory',
   'project_workflows',
   'project_workflow_tasks',
+  'project_git_remotes',
+  'builds',
   'env_vars',
   'messages',
   'deployments',
   'skills',
+  'skill_versions',
+  'project_skill_configs',
+  'user_skill_preferences',
+  'skill_executions',
+  'skill_install_history',
   'user_github_tokens',
   'shared_key_usage',
   'schema_migrations',
@@ -97,6 +106,24 @@ export function validateTenantQuerySql(
   const withoutComments = String(sql || '')
     .replace(/--[^\n]*/g, ' ')
     .replace(/\/\*[\s\S]*?\*\//g, ' ');
+
+  // Block procedural/executable SQL blocks and privilege/session mutations BEFORE stripping dollar-quoted blocks,
+  // because PostgreSQL DO $$...$$ and CREATE FUNCTION ... AS $$...$$ execute SQL inside dollar quotes.
+  if (
+    /\bDO\s+(?:LANGUAGE\s+[a-z0-9_]+\s+)?\$[a-zA-Z0-9_]*\$/i.test(withoutComments) ||
+    /\bDO\s+'/i.test(withoutComments) ||
+    /\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE|EXTENSION|EVENT\s+TRIGGER|ROLE|USER)\b/i.test(withoutComments) ||
+    /\b(?:GRANT|REVOKE|DISCARD|LISTEN|NOTIFY|PREPARE|DEALLOCATE)\b/i.test(withoutComments) ||
+    /\b(?:SET|RESET)\s+(?:LOCAL\s+|SESSION\s+)?(?:search_path|ROLE|SESSION\s+AUTHORIZATION|ALL)\b/i.test(withoutComments) ||
+    /\b(?:pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|lo_import|lo_export|dblink(?:_exec|_connect)?|query_to_xml)\s*\(/i.test(withoutComments)
+  ) {
+    return {
+      safe: false,
+      tenantSchema,
+      reason: 'Perintah SQL prosedural, privilege, session, atau fungsi katalog sistem (DO/CREATE FUNCTION/RESET/DISCARD/SET ROLE/pg_read_file/lo_import/dblink) diblokir demi isolasi tenant.',
+    };
+  }
+
   const withoutStrings = withoutComments
     .replace(/\$([a-zA-Z_][a-zA-Z0-9_]*)?\$[\s\S]*?\$\1\$/g, "''")
     .replace(/'(?:''|[^'])*'/g, "''");
@@ -129,9 +156,9 @@ export function validateTenantQuerySql(
     }
   }
 
-  // Block references to core platform tables
+  // Block references to core platform tables (including PostgreSQL `FROM ONLY <table>`)
   for (const coreTable of CORE_PLATFORM_TABLE_SET) {
-    const tableRef = new RegExp(`\\b(?:FROM|JOIN|INTO|UPDATE|DELETE\\s+FROM|TABLE|TRUNCATE|ALTER\\s+TABLE|DROP\\s+TABLE)\\s+(?:"?public"?\\.)?"?${coreTable}"?\\b`, 'i');
+    const tableRef = new RegExp(`\\b(?:FROM|JOIN|INTO|UPDATE|DELETE\\s+FROM|TABLE|TRUNCATE|ALTER\\s+TABLE|DROP\\s+TABLE)\\s+(?:ONLY\\s+)?(?:"?public"?\\.)?"?${coreTable}"?\\b`, 'i');
     if (tableRef.test(withoutStrings)) {
       return {
         safe: false,

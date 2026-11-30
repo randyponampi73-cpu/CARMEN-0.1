@@ -144,15 +144,20 @@ export function normalizeProviderError(
       ? ` Coba lagi setelah ${Math.max(1, Math.ceil(retryAfterMs / 1000))} detik.`
       : '';
 
-  if (
+  const isExplicitInvalidAuth =
     status === 401 ||
     status === 403 ||
-    lower.includes('api key') ||
+    lower.includes('invalid api key') ||
+    lower.includes('incorrect api key') ||
+    lower.includes('api key not valid') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('invalid_api_key') ||
     lower.includes('unauthorized') ||
     lower.includes('invalid x-api-key') ||
     lower.includes('invalid_token') ||
-    lower.includes('authentication_error')
-  ) {
+    lower.includes('authentication_error');
+
+  if (isExplicitInvalidAuth && status !== 402 && status !== 429) {
     return {
       code: 'AUTH_INVALID',
       message: `Key ditolak oleh provider${statusTag}. Periksa key di Pengaturan > Provider.${detailSuffix}`,
@@ -207,6 +212,13 @@ export function normalizeProviderError(
     return {
       code: 'RATE_LIMIT',
       message: `Batas permintaan atau token per menit (rate limit) provider tercapai${statusTag}.${retryHint}${detailSuffix}`,
+    };
+  }
+
+  if (lower.includes('api key')) {
+    return {
+      code: 'AUTH_INVALID',
+      message: `Key ditolak oleh provider${statusTag}. Periksa key di Pengaturan > Provider.${detailSuffix}`,
     };
   }
 

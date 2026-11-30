@@ -497,6 +497,7 @@ function roleForLayer(layer: ArchitectureModule['layer']): EngineeringRole {
     case 'security':
       return 'security_engineer';
     case 'backend':
+    case 'shared':
       return 'backend_engineer';
     case 'frontend':
       return 'frontend_engineer';
