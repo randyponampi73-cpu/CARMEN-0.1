@@ -75,6 +75,7 @@ export async function ensureMcpTableAsync(): Promise<void> {
       updated_at ${isPg ? 'TIMESTAMPTZ NOT NULL DEFAULT NOW()' : 'TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP'},
       UNIQUE(project_id, name)
     );
+    CREATE INDEX IF NOT EXISTS idx_project_mcp_servers_project ON project_mcp_servers(project_id);
   `);
   tableEnsured = true;
 }

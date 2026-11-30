@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { AppHeader, MobileBottomNav, type MainRoute } from './components/AppHeader';
 import { AuthView, OnboardingConnectView } from './components/AuthView';
 import { isModelNonChat } from './components/CustomSelect';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { HomeView } from './components/HomeView';
 import { ToastContainer } from './components/ToastContainer';
 import { COPY } from './i18n';
@@ -531,26 +532,32 @@ export default function App() {
             </div>
           }
         >
-          <WorkspaceView
-            key={activeProjectId}
-            projectId={activeProjectId}
+          <ErrorBoundary
             locale={user.locale}
-            theme={user.theme}
-            models={models}
-            selectedModelKey={selectedModelKey}
-            onSelectModelKey={setSelectedModelKey}
-            initialPromptToRun={pendingPrompt}
-            onConsumedInitialPrompt={() => setPendingPrompt(null)}
-            onBack={() => {
-              setActiveProjectId(null);
-              void loadProjects().catch(() => {});
-              void loadActivity();
-            }}
-            onOpenSettings={() => {
-              setActiveProjectId(null);
-              setRoute('settings');
-            }}
-          />
+            resetKey={activeProjectId}
+            onReset={() => setActiveProjectId(null)}
+          >
+            <WorkspaceView
+              key={activeProjectId}
+              projectId={activeProjectId}
+              locale={user.locale}
+              theme={user.theme}
+              models={models}
+              selectedModelKey={selectedModelKey}
+              onSelectModelKey={setSelectedModelKey}
+              initialPromptToRun={pendingPrompt}
+              onConsumedInitialPrompt={() => setPendingPrompt(null)}
+              onBack={() => {
+                setActiveProjectId(null);
+                void loadProjects().catch(() => {});
+                void loadActivity();
+              }}
+              onOpenSettings={() => {
+                setActiveProjectId(null);
+                setRoute('settings');
+              }}
+            />
+          </ErrorBoundary>
         </Suspense>
         {toastPortal}
       </>

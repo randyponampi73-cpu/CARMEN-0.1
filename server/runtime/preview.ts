@@ -11,6 +11,7 @@ import {
   getDependencyInstallState,
   inspectMissingDependencies,
   projectRuntime,
+  registerPreviewCacheInvalidator,
   triggerProjectDependenciesInstallIfNeededAsync,
 } from './sandbox';
 
@@ -164,6 +165,8 @@ export function invalidatePreviewCache(projectId: string): void {
     if (key.startsWith(prefix)) cssCache.delete(key);
   }
 }
+
+registerPreviewCacheInvalidator(invalidatePreviewCache);
 
 function buildProjectArchitectureFromPaths(paths: string[]): ProjectArchitectureInfo {
   const pathSet = new Set(paths);

@@ -637,3 +637,43 @@ test('Audit: skill triggers enforce word boundaries (no false positives on build
   assert.equal(validateParsedCommand(['npm', 'install', 'attacker/evil-repo']).allowed, false);
   assert.equal(validateParsedCommand(['npm', 'install', '@scope/valid-pkg']).allowed, true);
 });
+
+test('Audit: CoarenaAdapter separates unindexed tool_calls and validates all pending tool calls atomically before yielding', async () => {
+  const { CoarenaAdapter } = await import('./providers/coarena');
+  const mk = (lines: string[]) => new CoarenaAdapter((async () => sseResponse(lines)) as never);
+  const req = {
+    config: {
+      providerKeyId: 'k_coa',
+      provider: 'coarena' as const,
+      label: 'Coarena AI',
+      apiKey: 'coa_test_1234567890',
+      tierDeclared: 'free' as const,
+    },
+    modelId: 'coarena-smart-1',
+    systemPrompt: 'sys',
+    messages: [{ role: 'user' as const, content: 'hi' }],
+  };
+
+  const okEvents: Array<{ type: string; id?: string; name?: string }> = [];
+  for await (const ev of mk([
+    'data: {"choices":[{"delta":{"tool_calls":[{"id":"coa_1","function":{"name":"read_file","arguments":"{\\"path\\":\\"a.ts\\"}"}}]}}]}',
+    'data: {"choices":[{"delta":{"tool_calls":[{"id":"coa_2","function":{"name":"list_files","arguments":"{}"}}]}}]}',
+    'data: [DONE]',
+  ]).chatStream(req)) {
+    okEvents.push(ev as never);
+  }
+  assert.deepEqual(
+    okEvents.filter((e) => e.type === 'tool_call').map((c) => c.id),
+    ['coa_1', 'coa_2']
+  );
+
+  const badEvents: Array<{ type: string; code?: string }> = [];
+  for await (const ev of mk([
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"coa_1","function":{"name":"read_file","arguments":"{}"}},{"index":1,"id":"coa_2","function":{"name":"write_file","arguments":"{\\"path\\":"}}]}}]}',
+    'data: [DONE]',
+  ]).chatStream(req)) {
+    badEvents.push(ev as never);
+  }
+  assert.equal(badEvents.filter((e) => e.type === 'tool_call').length, 0);
+  assert.equal(badEvents.find((e) => e.type === 'error')?.code, 'TOOL_ARGS_TRUNCATED');
+});

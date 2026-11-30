@@ -29,7 +29,7 @@ import {
   startRegistryEgressProxy,
   type RegistryEgressProxyHandle,
 } from './egressProxy';
-import { invalidatePreviewCache } from './preview';
+// Preview cache invalidation is registered by preview.ts via registerPreviewCacheInvalidator() to avoid a circular runtime import.
 import { sandboxExecutionSemaphore } from './resourceBudget';
 
 const FORBIDDEN_NPMRC_DIRECTIVES = new Set([
@@ -276,6 +276,20 @@ export interface BackendStopListener {
 const backendStopListeners = new Set<BackendStopListener>();
 export function registerBackendLifecycleHooks(listener: BackendStopListener): void {
   backendStopListeners.add(listener);
+}
+
+const previewCacheInvalidators = new Set<(projectId: string) => void>();
+export function registerPreviewCacheInvalidator(fn: (projectId: string) => void): void {
+  previewCacheInvalidators.add(fn);
+}
+function invalidatePreviewCache(projectId: string): void {
+  for (const fn of previewCacheInvalidators) {
+    try {
+      fn(projectId);
+    } catch {
+      // Best-effort cache invalidation
+    }
+  }
 }
 
 const MAX_OUTPUT_BYTES = 256 * 1024;

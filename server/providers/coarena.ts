@@ -229,6 +229,10 @@ export class CoarenaAdapter implements ProviderAdapter {
       const maxContext = item.context_length ?? item.max_input_tokens ?? 'unknown';
       const maxOutput = item.max_completion_tokens ?? item.max_tokens ?? 'unknown';
 
+      if (this.discoveredCapabilities.size >= 2000) {
+        const oldestKey = this.discoveredCapabilities.keys().next().value;
+        if (oldestKey !== undefined) this.discoveredCapabilities.delete(oldestKey);
+      }
       this.discoveredCapabilities.set(item.id, {
         toolCalling,
         vision,
@@ -421,10 +425,9 @@ export class CoarenaAdapter implements ProviderAdapter {
       }),
     ];
 
-    const modelCaps = this.capabilities(modelId, config);
     const resolvedMaxTokens =
-      typeof modelCaps.maxOutput === 'number' && Number.isFinite(modelCaps.maxOutput) && modelCaps.maxOutput > 0
-        ? Math.max(1024, Math.min(32_768, Math.floor(modelCaps.maxOutput)))
+      typeof caps.maxOutput === 'number' && Number.isFinite(caps.maxOutput) && caps.maxOutput > 0
+        ? Math.max(1024, Math.min(32_768, Math.floor(caps.maxOutput)))
         : 8192;
 
     const payload: Record<string, unknown> = {
@@ -565,7 +568,21 @@ export class CoarenaAdapter implements ProviderAdapter {
             }
             if (Array.isArray(delta?.tool_calls)) {
               for (const tc of delta.tool_calls) {
-                const idx = tc.index ?? 0;
+                let idx: number;
+                if (typeof tc.index === 'number' && Number.isFinite(tc.index)) {
+                  idx = tc.index;
+                } else if (tc.id) {
+                  let existingIdx: number | undefined;
+                  for (const [k, v] of pendingTools.entries()) {
+                    if (v.id === tc.id) {
+                      existingIdx = k;
+                      break;
+                    }
+                  }
+                  idx = existingIdx !== undefined ? existingIdx : pendingTools.size;
+                } else {
+                  idx = pendingTools.size > 0 ? pendingTools.size - 1 : 0;
+                }
                 const current = pendingTools.get(idx) ?? {
                   id: tc.id || `${streamCallPrefix}_${idx}`,
                   name: tc.function?.name || '',
@@ -621,6 +638,8 @@ export class CoarenaAdapter implements ProviderAdapter {
       .sort(([a], [b]) => a - b)
       .map(([, t]) => t);
 
+    // Validate all pending tool calls atomically before yielding any of them
+    const validatedCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
     for (const tool of orderedTools) {
       if (!tool.name) continue;
       let parsedArgs: Record<string, unknown> = {};
@@ -648,7 +667,11 @@ export class CoarenaAdapter implements ProviderAdapter {
         }
         parsedArgs = parsed as Record<string, unknown>;
       }
-      yield { type: 'tool_call', id: tool.id, name: tool.name, arguments: parsedArgs };
+      validatedCalls.push({ id: tool.id, name: tool.name, arguments: parsedArgs });
+    }
+
+    for (const call of validatedCalls) {
+      yield { type: 'tool_call', id: call.id, name: call.name, arguments: call.arguments };
     }
 
     yield { type: 'done' };
