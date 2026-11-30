@@ -968,7 +968,10 @@ export function selectModelRouteForRole(params: {
 }): RouteCandidate | null {
   const { role, candidates, health = providerHealthMonitor, nowMs = Date.now() } = params;
   const spec = ENGINEERING_ROLES[role];
-  const valid = candidates.filter((c) => Boolean(c.adapterConfig.apiKey && c.modelId.trim()));
+  const valid = candidates.filter((c) => {
+    const isLocal = c.adapterConfig.provider === 'ollama' || c.adapterConfig.provider === 'lmstudio';
+    return Boolean((c.adapterConfig.apiKey || isLocal) && c.modelId.trim());
+  });
   if (valid.length === 0) return null;
 
   const scored = valid.map((candidate, index) => {

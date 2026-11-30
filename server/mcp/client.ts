@@ -357,6 +357,7 @@ export class StdioSandboxMcpClient implements McpClientSession {
       tmpDir,
       env: childEnv,
       allowNetwork: false,
+      stdinPipe: true,
       timeoutMs: Math.max(this.timeoutMs * 2, 30_000),
       memoryLimitMb: Math.min(memoryLimitMb, 256),
       maxProcs,
@@ -364,6 +365,15 @@ export class StdioSandboxMcpClient implements McpClientSession {
     });
 
     this.handle = handle;
+
+    // Drain stderr with a tight cap so noisy MCP servers never deadlock on a full 64KB pipe buffer
+    let stderrBytes = 0;
+    handle.child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes > MAX_MCP_OUTPUT_BYTES * 8) {
+        void this.close();
+      }
+    });
 
     handle.child.stdout?.on('data', (chunk: Buffer) => {
       this.stdoutBuffer += chunk.toString('utf8');

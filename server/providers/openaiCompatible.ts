@@ -578,7 +578,21 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
             }
             if (Array.isArray(delta?.tool_calls)) {
               for (const tc of delta.tool_calls) {
-                const idx = tc.index ?? 0;
+                let idx: number;
+                if (typeof tc.index === 'number' && Number.isFinite(tc.index)) {
+                  idx = tc.index;
+                } else if (tc.id) {
+                  let existingIdx: number | undefined;
+                  for (const [k, v] of pendingTools.entries()) {
+                    if (v.id === tc.id) {
+                      existingIdx = k;
+                      break;
+                    }
+                  }
+                  idx = existingIdx !== undefined ? existingIdx : pendingTools.size;
+                } else {
+                  idx = pendingTools.size > 0 ? pendingTools.size - 1 : 0;
+                }
                 const current = pendingTools.get(idx) ?? {
                   id: tc.id || `${streamCallPrefix}_${idx}`,
                   name: tc.function?.name || '',
@@ -634,6 +648,8 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       .sort(([a], [b]) => a - b)
       .map(([, t]) => t);
 
+    // Validate all pending tool calls atomically before yielding any of them
+    const validatedCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
     for (const tool of orderedTools) {
       if (!tool.name) continue;
       let parsedArgs: Record<string, unknown> = {};
@@ -661,7 +677,11 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         }
         parsedArgs = parsed as Record<string, unknown>;
       }
-      yield { type: 'tool_call', id: tool.id, name: tool.name, arguments: parsedArgs };
+      validatedCalls.push({ id: tool.id, name: tool.name, arguments: parsedArgs });
+    }
+
+    for (const call of validatedCalls) {
+      yield { type: 'tool_call', id: call.id, name: call.name, arguments: call.arguments };
     }
 
     yield { type: 'done' };

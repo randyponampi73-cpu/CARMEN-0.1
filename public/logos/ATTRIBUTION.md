@@ -31,6 +31,7 @@ All third-party AI model creator and provider SVG brand marks stored locally in 
 | File | Entity | Notes |
 | :--- | :--- | :--- |
 | `coarena.svg` | Coarena AI | Clean geometric mark authored for CARMEN (no official upstream SVG available in `@lobehub/icons-static-svg`) |
+| `lmstudio.svg` | LM Studio | Clean local-runtime geometric mark authored for CARMEN |
 | `custom.svg` | Custom OpenAI-Compatible Endpoint | Neutral server-node mark for custom endpoints without a custom logo |
 | `unknown.svg` | Unknown / Unclassified Model | Neutral fallback mark for unrecognized model creators |
 

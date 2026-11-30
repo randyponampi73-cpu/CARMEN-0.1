@@ -561,16 +561,25 @@ function normalizeFlagName(arg: string): string {
 
 function hasDisallowedPackageSource(arg: string): boolean {
   const lower = arg.trim().toLowerCase();
-  return (
-    lower.startsWith('file:') ||
-    lower.startsWith('git+') ||
-    lower.startsWith('git://') ||
-    lower.startsWith('ssh://') ||
-    lower.startsWith('http://') ||
-    lower.startsWith('https://') ||
-    lower.startsWith('github:') ||
-    lower.startsWith('link:')
-  );
+  if (!lower || lower.startsWith('-')) return false;
+  if (
+    lower.includes('://') ||
+    lower.includes('git+') ||
+    lower.includes('file:') ||
+    lower.includes('github:') ||
+    lower.includes('gitlab:') ||
+    lower.includes('bitbucket:') ||
+    lower.includes('link:') ||
+    lower.includes('portal:') ||
+    lower.includes('workspace:')
+  ) {
+    return true;
+  }
+  // Unscoped owner/repo GitHub shorthand (scoped npm packages start with '@')
+  if (!lower.startsWith('@') && lower.includes('/')) {
+    return true;
+  }
+  return false;
 }
 
 export function validateParsedCommand(tokens: string[]): { allowed: boolean; bin?: string; args?: string[]; reason?: string } {
@@ -1278,6 +1287,9 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
       };
     }
 
+    const callerLabel = options.caller || processName;
+    activeProjectCommands.set(projectId, { caller: callerLabel, command: trimmed, startedAt: Date.now() });
+
     const finalBin = parsed.bin!;
     const finalArgs = [...parsed.args!];
     const isNpmInstall =
@@ -1296,6 +1308,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     if (isPkgInstall) {
       const npmrcCheck = validateProjectNpmrc(workspaceDir);
       if (!npmrcCheck.ok) {
+        activeProjectCommands.delete(projectId);
         this.appendLog(projectId, processName, 'error', npmrcCheck.reason);
         return {
           ok: false,
@@ -1308,6 +1321,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
       }
       const lockCheck = validatePackageLockRegistryUrls(workspaceDir);
       if (!lockCheck.ok) {
+        activeProjectCommands.delete(projectId);
         this.appendLog(projectId, processName, 'error', lockCheck.reason);
         return {
           ok: false,
@@ -1340,7 +1354,12 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
         }
       }
       if (allowNetwork) {
-        egressProxy = await startRegistryEgressProxy();
+        try {
+          egressProxy = await startRegistryEgressProxy();
+        } catch (proxyErr) {
+          activeProjectCommands.delete(projectId);
+          throw proxyErr;
+        }
         effectiveEnv.HTTP_PROXY = egressProxy.url;
         effectiveEnv.HTTPS_PROXY = egressProxy.url;
         effectiveEnv.http_proxy = egressProxy.url;
@@ -1354,9 +1373,6 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
         }
       }
     }
-
-    const callerLabel = options.caller || processName;
-    activeProjectCommands.set(projectId, { caller: callerLabel, command: trimmed, startedAt: Date.now() });
 
     const timeoutMs =
       options.timeoutMs ?? (processName === 'install' ? INSTALL_CMD_TIMEOUT_MS : DEFAULT_CMD_TIMEOUT_MS);

@@ -233,6 +233,17 @@ export async function inspectAndImportSkillZip(params: {
       }
     }
     if (!entry.dir) {
+      const normalizedEntry = entry.name.replace(/^\/+/, '');
+      const segments = normalizedEntry.split('/');
+      const baseName = segments[segments.length - 1];
+      if (
+        segments.includes('__MACOSX') ||
+        baseName === '.DS_Store' ||
+        baseName === 'Thumbs.db' ||
+        baseName.startsWith('._')
+      ) {
+        continue;
+      }
       rawFileEntries.push({ rawName: entry.name, entry });
     }
   }

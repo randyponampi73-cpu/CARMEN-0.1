@@ -79,3 +79,8 @@ flowchart TD
 ### 2.7 Deployment Adapters (`server/deploy/adapters.ts`)
 - Supports **Vercel**, **Netlify**, **Cloudflare Pages**, and **Self-Hosted Docker**.
 - Automatically runs `npm run build` in the sandbox when `scripts.build` is present, rejects custom Node.js backends on static-only hosting targets, strips secrets/dev artifacts, and polls remote deployment status until terminal `READY`/`ERROR`.
+
+### Audit Notes (Master Engineering Audit)
+- **Token efficiency**: Anthropic prompt caching (`cache_control: ephemeral` on system prompt & last tool, per-model learned `max_tokens`), word-boundary skill trigger matching with a 6,000-char aggregate skill prompt cap, atomic tool-group dropping in `compactLoopMessages`, and unchanged-index short-circuit in `refreshProjectCodeIndexAsync`.
+- **Verification gate**: auto-verification only skips when every applicable check (`validate_project`, `build_project`, `run_tests`) passed after the last mutation; generic `run_command` no longer counts. Repair cycles count once per verification pass.
+- **Local providers**: Ollama / LM Studio work keyless (sentinel key never forwarded), stream OpenAI-compatible `tool_calls`, and are priced at \$0. When CARMEN is hosted remotely, the browser can talk to the user's own Ollama directly (`src/lib/browserLocalOllama.ts`); Ollama must allow the CARMEN origin via `OLLAMA_ORIGINS`.

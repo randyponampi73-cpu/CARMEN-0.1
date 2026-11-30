@@ -25,6 +25,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { useViewportBreakpoints } from '../hooks/useMediaQuery';
 import { COPY, formatDateTime } from '../i18n';
 import { api, getAuthHeaders, loadLocalOnlyKeys, notifyUnauthorized, type WorkspacePayload } from '../lib/api';
+import { streamBrowserLocalChat } from '../lib/browserLocalOllama';
 import type {
   AgentPlanSummary,
   AgentTaskState,
@@ -154,14 +155,24 @@ export function WorkspaceView({
   const [streamingTaskState, setStreamingTaskState] = useState<AgentTaskState>('idle');
   const [streamingStageTarget, setStreamingStageTarget] = useState<string | null>(null);
   const [lastVerificationGate, setLastVerificationGate] = useState<VerificationGateSummary | null>(null);
+  const [streamingUsage, setStreamingUsage] = useState<{
+    tokensIn: number;
+    tokensOut: number;
+    estimatedCostUsd?: number;
+  } | null>(null);
 
   const autoRanRef = useRef(false);
   const isMountedRef = useRef(true);
   const chatAbortRef = useRef<AbortController | null>(null);
+  const activeStreamIdRef = useRef(0);
   const userStoppedRef = useRef(false);
   const previewTokenIssuedAtRef = useRef<number>(0);
   const fileSyncTimerRef = useRef<number | null>(null);
   const previewReloadTimerRef = useRef<number | null>(null);
+
+  const activeSelectedModel =
+    models.find((m) => `${m.providerKeyId}::${m.id}` === selectedModelKey) ?? models[0] ?? null;
+  const effectiveAttachedImage = activeSelectedModel?.vision === 'no' ? null : attachedImage;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -501,6 +512,10 @@ export function WorkspaceView({
         return;
       }
 
+      const myStreamId = activeStreamIdRef.current + 1;
+      activeStreamIdRef.current = myStreamId;
+      let usedBrowserDirectFallback = false;
+
       setLastPrompt({ prompt: promptText, imageBase64: img?.base64, imageMimeType: img?.mimeType });
       setStreaming(true);
       setStreamingText('');
@@ -509,6 +524,7 @@ export function WorkspaceView({
       setFallbackNotice(null);
       setStreamWarning(null);
       setStreamError(null);
+      setStreamingUsage(null);
       setStreamingSkillTrace([]);
       setLastTurnSkillTrace([]);
       setBuiltinOnlyTurnNotice(false);
@@ -623,10 +639,83 @@ export function WorkspaceView({
         if (!res.ok || !res.body) {
           const errText = await res.text();
           let msg = errText;
+          let errCode = '';
           try {
-            msg = JSON.parse(errText).error || msg;
+            const parsedErr = JSON.parse(errText) as { error?: string; code?: string };
+            msg = parsedErr.error || msg;
+            errCode = parsedErr.code || '';
           } catch {
             // Keep raw text
+          }
+          // When CARMEN is hosted remotely and local providers are disabled on the server,
+          // seamlessly fall back to Browser-Direct Ollama/LM Studio streaming from the user's machine.
+          const isLocalDisabled =
+            localKey &&
+            (localKey.provider === 'ollama' || localKey.provider === 'lmstudio') &&
+            (errCode === 'LOCAL_PROVIDER_DISABLED' ||
+              /dinonaktifkan|disabled|enable_local_providers/i.test(msg));
+          if (isLocalDisabled) {
+            usedBrowserDirectFallback = true;
+            const localBase =
+              (localKey.baseUrl || '').trim() ||
+              (localKey.provider === 'ollama' ? 'http://localhost:11434' : 'http://localhost:1234');
+            setStreamWarning(
+              locale === 'id'
+                ? 'Mode Browser-Direct: streaming langsung dari Ollama/LM Studio lokal Anda (chat tanpa tool workspace server).'
+                : 'Browser-Direct mode: streaming directly from your local Ollama/LM Studio (plain chat without server workspace tools).'
+            );
+            setStreamingTaskState('executing');
+            const priorMsgs = (data?.messages || []).slice(-12).map((m) => ({
+              role: (m.role === 'assistant' ? 'assistant' : 'user') as 'assistant' | 'user',
+              content: m.content,
+            }));
+            let directAcc = '';
+            let directIn = 0;
+            let directOut = 0;
+            for await (const chunk of streamBrowserLocalChat({
+              baseUrl: localBase,
+              model: activeModel.id,
+              messages: [...priorMsgs, { role: 'user', content: promptText }],
+              signal: abortController.signal,
+            })) {
+              resetIdleTimeout();
+              if (chunk.text) {
+                directAcc += chunk.text;
+                setStreamingText(directAcc);
+              }
+              if (chunk.tokensIn || chunk.tokensOut) {
+                directIn = chunk.tokensIn || directIn;
+                directOut = chunk.tokensOut || directOut;
+                setStreamingUsage({ tokensIn: directIn, tokensOut: directOut, estimatedCostUsd: 0 });
+              }
+            }
+            if (isMountedRef.current && directAcc.trim()) {
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      messages: [
+                        ...prev.messages,
+                        {
+                          id: `local_${Date.now()}`,
+                          projectId,
+                          role: 'assistant',
+                          content: directAcc,
+                          mode,
+                          toolEvents: [],
+                          provider: localKey.provider,
+                          model: activeModel.id,
+                          tokensIn: directIn || null,
+                          tokensOut: directOut || null,
+                          estimatedCostUsd: 0,
+                          createdAt: new Date().toISOString(),
+                        },
+                      ],
+                    }
+                  : prev
+              );
+            }
+            return;
           }
           if (res.status === 401) {
             notifyUnauthorized(msg || t.sessionMissing);
@@ -641,7 +730,175 @@ export function WorkspaceView({
         const decoder = new TextDecoder();
         let buffer = '';
         let currentEvent = '';
+        let dataLines: string[] = [];
         let streamDone = false;
+
+        const dispatchSsePayload = (eventName: string, payloadStr: string) => {
+          if (!payloadStr) return;
+          try {
+            const payload = JSON.parse(payloadStr);
+            if (eventName === 'text_delta' && payload.text) {
+              setStreamingText((prev) => prev + payload.text);
+            } else if (eventName === 'text_reset') {
+              setStreamingText(typeof payload.text === 'string' ? payload.text : '');
+            } else if (eventName === 'plan' && payload.steps) {
+              setStreamingPlan(payload as AgentPlanSummary);
+            } else if (eventName === 'usage') {
+              setStreamingUsage({
+                tokensIn: Number(payload.tokensIn) || 0,
+                tokensOut: Number(payload.tokensOut) || 0,
+                estimatedCostUsd:
+                  typeof payload.estimatedCostUsd === 'number' ? payload.estimatedCostUsd : undefined,
+              });
+            } else if (eventName === 'fallback' && payload.toModel) {
+              setStreamingText('');
+              setFallbackNotice(payload as FallbackEvent);
+            } else if (eventName === 'tool_event') {
+              const act = payload as ToolActionEvent;
+              setStreamingActions((prev) => {
+                const idx = prev.findIndex((x) => x.id === act.id);
+                if (idx >= 0) {
+                  const next = [...prev];
+                  next[idx] = act;
+                  return next;
+                }
+                return [...prev, act];
+              });
+              if (
+                (act.tool === 'write_file' ||
+                  act.tool === 'edit_file' ||
+                  act.tool === 'delete_file' ||
+                  act.tool === 'rollback_checkpoint') &&
+                act.status === 'success'
+              ) {
+                pendingFilesMutated = true;
+                scheduleFilesSync();
+                schedulePreviewReload();
+              }
+            } else if (eventName === 'skill_discovery') {
+              if (payload.disabled || payload.selectedCount === 0) {
+                setBuiltinOnlyTurnNotice(true);
+              }
+            } else if (eventName === 'skill_selected' && payload.skillName) {
+              const nextItem: SkillTurnTraceItem = {
+                skillName: String(payload.skillName),
+                reason: String(payload.reason || ''),
+                confidence: typeof payload.confidence === 'number' ? payload.confidence : undefined,
+                explicit: Boolean(payload.explicit),
+                status: 'running',
+              };
+              setStreamingSkillTrace((prev) => {
+                const exists = prev.some((x) => x.skillName === nextItem.skillName);
+                return exists
+                  ? prev.map((x) => (x.skillName === nextItem.skillName ? nextItem : x))
+                  : [...prev, nextItem];
+              });
+            } else if (eventName === 'skill_permission_required' && payload.skillName) {
+              const deniedItem: SkillTurnTraceItem = {
+                skillName: String(payload.skillName),
+                reason: String(payload.reason || ''),
+                status: 'denied',
+                missingPermissions: Array.isArray(payload.missingPermissions)
+                  ? (payload.missingPermissions as SkillPermission[])
+                  : [],
+              };
+              setStreamingSkillTrace((prev) => {
+                const exists = prev.some((x) => x.skillName === deniedItem.skillName);
+                return exists
+                  ? prev.map((x) => (x.skillName === deniedItem.skillName ? deniedItem : x))
+                  : [...prev, deniedItem];
+              });
+              setLastTurnSkillTrace((prev) => {
+                const exists = prev.some((x) => x.skillName === deniedItem.skillName);
+                return exists
+                  ? prev.map((x) => (x.skillName === deniedItem.skillName ? deniedItem : x))
+                  : [...prev, deniedItem];
+              });
+            } else if (eventName === 'skill_execution' && payload.skillName) {
+              const status: SkillTurnTraceItem['status'] =
+                payload.status === 'success'
+                  ? 'success'
+                  : payload.status === 'denied'
+                    ? 'denied'
+                    : payload.status === 'fallback' || payload.fallbackUsed
+                      ? 'fallback'
+                      : 'running';
+              const execItem: SkillTurnTraceItem = {
+                skillName: String(payload.skillName),
+                reason: String(payload.reason || ''),
+                status,
+                fallbackUsed: Boolean(payload.fallbackUsed),
+              };
+              setStreamingSkillTrace((prev) => {
+                const exists = prev.some((x) => x.skillName === execItem.skillName);
+                return exists
+                  ? prev.map((x) => (x.skillName === execItem.skillName ? { ...x, ...execItem } : x))
+                  : [...prev, execItem];
+              });
+              setLastTurnSkillTrace((prev) => {
+                const exists = prev.some((x) => x.skillName === execItem.skillName);
+                return exists
+                  ? prev.map((x) => (x.skillName === execItem.skillName ? { ...x, ...execItem } : x))
+                  : [...prev, execItem];
+              });
+            } else if (eventName === 'task_state' && payload.state) {
+              setStreamingTaskState(payload.state as AgentTaskState);
+              if (typeof payload.detail === 'string' && payload.detail.trim()) {
+                setStreamingStageTarget(payload.detail.trim());
+              }
+            } else if (eventName === 'verification_gate' && payload.status) {
+              setLastVerificationGate({
+                status: payload.status as VerificationGateSummary['status'],
+                passedChecks: Array.isArray(payload.passedChecks) ? payload.passedChecks.map(String) : [],
+                failedChecks: Array.isArray(payload.failedChecks) ? payload.failedChecks.map(String) : [],
+                stages:
+                  payload.stages && typeof payload.stages === 'object'
+                    ? {
+                        codeWritten: Boolean(payload.stages.codeWritten),
+                        compiled: Boolean(payload.stages.compiled),
+                        testsPassed: Boolean(payload.stages.testsPassed),
+                        previewRunning: Boolean(payload.stages.previewRunning),
+                        runtimeVerified: Boolean(payload.stages.runtimeVerified),
+                        deployed: Boolean(payload.stages.deployed),
+                      }
+                    : undefined,
+              });
+            } else if (eventName === 'status') {
+              if (payload.warning) {
+                setStreamWarning(payload.warning);
+              }
+              if (typeof payload.stage === 'string' && payload.stage) {
+                const stageMap: Record<string, AgentTaskState> = {
+                  thinking: 'planning',
+                  inspecting: 'planning',
+                  planning: 'planning',
+                  coding: 'executing',
+                  executing: 'executing',
+                  verifying: 'verifying',
+                  repairing: 'repairing',
+                  completed: 'completed',
+                  failed: 'failed',
+                  cancelled: 'cancelled',
+                };
+                const mappedStage = stageMap[payload.stage.toLowerCase()];
+                if (mappedStage) {
+                  setStreamingTaskState(mappedStage);
+                }
+              }
+              if (typeof payload.target === 'string' && payload.target.trim()) {
+                setStreamingStageTarget(payload.target.trim());
+              }
+            } else if (eventName === 'error' && payload.message) {
+              setStreamError(payload.message);
+            } else if (eventName === 'done') {
+              if (payload.filesMutated) {
+                pendingFilesMutated = true;
+              }
+            }
+          } catch {
+            // Ignore incomplete SSE chunks
+          }
+        };
 
         try {
           while (true) {
@@ -662,170 +919,25 @@ export function WorkspaceView({
 
             for (const rawLine of lines) {
               const line = rawLine.trimEnd();
-              if (line.startsWith('event:')) {
+              if (line === '') {
+                if (dataLines.length > 0) {
+                  dispatchSsePayload(currentEvent, dataLines.join('\n'));
+                  dataLines = [];
+                }
+                currentEvent = '';
+              } else if (line.startsWith('event:')) {
                 currentEvent = line.slice(6).trim();
               } else if (line.startsWith('data:')) {
-                const payloadStr = line.slice(5).trim();
-                if (!payloadStr) continue;
-                try {
-                  const payload = JSON.parse(payloadStr);
-                  if (currentEvent === 'text_delta' && payload.text) {
-                    setStreamingText((prev) => prev + payload.text);
-                  } else if (currentEvent === 'text_reset') {
-                    setStreamingText(typeof payload.text === 'string' ? payload.text : '');
-                  } else if (currentEvent === 'plan' && payload.steps) {
-                    setStreamingPlan(payload as AgentPlanSummary);
-                  } else if (currentEvent === 'fallback' && payload.toModel) {
-                    setStreamingText('');
-                    setFallbackNotice(payload as FallbackEvent);
-                  } else if (currentEvent === 'tool_event') {
-                    const act = payload as ToolActionEvent;
-                    setStreamingActions((prev) => {
-                      const idx = prev.findIndex((x) => x.id === act.id);
-                      if (idx >= 0) {
-                        const next = [...prev];
-                        next[idx] = act;
-                        return next;
-                      }
-                      return [...prev, act];
-                    });
-                    if (
-                      (act.tool === 'write_file' ||
-                        act.tool === 'edit_file' ||
-                        act.tool === 'delete_file' ||
-                        act.tool === 'rollback_checkpoint') &&
-                      act.status === 'success'
-                    ) {
-                      pendingFilesMutated = true;
-                      scheduleFilesSync();
-                      schedulePreviewReload();
-                    }
-                  } else if (currentEvent === 'skill_discovery') {
-                    if (payload.disabled || payload.selectedCount === 0) {
-                      setBuiltinOnlyTurnNotice(true);
-                    }
-                  } else if (currentEvent === 'skill_selected' && payload.skillName) {
-                    const nextItem: SkillTurnTraceItem = {
-                      skillName: String(payload.skillName),
-                      reason: String(payload.reason || ''),
-                      confidence: typeof payload.confidence === 'number' ? payload.confidence : undefined,
-                      explicit: Boolean(payload.explicit),
-                      status: 'running',
-                    };
-                    setStreamingSkillTrace((prev) => {
-                      const exists = prev.some((x) => x.skillName === nextItem.skillName);
-                      return exists
-                        ? prev.map((x) => (x.skillName === nextItem.skillName ? nextItem : x))
-                        : [...prev, nextItem];
-                    });
-                  } else if (currentEvent === 'skill_permission_required' && payload.skillName) {
-                    const deniedItem: SkillTurnTraceItem = {
-                      skillName: String(payload.skillName),
-                      reason: String(payload.reason || ''),
-                      status: 'denied',
-                      missingPermissions: Array.isArray(payload.missingPermissions)
-                        ? (payload.missingPermissions as SkillPermission[])
-                        : [],
-                    };
-                    setStreamingSkillTrace((prev) => {
-                      const exists = prev.some((x) => x.skillName === deniedItem.skillName);
-                      return exists
-                        ? prev.map((x) => (x.skillName === deniedItem.skillName ? deniedItem : x))
-                        : [...prev, deniedItem];
-                    });
-                    setLastTurnSkillTrace((prev) => {
-                      const exists = prev.some((x) => x.skillName === deniedItem.skillName);
-                      return exists
-                        ? prev.map((x) => (x.skillName === deniedItem.skillName ? deniedItem : x))
-                        : [...prev, deniedItem];
-                    });
-                  } else if (currentEvent === 'skill_execution' && payload.skillName) {
-                    const status: SkillTurnTraceItem['status'] =
-                      payload.status === 'success'
-                        ? 'success'
-                        : payload.status === 'denied'
-                          ? 'denied'
-                          : payload.status === 'fallback' || payload.fallbackUsed
-                            ? 'fallback'
-                            : 'running';
-                    const execItem: SkillTurnTraceItem = {
-                      skillName: String(payload.skillName),
-                      reason: String(payload.reason || ''),
-                      status,
-                      fallbackUsed: Boolean(payload.fallbackUsed),
-                    };
-                    setStreamingSkillTrace((prev) => {
-                      const exists = prev.some((x) => x.skillName === execItem.skillName);
-                      return exists
-                        ? prev.map((x) => (x.skillName === execItem.skillName ? { ...x, ...execItem } : x))
-                        : [...prev, execItem];
-                    });
-                    setLastTurnSkillTrace((prev) => {
-                      const exists = prev.some((x) => x.skillName === execItem.skillName);
-                      return exists
-                        ? prev.map((x) => (x.skillName === execItem.skillName ? { ...x, ...execItem } : x))
-                        : [...prev, execItem];
-                    });
-                  } else if (currentEvent === 'task_state' && payload.state) {
-                    setStreamingTaskState(payload.state as AgentTaskState);
-                    if (typeof payload.detail === 'string' && payload.detail.trim()) {
-                      setStreamingStageTarget(payload.detail.trim());
-                    }
-                  } else if (currentEvent === 'verification_gate' && payload.status) {
-                    setLastVerificationGate({
-                      status: payload.status as VerificationGateSummary['status'],
-                      passedChecks: Array.isArray(payload.passedChecks) ? payload.passedChecks.map(String) : [],
-                      failedChecks: Array.isArray(payload.failedChecks) ? payload.failedChecks.map(String) : [],
-                      stages:
-                        payload.stages && typeof payload.stages === 'object'
-                          ? {
-                              codeWritten: Boolean(payload.stages.codeWritten),
-                              compiled: Boolean(payload.stages.compiled),
-                              testsPassed: Boolean(payload.stages.testsPassed),
-                              previewRunning: Boolean(payload.stages.previewRunning),
-                              runtimeVerified: Boolean(payload.stages.runtimeVerified),
-                              deployed: Boolean(payload.stages.deployed),
-                            }
-                          : undefined,
-                    });
-                  } else if (currentEvent === 'status') {
-                    if (payload.warning) {
-                      setStreamWarning(payload.warning);
-                    }
-                    if (typeof payload.stage === 'string' && payload.stage) {
-                      const stageMap: Record<string, AgentTaskState> = {
-                        thinking: 'planning',
-                        inspecting: 'planning',
-                        planning: 'planning',
-                        coding: 'executing',
-                        executing: 'executing',
-                        verifying: 'verifying',
-                        repairing: 'repairing',
-                        completed: 'completed',
-                        failed: 'failed',
-                        cancelled: 'cancelled',
-                      };
-                      const mappedStage = stageMap[payload.stage.toLowerCase()];
-                      if (mappedStage) {
-                        setStreamingTaskState(mappedStage);
-                      }
-                    }
-                    if (typeof payload.target === 'string' && payload.target.trim()) {
-                      setStreamingStageTarget(payload.target.trim());
-                    }
-                  } else if (currentEvent === 'error' && payload.message) {
-                    setStreamError(payload.message);
-                  } else if (currentEvent === 'done') {
-                    if (payload.filesMutated) {
-                      pendingFilesMutated = true;
-                    }
-                  }
-                } catch {
-                  // Ignore incomplete SSE chunks
-                }
+                dataLines.push(line.slice(5).trimStart());
               }
             }
-            if (done) break;
+            if (done) {
+              if (dataLines.length > 0) {
+                dispatchSsePayload(currentEvent, dataLines.join('\n'));
+                dataLines = [];
+              }
+              break;
+            }
           }
         } finally {
           if (!streamDone) {
@@ -834,7 +946,7 @@ export function WorkspaceView({
           reader.releaseLock();
         }
       } catch (err) {
-        if (!isMountedRef.current) return;
+        if (!isMountedRef.current || activeStreamIdRef.current !== myStreamId) return;
         if (timedOut) {
           setStreamError(
             locale === 'id'
@@ -854,13 +966,15 @@ export function WorkspaceView({
         }
       } finally {
         if (idleTimeoutId !== null) window.clearTimeout(idleTimeoutId);
-        clearDebounceTimers();
         if (chatAbortRef.current === abortController) {
           chatAbortRef.current = null;
         }
-        if (isMountedRef.current) {
-          await loadWorkspace();
-          if (isMountedRef.current) {
+        if (isMountedRef.current && activeStreamIdRef.current === myStreamId) {
+          clearDebounceTimers();
+          if (!usedBrowserDirectFallback) {
+            await loadWorkspace();
+          }
+          if (isMountedRef.current && activeStreamIdRef.current === myStreamId) {
             if (pendingFilesMutated) {
               void handleRefreshPreview();
             }
@@ -868,14 +982,14 @@ export function WorkspaceView({
             setStreamingText('');
             setStreamingActions([]);
             setStreamingPlan(null);
-            setFallbackNotice(null);
+            setStreamingUsage(null);
             setStreamingTaskState('idle');
             setStreamingStageTarget(null);
           }
         }
       }
     },
-    [models, selectedModelKey, projectId, mode, skillModeOption, locale, t.sessionMissing, clearDebounceTimers, handleRefreshPreview, loadWorkspace]
+    [models, selectedModelKey, projectId, mode, skillModeOption, locale, t.sessionMissing, data?.messages, clearDebounceTimers, handleRefreshPreview, loadWorkspace]
   );
 
   const handleStopStream = useCallback(() => {
@@ -1049,7 +1163,7 @@ export function WorkspaceView({
       onSelectModelKey={onSelectModelKey}
       inputValue={chatInput}
       onInputChange={setChatInput}
-      attachedImage={attachedImage}
+      attachedImage={effectiveAttachedImage}
       onClearAttachedImage={() => setAttachedImage(null)}
       canRetry={Boolean(lastPrompt)}
       onRetry={() =>
@@ -1060,8 +1174,8 @@ export function WorkspaceView({
         })
       }
       onSend={(p) => {
-        const imgPayload = attachedImage
-          ? { base64: attachedImage.base64, mimeType: attachedImage.mimeType }
+        const imgPayload = effectiveAttachedImage
+          ? { base64: effectiveAttachedImage.base64, mimeType: effectiveAttachedImage.mimeType }
           : undefined;
         setAttachedImage(null);
         void handleSendPrompt(p, imgPayload);
@@ -1083,6 +1197,7 @@ export function WorkspaceView({
       streamingStageTarget={streamingStageTarget}
       lastVerificationGate={lastVerificationGate}
       agentActive={Boolean(data.agentActive)}
+      streamingUsage={streamingUsage}
     />
   );
 
@@ -1125,13 +1240,13 @@ export function WorkspaceView({
         const doubleQuoted = `"${trimmedOld}"`;
         const singleQuoted = `'${trimmedOld}'`;
         if (nextContent.includes(tagWrapped)) {
-          nextContent = nextContent.replace(tagWrapped, `>${patch.newText}<`);
+          nextContent = nextContent.replace(tagWrapped, () => `>${patch.newText}<`);
           mutated = true;
         } else if (nextContent.includes(doubleQuoted)) {
-          nextContent = nextContent.replace(doubleQuoted, `"${patch.newText.replace(/"/g, '\\"')}"`);
+          nextContent = nextContent.replace(doubleQuoted, () => `"${patch.newText!.replace(/"/g, '\\"')}"`);
           mutated = true;
         } else if (nextContent.includes(singleQuoted)) {
-          nextContent = nextContent.replace(singleQuoted, `'${patch.newText.replace(/'/g, "\\'")}'`);
+          nextContent = nextContent.replace(singleQuoted, () => `'${patch.newText!.replace(/'/g, "\\'")}'`);
           mutated = true;
         }
       }
@@ -1141,8 +1256,8 @@ export function WorkspaceView({
         (nextContent.includes(`className="${el.className}"`) || nextContent.includes(`class="${el.className}"`))
       ) {
         nextContent = nextContent
-          .replace(`className="${el.className}"`, `className="${safeNewClass}"`)
-          .replace(`class="${el.className}"`, `class="${safeNewClass}"`);
+          .replace(`className="${el.className}"`, () => `className="${safeNewClass}"`)
+          .replace(`class="${el.className}"`, () => `class="${safeNewClass}"`);
         mutated = true;
       }
 

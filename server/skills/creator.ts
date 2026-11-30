@@ -46,15 +46,22 @@ export function renderSkillMarkdownTemplate(input: Omit<CreateSkillDraftInput, '
       ? input.examples.map((ex) => `- ${ex}`).join('\n')
       : `- "/${cleanName} Terapkan pemeriksaan standar pada modul aktif"`;
 
+  const cleanYamlScalar = (s: string) => String(s || '').replace(/[\r\n]+/g, ' ').trim();
+  const cleanYamlItem = (s: string) => cleanYamlScalar(s).replace(/[[\],]/g, '');
+  const safeTags = tags.map(cleanYamlItem).filter(Boolean);
+  const safeTools = tools.map(cleanYamlItem).filter(Boolean);
+  const safePerms = perms.map(cleanYamlItem).filter(Boolean);
+  const safeTriggers = triggers.map(cleanYamlItem).filter(Boolean);
+
   return `---
 name: ${cleanName}
-description: ${input.description.trim()}
-category: ${input.category}
+description: ${cleanYamlScalar(input.description)}
+category: ${cleanYamlItem(input.category)}
 version: 1.0.0
-tags: [${tags.join(', ')}]
-tools: [${tools.join(', ')}]
-permissions: [${perms.join(', ')}]
-triggers: [${triggers.join(', ')}]
+tags: [${safeTags.join(', ')}]
+tools: [${safeTools.join(', ')}]
+permissions: [${safePerms.join(', ')}]
+triggers: [${safeTriggers.join(', ')}]
 dependencies: []
 conflicts: []
 execution_mode: ${input.executionMode === 'parallel-safe' ? 'parallel-safe' : 'sequential'}

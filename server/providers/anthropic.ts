@@ -87,16 +87,19 @@ export function buildAnthropicMessages(
 
     const role: 'user' | 'assistant' = m.role === 'assistant' ? 'assistant' : 'user';
     if (m.imageBase64 && m.imageMimeType) {
-      pushMessage(role, [
+      const blocks: Array<Record<string, unknown>> = [
         {
           type: 'image',
           source: { type: 'base64', media_type: m.imageMimeType, data: m.imageBase64 },
         },
-        { type: 'text', text: m.content },
-      ]);
+      ];
+      if (m.content && m.content.trim()) {
+        blocks.push({ type: 'text', text: m.content });
+      }
+      pushMessage(role, blocks);
       continue;
     }
-    pushMessage(role, m.content);
+    pushMessage(role, m.content || ' ');
   }
 
   return out;
@@ -119,6 +122,9 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
+
+// Per-model max_tokens limits discovered from HTTP 400 responses (avoids one wasted retry every turn)
+const learnedMaxTokens = new Map<string, number>();
 
 export class AnthropicAdapter implements ProviderAdapter {
   readonly id = 'anthropic' as const;
@@ -225,25 +231,32 @@ export class AnthropicAdapter implements ProviderAdapter {
     const mappedMessages = buildAnthropicMessages(messages);
 
     const caps = this.capabilities(modelId);
-    const maxTokens =
+    const learnedLimit = learnedMaxTokens.get(modelId);
+    const catalogMax =
       typeof caps.maxOutput === 'number' && caps.maxOutput >= 1024
         ? caps.maxOutput
         : DEFAULT_ANTHROPIC_MAX_TOKENS;
+    const maxTokens = learnedLimit ? Math.min(catalogMax, learnedLimit) : catalogMax;
 
     const payload: Record<string, unknown> = {
       model: modelId,
       max_tokens: maxTokens,
       stream: true,
-      system: systemPrompt,
+      // Prompt caching: system prompt prefix is stable across agent steps
+      system: systemPrompt
+        ? [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }]
+        : undefined,
       messages: mappedMessages,
     };
 
     if (tools && tools.length > 0) {
-      payload.tools = tools.map((t) => ({
+      const toolDefs: Array<Record<string, unknown>> = tools.map((t) => ({
         name: t.name,
         description: t.description,
         input_schema: t.parameters,
       }));
+      toolDefs[toolDefs.length - 1].cache_control = { type: 'ephemeral' };
+      payload.tools = toolDefs;
     }
 
     let res: Response | null = null;
@@ -298,6 +311,11 @@ export class AnthropicAdapter implements ProviderAdapter {
         const currentMax = Number(payload.max_tokens);
         if (Number.isFinite(serverLimit) && serverLimit >= 1024 && serverLimit < currentMax) {
           adjustedMaxTokens = true;
+          if (learnedMaxTokens.size >= 200) {
+            const oldest = learnedMaxTokens.keys().next().value;
+            if (oldest !== undefined) learnedMaxTokens.delete(oldest);
+          }
+          learnedMaxTokens.set(modelId, serverLimit);
           payload.max_tokens = serverLimit;
           continue;
         }
@@ -326,6 +344,8 @@ export class AnthropicAdapter implements ProviderAdapter {
     let activeToolJson = '';
     let tokensIn = 0;
     let tokensOut = 0;
+    let cacheReadTokens = 0;
+    let cacheCreationTokens = 0;
     let streamDone = false;
 
     try {
@@ -353,7 +373,9 @@ export class AnthropicAdapter implements ProviderAdapter {
           try {
             const evt = JSON.parse(dataStr);
             if (evt.type === 'message_start' && evt.message?.usage) {
-              tokensIn = evt.message.usage.input_tokens || 0;
+              cacheReadTokens = evt.message.usage.cache_read_input_tokens || 0;
+              cacheCreationTokens = evt.message.usage.cache_creation_input_tokens || 0;
+              tokensIn = (evt.message.usage.input_tokens || 0) + cacheReadTokens + cacheCreationTokens;
             } else if (evt.type === 'content_block_start' && evt.content_block?.type === 'tool_use') {
               activeToolId = evt.content_block.id;
               activeToolName = evt.content_block.name;
@@ -452,7 +474,13 @@ export class AnthropicAdapter implements ProviderAdapter {
     }
 
     if (tokensIn || tokensOut) {
-      yield { type: 'usage', tokensIn, tokensOut };
+      yield {
+        type: 'usage',
+        tokensIn,
+        tokensOut,
+        ...(cacheReadTokens ? { cacheReadTokens } : {}),
+        ...(cacheCreationTokens ? { cacheCreationTokens } : {}),
+      };
     }
     yield { type: 'done' };
   }

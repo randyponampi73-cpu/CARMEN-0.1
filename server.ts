@@ -519,6 +519,9 @@ const cleanupTimer = setInterval(() => {
       if (now > v.resetAt) bucket.delete(k);
     }
   }
+  for (const [k, v] of loginFailureBuckets.entries()) {
+    if (now > v.resetAt) loginFailureBuckets.delete(k);
+  }
   void import('./server/db').then((m) => m.cleanupExpiredSessionsAsync()).catch(() => {});
 }, 5 * 60_000);
 cleanupTimer.unref();
@@ -1314,7 +1317,7 @@ function cleanupProjectArtifactsBestEffort(projectId: string): void {
   }
 }
 
-app.delete('/api/auth/account', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+app.delete('/api/auth/account', authRateLimiter, requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const u = req.user!;
   const { password } = req.body as { password?: unknown };
   if (typeof password !== 'string' || !password) {
@@ -2082,77 +2085,82 @@ app.get('/api/providers/models', requireAuth, asyncHandler(async (req: AuthedReq
   const allModels: ProviderModel[] = [];
   const warnings: string[] = [];
 
-  for (const row of rows) {
-    const keyId = String(row.id);
-    if (!forceRefresh) {
-      const cached = getCachedModels(keyId);
-      if (cached) {
-        allModels.push(...cached);
-        continue;
+  const perRowModels = await Promise.all(
+    rows.map(async (row) => {
+      const rowModels: ProviderModel[] = [];
+      const keyId = String(row.id);
+      if (!forceRefresh) {
+        const cached = getCachedModels(keyId);
+        if (cached) {
+          rowModels.push(...cached);
+          return rowModels;
+        }
       }
-    }
 
-    let config: ProviderAdapterConfig;
-    try {
-      config = resolveAdapterConfigFromRow(row);
-    } catch (err) {
-      warnings.push(`${String(row.label)}: ${err instanceof Error ? err.message : MASTER_KEY_MISSING_ERROR}`);
-      continue;
-    }
-    const adapter = getProviderAdapter(config.provider);
-    try {
-      const list = await adapter.listModels(config);
-      setCachedModels(keyId, list);
-      allModels.push(...list);
-    } catch (err) {
-      const msg = scrubSecrets(err instanceof Error ? err.message : String(err), getSecretsToScrub(config));
-      warnings.push(`${config.label}: ${msg}`);
-      if (config.provider === 'custom' && config.customModels?.length) {
-        const { tier } = resolveModelTier({ provider: 'custom', tierDeclared: config.tierDeclared });
-        for (const mid of config.customModels) {
-          allModels.push({
-            id: mid,
-            name: mid,
-            provider: 'custom',
-            providerKeyId: keyId,
-            providerLabel: config.label,
-            tier,
-            toolCalling: config.supportsTools ?? 'unknown',
-            vision: config.supportsVision ?? 'unknown',
-            maxContext: 'unknown',
-            maxOutput: 'unknown',
-            source: 'manual',
-            lastVerified: new Date().toISOString().slice(0, 10),
-          });
-        }
-      } else {
-        const fallbackEntries = loadModelCatalog().filter((e) => e.provider === config.provider);
-        for (const entry of fallbackEntries) {
-          const { tier, tierNote } = resolveModelTier({
-            provider: config.provider,
-            tierDeclared: config.tierDeclared,
-            catalogEntry: entry,
-          });
-          allModels.push({
-            id: entry.modelId,
-            name: entry.name,
-            provider: config.provider,
-            providerKeyId: keyId,
-            providerLabel: config.label,
-            tier,
-            tierNote,
-            toolCalling: entry.toolCalling,
-            vision: entry.vision,
-            maxContext: entry.maxContext,
-            maxOutput: entry.maxOutput,
-            source: entry.source,
-            lastVerified: entry.lastVerified,
-            isNonChat: isNonChatModel(entry.modelId, entry.name),
-          });
+      let config: ProviderAdapterConfig;
+      try {
+        config = resolveAdapterConfigFromRow(row);
+      } catch (err) {
+        warnings.push(`${String(row.label)}: ${err instanceof Error ? err.message : MASTER_KEY_MISSING_ERROR}`);
+        return rowModels;
+      }
+      const adapter = getProviderAdapter(config.provider);
+      try {
+        const list = await adapter.listModels(config);
+        setCachedModels(keyId, list);
+        rowModels.push(...list);
+      } catch (err) {
+        const msg = scrubSecrets(err instanceof Error ? err.message : String(err), getSecretsToScrub(config));
+        warnings.push(`${config.label}: ${msg}`);
+        if (config.provider === 'custom' && config.customModels?.length) {
+          const { tier } = resolveModelTier({ provider: 'custom', tierDeclared: config.tierDeclared });
+          for (const mid of config.customModels) {
+            rowModels.push({
+              id: mid,
+              name: mid,
+              provider: 'custom',
+              providerKeyId: keyId,
+              providerLabel: config.label,
+              tier,
+              toolCalling: config.supportsTools ?? 'unknown',
+              vision: config.supportsVision ?? 'unknown',
+              maxContext: 'unknown',
+              maxOutput: 'unknown',
+              source: 'manual',
+              lastVerified: new Date().toISOString().slice(0, 10),
+            });
+          }
+        } else {
+          const fallbackEntries = loadModelCatalog().filter((e) => e.provider === config.provider);
+          for (const entry of fallbackEntries) {
+            const { tier, tierNote } = resolveModelTier({
+              provider: config.provider,
+              tierDeclared: config.tierDeclared,
+              catalogEntry: entry,
+            });
+            rowModels.push({
+              id: entry.modelId,
+              name: entry.name,
+              provider: config.provider,
+              providerKeyId: keyId,
+              providerLabel: config.label,
+              tier,
+              tierNote,
+              toolCalling: entry.toolCalling,
+              vision: entry.vision,
+              maxContext: entry.maxContext,
+              maxOutput: entry.maxOutput,
+              source: entry.source,
+              lastVerified: entry.lastVerified,
+              isNonChat: isNonChatModel(entry.modelId, entry.name),
+            });
+          }
         }
       }
-    }
-  }
+      return rowModels;
+    })
+  );
+  for (const rm of perRowModels) allModels.push(...rm);
 
   const platformEntries = listAvailablePlatformFallbackProviders();
   const virtualConfigs: ProviderAdapterConfig[] = [];
@@ -2729,7 +2737,9 @@ app.post('/api/projects/import-zip', requireAuth, importRateLimiter, importZipJs
       return res.status(400).json({ error: 'ZIP tidak berisi file proyek yang valid.' });
     }
 
-    const importBytes = textFiles.reduce((sum, f) => sum + Buffer.byteLength(f.content, 'utf8'), 0);
+    const importBytes =
+      textFiles.reduce((sum, f) => sum + Buffer.byteLength(f.content, 'utf8'), 0) +
+      binaryFiles.reduce((sum, f) => sum + f.buffer.length, 0);
     const storageQuota = await checkUserStorageQuota(req.user!.id, importBytes);
     if (!storageQuota.ok) {
       return res.status(413).json({ error: storageQuota.error, code: 'STORAGE_QUOTA_EXCEEDED' });
@@ -3121,14 +3131,22 @@ app.delete('/api/projects/:id/files', requireAuth, requireProjectOwner, asyncHan
   return res.json({ ok: true });
 }));
 
+// Projects whose chat turn is between admission and runAgentTurn's own session registration.
+// Reserved synchronously so two concurrent /chat requests cannot both pass the 409 guard.
+const chatAdmittingProjects = new Set<string>();
+
 app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLimiter, chatJsonParser, normalizeJsonBody, asyncHandler(async (req: AuthedRequest, res) => {
   // A3: Reject concurrent chat turns on the same project explicitly with HTTP 409
-  if (hasActiveSession(req.params.id)) {
+  if (hasActiveSession(req.params.id) || chatAdmittingProjects.has(req.params.id)) {
     return res.status(409).json({
       error: 'Sesi AI sedang berjalan untuk proyek ini. Tunggu hingga selesai atau klik Hentikan terlebih dahulu.',
       code: 'AGENT_SESSION_ACTIVE',
     });
   }
+  const chatAdmissionProjectId = req.params.id;
+  chatAdmittingProjects.add(chatAdmissionProjectId);
+  res.once('close', () => chatAdmittingProjects.delete(chatAdmissionProjectId));
+  res.once('finish', () => chatAdmittingProjects.delete(chatAdmissionProjectId));
 
   const {
     prompt,
@@ -3200,6 +3218,15 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
   }
 
   let adapterConfig: ProviderAdapterConfig | null = null;
+  const localProviderKeyless =
+    Boolean(localProviderConfig) &&
+    typeof localProviderConfig === 'object' &&
+    isLocalProviderId(localProviderConfig.provider) &&
+    !(typeof localProviderConfig.apiKey === 'string' && localProviderConfig.apiKey.trim());
+  if (localProviderKeyless && localProviderConfig) {
+    // Keyless Ollama / LM Studio: synthesize a sentinel key (never sent upstream, see buildLocalHeaders)
+    localProviderConfig.apiKey = `${localProviderConfig.provider}-local`;
+  }
   if (localProviderConfig && typeof localProviderConfig === 'object' && typeof localProviderConfig.apiKey === 'string' && localProviderConfig.apiKey.trim()) {
     if (
       !localProviderConfig.provider ||
@@ -3979,6 +4006,7 @@ app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, require
           .join('\n\n');
 
         let hadError = false;
+        let verifyFailed = false;
         let lastErr = '';
         let buildRan = false;
         let buildOk = false;
@@ -4002,6 +4030,15 @@ app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, require
               const msg = typeof p.message === 'string' ? p.message : typeof p.error === 'string' ? p.error : '';
               if (msg) lastErr = msg;
             }
+            if (event === 'verification_gate' && payload && typeof payload === 'object') {
+              const p = payload as { status?: string; failedChecks?: string[] };
+              if (p.status === 'verified_fail') {
+                verifyFailed = true;
+                if (!lastErr && Array.isArray(p.failedChecks) && p.failedChecks.length > 0) {
+                  lastErr = `Verifikasi gagal: ${p.failedChecks.join(', ')}`;
+                }
+              }
+            }
             if (event === 'tool_event' && payload && typeof payload === 'object') {
               const p = payload as { tool?: string; status?: string };
               if (p.status === 'success' || p.status === 'error') {
@@ -4018,10 +4055,22 @@ app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, require
           },
         });
 
+        if (adapterConfig.providerKeyId.startsWith('key_platform_')) {
+          const usedTokens = (saved.tokensIn || 0) + (saved.tokensOut || 0);
+          await recordSharedKeyCompletionUsage(
+            req.user!.id,
+            usedTokens,
+            saved.estimatedCostUsd || 0,
+            new Date(),
+            0
+          ).catch(() => {});
+        }
+
+        const taskOk = !hadError && !verifyFailed;
         return {
-          ok: !hadError,
+          ok: taskOk,
           summary: (saved.content || `Tugas "${task.title}" selesai dijalankan.`).slice(0, 800),
-          error: hadError ? lastErr || 'Eksekusi agen gagal.' : undefined,
+          error: taskOk ? undefined : lastErr || (verifyFailed ? 'Verifikasi tugas workflow gagal.' : 'Eksekusi agen gagal.'),
           buildRan,
           buildOk,
           testRan,
@@ -5662,7 +5711,10 @@ export function removeStyle(id) {
     void viteServer?.close().catch(() => {});
     clearInterval(cleanupTimer);
     server.closeIdleConnections?.();
+    let backendsClosing = false;
     const closeBackendsAndExit = () => {
+      if (backendsClosing) return;
+      backendsClosing = true;
       void Promise.allSettled([
         closeSharedQuotaRedis(),
         closeRateLimiterRedis(),

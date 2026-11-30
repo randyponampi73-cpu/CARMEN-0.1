@@ -44,7 +44,7 @@ services:
     image: redis:7-alpine
     profiles: ["redis"]
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     volumes:
       - redis_data:/data
     healthcheck:
@@ -58,6 +58,8 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
       - seccomp=./docker/seccomp-unshare.json
@@ -66,21 +68,26 @@ services:
       PORT: 8080
       APP_URL: ${APP_URL:-https://localhost}
       PREVIEW_ORIGIN: ${PREVIEW_ORIGIN:-}
+      CARMEN_TRUST_PROXY: ${CARMEN_TRUST_PROXY:-1}
       ENCRYPTION_SECRET: ${ENCRYPTION_SECRET:?Set ENCRYPTION_SECRET (32+ random chars)}
       CARMEN_MASTER_KEY: ${CARMEN_MASTER_KEY:-}
       SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET (32+ random chars)}
+      PREVIEW_TOKEN_SECRET: ${PREVIEW_TOKEN_SECRET:-}
       CARMEN_DB_PATH: /app/data/carmen.db
       CARMEN_DB_DRIVER: ${CARMEN_DB_DRIVER:-sqlite}
       DATABASE_URL: ${DATABASE_URL:-}
+      DIRECT_URL: ${DIRECT_URL:-}
+      PGSSLMODE: ${PGSSLMODE:-}
       PG_POOL_MAX: ${PG_POOL_MAX:-20}
       PG_IDLE_TIMEOUT_MS: ${PG_IDLE_TIMEOUT_MS:-30000}
-      PGBOUNCER_ENABLED: ${PGBOUNCER_ENABLED:-true}
+      PGBOUNCER_ENABLED: ${PGBOUNCER_ENABLED:-false}
       PGBOUNCER_POOL_MODE: ${PGBOUNCER_POOL_MODE:-transaction}
       REDIS_URL: ${REDIS_URL:-}
       SANDBOX_MAX_CPU: ${SANDBOX_MAX_CPU:-0.5}
       SANDBOX_MAX_MEMORY_MB: ${SANDBOX_MAX_MEMORY_MB:-512}
       PREVIEW_IDLE_TIMEOUT_MS: ${PREVIEW_IDLE_TIMEOUT_MS:-900000}
       PREVIEW_MAX_CONCURRENT_PER_USER: ${PREVIEW_MAX_CONCURRENT_PER_USER:-3}
+      CARMEN_LOCAL_PROVIDER_ALLOWLIST: ${CARMEN_LOCAL_PROVIDER_ALLOWLIST:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}

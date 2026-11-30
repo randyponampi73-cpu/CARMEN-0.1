@@ -54,7 +54,7 @@ export interface ChatStreamRequest {
 export type StreamEvent =
   | { type: 'text_delta'; text: string }
   | { type: 'tool_call'; id: string; name: string; arguments: Record<string, unknown>; thoughtSignature?: string }
-  | { type: 'usage'; tokensIn: number; tokensOut: number }
+  | { type: 'usage'; tokensIn: number; tokensOut: number; cacheReadTokens?: number; cacheCreationTokens?: number }
   | { type: 'truncated'; reason?: string }
   | { type: 'error'; code: ProviderErrorCode; message: string }
   | { type: 'done' };

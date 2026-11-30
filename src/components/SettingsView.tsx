@@ -11,7 +11,7 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { resolveModelIdentity } from '../../shared/modelIdentity';
 import {
   COPY,
@@ -20,6 +20,7 @@ import {
   formatCompactNumber,
 } from '../i18n';
 import { api, loadLocalOnlyKeys, removeLocalOnlyKey, saveLocalOnlyKey, updateLocalOnlyKey } from '../lib/api';
+import { testBrowserLocalConnection } from '../lib/browserLocalOllama';
 import { isEncryptedIndexedDbVaultSupported } from '../lib/localKeyVault';
 import { ACCENT_PRESETS } from '../lib/theme';
 import type {
@@ -37,6 +38,8 @@ import { ConfirmDialog, ModalShell } from './ConfirmDialog';
 import { CustomSelect, isModelNonChat, ModelSelect } from './CustomSelect';
 import { ModelCreatorLogo, ProviderLogo } from './ModelIdentityBadge';
 import { ProviderBadge, TierBadge } from './ProviderBadge';
+
+const LOCAL_DEFAULT_URL = { ollama: 'http://localhost:11434', lmstudio: 'http://localhost:1234' } as const;
 
 interface SettingsViewProps {
   user: UserProfile;
@@ -67,7 +70,8 @@ export function SettingsView({
   onUpdateProfile,
   onDeleteAccount,
 }: SettingsViewProps) {
-  const t = COPY[user.locale];
+  const locale = user.locale;
+  const t = COPY[locale];
   const [tab, setTab] = useState<SettingsTab>('providers');
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
@@ -111,6 +115,50 @@ export function SettingsView({
   const [deleteConfirm, setDeleteConfirm] = useState('');
   const [deletePassword, setDeletePassword] = useState('');
 
+  const isLocalProvider = formProvider === 'ollama' || formProvider === 'lmstudio';
+  const effectiveApiKey = (): string => {
+    const k = formApiKey.trim();
+    return isLocalProvider && !k ? `${formProvider}-local` : k;
+  };
+  const [localHealth, setLocalHealth] = useState<{
+    key: string;
+    enabled: boolean;
+    status: string;
+    message?: string;
+  } | null>(null);
+  const localHealthKey = modalMode && isLocalProvider ? `${formProvider}::${formBaseUrl.trim()}` : '';
+
+  useEffect(() => {
+    if (!localHealthKey) return;
+    let cancelled = false;
+    void api
+      .getLocalProviderHealth(formProvider as 'ollama' | 'lmstudio', formBaseUrl.trim() || undefined)
+      .then((res) => {
+        if (cancelled) return;
+        const first = res.providers?.[0];
+        setLocalHealth({
+          key: localHealthKey,
+          enabled: Boolean(res.enabled),
+          status: res.enabled ? (first?.status || 'unknown') : 'server_disabled',
+          message: res.message || first?.error,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLocalHealth({ key: localHealthKey, enabled: false, status: 'offline' });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [localHealthKey, formProvider, formBaseUrl]);
+
+  const effectiveLocalHealth = !localHealthKey
+    ? null
+    : localHealth && localHealth.key === localHealthKey
+      ? { loading: false, enabled: localHealth.enabled, status: localHealth.status, message: localHealth.message }
+      : { loading: true, enabled: false, status: 'checking' };
+
   const selectedModalProviderMeta = useMemo(
     () => PROVIDER_CATALOG_META.find((p) => p.id === formProvider),
     [formProvider]
@@ -151,8 +199,20 @@ export function SettingsView({
     setFormProvider(provider);
     setFormLabel(meta?.name || provider);
     setFormApiKey('');
-    setFormBaseUrl(provider === 'coarena' ? 'https://coarena.ai/api/v1' : '');
-    setFormTier(provider === 'groq' || provider === 'gemini' || provider === 'coarena' ? 'unknown' : 'paid');
+    setFormBaseUrl(
+      provider === 'coarena'
+        ? 'https://coarena.ai/api/v1'
+        : provider === 'ollama' || provider === 'lmstudio'
+          ? LOCAL_DEFAULT_URL[provider]
+          : ''
+    );
+    setFormTier(
+      provider === 'ollama' || provider === 'lmstudio'
+        ? 'free'
+        : provider === 'groq' || provider === 'gemini' || provider === 'coarena'
+          ? 'unknown'
+          : 'paid'
+    );
     setFormLocalOnly(false);
     setFormError(null);
     setFormTestResult(null);
@@ -211,9 +271,9 @@ export function SettingsView({
       const res = await api.testEphemeralKey({
         provider: formProvider,
         label: formLabel || formProvider,
-        apiKey: formApiKey,
+        apiKey: effectiveApiKey(),
         tierDeclared: formTier,
-        baseUrl: formProvider === 'custom' || formProvider === 'coarena' ? formBaseUrl.trim() || undefined : undefined,
+        baseUrl: formProvider === 'custom' || formProvider === 'coarena' || isLocalProvider ? formBaseUrl.trim() || undefined : undefined,
         authHeader: formProvider === 'custom' ? formAuthHeader : undefined,
         chatPath: formProvider === 'custom' ? formChatPath : undefined,
         customModels:
@@ -222,8 +282,43 @@ export function SettingsView({
             : undefined,
         extraHeaders,
       });
+      if (!res.ok && isLocalProvider) {
+        const directUrl = formBaseUrl.trim() || LOCAL_DEFAULT_URL[formProvider as 'ollama' | 'lmstudio'];
+        const direct = await testBrowserLocalConnection(directUrl);
+        if (direct.ok) {
+          setFormTestResult({
+            ok: true,
+            message:
+              locale === 'id'
+                ? `${direct.message.id} (Terhubung langsung dari browser — aktifkan mode Local-Only bila CARMEN berjalan remote.)`
+                : `${direct.message.en} (Connected directly from browser — enable Local-Only mode when CARMEN is hosted remotely.)`,
+          });
+          return;
+        }
+        setFormTestResult({
+          ok: false,
+          message: `${res.message} — ${direct.message[locale]}`,
+        });
+        return;
+      }
       setFormTestResult({ ok: res.ok, message: res.message });
     } catch (err) {
+      if (isLocalProvider) {
+        const directUrl = formBaseUrl.trim() || LOCAL_DEFAULT_URL[formProvider as 'ollama' | 'lmstudio'];
+        const direct = await testBrowserLocalConnection(directUrl);
+        if (direct.ok) {
+          setFormTestResult({
+            ok: true,
+            message:
+              locale === 'id'
+                ? `${direct.message.id} (Mode Browser-Direct aktif.)`
+                : `${direct.message.en} (Browser-Direct mode active.)`,
+          });
+          return;
+        }
+        setFormTestResult({ ok: false, message: direct.message[locale] });
+        return;
+      }
       setFormTestResult({ ok: false, message: err instanceof Error ? err.message : t.providerTestFail });
     } finally {
       setBusyKeyId(null);
@@ -256,9 +351,9 @@ export function SettingsView({
         if (editingKey.localOnly) {
           const persistRes = await updateLocalOnlyKey(editingKey.id, {
             label: formLabel.trim() || editingKey.label,
-            apiKey: formApiKey.trim(),
+            apiKey: effectiveApiKey(),
             tierDeclared: formTier,
-            baseUrl: formProvider === 'custom' || formProvider === 'coarena' ? formBaseUrl.trim() || undefined : undefined,
+            baseUrl: formProvider === 'custom' || formProvider === 'coarena' || isLocalProvider ? formBaseUrl.trim() || undefined : undefined,
             authHeader: formProvider === 'custom' ? formAuthHeader.trim() : undefined,
             chatPath: formProvider === 'custom' ? formChatPath.trim() : undefined,
             customModels: parsedCustomModels,
@@ -269,9 +364,9 @@ export function SettingsView({
         } else {
           await api.updateKey(editingKey.id, {
             label: formLabel.trim() || editingKey.label,
-            apiKey: formApiKey.trim(),
+            apiKey: effectiveApiKey(),
             tierDeclared: formTier,
-            baseUrl: formProvider === 'custom' || formProvider === 'coarena' ? formBaseUrl.trim() || undefined : undefined,
+            baseUrl: formProvider === 'custom' || formProvider === 'coarena' || isLocalProvider ? formBaseUrl.trim() || undefined : undefined,
             authHeader: formProvider === 'custom' ? formAuthHeader.trim() : undefined,
             chatPath: formProvider === 'custom' ? formChatPath.trim() : undefined,
             customModels: parsedCustomModels,
@@ -280,7 +375,7 @@ export function SettingsView({
           });
         }
       } else if (formLocalOnly) {
-        const trimmedApiKey = formApiKey.trim();
+        const trimmedApiKey = effectiveApiKey();
         const localId = `key_local_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
         const persistRes = await saveLocalOnlyKey({
           id: localId,
@@ -289,7 +384,7 @@ export function SettingsView({
           apiKey: trimmedApiKey,
           keyLast4: trimmedApiKey.slice(-4),
           tierDeclared: formTier,
-          baseUrl: formProvider === 'custom' || formProvider === 'coarena' ? formBaseUrl.trim() || undefined : undefined,
+          baseUrl: formProvider === 'custom' || formProvider === 'coarena' || isLocalProvider ? formBaseUrl.trim() || undefined : undefined,
           authHeader: formProvider === 'custom' ? formAuthHeader.trim() : undefined,
           chatPath: formProvider === 'custom' ? formChatPath.trim() : undefined,
           customModels: parsedCustomModels,
@@ -302,9 +397,9 @@ export function SettingsView({
         await api.addKey({
           provider: formProvider,
           label: formLabel.trim() || fallbackDefaultLabel,
-          apiKey: formApiKey.trim(),
+          apiKey: effectiveApiKey(),
           tierDeclared: formTier,
-          baseUrl: formProvider === 'custom' || formProvider === 'coarena' ? formBaseUrl.trim() || undefined : undefined,
+          baseUrl: formProvider === 'custom' || formProvider === 'coarena' || isLocalProvider ? formBaseUrl.trim() || undefined : undefined,
           authHeader: formProvider === 'custom' ? formAuthHeader.trim() : undefined,
           chatPath: formProvider === 'custom' ? formChatPath.trim() : undefined,
           customModels: parsedCustomModels,
@@ -1170,7 +1265,56 @@ export function SettingsView({
             </div>
           )}
 
-          {modalMode === 'custom' && (
+          {isLocalProvider && (
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label htmlFor="prov-local-baseurl" className="block text-[12px] font-medium text-[var(--text-muted)]">
+                  {t.localBaseUrlLabel}
+                </label>
+                {effectiveLocalHealth && (
+                  <span
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] border text-[11px] font-medium ${
+                      effectiveLocalHealth.loading
+                        ? 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-muted)]'
+                        : effectiveLocalHealth.status === 'healthy'
+                          ? 'border-[var(--success)]/40 bg-[var(--success-soft)] text-[var(--success-text)]'
+                          : effectiveLocalHealth.status === 'server_disabled'
+                            ? 'border-[var(--warning)]/40 bg-[var(--surface-2)] text-[var(--warning-text)]'
+                            : 'border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {effectiveLocalHealth.loading
+                      ? locale === 'id'
+                        ? 'Memeriksa server...'
+                        : 'Checking server...'
+                      : effectiveLocalHealth.status === 'healthy'
+                        ? locale === 'id'
+                          ? 'Server: Terhubung'
+                          : 'Server: Healthy'
+                        : effectiveLocalHealth.status === 'server_disabled'
+                          ? locale === 'id'
+                            ? 'Server: Nonaktif (Mode Browser-Direct tersedia)'
+                            : 'Server: Disabled (Browser-Direct available)'
+                          : locale === 'id'
+                            ? 'Server: Offline'
+                            : 'Server: Offline'}
+                  </span>
+                )}
+              </div>
+              <input
+                id="prov-local-baseurl"
+                type="url"
+                required
+                value={formBaseUrl}
+                onChange={(e) => setFormBaseUrl(e.target.value)}
+                placeholder={LOCAL_DEFAULT_URL[formProvider as 'ollama' | 'lmstudio']}
+                className="w-full h-8 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-2.5 text-[13px] font-mono text-[var(--text)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-[var(--text-muted)]">{t.localCorsHint}</p>
+            </div>
+          )}
+
+          {formProvider === 'custom' && (
             <>
               <div>
                 <label htmlFor="prov-baseurl" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
@@ -1283,12 +1427,12 @@ export function SettingsView({
 
           <div>
             <label htmlFor="prov-apikey" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
-              API Key
+              {isLocalProvider ? t.localApiKeyOptionalLabel : 'API Key'}
             </label>
             <input
               id="prov-apikey"
               type="password"
-              required
+              required={!isLocalProvider}
               autoComplete="off"
               spellCheck={false}
               value={formApiKey}
@@ -1356,7 +1500,7 @@ export function SettingsView({
             </button>
             <button
               type="button"
-              disabled={!formApiKey.trim() || busyKeyId === 'form-test' || busyKeyId === 'form-save'}
+              disabled={(!formApiKey.trim() && !isLocalProvider) || busyKeyId === 'form-test' || busyKeyId === 'form-save'}
               onClick={() => void handleTestFormKey()}
               className="h-8 px-3 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:border-[var(--text-muted)] text-[13px] font-medium text-[var(--text)] disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
             >
@@ -1365,7 +1509,7 @@ export function SettingsView({
             </button>
             <button
               type="submit"
-              disabled={!formApiKey.trim() || busyKeyId === 'form-save'}
+              disabled={(!formApiKey.trim() && !isLocalProvider) || busyKeyId === 'form-save'}
               className="h-8 px-4 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[13px] font-medium flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
             >
               {busyKeyId === 'form-save' && <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />}

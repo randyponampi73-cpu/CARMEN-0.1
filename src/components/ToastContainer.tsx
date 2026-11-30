@@ -38,7 +38,7 @@ export function ToastContainer({ toasts, closeLabel, onDismiss, onOpenProject }:
               <div className="text-[12px] text-[var(--text-muted)] leading-snug">{toast.message}</div>
               {(hasDownload || (toast.projectId && onOpenProject)) && (
                 <div className="pt-1 flex flex-wrap items-center gap-3">
-                  {hasDownload && (
+                  {hasDownload && toast.downloadUrl && /^(\/|https?:\/\/)/i.test(toast.downloadUrl) && (
                     <a
                       href={toast.downloadUrl}
                       className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--accent-text)] hover:underline"

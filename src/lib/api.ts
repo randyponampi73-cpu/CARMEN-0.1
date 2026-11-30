@@ -250,7 +250,7 @@ export const api = {
   addKey: (body: {
     provider: ProviderType;
     label: string;
-    apiKey: string;
+    apiKey?: string; // optional for ollama/lmstudio
     tierDeclared: ModelTier;
     baseUrl?: string;
     authHeader?: string;
@@ -283,7 +283,7 @@ export const api = {
   testEphemeralKey: (body: {
     provider: ProviderType;
     label?: string;
-    apiKey: string;
+    apiKey?: string; // optional for ollama/lmstudio
     tierDeclared?: ModelTier;
     baseUrl?: string;
     authHeader?: string;
@@ -301,7 +301,7 @@ export const api = {
     keyId?: string;
     provider: ProviderType;
     label?: string;
-    apiKey: string;
+    apiKey?: string; // optional for ollama/lmstudio
     tierDeclared?: ModelTier;
     baseUrl?: string;
     authHeader?: string;
@@ -315,6 +315,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  getLocalProviderHealth: (provider?: 'ollama' | 'lmstudio', baseUrl?: string) => {
+    const qs = new URLSearchParams();
+    if (provider) qs.set('provider', provider);
+    if (baseUrl) qs.set('baseUrl', baseUrl);
+    const q = qs.toString();
+    return request<{
+      enabled?: boolean;
+      message?: string;
+      providers?: Array<{ provider: string; status: string; baseUrl?: string; error?: string }>;
+    }>(`/api/providers/local/health${q ? `?${q}` : ''}`);
+  },
   getModelIdentityCatalog: () =>
     request<{
       creators: Array<{

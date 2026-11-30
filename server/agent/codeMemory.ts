@@ -1162,6 +1162,20 @@ export async function refreshProjectCodeIndexAsync(
   const allPathsSet = new Set(metaRows.map((r) => r.path));
   const hashByPath = new Map(metaRows.map((r) => [r.path, r.hash]));
 
+  // Fast-path: if the workspace paths and content hashes are 100% identical to the persisted index, skip rebuild & DB write
+  if (
+    mem.codeIndex &&
+    totalProjectFiles <= maxFiles &&
+    mem.codeIndex.totalProjectFiles === totalProjectFiles &&
+    Object.keys(previousFiles).length === totalProjectFiles &&
+    metaRows.every((r) => {
+      const prev = previousFiles[r.path];
+      return Boolean(prev && prev.hash === r.hash && prev.path === r.path && prev.parserStatus !== undefined);
+    })
+  ) {
+    return mem.codeIndex;
+  }
+
   // Fetch workspace manifests (package.json, pnpm-workspace.yaml) so monorepo detection is always complete
   const manifestPaths = metaRows.filter((r) => isWorkspaceManifestFile(r.path)).map((r) => r.path);
   const fetchedManifests =

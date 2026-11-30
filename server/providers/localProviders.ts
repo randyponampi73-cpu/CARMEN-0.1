@@ -58,12 +58,14 @@ function ensureV1Base(url: string): string {
   return /\/v1$/i.test(cleaned) ? cleaned : `${cleaned}/v1`;
 }
 
+const LOCAL_SENTINEL_KEYS = new Set(['local', 'ollama', 'lm-studio', 'ollama-local', 'lmstudio-local']);
+
 function buildLocalHeaders(config: ProviderAdapterConfig): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
   const key = (config.apiKey || '').trim();
-  if (key && key !== 'local' && key !== 'ollama' && key !== 'lm-studio') {
+  if (key && !LOCAL_SENTINEL_KEYS.has(key.toLowerCase())) {
     headers['Authorization'] = `Bearer ${key}`;
   }
   if (config.extraHeaders) {
@@ -227,6 +229,11 @@ export class LocalProviderAdapter implements ProviderAdapter {
 
   async *chatStream(req: ChatStreamRequest): AsyncIterable<StreamEvent> {
     const secrets = getSecretsToScrub(req.config);
+    if (req.signal?.aborted) {
+      yield { type: 'done' };
+      return;
+    }
+
     let v1Base: string;
     try {
       const baseUrl = normalizeLocalBaseUrl(this.id, req.config.baseUrl, this.getEnv());
@@ -259,6 +266,19 @@ export class LocalProviderAdapter implements ProviderAdapter {
             { type: 'image_url', image_url: { url: `data:${mime};base64,${msg.imageBase64}` } },
           ],
         });
+      } else if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
+        openAiMessages.push({
+          role: 'assistant',
+          content: msg.content || null,
+          tool_calls: msg.toolCalls.map((tc) => ({
+            id: tc.id,
+            type: 'function',
+            function: {
+              name: tc.name,
+              arguments: JSON.stringify(tc.arguments ?? {}),
+            },
+          })),
+        });
       } else if (msg.role === 'tool') {
         openAiMessages.push({
           role: 'tool',
@@ -277,6 +297,7 @@ export class LocalProviderAdapter implements ProviderAdapter {
       model: req.modelId,
       messages: openAiMessages,
       stream: true,
+      stream_options: { include_usage: true },
     };
 
     if (req.tools && req.tools.length > 0) {
@@ -304,6 +325,10 @@ export class LocalProviderAdapter implements ProviderAdapter {
         STREAM_IDLE_TIMEOUT_MS
       );
     } catch (err) {
+      if (req.signal?.aborted) {
+        yield { type: 'done' };
+        return;
+      }
       yield {
         type: 'error',
         code: 'PROVIDER_DOWN',
@@ -331,6 +356,95 @@ export class LocalProviderAdapter implements ProviderAdapter {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    const pendingTools = new Map<number, { id: string; name: string; args: string }>();
+    let nextUnindexedSlot = 0;
+    let sawTruncatedFinish = false;
+
+    const processLine = (rawLine: string): StreamEvent[] => {
+      const events: StreamEvent[] = [];
+      const line = rawLine.trim();
+      if (!line || !line.startsWith('data:')) return events;
+      const dataStr = line.slice(5).trim();
+      if (!dataStr || dataStr === '[DONE]') return events;
+      let chunk: {
+        error?: { message?: string };
+        choices?: Array<{
+          delta?: {
+            content?: string | null;
+            tool_calls?: Array<{
+              index?: number;
+              id?: string;
+              function?: { name?: string; arguments?: string };
+            }>;
+          };
+          finish_reason?: string | null;
+        }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
+      try {
+        chunk = JSON.parse(dataStr);
+      } catch {
+        return events;
+      }
+      if (chunk.error?.message) {
+        events.push({
+          type: 'error',
+          code: 'PROVIDER_DOWN',
+          message: scrubSecrets(chunk.error.message, secrets),
+        });
+        return events;
+      }
+      const choice = chunk.choices?.[0];
+      const textDelta = choice?.delta?.content;
+      if (typeof textDelta === 'string' && textDelta.length > 0) {
+        events.push({ type: 'text_delta', text: textDelta });
+      }
+      if (Array.isArray(choice?.delta?.tool_calls)) {
+        for (const tc of choice.delta.tool_calls) {
+          let idx: number;
+          if (typeof tc.index === 'number' && Number.isInteger(tc.index) && tc.index >= 0) {
+            idx = tc.index;
+            nextUnindexedSlot = Math.max(nextUnindexedSlot, idx + 1);
+          } else {
+            // Handle Ollama/gateways that omit tc.index: reuse matching tc.id or allocate a new slot
+            const existingById = tc.id
+              ? Array.from(pendingTools.entries()).find(([, entry]) => entry.id === tc.id)?.[0]
+              : undefined;
+            if (existingById !== undefined) {
+              idx = existingById;
+            } else if (!tc.id && pendingTools.size > 0) {
+              idx = nextUnindexedSlot - 1;
+            } else {
+              idx = nextUnindexedSlot++;
+            }
+          }
+          const current = pendingTools.get(idx) ?? {
+            id: tc.id || `local_tc_${idx}_${Date.now()}`,
+            name: '',
+            args: '',
+          };
+          if (tc.id) current.id = tc.id;
+          if (tc.function?.name) {
+            current.name = current.name && !tc.id ? `${current.name}${tc.function.name}` : tc.function.name;
+          }
+          if (typeof tc.function?.arguments === 'string') {
+            current.args += tc.function.arguments;
+          }
+          pendingTools.set(idx, current);
+        }
+      }
+      if (choice?.finish_reason === 'length') {
+        sawTruncatedFinish = true;
+      }
+      if (chunk.usage && (chunk.usage.prompt_tokens || chunk.usage.completion_tokens)) {
+        events.push({
+          type: 'usage',
+          tokensIn: Number(chunk.usage.prompt_tokens || 0),
+          tokensOut: Number(chunk.usage.completion_tokens || 0),
+        });
+      }
+      return events;
+    };
 
     try {
       while (true) {
@@ -340,50 +454,75 @@ export class LocalProviderAdapter implements ProviderAdapter {
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() || '';
         for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line || !line.startsWith('data:')) continue;
-          const dataStr = line.slice(5).trim();
-          if (!dataStr || dataStr === '[DONE]') continue;
-          let chunk: {
-            choices?: Array<{
-              delta?: {
-                content?: string | null;
-                tool_calls?: Array<{
-                  id?: string;
-                  function?: { name?: string; arguments?: string };
-                }>;
-              };
-              finish_reason?: string | null;
-            }>;
-            usage?: { prompt_tokens?: number; completion_tokens?: number };
-          };
-          try {
-            chunk = JSON.parse(dataStr);
-          } catch {
-            continue;
-          }
-          const choice = chunk.choices?.[0];
-          const textDelta = choice?.delta?.content;
-          if (typeof textDelta === 'string' && textDelta.length > 0) {
-            yield { type: 'text_delta', text: textDelta };
-          }
-          if (chunk.usage && (chunk.usage.prompt_tokens || chunk.usage.completion_tokens)) {
-            yield {
-              type: 'usage',
-              tokensIn: Number(chunk.usage.prompt_tokens || 0),
-              tokensOut: Number(chunk.usage.completion_tokens || 0),
-            };
+          for (const evt of processLine(rawLine)) {
+            yield evt;
+            if (evt.type === 'error') return;
           }
         }
       }
+      // Flush remaining UTF-8 decoder bytes and trailing buffered SSE line
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const rawLine of buffer.split(/\r?\n/)) {
+          for (const evt of processLine(rawLine)) {
+            yield evt;
+            if (evt.type === 'error') return;
+          }
+        }
+      }
+
+      // Validate all accumulated tool calls atomically before yielding
+      if (pendingTools.size > 0) {
+        const parsedBatch: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
+        for (const [, tc] of Array.from(pendingTools.entries()).sort(([a], [b]) => a - b)) {
+          if (!tc.name) continue;
+          const rawArgs = tc.args.trim();
+          let parsedArgs: Record<string, unknown> = {};
+          if (rawArgs) {
+            try {
+              const obj = JSON.parse(rawArgs);
+              if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                parsedArgs = obj as Record<string, unknown>;
+              } else {
+                yield {
+                  type: 'error',
+                  code: 'TOOL_ARGS_TRUNCATED',
+                  message: `Argumen tool "${tc.name}" bukan objek JSON valid.`,
+                };
+                return;
+              }
+            } catch {
+              yield {
+                type: 'error',
+                code: 'TOOL_ARGS_TRUNCATED',
+                message: `Argumen JSON tool "${tc.name}" terpotong atau tidak valid pada provider lokal.`,
+              };
+              return;
+            }
+          }
+          parsedBatch.push({ id: tc.id, name: tc.name, arguments: parsedArgs });
+        }
+        for (const call of parsedBatch) {
+          yield { type: 'tool_call', id: call.id, name: call.name, arguments: call.arguments };
+        }
+      }
+
+      if (sawTruncatedFinish) {
+        yield { type: 'truncated', reason: 'length' };
+      }
       yield { type: 'done' };
     } catch (err) {
+      if (req.signal?.aborted) {
+        yield { type: 'done' };
+        return;
+      }
       yield {
         type: 'error',
         code: 'PROVIDER_DOWN',
         message: scrubSecrets(err instanceof Error ? err.message : String(err), secrets),
       };
     } finally {
+      await reader.cancel().catch(() => {});
       reader.releaseLock();
     }
   }
@@ -428,7 +567,7 @@ export class LocalProviderHealthMonitor {
   }
 
   private cacheKey(provider: LocalProviderId, baseUrl: string): string {
-    return `${provider}::${baseUrl}`;
+    return `${provider}::${baseUrl.trim().replace(/\/+$/, '').toLowerCase()}`;
   }
 
   async checkHealth(

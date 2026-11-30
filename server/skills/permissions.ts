@@ -9,7 +9,7 @@ export interface PermissionCheckResult {
   reason: string;
 }
 
-const ELEVATED_PERMISSIONS = new Set<SkillPermission>(['WRITE', 'EXECUTE', 'NETWORK', 'DEPLOY']);
+const ELEVATED_PERMISSIONS = new Set<SkillPermission>(['WRITE', 'EXECUTE', 'DATABASE', 'NETWORK', 'DEPLOY']);
 
 export function computeEffectivePermissions(skill: SkillMetadata): SkillPermission[] {
   const perms = new Set<SkillPermission>(skill.manifest.permissions);

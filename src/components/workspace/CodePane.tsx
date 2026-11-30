@@ -382,15 +382,19 @@ export function CodePane({
     setActionError(null);
     let updatedCount = 0;
     let skippedLocked = 0;
+    const escapedQ = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escapedQ, 'gi');
     try {
       for (const file of files) {
         const current = drafts[file.path] ?? file.content;
-        if (!current.includes(q)) continue;
+        regex.lastIndex = 0;
+        if (!regex.test(current)) continue;
         if (isPathLocked(file.path)) {
           skippedLocked += 1;
           continue;
         }
-        const replaced = current.split(q).join(replaceQuery);
+        regex.lastIndex = 0;
+        const replaced = current.replace(regex, () => replaceQuery);
         if (replaced !== current) {
           await onSaveFile(file.path, replaced);
           setDrafts((prev) => {
@@ -421,16 +425,24 @@ export function CodePane({
 
   const closeTab = useCallback(
     (path: string) => {
-      setOpenTabs((prev) => {
-        const idx = prev.indexOf(path);
-        if (idx === -1) return prev;
-        const next = prev.filter((p) => p !== path);
-        if (activePath === path) {
-          const fallback = next[Math.min(idx, next.length - 1)] || '';
-          setActivePath(fallback);
-        }
-        return next;
-      });
+      const savedContent = fileMap.get(path)?.content;
+      const isDirty = path in drafts && drafts[path] !== savedContent;
+      if (isDirty) {
+        const confirmed = window.confirm(
+          locale === 'id'
+            ? `File "${path}" memiliki perubahan belum disimpan. Tutup tab dan buang perubahan?`
+            : `File "${path}" has unsaved changes. Close tab and discard changes?`
+        );
+        if (!confirmed) return;
+      }
+      const idx = openTabs.indexOf(path);
+      if (idx === -1) return;
+      const nextTabs = openTabs.filter((p) => p !== path);
+      setOpenTabs(nextTabs);
+      if (activePath === path) {
+        const fallback = nextTabs[Math.min(idx, nextTabs.length - 1)] || '';
+        setActivePath(fallback);
+      }
       setDrafts((prev) => {
         if (!(path in prev)) return prev;
         const copy = { ...prev };
@@ -438,7 +450,7 @@ export function CodePane({
         return copy;
       });
     },
-    [activePath]
+    [activePath, drafts, fileMap, locale, openTabs]
   );
 
   const handleSave = useCallback(async () => {

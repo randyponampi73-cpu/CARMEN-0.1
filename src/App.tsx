@@ -7,6 +7,7 @@ import { ToastContainer } from './components/ToastContainer';
 import { COPY } from './i18n';
 import { useViewportBreakpoints } from './hooks/useMediaQuery';
 import { api, hydrateLocalOnlyKeys, setDefaultUnauthorizedMessage, setUnauthorizedHandler } from './lib/api';
+import { listBrowserLocalModels } from './lib/browserLocalOllama';
 import { applyAccentCssVariables, getStoredAccentId, saveStoredAccentId } from './lib/theme';
 import type {
   AccentColorId,
@@ -162,6 +163,10 @@ export default function App() {
       setShowOnboarding(false);
       setKeys([]);
       setModels([]);
+      setSelectedModelKey('');
+      setModelWarnings([]);
+      setKeysDecryptionWarning(null);
+      setPendingPrompt(null);
       setProjects([]);
       setRecentActivity([]);
       setActivityLog([]);
@@ -262,7 +267,8 @@ export default function App() {
       const mergedWarnings: string[] = [...(modelsRes.warnings || [])];
       const seenModelKeys = new Set(mergedModels.map((m) => `${m.providerKeyId}::${m.id}`));
 
-      ephemeralResults.forEach((result, idx) => {
+      for (let idx = 0; idx < ephemeralResults.length; idx += 1) {
+        const result = ephemeralResults[idx];
         const lk = localKeys[idx];
         if (result.status === 'fulfilled') {
           for (const model of result.value.models) {
@@ -276,11 +282,45 @@ export default function App() {
             mergedWarnings.push(...result.value.warnings);
           }
         } else if (lk) {
+          // If server has local providers disabled (remote CARMEN), try browser-direct discovery on the user's machine
+          if (lk.provider === 'ollama' || lk.provider === 'lmstudio') {
+            const localBase =
+              (lk.baseUrl || '').trim() ||
+              (lk.provider === 'ollama' ? 'http://localhost:11434' : 'http://localhost:1234');
+            try {
+              const directNames = await listBrowserLocalModels(localBase);
+              if (directNames.length > 0) {
+                const today = new Date().toISOString().slice(0, 10);
+                for (const id of directNames) {
+                  const composite = `${lk.id}::${id}`;
+                  if (seenModelKeys.has(composite)) continue;
+                  seenModelKeys.add(composite);
+                  mergedModels.push({
+                    id,
+                    name: id,
+                    provider: lk.provider,
+                    providerKeyId: lk.id,
+                    providerLabel: lk.label,
+                    tier: 'free',
+                    toolCalling: lk.supportsTools ?? 'unknown',
+                    vision: lk.supportsVision ?? 'unknown',
+                    maxContext: 'unknown',
+                    maxOutput: 'unknown',
+                    source: 'browser-direct',
+                    lastVerified: today,
+                  });
+                }
+                continue;
+              }
+            } catch {
+              // Fall through to warning
+            }
+          }
           mergedWarnings.push(
             `${lk.label}: ${result.reason instanceof Error ? result.reason.message : 'Failed to load models'}`
           );
         }
-      });
+      }
 
       setKeys([...localKeyRecords, ...keysRes.keys]);
       if (typeof keysRes.masterKeyConfigured === 'boolean') {
@@ -386,6 +426,10 @@ export default function App() {
     setShowOnboarding(false);
     setKeys([]);
     setModels([]);
+    setSelectedModelKey('');
+    setModelWarnings([]);
+    setKeysDecryptionWarning(null);
+    setPendingPrompt(null);
     setProjects([]);
     setRecentActivity([]);
     setActivityLog([]);
@@ -405,6 +449,10 @@ export default function App() {
     setShowOnboarding(false);
     setKeys([]);
     setModels([]);
+    setSelectedModelKey('');
+    setModelWarnings([]);
+    setKeysDecryptionWarning(null);
+    setPendingPrompt(null);
     setProjects([]);
     setRecentActivity([]);
     setActivityLog([]);

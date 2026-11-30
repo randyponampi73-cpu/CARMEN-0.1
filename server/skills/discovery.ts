@@ -129,9 +129,18 @@ function scoreAutoSkill(
   for (const trigger of skill.manifest.triggers) {
     const trigLower = trigger.trim().toLowerCase();
     if (!trigLower) continue;
-    const hit = trigLower.includes(' ')
-      ? promptLower.includes(trigLower)
-      : tokens.has(trigLower) || promptLower.includes(trigLower);
+    let hit: boolean;
+    if (trigLower.includes(' ')) {
+      const escaped = trigLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      hit = new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`, 'i').test(promptLower);
+    } else if (trigLower.includes('-') || trigLower.includes('/')) {
+      const escaped = trigLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      hit = tokens.has(trigLower) || new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`, 'i').test(promptLower);
+    } else {
+      // Exact word token only — prevents short triggers ('ui', 'orm', 'ttl', 'rag', 'ci', 'sse', 'api')
+      // from matching inside unrelated words ('build', 'form', 'title', 'storage', 'social', 'class', 'rapid').
+      hit = tokens.has(trigLower);
+    }
     if (hit) {
       matchedTriggers.push(trigger);
       score += 0.36;

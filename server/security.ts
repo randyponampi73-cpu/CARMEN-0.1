@@ -366,10 +366,23 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
       return true;
     }
 
-    // IPv4-compatible IPv6 ::a.b.c.d
+    // IPv4-compatible IPv6 ::a.b.c.d or pure hex ::xxxx:xxxx and IPv4-translated ::ffff:0:a.b.c.d
+    const translatedMatch = cleanV6.match(/^(?:::|(?:0{1,4}:){4})ffff:0{1,4}:(.+)$/i);
+    if (translatedMatch) {
+      const rest = translatedMatch[1];
+      if (net.isIP(rest) === 4) return isPrivateOrReservedIp(rest);
+      return true;
+    }
     if (cleanV6.startsWith('::') && cleanV6.includes('.')) {
       const rest = cleanV6.slice(2);
       if (net.isIP(rest) === 4) return isPrivateOrReservedIp(rest);
+    }
+    const compatHex = cleanV6.match(/^::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+    if (compatHex) {
+      const hi = parseInt(compatHex[1], 16);
+      const lo = parseInt(compatHex[2], 16);
+      const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      if (isPrivateOrReservedIp(v4)) return true;
     }
 
     // NAT64 (64:ff9b::/96, 64:ff9b:1::/48), 6to4 (2002::/16), Teredo (2001:0::/32)
@@ -384,7 +397,7 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
       return true;
     }
 
-    // Unique local fc00::/7, link-local fe80::/10, multicast ff00::/8, discard 100::/64, doc 2001:db8::/32
+    // Unique local fc00::/7, link-local fe80::/10, deprecated site-local fec0::/10, multicast ff00::/8, discard 100::/64, doc 2001:db8::/32
     if (
       cleanV6.startsWith('fc') ||
       cleanV6.startsWith('fd') ||
@@ -392,6 +405,10 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
       cleanV6.startsWith('fe9') ||
       cleanV6.startsWith('fea') ||
       cleanV6.startsWith('feb') ||
+      cleanV6.startsWith('fec') ||
+      cleanV6.startsWith('fed') ||
+      cleanV6.startsWith('fee') ||
+      cleanV6.startsWith('fef') ||
       cleanV6.startsWith('ff') ||
       cleanV6.startsWith('100::') ||
       cleanV6.startsWith('2001:db8:') ||
@@ -1322,8 +1339,12 @@ export async function readResponseTextWithLimit(res: Response, maxBytes = 2 * 10
  */
 const RUNTIME_SECRET_ENV_KEYS = [
   'CARMEN_MASTER_KEY',
+  'CARMEN_MASTER_KEY_PREVIOUS',
   'SESSION_SECRET',
+  'PREVIEW_TOKEN_SECRET',
   'ENCRYPTION_SECRET',
+  'ENCRYPTION_SECRET_PREVIOUS',
+  'CARMEN_DEMO_PASSWORD',
   'DATABASE_URL',
   'DIRECT_URL',
   'REDIS_URL',
@@ -1649,8 +1670,8 @@ export function validateSqlSchemaSafe(sql: string): { safe: boolean; reason?: st
   if (/\bPRAGMA\b/i.test(withoutStrings)) {
     return { safe: false, reason: 'Perintah PRAGMA tidak diizinkan pada schema.sql proyek.' };
   }
-  if (/\bVACUUM\s+INTO\b/i.test(withoutStrings)) {
-    return { safe: false, reason: 'Perintah VACUUM INTO diblokir oleh kebijakan keamanan.' };
+  if (/\bVACUUM\b/i.test(withoutStrings)) {
+    return { safe: false, reason: 'Perintah VACUUM tidak diizinkan dalam schema.sql proyek (perlindungan keamanan).' };
   }
   return { safe: true };
 }

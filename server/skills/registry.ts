@@ -662,7 +662,7 @@ export async function setUserSkillEnabled(
 ): Promise<SkillMetadata | null> {
   const pkg = await getSkillPackage(skillId, { userId });
   if (!pkg) return null;
-  if (enabled && pkg.trustLevel !== 'BUILTIN' && pkg.trustLevel !== 'APPROVED') {
+  if (enabled && pkg.trustLevel !== 'BUILTIN' && pkg.trustLevel !== 'APPROVED' && pkg.trustLevel !== 'VERIFIED') {
     throw new Error(
       `Skill berstatus ${pkg.trustLevel} tidak dapat diaktifkan sebelum disetujui melalui alur persetujuan (approve).`
     );
@@ -709,10 +709,21 @@ export async function setProjectSkillConfig(
   const pkg = await getSkillPackage(skillId, { userId, projectId });
   if (!pkg) return null;
 
+  const isTrusted = pkg.trustLevel === 'BUILTIN' || pkg.trustLevel === 'APPROVED' || pkg.trustLevel === 'VERIFIED';
+  if ((patch.enabled === true || patch.approvedPermissions !== undefined) && !isTrusted) {
+    throw new Error(
+      `Skill berstatus ${pkg.trustLevel} tidak dapat diaktifkan atau diberi izin pada proyek sebelum disetujui.`
+    );
+  }
+
   const nextEnabled = patch.enabled !== undefined ? patch.enabled : (pkg.projectEnabled ?? pkg.enabled);
   const sanitizedPerms = patch.approvedPermissions
-    ? patch.approvedPermissions.filter(
-        (p): p is SkillPermission => String(p).toUpperCase() !== 'ADMIN' && PERM_SET.has(String(p).toUpperCase())
+    ? Array.from(
+        new Set(
+          patch.approvedPermissions
+            .map((p) => String(p).toUpperCase())
+            .filter((p): p is SkillPermission => p !== 'ADMIN' && PERM_SET.has(p))
+        )
       )
     : pkg.approvedPermissions;
 
@@ -1120,10 +1131,12 @@ export async function rollbackSkillVersion(
   await asyncDb.transaction(async (tx) => {
     await tx.run(
       `UPDATE skills
-       SET current_version = ?, trust_level = ?, enabled = ?, manifest_json = ?, skill_md = ?,
+       SET slug = ?, name = ?, current_version = ?, trust_level = ?, enabled = ?, manifest_json = ?, skill_md = ?,
            references_json = ?, scripts_json = ?, assets_json = ?, checksum = ?,
            description = ?, category = ?, updated_at = datetime('now')
        WHERE id = ? AND owner_user_id = ?`,
+      validation.parsed!.name,
+      validation.parsed!.name,
       ver.version,
       nextTrustLevel,
       nextEnabled,
@@ -1209,12 +1222,24 @@ export async function revokeSkillTrust(params: {
   if (pkg.ownerUserId !== params.userId) {
     return { ok: false, error: 'Akses ditolak: hanya pemilik yang dapat mencabut skill ini.' };
   }
-  await asyncDb.run(
-    `UPDATE skills SET trust_level = 'REVOKED', enabled = ?, updated_at = datetime('now') WHERE id = ? AND owner_user_id = ?`,
-    false,
-    pkg.id,
-    params.userId
-  );
+  await asyncDb.transaction(async (tx) => {
+    await tx.run(
+      `UPDATE skills SET trust_level = 'REVOKED', enabled = ?, updated_at = datetime('now') WHERE id = ? AND owner_user_id = ?`,
+      false,
+      pkg.id,
+      params.userId
+    );
+    await tx.run(
+      `UPDATE user_skill_preferences SET enabled = ?, updated_at = datetime('now') WHERE skill_id = ?`,
+      false,
+      pkg.id
+    );
+    await tx.run(
+      `UPDATE project_skill_configs SET enabled = ?, updated_at = datetime('now') WHERE skill_id = ?`,
+      false,
+      pkg.id
+    );
+  });
   const updated = await getSkillPackage(pkg.id, { userId: params.userId });
   return { ok: true, skill: updated || undefined };
 }

@@ -56,6 +56,7 @@ export interface IsolatedSpawnOptions {
   additionalMaskedPaths?: string[];
   containerImage?: string;
   tmpfsSizeMb?: number;
+  stdinPipe?: boolean;
   label?: string;
 }
 
@@ -111,6 +112,7 @@ export interface ContainerRunArgsOptions {
   memoryLimitMb?: number;
   maxProcs?: number;
   tmpfsSizeMb?: number;
+  stdinPipe?: boolean;
   user?: string;
 }
 
@@ -151,6 +153,7 @@ export function buildContainerRunArgs(opts: ContainerRunArgsOptions): string[] {
 
   const containerArgs: string[] = [
     'run',
+    ...(opts.stdinPipe ? ['-i'] : []),
     '--rm',
     '--init',
     '--name',
@@ -833,13 +836,14 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
       memoryLimitMb,
       maxProcs,
       tmpfsSizeMb: opts.tmpfsSizeMb ?? 64,
+      stdinPipe: opts.stdinPipe,
       user: userSpec,
     });
 
     child = spawn(caps.driver, containerArgs, {
       shell: false,
       detached: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [opts.stdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
   } else {
     jailDir = fs.mkdtempSync(path.join(os.tmpdir(), `carmen-jail-${safeProject}-`));
@@ -929,6 +933,8 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
       npm_config_cache: npmCacheSubdir,
     };
 
+    const stdioConfig: ['pipe' | 'ignore', 'pipe', 'pipe'] = [opts.stdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'];
+
     if (caps.setprivAvailable) {
       // Ephemeral unprivileged UID/GID in range 60000..64999 (decoupled from host UID 0, appuser 1000, nobody 65534
       // and unused by any currently active project sandbox) so Linux kernel RLIMIT_NPROC and POSIX permissions strictly isolate each run.
@@ -973,7 +979,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         env: childEnv,
         shell: false,
         detached: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: stdioConfig,
       });
     } else {
       // Unprivileged user-namespace fallback (when server itself runs as non-root)
@@ -982,13 +988,15 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         fs.mkdirSync(opts.hostBridgeDir, { recursive: true });
         stripEscapingSymlinks(opts.hostBridgeDir);
       }
+      const execLine =
+        'if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- "$@"; else exec "$@"; fi';
       const setupScript = [
         'set -e',
         `mount --bind ${sq(resolvedWorkspace)} ${sq(jailDir)}`,
         maskCommands,
         canaryVerifyCommands,
         `cd ${sq(jailDir)}`,
-        'exec "$@"',
+        execLine,
       ]
         .filter(Boolean)
         .join('\n');
@@ -1016,7 +1024,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
           env: childEnv,
           shell: false,
           detached: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
+          stdio: stdioConfig,
         });
       } else {
         const unshareArgs = [
@@ -1033,7 +1041,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
           env: childEnv,
           shell: false,
           detached: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
+          stdio: stdioConfig,
         });
       }
     }

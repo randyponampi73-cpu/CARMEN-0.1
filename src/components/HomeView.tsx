@@ -118,7 +118,7 @@ export function HomeView({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
 
-  const hasValidKey = keys.length > 0;
+  const hasValidKey = keys.length > 0 && models.length > 0;
   const activeModel = useMemo(
     () => models.find((m) => `${m.providerKeyId}::${m.id}` === selectedModelKey) ?? models[0] ?? null,
     [models, selectedModelKey]

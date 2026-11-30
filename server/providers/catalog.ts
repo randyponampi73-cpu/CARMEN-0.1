@@ -137,6 +137,10 @@ export function estimateModelCostUsd(
   if (safeIn === 0 && safeOut === 0) return 0;
 
   const entry = findCatalogEntry(provider, modelId);
+  if (provider === 'ollama' || provider === 'lmstudio') {
+    return 0;
+  }
+
   let promptPerMillion = entry?.promptPricePerMillion ?? null;
   let completionPerMillion = entry?.completionPricePerMillion ?? null;
 
@@ -174,6 +178,13 @@ export function resolveModelTier(params: {
   openRouterCompletionPrice?: string | number | null;
 }): { tier: ModelTier; tierNote?: string } {
   const { provider, tierDeclared, catalogEntry, openRouterPromptPrice, openRouterCompletionPrice } = params;
+
+  if (provider === 'ollama' || provider === 'lmstudio') {
+    return {
+      tier: 'free',
+      tierNote: provider === 'ollama' ? 'Lokal (Ollama)' : 'Lokal (LM Studio)',
+    };
+  }
 
   if (provider === 'openrouter' || provider === 'coarena') {
     const hasPrompt =

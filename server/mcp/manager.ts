@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import { asyncDb } from '../db';
-import { parseJsonColumn } from '../db/dialect';
+import { ACTIVE_DB_DRIVER, asyncDb } from '../db';
+import { dbBool, parseJsonColumn } from '../db/dialect';
 import { decryptSecret, encryptSecret, scrubSecrets } from '../security';
 import type { RegisteredToolSpec } from '../agent/toolRegistry';
 import {
@@ -53,25 +53,26 @@ let tableEnsured = false;
 
 export async function ensureMcpTableAsync(): Promise<void> {
   if (tableEnsured) return;
+  const isPg = ACTIVE_DB_DRIVER === 'postgres';
   await asyncDb.exec(`
     CREATE TABLE IF NOT EXISTS project_mcp_servers (
       id TEXT PRIMARY KEY,
-      project_id TEXT NOT NULL,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
       transport TEXT NOT NULL,
-      enabled INTEGER NOT NULL DEFAULT 1,
+      enabled ${isPg ? 'BOOLEAN NOT NULL DEFAULT TRUE' : 'INTEGER NOT NULL DEFAULT 1'},
       url TEXT,
       command TEXT,
       args_json TEXT NOT NULL DEFAULT '[]',
       encrypted_secrets TEXT,
       timeout_ms INTEGER NOT NULL DEFAULT 15000,
-      approved INTEGER NOT NULL DEFAULT 0,
+      approved ${isPg ? 'BOOLEAN NOT NULL DEFAULT FALSE' : 'INTEGER NOT NULL DEFAULT 0'},
       approved_at TEXT,
       approved_tools_json TEXT NOT NULL DEFAULT '[]',
       discovered_tools_json TEXT NOT NULL DEFAULT '[]',
       last_status TEXT NOT NULL DEFAULT 'untested',
       last_error TEXT,
-      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at ${isPg ? 'TIMESTAMPTZ NOT NULL DEFAULT NOW()' : 'TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP'},
       UNIQUE(project_id, name)
     );
   `);
@@ -400,8 +401,10 @@ export async function checkProjectMcpServerAsync(
 export async function getDynamicMcpToolSpecsForProjectAsync(projectId: string): Promise<RegisteredToolSpec[]> {
   await ensureMcpTableAsync();
   const rows = await asyncDb.all<ProjectMcpRow>(
-    'SELECT * FROM project_mcp_servers WHERE project_id = ? AND enabled = 1 AND approved = 1 ORDER BY name ASC',
-    projectId
+    'SELECT * FROM project_mcp_servers WHERE project_id = ? AND enabled = ? AND approved = ? ORDER BY name ASC',
+    projectId,
+    dbBool(ACTIVE_DB_DRIVER, true),
+    dbBool(ACTIVE_DB_DRIVER, true)
   );
   const specs: RegisteredToolSpec[] = [];
   for (const row of rows) {

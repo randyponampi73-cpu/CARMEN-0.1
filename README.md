@@ -64,7 +64,7 @@ Salin `.env.example` menjadi `.env` atau atur melalui panel **Secrets**:
 | `PREVIEW_ORIGIN` | Opsional | Origin terpisah untuk hosting preview produksi. |
 | `CARMEN_ENABLE_DEMO` | Opsional | Setel `1` untuk mengaktifkan akun demo (`POST /api/auth/demo`, default: mati). |
 | `CARMEN_SHARED_KEY_MAX_*_PER_DAY` & `CARMEN_SHARED_KEY_GLOBAL_MAX_*_PER_DAY` | Opsional | Batas harian per pengguna dan batas **global** untuk delegasi API key server bersama (`server/providers/sharedQuota.ts`). |
-| `CARMEN_MAX_TURN_TOKENS`, `CARMEN_MAX_TURN_DURATION_MS` | Opsional | Batas anggaran token dan durasi maksimum per giliran agent. |
+| `CARMEN_MAX_TURN_TOKENS`, `CARMEN_MAX_TURN_DURATION_MS` | Opsional | Batas anggaran token (default `1000000`) dan durasi (default `600000` ms) per giliran agent; hanya pengaman runaway. |
 | `CARMEN_MAX_WEB_CALLS_PER_RUN`, `CARMEN_MAX_WEB_CALLS_PER_STATE` | Opsional | Batas maksimum pemanggilan tool `web_search`/`web_fetch` per run (default `8`) dan per state workflow (default `5`). |
 | `CARMEN_ROLLBACK_ON_VERIFY_FAIL` | Opsional | Setel `1` untuk rollback otomatis ke pre-turn checkpoint bila verifikasi gagal (default: `0`). |
 

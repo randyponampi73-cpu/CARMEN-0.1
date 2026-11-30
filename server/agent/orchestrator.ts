@@ -160,8 +160,8 @@ export const MAX_AUTO_FIX_CYCLES = readIntEnv('CARMEN_MAX_AUTO_FIX_CYCLES', 5, 1
 // Agent tool-steps per turn. Env: CARMEN_MAX_AGENT_STEPS (5 - 200, default 100)
 export const DEFAULT_MAX_AGENT_STEPS = readIntEnv('CARMEN_MAX_AGENT_STEPS', 100, 5, 200);
 // Per-turn token & wall-clock budgets (A5)
-export const MAX_TURN_TOKENS = readIntEnv('CARMEN_MAX_TURN_TOKENS', 120_000, 1_000, 2_000_000);
-export const MAX_TURN_DURATION_MS = readIntEnv('CARMEN_MAX_TURN_DURATION_MS', 300_000, 10_000, 3_600_000);
+export const MAX_TURN_TOKENS = readIntEnv('CARMEN_MAX_TURN_TOKENS', 1_000_000, 1_000, 2_000_000);
+export const MAX_TURN_DURATION_MS = readIntEnv('CARMEN_MAX_TURN_DURATION_MS', 600_000, 10_000, 3_600_000);
 export const MAX_IDENTICAL_FAILING_CALLS = 3;
 export const MAX_TOOL_ARGS_TRUNCATED_RETRIES = 2;
 export const MAX_TOOL_EVENT_DETAIL_CHARS = 1000;
@@ -1688,6 +1688,96 @@ export function estimateMessagesChars(systemPrompt: string, messages: AdapterMes
   return total;
 }
 
+/**
+ * Lossless token optimizer for multi-step agent loop history:
+ * 1) Folds older `read_file(path)` outputs once a newer `read_file`/`write_file`/`edit_file` touched the same path.
+ * 2) Folds large `write_file` content payloads (>2 KB) in assistant tool calls older than the 2 most recent tool turns
+ *    (the file is already saved on disk and can be re-read via `read_file` if needed).
+ * 3) Folds superseded verification failure outputs once a newer call to the same verification tool succeeded.
+ */
+export function optimizeLoopMessagesForTokens(messages: AdapterMessage[]): AdapterMessage[] {
+  if (messages.length < 4) return messages;
+
+  // Map toolCallId -> { name, path } and find latest index touching each path + latest passing verification index
+  const callMetaById = new Map<string, { name: string; path: string; msgIdx: number }>();
+  const latestTouchByPath = new Map<string, number>();
+  const latestPassByVerifyTool = new Map<string, number>();
+  const assistantToolTurnIndices: number[] = [];
+
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+      assistantToolTurnIndices.push(i);
+      for (const tc of m.toolCalls) {
+        const pathArg = typeof tc.arguments?.path === 'string' ? tc.arguments.path.trim() : '';
+        callMetaById.set(tc.id, { name: tc.name, path: pathArg, msgIdx: i });
+        if (pathArg && (tc.name === 'read_file' || tc.name === 'write_file' || tc.name === 'edit_file')) {
+          latestTouchByPath.set(pathArg, i);
+        }
+      }
+    } else if (
+      m.role === 'tool' &&
+      (m.toolName === 'validate_project' || m.toolName === 'build_project' || m.toolName === 'run_tests') &&
+      !/gagal|failed|error/i.test((m.content || '').slice(0, 160))
+    ) {
+      latestPassByVerifyTool.set(m.toolName, i);
+    }
+  }
+
+  const recentAssistantCutoffIdx =
+    assistantToolTurnIndices.length > 2
+      ? assistantToolTurnIndices[assistantToolTurnIndices.length - 2]
+      : -1;
+
+  return messages.map((m, idx) => {
+    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0 && idx < recentAssistantCutoffIdx) {
+      let changed = false;
+      const foldedCalls = m.toolCalls.map((tc) => {
+        if (tc.name === 'write_file' && typeof tc.arguments?.content === 'string' && tc.arguments.content.length > 2000) {
+          changed = true;
+          const filePath = typeof tc.arguments.path === 'string' ? tc.arguments.path : 'file';
+          return {
+            ...tc,
+            arguments: {
+              ...tc.arguments,
+              content: `[Konten ${tc.arguments.content.length} karakter sudah ditulis ke ${filePath}; gunakan read_file bila perlu memeriksa ulang]`,
+            },
+          };
+        }
+        return tc;
+      });
+      return changed ? { ...m, toolCalls: foldedCalls } : m;
+    }
+
+    if (m.role === 'tool' && m.toolCallId) {
+      const meta = callMetaById.get(m.toolCallId);
+      if (meta && meta.name === 'read_file' && meta.path && (m.content || '').length > 400) {
+        const latestIdx = latestTouchByPath.get(meta.path);
+        if (latestIdx !== undefined && latestIdx > meta.msgIdx) {
+          return {
+            ...m,
+            content: `[Hasil read_file(${meta.path}) lama (${m.content.length} chars) telah digantikan oleh pembacaan/edit terbaru di konteks.]`,
+          };
+        }
+      }
+      if (
+        (m.toolName === 'validate_project' || m.toolName === 'build_project' || m.toolName === 'run_tests') &&
+        (m.content || '').length > 500
+      ) {
+        const passIdx = latestPassByVerifyTool.get(m.toolName);
+        if (passIdx !== undefined && passIdx > idx) {
+          return {
+            ...m,
+            content: `[Log ${m.toolName} sebelumnya (${m.content.length} chars) sudah teratasi oleh verifikasi terbaru yang lulus.]`,
+          };
+        }
+      }
+    }
+
+    return m;
+  });
+}
+
 export function compactLoopMessages(messages: AdapterMessage[], maxContentChars = 140_000): AdapterMessage[] {
   const cloned = messages.map((m) => ({ ...m }));
   const preserveTailCount = 4;
@@ -1746,8 +1836,21 @@ export function compactLoopMessages(messages: AdapterMessage[], maxContentChars 
   // Pass 3: drop oldest middle messages while injecting a single structured summary preserving goal, files, & last error
   let droppedCount = 0;
   while (cloned.length > 3 && countAll(cloned) > maxContentChars) {
-    cloned.splice(1, 1);
-    droppedCount += 1;
+    const head = cloned[1];
+    let removeCount = 1;
+    if (head.role === 'assistant' && head.toolCalls && head.toolCalls.length > 0) {
+      // Drop the assistant tool-call message together with all its matching tool results
+      while (cloned[1 + removeCount] && cloned[1 + removeCount].role === 'tool') removeCount += 1;
+    }
+    removeCount = Math.min(removeCount, cloned.length - 3);
+    if (removeCount < 1) break;
+    cloned.splice(1, removeCount);
+    droppedCount += removeCount;
+    // Never leave an orphan tool result at the head
+    while (cloned.length > 3 && cloned[1].role === 'tool') {
+      cloned.splice(1, 1);
+      droppedCount += 1;
+    }
   }
 
   if (droppedCount > 0) {
@@ -2231,6 +2334,13 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   const compactedRoutes = new Set<string>();
   let cachedEngMemory: Awaited<ReturnType<typeof getEngineeringMemoryAsync>> | null = null;
   let cachedEngMemoryMutationIdx = -2;
+  let cachedSystemPromptSig = '';
+  let cachedSystemPromptResult: {
+    systemPrompt: string;
+    useStructuredFallback: boolean;
+    toolCallingCapability: 'yes' | 'no' | 'unknown';
+    maxContext: number | 'unknown';
+  } | null = null;
 
   const getActiveSystemPrompt = async (route: RouteCandidate): Promise<{
     systemPrompt: string;
@@ -2243,10 +2353,17 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     const routeKey = `${route.adapterConfig.providerKeyId}::${route.modelId}`;
     const useStructuredFallback =
       mode === 'build' && (caps.toolCalling === 'no' || forcedStructuredRoutes.has(routeKey));
+    const currentLastError = projectRuntime.getLastError(projectId);
+    const planStepsSig = executionPlan.requiresHeavyPlanning
+      ? executionPlan.steps.map((s) => `${s.id}:${s.status}`).join('|')
+      : '';
+    const promptCacheSig = `${routeKey}::${useStructuredFallback ? 1 : 0}::${lastMutationEventIdx}::${currentLastError || ''}::${planStepsSig}`;
+    if (cachedSystemPromptResult && cachedSystemPromptSig === promptCacheSig) {
+      return cachedSystemPromptResult;
+    }
     const currentFilePaths = (
       await asyncDb.all<{ path: string }>('SELECT path FROM project_files WHERE project_id = ? ORDER BY path', projectId)
     ).map((r) => r.path);
-    const currentLastError = projectRuntime.getLastError(projectId);
     const basePrompt = buildAgentSystemPrompt({
       projectName: project.name,
       projectType: project.type,
@@ -2279,12 +2396,14 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     const planAppendix = executionPlan.requiresHeavyPlanning
       ? `\n\nRencana Eksekusi Terstruktur:\n${formatPlanMarkdown(executionPlan)}`
       : '';
-    return {
+    cachedSystemPromptSig = promptCacheSig;
+    cachedSystemPromptResult = {
       systemPrompt: `${basePrompt}${memoryAppendix}${planAppendix}`,
       useStructuredFallback,
       toolCallingCapability: caps.toolCalling,
       maxContext: caps.maxContext,
     };
+    return cachedSystemPromptResult;
   };
 
   // Load LATEST messages in chronological order without duplicating the new user message
@@ -2315,6 +2434,19 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   let lastStepTruncated = false;
   let lastMutationEventIdx = -1;
   let taskState: AgentTaskState = 'idle';
+  let totalCostUsd = 0;
+  let cacheReadTokensTotal = 0;
+  let cacheCreationTokensTotal = 0;
+  let modelCallCount = 0;
+  let toolCallCount = 0;
+  let readCacheHits = 0;
+  // Per-turn read cache for pure read-only workspace tools. A hit is only honoured while no mutation happened
+  // since the cached call and the earlier result is still recent in the loop context.
+  const READ_CACHEABLE_TOOLS = new Set(['read_file', 'list_files', 'search_files', 'inspect_dependencies']);
+  const READ_CACHE_MAX_STEP_DISTANCE = 3;
+  const readCache = new Map<string, { step: number; mutationIdx: number }>();
+  const repeatedReadCounts = new Map<string, number>();
+  let consecutiveStagnantTruncations = 0;
 
   const setTaskState = (next: AgentTaskState, detail?: string) => {
     if (taskState === next && !detail) return;
@@ -2429,6 +2561,29 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     emit('tool_event', actionEvent);
 
     let execRes: ExecutedToolResult;
+    toolCallCount += 1;
+    const readCacheKey = READ_CACHEABLE_TOOLS.has(tc.name) ? `${tc.name}:${JSON.stringify(tc.arguments)}` : null;
+    const cachedRead = readCacheKey ? readCache.get(readCacheKey) : undefined;
+    if (
+      readCacheKey &&
+      cachedRead &&
+      cachedRead.mutationIdx === lastMutationEventIdx &&
+      stepCount - cachedRead.step <= READ_CACHE_MAX_STEP_DISTANCE &&
+      stepCount > cachedRead.step
+    ) {
+      readCacheHits += 1;
+      return {
+        tc,
+        targetLabel,
+        actionEvent,
+        execRes: {
+          ok: true,
+          target: targetLabel,
+          result: `[CACHE HIT: ${tc.name}(${targetLabel}) sudah dibaca pada langkah ${cachedRead.step} dan belum berubah sejak itu; gunakan hasil sebelumnya di konteks.]`,
+          mutated: false,
+        },
+      };
+    }
     try {
       execRes = await executeTool(
         projectId,
@@ -2450,12 +2605,16 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         mutated: false,
       };
     }
+    if (readCacheKey && execRes.ok && !execRes.mutated) {
+      if (readCache.size >= 200) readCache.clear();
+      readCache.set(readCacheKey, { step: stepCount, mutationIdx: lastMutationEventIdx });
+    }
     return { tc, targetLabel, actionEvent, execRes };
   };
 
   const recordUnifiedToolOutcome = (
     outcome: { tc: UnifiedToolCallSpec; targetLabel: string; actionEvent: ToolActionEvent; execRes: ExecutedToolResult },
-    options?: { appendNativeToolMessage?: boolean }
+    options?: { appendNativeToolMessage?: boolean; skipCycleCount?: boolean }
   ): boolean => {
     const { tc, actionEvent, execRes } = outcome;
     actionEvent.status = execRes.ok ? 'success' : 'error';
@@ -2463,6 +2622,8 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     if (execRes.mutated) {
       filesMutated = true;
       lastMutationEventIdx = toolEvents.indexOf(actionEvent);
+      readCache.clear();
+      repeatedReadCounts.clear();
     }
     if (execRes.ok && (tc.name === 'write_file' || tc.name === 'edit_file')) {
       hasSuccessfulWriteOrEdit = true;
@@ -2502,7 +2663,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         emit('status', { warning: loopBrokenReason });
         return false;
       }
-      if (execRes.isVerificationCmd) {
+      if (execRes.isVerificationCmd && !options?.skipCycleCount) {
         failedVerificationCycles += 1;
         setTaskState('repairing', tc.name);
         if (failedVerificationCycles > MAX_AUTO_FIX_CYCLES) {
@@ -2510,6 +2671,16 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
           emit('status', { warning: loopBrokenReason });
           return false;
         }
+      }
+    }
+    if (execRes.ok && READ_CACHEABLE_TOOLS.has(tc.name)) {
+      const readSig = `${tc.name}:${JSON.stringify(tc.arguments)}`;
+      const nextReadCount = (repeatedReadCounts.get(readSig) || 0) + 1;
+      repeatedReadCounts.set(readSig, nextReadCount);
+      if (nextReadCount >= 5) {
+        loopBrokenReason = `Loop dihentikan otomatis karena pemanggilan baca "${tc.name}" diulang ${nextReadCount}x berturut-turut tanpa perubahan file.`;
+        emit('status', { warning: loopBrokenReason });
+        return false;
       }
     }
     return true;
@@ -2533,13 +2704,6 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     ) {
       return 'done';
     }
-    const alreadyVerifiedPostMutation = toolEvents
-      .slice(Math.max(0, lastMutationEventIdx + 1))
-      .some((ev) => VERIFICATION_TOOL_NAMES.has(ev.tool) && ev.status === 'success');
-    if (alreadyVerifiedPostMutation) {
-      return 'done';
-    }
-
     const checksToRun: UnifiedToolCallSpec[] = [{ name: 'validate_project', arguments: {} }];
     const pkgRow = await asyncDb.get<{ content: string }>(
       'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
@@ -2565,15 +2729,39 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       }
     }
 
+    // Already verified only if EVERY applicable check has its latest post-mutation outcome = success
+    // (generic run_command is not an explicit verification and never satisfies this gate).
+    const latestPostMutation = new Map<string, 'success' | 'error' | 'running'>();
+    for (const ev of toolEvents.slice(Math.max(0, lastMutationEventIdx + 1))) {
+      if (ev.tool === 'validate_project' || ev.tool === 'build_project' || ev.tool === 'run_tests') {
+        latestPostMutation.set(ev.tool, ev.status as 'success' | 'error' | 'running');
+      }
+    }
+    const pendingChecks = checksToRun.filter((c) => latestPostMutation.get(c.name) !== 'success');
+    if (pendingChecks.length === 0) {
+      return 'done';
+    }
+
     const failedReports: string[] = [];
-    for (const check of checksToRun) {
+    for (const check of pendingChecks) {
       if (abortController.signal.aborted) break;
       const out = await prepareAndExecuteToolCall(check, secretList);
-      const keepGoing = recordUnifiedToolOutcome(out, { appendNativeToolMessage: false });
+      const keepGoing = recordUnifiedToolOutcome(out, { appendNativeToolMessage: false, skipCycleCount: true });
       if (!out.execRes.ok) {
         failedReports.push(`[${check.name} GAGAL]:\n${out.execRes.result}`);
       }
       if (!keepGoing || loopBrokenReason) {
+        return 'done';
+      }
+    }
+
+    if (failedReports.length > 0) {
+      // One repair cycle per verification pass, regardless of how many checks failed in it
+      failedVerificationCycles += 1;
+      setTaskState('repairing', 'verification');
+      if (failedVerificationCycles > MAX_AUTO_FIX_CYCLES) {
+        loopBrokenReason = `Batas maksimal perbaikan otomatis (${MAX_AUTO_FIX_CYCLES} siklus build/test) tercapai. Periksa log error di tab Terminal.`;
+        emit('status', { warning: loopBrokenReason });
         return 'done';
       }
     }
@@ -2656,17 +2844,18 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     const routeMaxContentChars =
       typeof maxContext === 'number' && maxContext > 0
         ? Math.max(16_000, Math.floor(maxContext * 3) - systemPrompt.length)
-        : 1_000_000;
+        : 120_000;
 
-    const normalizedMessages = normalizeMessagesForRoute({
-      messages: loopMessages,
+    const optimizedLoopMessages = optimizeLoopMessagesForTokens(loopMessages);
+    const compactedForBudget =
+      estimateMessagesChars(systemPrompt, optimizedLoopMessages) > systemPrompt.length + routeMaxContentChars
+        ? compactLoopMessages(optimizedLoopMessages, routeMaxContentChars)
+        : optimizedLoopMessages;
+    const preparedMessages = normalizeMessagesForRoute({
+      messages: compactedForBudget,
       targetProvider: activeRoute.adapterConfig.provider,
       supportsTools: mode === 'build' && !useStructuredFallback,
     });
-    const preparedMessages =
-      estimateMessagesChars(systemPrompt, normalizedMessages) > systemPrompt.length + routeMaxContentChars
-        ? compactLoopMessages(normalizedMessages, routeMaxContentChars)
-        : normalizedMessages;
 
     const assistantTextBeforeStep = fullAssistantText;
     const structuredFilter = mode === 'build' && useStructuredFallback ? new StructuredActionStreamFilter() : null;
@@ -2702,6 +2891,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     }, hardCeilingMs);
     armIdleWatchdog();
     const stepStartMs = Date.now();
+    modelCallCount += 1;
 
     try {
       for await (const evt of currentAdapter.chatStream({
@@ -2737,6 +2927,23 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         } else if (evt.type === 'usage') {
           tokensIn += evt.tokensIn;
           tokensOut += evt.tokensOut;
+          cacheReadTokensTotal += evt.cacheReadTokens || 0;
+          cacheCreationTokensTotal += evt.cacheCreationTokens || 0;
+          // Cost is accumulated per route so failovers are priced with the model that actually served each step
+          totalCostUsd += estimateModelCostUsd(
+            activeRoute.adapterConfig.provider,
+            activeRoute.modelId,
+            evt.tokensIn,
+            evt.tokensOut
+          );
+          emit('usage', {
+            tokensIn,
+            tokensOut,
+            estimatedCostUsd: totalCostUsd,
+            modelCalls: modelCallCount,
+            toolCalls: toolCallCount,
+            cacheHits: readCacheHits,
+          });
         } else if (evt.type === 'truncated') {
           stepTruncated = true;
           lastStepTruncated = true;
@@ -2942,6 +3149,16 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       }
 
       if (stepTruncated && truncationContinuations < 32 && stepCount < maxSteps) {
+        if (!parsed.cleanText.trim()) {
+          consecutiveStagnantTruncations += 1;
+          if (consecutiveStagnantTruncations >= 2) {
+            loopBrokenReason = 'Respons terpotong berulang tanpa konten baru. Kirim "lanjutkan" untuk meneruskan.';
+            emit('status', { warning: loopBrokenReason });
+            break;
+          }
+        } else {
+          consecutiveStagnantTruncations = 0;
+        }
         truncationContinuations += 1;
         emit('status', {
           warning: 'Respons model terpotong oleh batas output token. Meminta lanjutan otomatis...',
@@ -2958,7 +3175,14 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         continue;
       }
 
-      if (!hasSuccessfulWriteOrEdit && !fullAssistantText.trim() && !retriedNoWrite) {
+      const structuredPromiseOnly =
+        toolEvents.length > 0 &&
+        !filesMutated &&
+        !fullAssistantText.trim().endsWith('?') &&
+        /(?:akan\s+(?:membuat|menulis|mengubah|memperbaiki)|let me\s+(?:create|write|update|implement)|i(?:'ll| will)\s+(?:create|write|implement|fix)|langkah selanjutnya)/i.test(
+          fullAssistantText
+        );
+      if (!hasSuccessfulWriteOrEdit && (!fullAssistantText.trim() || structuredPromiseOnly) && !retriedNoWrite) {
         retriedNoWrite = true;
         emit('status', { warning: 'AI belum menulis file. Mencoba ulang otomatis...' });
         loopMessages.push({ role: 'user', content: NO_WRITE_RETRY_PROMPT });
@@ -2974,6 +3198,16 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
     if (stepToolCalls.length === 0) {
       if (stepTruncated && truncationContinuations < 32 && stepCount < maxSteps) {
+        if (!stepText.trim()) {
+          consecutiveStagnantTruncations += 1;
+          if (consecutiveStagnantTruncations >= 2) {
+            loopBrokenReason = 'Respons terpotong berulang tanpa konten baru. Kirim "lanjutkan" untuk meneruskan.';
+            emit('status', { warning: loopBrokenReason });
+            break;
+          }
+        } else {
+          consecutiveStagnantTruncations = 0;
+        }
         truncationContinuations += 1;
         emit('status', {
           warning: 'Respons model terpotong oleh batas output token. Meminta lanjutan otomatis...',
@@ -2989,7 +3223,14 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         });
         continue;
       }
-      if (mode === 'build' && !hasSuccessfulWriteOrEdit && !fullAssistantText.trim() && !retriedNoWrite) {
+      const nativePromiseOnly =
+        toolEvents.length > 0 &&
+        !filesMutated &&
+        !fullAssistantText.trim().endsWith('?') &&
+        /(?:akan\s+(?:membuat|menulis|mengubah|memperbaiki)|let me\s+(?:create|write|update|implement)|i(?:'ll| will)\s+(?:create|write|implement|fix)|langkah selanjutnya)/i.test(
+          fullAssistantText
+        );
+      if (mode === 'build' && !hasSuccessfulWriteOrEdit && (!fullAssistantText.trim() || nativePromiseOnly) && !retriedNoWrite) {
         retriedNoWrite = true;
         emit('status', { warning: 'AI belum menulis file. Mencoba ulang otomatis...' });
         loopMessages.push({ role: 'user', content: NO_WRITE_RETRY_PROMPT });
@@ -3263,12 +3504,10 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     await setProjectHandoffAsync(projectId, handoffText, secretListForScrub);
   }
 
-  const estimatedCostUsd = estimateModelCostUsd(
-    activeRoute.adapterConfig.provider,
-    activeRoute.modelId,
-    tokensIn,
-    tokensOut
-  );
+  const estimatedCostUsd =
+    totalCostUsd > 0
+      ? totalCostUsd
+      : estimateModelCostUsd(activeRoute.adapterConfig.provider, activeRoute.modelId, tokensIn, tokensOut);
 
   const persistedToolEvents = sanitizeToolEventsForStorage(toolEvents);
 
@@ -3358,10 +3597,38 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     }
   }
 
+    const incomplete = Boolean(
+      !abortController.signal.aborted && (loopBrokenReason || lastStepTruncated || verificationGateStatus === 'verified_fail')
+    );
     emit('done', {
       message: saved,
       filesMutated,
       usedProviderKeyId: activeRoute.adapterConfig.providerKeyId,
+      incomplete,
+      canContinue: incomplete && !lastStreamError,
+      stopReason: abortController.signal.aborted
+        ? 'aborted'
+        : lastStreamError
+          ? 'error'
+          : hitStepLimit
+            ? 'step_limit'
+            : loopBrokenReason
+              ? 'loop_broken'
+              : lastStepTruncated
+                ? 'truncated'
+                : verificationGateStatus === 'verified_fail'
+                  ? 'verify_failed'
+                  : 'completed',
+      usageSummary: {
+        tokensIn,
+        tokensOut,
+        estimatedCostUsd,
+        modelCalls: modelCallCount,
+        toolCalls: toolCallCount,
+        readCacheHits,
+        cacheReadTokens: cacheReadTokensTotal,
+        cacheCreationTokens: cacheCreationTokensTotal,
+      },
     });
     return saved;
   } finally {

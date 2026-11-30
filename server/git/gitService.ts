@@ -10,6 +10,7 @@ import {
   decryptSecret,
   encryptSecret,
   normalizeProjectPath,
+  readResponseTextWithLimit,
   safeOutboundFetch,
   scrubSecrets,
   sha256,
@@ -18,7 +19,7 @@ import {
 const execFileAsync = promisify(execFile);
 
 const MAX_GIT_DIFF_BYTES = 128 * 1024;
-const MAX_IMPORT_FILES = 250;
+const MAX_IMPORT_FILES = 1000;
 const MAX_IMPORT_FILE_BYTES = 512 * 1024;
 const MAX_IMPORT_TOTAL_BYTES = 15 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 30_000;
@@ -134,18 +135,70 @@ function getAuthSecretsToScrub(token?: string | null): string[] {
   ];
 }
 
+const DANGEROUS_GIT_CONFIG_RE =
+  /^\s*(?:fsmonitor|sshcommand|pager|editor|askpass|hooksPath|external|textconv|command|clean|smudge|driver|proxy|insteadof|pushinsteadof|helper|uploadpack|receivepack|include(?:\.path)?)\s*=/im;
+
+function assertSafeWorkspaceGitConfig(workspaceDir: string): void {
+  const gitDirPath = path.join(workspaceDir, '.git');
+  try {
+    if (fs.existsSync(gitDirPath)) {
+      const gitStat = fs.lstatSync(gitDirPath);
+      if (gitStat.isSymbolicLink()) {
+        throw new Error('Direktori .git berupa symlink tidak diizinkan demi keamanan host.');
+      }
+      const cfgPath = path.join(gitDirPath, 'config');
+      if (fs.existsSync(cfgPath)) {
+        const cfgStat = fs.lstatSync(cfgPath);
+        if (cfgStat.isSymbolicLink() || !cfgStat.isFile()) {
+          throw new Error('File .git/config tidak valid atau berupa symlink dan diblokir.');
+        }
+        const cfgText = fs.readFileSync(cfgPath, 'utf8');
+        if (DANGEROUS_GIT_CONFIG_RE.test(cfgText) || /\[\s*(?:filter|diff|credential|include|includeIf|url)\b/i.test(cfgText)) {
+          throw new Error('Konfigurasi .git/config mengandung direktif eksekusi/proxy berbahaya dan diblokir.');
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && /diblokir|tidak diizinkan|berbahaya/.test(err.message)) {
+      throw err;
+    }
+  }
+}
+
 async function execConfinedGit(
   workspaceDir: string,
   args: string[],
   options?: { timeoutMs?: number; authToken?: string | null; extraSecrets?: string[] }
 ): Promise<{ stdout: string; stderr: string }> {
+  assertSafeWorkspaceGitConfig(workspaceDir);
+
   const securityPrefixArgs = [
     '-c',
     'core.hooksPath=/dev/null',
     '-c',
     'core.symlinks=false',
     '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.pager=cat',
+    '-c',
+    'core.editor=false',
+    '-c',
+    'core.sshCommand=false',
+    '-c',
+    'core.askPass=',
+    '-c',
+    'credential.helper=',
+    '-c',
+    'http.proxy=',
+    '-c',
+    'https.proxy=',
+    '-c',
     'protocol.file.allow=never',
+    '-c',
+    'protocol.ext.allow=never',
+    '-c',
+    'submodule.recurse=false',
   ];
   const secretsToScrub = [
     ...getAuthSecretsToScrub(options?.authToken),
@@ -201,12 +254,15 @@ function ensureSafeGitignore(workspaceDir: string): void {
   const gitignorePath = path.join(workspaceDir, '.gitignore');
   const requiredEntries = ['node_modules/', 'dist/', '.env', '.env.local', '.env.*.local', '.carmen-*', '*.db', '*.db-wal', '*.db-shm'];
   let current = '';
-  if (fs.existsSync(gitignorePath)) {
-    try {
+  try {
+    const st = fs.lstatSync(gitignorePath);
+    if (st.isSymbolicLink()) {
+      fs.unlinkSync(gitignorePath);
+    } else if (st.isFile()) {
       current = fs.readFileSync(gitignorePath, 'utf8');
-    } catch {
-      current = '';
     }
+  } catch {
+    current = '';
   }
   const existingLines = new Set(current.split(/\r?\n/).map((l) => l.trim()));
   const missing = requiredEntries.filter((e) => !existingLines.has(e));
@@ -321,11 +377,13 @@ export async function saveUserGitHubTokenAsync(
       if (resp.status === 401 || resp.status === 403) {
         throw new Error('Token GitHub ditolak oleh API GitHub (401/403). Periksa scope token Anda.');
       }
-      if (resp.ok) {
-        const data = (await resp.json()) as { login?: string };
-        if (typeof data.login === 'string' && data.login.trim()) {
-          username = data.login.trim().slice(0, 80);
-        }
+      if (!resp.ok) {
+        throw new Error(`API GitHub mengembalikan HTTP ${resp.status} saat memverifikasi token.`);
+      }
+      const rawBody = await readResponseTextWithLimit(resp, 128 * 1024);
+      const data = JSON.parse(rawBody) as { login?: string };
+      if (typeof data.login === 'string' && data.login.trim()) {
+        username = data.login.trim().slice(0, 80);
       }
     } catch (err) {
       if (err instanceof Error && err.message.includes('401/403')) {
@@ -619,7 +677,7 @@ export async function getProjectGitDiffAsync(projectId: string, targetPath?: str
 
   let diffText: string;
   if (hasHead) {
-    const res = await execConfinedGit(workspaceDir, ['diff', 'HEAD', ...pathArgs]);
+    const res = await execConfinedGit(workspaceDir, ['diff', '--no-ext-diff', '--no-textconv', 'HEAD', ...pathArgs]);
     diffText = res.stdout;
   } else {
     const status = await getProjectGitStatusAsync(projectId);

@@ -458,7 +458,7 @@ export function ModelSelect({
             )}
           </div>
         ),
-        badge: <TierBadge tier={m.tier as ModelTier} locale={locale} note={m.tierNote} />,
+        badge: <TierBadge tier={m.tier as ModelTier} locale={locale} note={m.tierNote} nonInteractive />,
       });
     }
     return list;

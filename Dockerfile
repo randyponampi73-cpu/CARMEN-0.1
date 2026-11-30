@@ -36,9 +36,9 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 
-# util-linux provides unshare/setpriv/prlimit for Linux namespace workspace isolation
+# util-linux provides unshare/setpriv/prlimit for Linux namespace workspace isolation; git supports workspace git workflows
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates util-linux \
+      ca-certificates util-linux git \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=prod-deps /app/node_modules ./node_modules
@@ -53,8 +53,9 @@ COPY src/types.ts ./src/types.ts
 RUN find /app/server -name '*.test.ts' -delete \
     && test -d /app/skills/development \
     && mkdir -p /app/data/sandboxes /app/data/artifacts \
-    && chown -R node:node /app \
+    && chown -R root:root /app \
     && chmod -R u=rwX,go=rX /app/skills \
+    && chown -R node:node /app/data \
     && chmod 750 /app/data /app/data/sandboxes /app/data/artifacts
 
 VOLUME ["/app/data"]

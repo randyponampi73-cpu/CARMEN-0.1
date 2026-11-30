@@ -141,7 +141,10 @@ export function WorkflowModal({
       : [undefined, undefined];
     try {
       await api.executeWorkflow(projectId, wfId, {
-        providerKeyId: providerKeyId && providerKeyId !== 'local_device' ? providerKeyId : undefined,
+        providerKeyId:
+          providerKeyId && providerKeyId !== 'local_device' && !providerKeyId.startsWith('key_local_')
+            ? providerKeyId
+            : undefined,
         modelId,
         maxTasksPerRun: 3,
       });
@@ -222,6 +225,7 @@ export function WorkflowModal({
   return (
     <ModalShell
       open
+      busy={Boolean(busy)}
       onClose={onClose}
       ariaLabel="Engineering Workflows & AST Code Memory"
       maxWidthClass="max-w-3xl"

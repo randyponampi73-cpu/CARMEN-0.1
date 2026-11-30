@@ -71,6 +71,7 @@ interface ChatPanelProps {
   streamingStageTarget?: string | null;
   lastVerificationGate?: VerificationGateSummary | null;
   agentActive?: boolean;
+  streamingUsage?: { tokensIn: number; tokensOut: number; estimatedCostUsd?: number } | null;
 }
 
 function renderInlineMarkdown(text: string): React.ReactNode[] {
@@ -259,6 +260,7 @@ export function ChatPanel({
   streamingStageTarget = null,
   lastVerificationGate = null,
   agentActive = false,
+  streamingUsage = null,
 }: ChatPanelProps) {
   const t = COPY[locale];
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -274,8 +276,10 @@ export function ChatPanel({
     []
   );
 
-  // Session token estimate (KEY-7)
-  const sessionTokens = messages.reduce((acc, m) => acc + (m.tokensIn || 0) + (m.tokensOut || 0), 0);
+  // Session token estimate (KEY-7), including live streaming step usage
+  const sessionTokens =
+    messages.reduce((acc, m) => acc + (m.tokensIn || 0) + (m.tokensOut || 0), 0) +
+    (streaming && streamingUsage ? (streamingUsage.tokensIn || 0) + (streamingUsage.tokensOut || 0) : 0);
 
   // Smart auto-scroll only while user stays near bottom
   useEffect(() => {
@@ -469,6 +473,17 @@ export function ChatPanel({
             ) : (
               <SafeMarkdownContent content={msg.content} />
             )}
+
+            {msg.role === 'assistant' &&
+              ((msg.tokensIn ?? 0) > 0 || (msg.tokensOut ?? 0) > 0 || (msg.estimatedCostUsd ?? 0) > 0) && (
+                <div data-testid="message-usage" className="text-[11px] text-[var(--text-muted)] font-mono">
+                  {(msg.tokensIn ?? 0) > 0 && <span>in {msg.tokensIn} tok</span>}
+                  {(msg.tokensOut ?? 0) > 0 && <span>{(msg.tokensIn ?? 0) > 0 ? ' · ' : ''}out {msg.tokensOut} tok</span>}
+                  {(msg.estimatedCostUsd ?? 0) > 0 && (
+                    <span>{(msg.tokensIn ?? 0) > 0 || (msg.tokensOut ?? 0) > 0 ? ' · ' : ''}~${(msg.estimatedCostUsd as number).toFixed(4)}</span>
+                  )}
+                </div>
+              )}
 
             {msg.versionId && (
               <div className="flex items-center gap-2 pt-0.5">

@@ -1585,7 +1585,8 @@ export async function runWorkflowStateMachineAsync(params: {
       const maxAttempts = 1 + Math.max(0, Math.min(5, snapshot.retryPolicy.maxRetries ?? spec.defaultMaxRetries));
       const timeoutMs =
         stateTimeouts[currentState] ??
-        Math.min(snapshot.retryPolicy.defaultStateTimeoutMs, spec.defaultTimeoutMs);
+        spec.defaultTimeoutMs ??
+        snapshot.retryPolicy.defaultStateTimeoutMs;
 
       let finalOutput: StateExecutionOutput | null = null;
 

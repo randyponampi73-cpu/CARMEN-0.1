@@ -397,6 +397,9 @@ export function OnboardingConnectView({ locale, onComplete, onSkip, onLogout }: 
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
 
+  const isLocal = provider === 'ollama' || provider === 'lmstudio';
+  const effectiveApiKey = isLocal && !apiKey.trim() ? `${provider}-local` : apiKey;
+
   const selectedMeta = PROVIDER_CATALOG_META.find((p) => p.id === provider)!;
 
   async function handleTest() {
@@ -407,9 +410,9 @@ export function OnboardingConnectView({ locale, onComplete, onSkip, onLogout }: 
       const res = await api.testEphemeralKey({
         provider,
         label: provider === 'custom' ? customLabel.trim() || 'Custom Provider' : selectedMeta.name,
-        apiKey,
+        apiKey: effectiveApiKey,
         tierDeclared,
-        baseUrl: provider === 'custom' || provider === 'coarena' ? baseUrl.trim() || undefined : undefined,
+        baseUrl: provider === 'custom' || provider === 'coarena' || isLocal ? baseUrl.trim() || undefined : undefined,
         customModels:
           provider === 'custom' ? customModels.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
       });
@@ -430,9 +433,9 @@ export function OnboardingConnectView({ locale, onComplete, onSkip, onLogout }: 
       await api.addKey({
         provider,
         label: provider === 'custom' ? customLabel.trim() || 'Custom Provider' : selectedMeta.name,
-        apiKey,
+        apiKey: effectiveApiKey,
         tierDeclared,
-        baseUrl: provider === 'custom' || provider === 'coarena' ? baseUrl.trim() || undefined : undefined,
+        baseUrl: provider === 'custom' || provider === 'coarena' || isLocal ? baseUrl.trim() || undefined : undefined,
         customModels:
           provider === 'custom' ? customModels.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
       });
@@ -487,8 +490,16 @@ export function OnboardingConnectView({ locale, onComplete, onSkip, onLogout }: 
               onChange={(val) => {
                 const nextProv = val as ProviderType;
                 setProvider(nextProv);
-                setBaseUrl(nextProv === 'coarena' ? 'https://coarena.ai/api/v1' : '');
-                setTierDeclared('unknown');
+                setBaseUrl(
+                  nextProv === 'coarena'
+                    ? 'https://coarena.ai/api/v1'
+                    : nextProv === 'ollama'
+                      ? 'http://localhost:11434'
+                      : nextProv === 'lmstudio'
+                        ? 'http://localhost:1234'
+                        : ''
+                );
+                setTierDeclared(nextProv === 'ollama' || nextProv === 'lmstudio' ? 'free' : 'unknown');
                 setTestResult(null);
               }}
               triggerClassName="h-9"
@@ -526,6 +537,24 @@ export function OnboardingConnectView({ locale, onComplete, onSkip, onLogout }: 
                 placeholder="https://coarena.ai/api/v1"
                 className="w-full h-9 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 text-[13px] font-mono text-[var(--text)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
               />
+            </div>
+          )}
+
+          {isLocal && (
+            <div>
+              <label htmlFor="onb-local-baseurl" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
+                {t.localBaseUrlLabel}
+              </label>
+              <input
+                id="onb-local-baseurl"
+                type="url"
+                required
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+                placeholder={provider === 'ollama' ? 'http://localhost:11434' : 'http://localhost:1234'}
+                className="w-full h-9 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 text-[13px] font-mono text-[var(--text)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-[var(--text-muted)]">{t.localCorsHint}</p>
             </div>
           )}
 
@@ -577,12 +606,12 @@ export function OnboardingConnectView({ locale, onComplete, onSkip, onLogout }: 
 
           <div>
             <label htmlFor="onb-key" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
-              API Key
+              {isLocal ? t.localApiKeyOptionalLabel : 'API Key'}
             </label>
             <input
               id="onb-key"
               type="password"
-              required
+              required={!isLocal}
               autoComplete="off"
               spellCheck={false}
               value={apiKey}
@@ -634,7 +663,7 @@ export function OnboardingConnectView({ locale, onComplete, onSkip, onLogout }: 
           <div className="flex items-center justify-end gap-2 pt-2">
             <button
               type="button"
-              disabled={!apiKey.trim() || testing || saving}
+              disabled={(!apiKey.trim() && !isLocal) || testing || saving}
               onClick={() => void handleTest()}
               className="h-9 px-3 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:border-[var(--text-muted)] text-[13px] font-medium text-[var(--text)] disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
             >
@@ -643,7 +672,7 @@ export function OnboardingConnectView({ locale, onComplete, onSkip, onLogout }: 
             </button>
             <button
               type="submit"
-              disabled={!apiKey.trim() || saving}
+              disabled={(!apiKey.trim() && !isLocal) || saving}
               className="h-9 px-4 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[13px] font-medium disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
             >
               {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />}

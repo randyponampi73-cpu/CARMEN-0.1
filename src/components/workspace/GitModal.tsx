@@ -281,6 +281,7 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
   return (
     <ModalShell
       open
+      busy={Boolean(busy)}
       onClose={onClose}
       ariaLabel={isId ? 'Git & GitHub Workspace' : 'Workspace Git & GitHub'}
       maxWidthClass="max-w-3xl"
@@ -357,7 +358,7 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
               <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.6} />
               <span>{notice}</span>
             </div>
-            {createdPrUrl && (
+            {createdPrUrl && /^https?:\/\//i.test(createdPrUrl) && (
               <a
                 href={createdPrUrl}
                 target="_blank"

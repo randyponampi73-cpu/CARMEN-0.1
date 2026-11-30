@@ -325,34 +325,68 @@ export class PostgresAsyncDbClient implements AsyncDbClient {
     }
   }
 
+  private readonly txStorage = new AsyncLocalStorage<PgPoolClientLike>();
+
   async get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined> {
     const pgSql = translateSqliteToPostgres(sql);
-    const res = await this.pool.query<Record<string, unknown>>(pgSql, params.map(toPostgresParam));
+    const activeClient = this.txStorage.getStore();
+    const res = activeClient
+      ? await activeClient.query<Record<string, unknown>>(pgSql, params.map(toPostgresParam))
+      : await this.pool.query<Record<string, unknown>>(pgSql, params.map(toPostgresParam));
     return res.rows[0] as T | undefined;
   }
 
   async all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]> {
     const pgSql = translateSqliteToPostgres(sql);
-    const res = await this.pool.query<Record<string, unknown>>(pgSql, params.map(toPostgresParam));
+    const activeClient = this.txStorage.getStore();
+    const res = activeClient
+      ? await activeClient.query<Record<string, unknown>>(pgSql, params.map(toPostgresParam))
+      : await this.pool.query<Record<string, unknown>>(pgSql, params.map(toPostgresParam));
     return res.rows as T[];
   }
 
   async run(sql: string, ...params: unknown[]): Promise<DbRunResult> {
     const pgSql = translateSqliteToPostgres(sql);
-    const res = await this.pool.query(pgSql, params.map(toPostgresParam));
+    const activeClient = this.txStorage.getStore();
+    const res = activeClient
+      ? await activeClient.query(pgSql, params.map(toPostgresParam))
+      : await this.pool.query(pgSql, params.map(toPostgresParam));
     return { changes: Number(res.rowCount || 0) };
   }
 
   async exec(sql: string): Promise<void> {
+    const activeClient = this.txStorage.getStore();
+    if (activeClient) {
+      await activeClient.query(sql);
+      return;
+    }
     await this.pool.query(sql);
   }
 
   async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
+    const existingClient = this.txStorage.getStore();
+    if (existingClient) {
+      const sp = `sp_${Date.now()}_${Math.floor(Math.random() * 100_000)}`;
+      await existingClient.query(`SAVEPOINT ${sp}`);
+      try {
+        const result = await fn(new PostgresTxExecutor(existingClient));
+        await existingClient.query(`RELEASE SAVEPOINT ${sp}`);
+        return result;
+      } catch (err) {
+        try {
+          await existingClient.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+        } catch {
+          // Propagate original error
+        }
+        throw err;
+      }
+    }
+
     const client = await this.pool.connect();
     let destroyConnection = false;
     try {
       await client.query('BEGIN');
-      const result = await fn(new PostgresTxExecutor(client));
+      const result = await this.txStorage.run(client, () => fn(new PostgresTxExecutor(client)));
       await client.query('COMMIT');
       return result;
     } catch (err) {

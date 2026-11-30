@@ -38,6 +38,19 @@ export const CORE_PLATFORM_TABLES = [
   'provider_keys',
   'api_keys',
   'projects',
+  'project_files',
+  'project_env_vars',
+  'project_mcp_servers',
+  'project_versions',
+  'project_memory',
+  'project_handoff',
+  'project_workflows',
+  'project_workflow_tasks',
+  'env_vars',
+  'messages',
+  'deployments',
+  'skills',
+  'user_github_tokens',
   'shared_key_usage',
   'schema_migrations',
 ] as const;
@@ -84,20 +97,29 @@ export function validateTenantQuerySql(
   const withoutComments = String(sql || '')
     .replace(/--[^\n]*/g, ' ')
     .replace(/\/\*[\s\S]*?\*\//g, ' ');
-  const withoutStrings = withoutComments.replace(/'(?:''|[^'])*'/g, "''");
+  const withoutStrings = withoutComments
+    .replace(/\$([a-zA-Z_][a-zA-Z0-9_]*)?\$[\s\S]*?\$\1\$/g, "''")
+    .replace(/'(?:''|[^'])*'/g, "''");
 
-  if (/\b(?:ATTACH|DETACH|PRAGMA|COPY)\b/i.test(withoutStrings) || /\bload_extension\s*\(/i.test(withoutStrings)) {
+  if (
+    /\b(?:ATTACH|DETACH|PRAGMA|COPY|VACUUM)\b/i.test(withoutStrings) ||
+    /\bload_extension\s*\(/i.test(withoutStrings) ||
+    /\b(?:SET|RESET)\s+(?:LOCAL\s+|SESSION\s+)?search_path\b/i.test(withoutStrings) ||
+    /\bset_config\s*\(/i.test(withoutStrings)
+  ) {
     return {
       safe: false,
       tenantSchema,
-      reason: 'Perintah SQL sistem (ATTACH/DETACH/PRAGMA/COPY/load_extension) diblokir demi isolasi tenant.',
+      reason: 'Perintah SQL sistem (ATTACH/DETACH/PRAGMA/COPY/VACUUM/search_path/set_config/load_extension) diblokir demi isolasi tenant.',
     };
   }
 
-  // Block explicit references to public schema or other tenant schemas
-  const schemaRefs = withoutStrings.matchAll(/\b(public|pg_catalog|information_schema|tenant_[a-z0-9_]+)\s*\./gi);
+  // Block explicit references to public schema or other tenant schemas (both unquoted and double-quoted)
+  const schemaRefs = withoutStrings.matchAll(
+    /(?:"(public|pg_catalog|information_schema|tenant_[a-z0-9_]+)"|\b(public|pg_catalog|information_schema|tenant_[a-z0-9_]+))\s*\./gi
+  );
   for (const match of schemaRefs) {
-    const refSchema = match[1].toLowerCase();
+    const refSchema = (match[1] || match[2] || '').toLowerCase();
     if (refSchema !== tenantSchema) {
       return {
         safe: false,

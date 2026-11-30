@@ -261,7 +261,8 @@ export function buildOrderedFallbackChain(params: {
 
   addCandidate(primary);
   for (const c of candidates) {
-    if (c.adapterConfig.apiKey && c.modelId.trim()) {
+    const isLocal = c.adapterConfig.provider === 'ollama' || c.adapterConfig.provider === 'lmstudio';
+    if ((c.adapterConfig.apiKey || isLocal) && c.modelId.trim()) {
       addCandidate(c);
     }
   }

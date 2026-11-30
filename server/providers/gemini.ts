@@ -370,7 +370,9 @@ export class GeminiAdapter implements ProviderAdapter {
 
         if (chunk.usageMetadata) {
           tokensIn = chunk.usageMetadata.promptTokenCount || tokensIn;
-          tokensOut = chunk.usageMetadata.candidatesTokenCount || tokensOut;
+          const thoughts = (chunk.usageMetadata as { thoughtsTokenCount?: number }).thoughtsTokenCount || 0;
+          const candidates = chunk.usageMetadata.candidatesTokenCount || 0;
+          tokensOut = Math.max(tokensOut, candidates + thoughts);
         }
       }
 
@@ -418,7 +420,9 @@ export class GeminiAdapter implements ProviderAdapter {
       ].find((s): s is number => typeof s === 'number' && Number.isFinite(s) && s >= 400 && s <= 599);
 
       const raw = scrubSecrets(err instanceof Error ? err.message : String(err), getSecretsToScrub(config));
-      const statusMatch = raw.match(/\b(400|401|403|404|413|429|500|502|503)\b/);
+      const statusMatch =
+        raw.match(/(?:http|status|code|error)[^\d]{0,12}\b(400|401|403|404|413|429|500|502|503)\b/i) ||
+        raw.match(/^\s*\[?(400|401|403|404|413|429|500|502|503)\b/);
       const status = structuredStatus ?? (statusMatch ? Number(statusMatch[1]) : 500);
       const norm = normalizeProviderError(status, raw);
       yield { type: 'error', code: norm.code, message: norm.message };

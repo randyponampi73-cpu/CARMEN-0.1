@@ -327,6 +327,10 @@ async function prepareExecutableEntry(
       },
     };
 
+    const runtimeDirAbs = path.join(realWorkspaceDir, RUNTIME_DIR_NAME);
+    ensureConfinedRuntimeDir(realWorkspaceDir, runtimeDirAbs);
+    unlinkIfSymlink(outAbs);
+
     try {
       await esbuild.build({
         entryPoints: [entryCheck.resolvedPath],
@@ -349,10 +353,32 @@ async function prepareExecutableEntry(
   return { ok: true, executableRel: entryRel };
 }
 
+function unlinkIfSymlink(targetPath: string): void {
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (st.isSymbolicLink()) {
+      fs.unlinkSync(targetPath);
+    }
+  } catch {
+    // Does not exist yet
+  }
+}
+
+function ensureConfinedRuntimeDir(workspaceDir: string, runtimeDir: string): void {
+  const realWorkspace = fs.realpathSync(workspaceDir);
+  unlinkIfSymlink(runtimeDir);
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const realRuntime = fs.realpathSync(runtimeDir);
+  if (realRuntime !== realWorkspace && !realRuntime.startsWith(realWorkspace + path.sep)) {
+    throw new Error('Direktori runtime backend mengarah ke luar workspace proyek dan diblokir.');
+  }
+}
+
 function writeBackendLauncherScript(workspaceDir: string): string {
   const runtimeDir = path.join(workspaceDir, RUNTIME_DIR_NAME);
-  fs.mkdirSync(runtimeDir, { recursive: true });
+  ensureConfinedRuntimeDir(workspaceDir, runtimeDir);
   const launcherPath = path.join(runtimeDir, 'launcher.mjs');
+  unlinkIfSymlink(launcherPath);
   const script = `import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';

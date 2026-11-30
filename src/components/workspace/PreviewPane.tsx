@@ -465,7 +465,7 @@ export function PreviewPane({
       if (data.projectId !== projectId) return;
 
       const activeNonce = bridgeNonceRef.current;
-      if (activeNonce && data.bridgeNonce !== activeNonce) return;
+      if (!activeNonce || data.bridgeNonce !== activeNonce) return;
 
       const replyOrigin = event.origin !== 'null' ? event.origin : '*';
       const replyBase = { projectId, bridgeNonce: activeNonce };
