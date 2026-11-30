@@ -782,3 +782,60 @@ test('Master Audit AI-04: decomposeIntoTaskGraph assigns mod_shared to a file-mu
   );
 });
 
+test('Master Audit B-13: pruneOrphanedVersionBlobsAsync deletes unreferenced version blobs while preserving active ones', async () => {
+  const { createVersionSnapshotAsync, pruneOrphanedVersionBlobsAsync } = await import('./agent/orchestrator');
+  const userId = `usr_gc_${crypto.randomUUID().slice(0, 8)}`;
+  const projKeep = `prj_gc_keep_${crypto.randomUUID().slice(0, 6)}`;
+  const projDrop = `prj_gc_drop_${crypto.randomUUID().slice(0, 6)}`;
+
+  await asyncDb.run(
+    `INSERT INTO users (id, email, email_canonical, password_hash, name) VALUES (?, ?, ?, ?, ?)`,
+    userId,
+    `${userId}@example.com`,
+    `${userId}@example.com`,
+    'hash',
+    'GC User'
+  );
+  for (const pid of [projKeep, projDrop]) {
+    await asyncDb.run(
+      `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, 'web', 'react', '', '{}')`,
+      pid,
+      userId,
+      pid
+    );
+  }
+  await asyncDb.run(
+    `INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, 'index.html', ?, ?)`,
+    `f_${crypto.randomUUID().slice(0, 8)}`,
+    projKeep,
+    '<html>KEEP_UNIQUE_BLOB_CONTENT_12345</html>',
+    crypto.createHash('sha256').update('<html>KEEP_UNIQUE_BLOB_CONTENT_12345</html>').digest('hex')
+  );
+  await asyncDb.run(
+    `INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, 'index.html', ?, ?)`,
+    `f_${crypto.randomUUID().slice(0, 8)}`,
+    projDrop,
+    '<html>DROP_UNIQUE_BLOB_CONTENT_98765</html>',
+    crypto.createHash('sha256').update('<html>DROP_UNIQUE_BLOB_CONTENT_98765</html>').digest('hex')
+  );
+
+  await createVersionSnapshotAsync(projKeep, null, 'keep snap');
+  await createVersionSnapshotAsync(projDrop, null, 'drop snap');
+
+  // Delete projDrop (cascades project_versions) and run blob GC
+  await asyncDb.run('DELETE FROM projects WHERE id = ?', projDrop);
+  const removed = await pruneOrphanedVersionBlobsAsync();
+  assert.ok(removed >= 1, 'Expected at least 1 orphaned version blob to be pruned');
+
+  const remaining = await asyncDb.all<{ content: string }>('SELECT content FROM project_version_blobs');
+  assert.ok(
+    remaining.some((r) => r.content.includes('KEEP_UNIQUE_BLOB_CONTENT_12345')),
+    'Referenced blob from surviving project must be preserved'
+  );
+  assert.equal(
+    remaining.some((r) => r.content.includes('DROP_UNIQUE_BLOB_CONTENT_98765')),
+    false,
+    'Orphaned blob from deleted project must be purged'
+  );
+});
+

@@ -424,22 +424,25 @@ export function CodePane({
   }
 
   const closeTab = useCallback(
-    (path: string) => {
-      const savedContent = fileMap.get(path)?.content;
-      const isDirty = path in drafts && drafts[path] !== savedContent;
-      if (isDirty) {
-        const confirmed = window.confirm(
-          locale === 'id'
-            ? `File "${path}" memiliki perubahan belum disimpan. Tutup tab dan buang perubahan?`
-            : `File "${path}" has unsaved changes. Close tab and discard changes?`
-        );
-        if (!confirmed) return;
+    (path: string, options?: { force?: boolean }) => {
+      if (!options?.force) {
+        const savedContent = fileMap.get(path)?.content;
+        const isDirty = path in drafts && drafts[path] !== savedContent;
+        if (isDirty) {
+          const confirmed = window.confirm(
+            locale === 'id'
+              ? `File "${path}" memiliki perubahan belum disimpan. Tutup tab dan buang perubahan?`
+              : `File "${path}" has unsaved changes. Close tab and discard changes?`
+          );
+          if (!confirmed) return;
+        }
       }
-      const idx = openTabs.indexOf(path);
+      const currentTabs = effectiveOpenTabs;
+      const idx = currentTabs.indexOf(path);
       if (idx === -1) return;
-      const nextTabs = openTabs.filter((p) => p !== path);
+      const nextTabs = currentTabs.filter((p) => p !== path);
       setOpenTabs(nextTabs);
-      if (activePath === path) {
+      if (effectiveActivePath === path) {
         const fallback = nextTabs[Math.min(idx, nextTabs.length - 1)] || '';
         setActivePath(fallback);
       }
@@ -450,7 +453,7 @@ export function CodePane({
         return copy;
       });
     },
-    [activePath, drafts, fileMap, locale, openTabs]
+    [drafts, effectiveActivePath, effectiveOpenTabs, fileMap, locale]
   );
 
   const handleSave = useCallback(async () => {
@@ -543,7 +546,7 @@ export function CodePane({
           return;
         }
         await onDeleteFile(deleteTarget.path);
-        closeTab(deleteTarget.path);
+        closeTab(deleteTarget.path, { force: true });
       } else {
         setExtraFolders((prev) =>
           prev.filter((f) => f !== deleteTarget.path && !f.startsWith(`${deleteTarget.path}/`))
@@ -553,7 +556,7 @@ export function CodePane({
         );
         for (const nf of nestedFiles) {
           await onDeleteFile(nf.path);
-          closeTab(nf.path);
+          closeTab(nf.path, { force: true });
         }
       }
       setDeleteTarget(null);
@@ -1006,25 +1009,27 @@ export function CodePane({
                   return (
                     <div
                       key={tabPath}
-                      role="tab"
-                      aria-selected={isActive}
                       title={tabPath}
-                      onClick={() => setActivePath(tabPath)}
-                      className={`group flex items-center gap-1.5 pl-3 pr-2 border-r border-[var(--border)] text-[13px] select-none cursor-pointer shrink-0 max-w-[200px] ${
+                      className={`group flex items-center gap-1 pl-2.5 pr-1.5 border-r border-[var(--border)] text-[13px] select-none shrink-0 max-w-[200px] ${
                         isActive
                           ? 'bg-[var(--bg)] text-[var(--text)] border-t-2 border-t-[var(--accent)] font-medium'
                           : 'bg-[var(--surface-2)] text-[var(--text-muted)] border-t-2 border-t-transparent hover:text-[var(--text)]'
                       }`}
                     >
-                      <FileIcon fileName={fileName} />
-                      <span className="truncate">{fileName}</span>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        onClick={() => setActivePath(tabPath)}
+                        className="flex items-center gap-1.5 min-w-0 py-1.5 text-left cursor-pointer focus-visible:outline-none focus-visible:underline"
+                      >
+                        <FileIcon fileName={fileName} />
+                        <span className="truncate">{fileName}</span>
+                      </button>
                       {dirty ? (
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            closeTab(tabPath);
-                          }}
+                          onClick={() => closeTab(tabPath)}
                           aria-label={t.closeTabAria.replace('{name}', fileName)}
                           title={t.unsavedIndicatorAria}
                           className="w-5 h-5 rounded-[6px] flex items-center justify-center shrink-0 cursor-pointer hover:bg-[var(--surface-2)]"
@@ -1035,13 +1040,10 @@ export function CodePane({
                       ) : (
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            closeTab(tabPath);
-                          }}
+                          onClick={() => closeTab(tabPath)}
                           aria-label={t.closeTabAria.replace('{name}', fileName)}
                           className={`w-5 h-5 rounded-[6px] flex items-center justify-center shrink-0 cursor-pointer hover:bg-[var(--surface-2)] ${
-                            isActive ? 'opacity-80 hover:opacity-100' : 'opacity-0 group-hover:opacity-80 hover:opacity-100'
+                            isActive ? 'opacity-80 hover:opacity-100' : 'opacity-0 group-hover:opacity-80 focus-visible:opacity-100 hover:opacity-100'
                           }`}
                         >
                           <X className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -1157,7 +1159,7 @@ export function CodePane({
           style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px`, boxShadow: 'var(--shadow-float)' }}
           className="fixed z-50 min-w-[168px] rounded-[6px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] py-1 text-[13px]"
         >
-          {contextMenu.type === 'file' && (
+          {contextMenu.type === 'file' && contextMenu.path !== 'index.html' && (
             <button
               type="button"
               role="menuitem"

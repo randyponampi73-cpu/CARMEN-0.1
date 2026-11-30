@@ -295,8 +295,9 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close"
-            className="h-7 px-2 rounded-[6px] border border-[var(--border-strong)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+            disabled={Boolean(busy)}
+            aria-label={isId ? 'Tutup' : 'Close'}
+            className="h-7 px-2 rounded-[6px] border border-[var(--border-strong)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text)] disabled:opacity-50 cursor-pointer"
           >
             ✕
           </button>
@@ -339,6 +340,8 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
               type="button"
               onClick={() => void loadAll()}
               disabled={loading || Boolean(busy)}
+              aria-label={isId ? 'Muat ulang status Git' : 'Refresh Git status'}
+              title={isId ? 'Muat ulang status Git' : 'Refresh Git status'}
               className="h-7 px-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text-muted)] hover:text-[var(--text)] flex items-center gap-1 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.6} />

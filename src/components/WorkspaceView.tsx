@@ -99,6 +99,7 @@ export function WorkspaceView({
   const [mobileTab, setMobileTab] = useState<MobileTab>('preview');
   const [mobileCodeSubtab, setMobileCodeSubtab] = useState<'code' | 'terminal'>('code');
   const [codeMounted, setCodeMounted] = useState(false);
+  const [databaseMounted, setDatabaseMounted] = useState(false);
 
   const [tabletChatOpen, setTabletChatOpen] = useState(false);
   const [desktopChatOpen, setDesktopChatOpen] = useState(true);
@@ -185,12 +186,20 @@ export function WorkspaceView({
     ? mobileTab === 'code' && mobileCodeSubtab === 'code'
     : activeTab === 'code';
   const isCodeRendered = codeMounted || isCodeTabActive;
+  const isDatabaseTabActive = isMobile ? mobileTab === 'database' : activeTab === 'database';
+  const isDatabaseRendered = databaseMounted || isDatabaseTabActive;
 
   useEffect(() => {
     if (!isCodeTabActive || codeMounted) return;
     const frame = requestAnimationFrame(() => setCodeMounted(true));
     return () => cancelAnimationFrame(frame);
   }, [isCodeTabActive, codeMounted]);
+
+  useEffect(() => {
+    if (!isDatabaseTabActive || databaseMounted) return;
+    const frame = requestAnimationFrame(() => setDatabaseMounted(true));
+    return () => cancelAnimationFrame(frame);
+  }, [isDatabaseTabActive, databaseMounted]);
 
   // Dynamic workspace page title
   useEffect(() => {
@@ -1810,9 +1819,11 @@ export function WorkspaceView({
               <div className={activeTab === 'terminal' ? 'h-full' : 'hidden'} aria-hidden={activeTab !== 'terminal'}>
                 {terminalPaneElement}
               </div>
-              <div className={activeTab === 'database' ? 'h-full' : 'hidden'} aria-hidden={activeTab !== 'database'}>
-                <DatabasePane projectId={projectId} locale={locale} reloadKey={reloadKey} />
-              </div>
+              {isDatabaseRendered && (
+                <div className={activeTab === 'database' ? 'h-full' : 'hidden'} aria-hidden={activeTab !== 'database'}>
+                  <DatabasePane projectId={projectId} locale={locale} reloadKey={reloadKey} />
+                </div>
+              )}
               <div className={activeTab === 'activity' ? 'h-full' : 'hidden'} aria-hidden={activeTab !== 'activity'}>
                 <ActivityPane
                   locale={locale}
@@ -1886,9 +1897,11 @@ export function WorkspaceView({
             >
               {terminalPaneElement}
             </div>
-            <div className={mobileTab === 'database' ? 'h-full' : 'hidden'} aria-hidden={mobileTab !== 'database'}>
-              <DatabasePane projectId={projectId} locale={locale} reloadKey={reloadKey} />
-            </div>
+            {isDatabaseRendered && (
+              <div className={mobileTab === 'database' ? 'h-full' : 'hidden'} aria-hidden={mobileTab !== 'database'}>
+                <DatabasePane projectId={projectId} locale={locale} reloadKey={reloadKey} />
+              </div>
+            )}
             <div className={mobileTab === 'activity' ? 'h-full' : 'hidden'} aria-hidden={mobileTab !== 'activity'}>
               <ActivityPane
                 locale={locale}

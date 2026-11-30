@@ -31,6 +31,7 @@ import {
   hydrateVersionSnapshotAsync,
   MAX_PROJECT_FILE_BYTES,
   MAX_PROJECT_FILES,
+  pruneOrphanedVersionBlobsAsync,
   restoreWorkspaceSnapshotMapAsync,
   runAgentTurn,
   stopAgentSession,
@@ -1345,6 +1346,7 @@ app.delete('/api/auth/account', authRateLimiter, requireAuth, asyncHandler(async
     cleanupProjectArtifactsBestEffort(p.id);
   }
   await asyncDb.run('DELETE FROM users WHERE id = ?', u.id);
+  await pruneOrphanedVersionBlobsAsync().catch(() => {});
   const opts = getSessionCookieOptions(req);
   res.clearCookie(SESSION_COOKIE, {
     path: '/',
@@ -2941,6 +2943,7 @@ app.delete('/api/projects/:id', requireAuth, requireProjectOwner, asyncHandler(a
   projectRuntime.cleanupProjectSandbox(req.params.id);
   cleanupProjectArtifactsBestEffort(req.params.id);
   await asyncDb.run('DELETE FROM projects WHERE id = ? AND user_id = ?', req.params.id, req.user!.id);
+  await pruneOrphanedVersionBlobsAsync().catch(() => {});
   return res.json({ ok: true });
 }));
 
@@ -3921,19 +3924,21 @@ app.get('/api/projects/:id/workflows/:workflowId', requireAuth, requireProjectOw
 }));
 
 app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, requireProjectOwner, chatRateLimiter, asyncHandler(async (req: AuthedRequest, res) => {
-  if (hasActiveSession(req.params.id)) {
+  if (hasActiveSession(req.params.id) || chatAdmittingProjects.has(req.params.id)) {
     return res.status(409).json({
       error: 'Sesi AI sedang berjalan untuk proyek ini. Tunggu hingga selesai atau hentikan sesi terlebih dahulu.',
       code: 'AGENT_SESSION_ACTIVE',
     });
   }
   const runtimeBudget = computeRuntimeResourceBudget();
-  if (getActiveSessionCount() >= runtimeBudget.maxConcurrentAgentSessions) {
+  if (getActiveSessionCount() + chatAdmittingProjects.size >= runtimeBudget.maxConcurrentAgentSessions) {
     return res.status(429).json({
       error: `Kapasitas sesi AI bersamaan penuh (${getActiveSessionCount()}/${runtimeBudget.maxConcurrentAgentSessions}).`,
       code: 'AGENT_CAPACITY_EXCEEDED',
     });
   }
+  chatAdmittingProjects.add(req.params.id);
+  try {
 
   const wf = await getEngineeringWorkflowAsync(req.params.id, req.params.workflowId);
   if (!wf) {
@@ -4103,6 +4108,9 @@ app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, require
     return res.status(500).json({
       error: scrubSecrets(err instanceof Error ? err.message : 'Gagal menjalankan workflow.', [adapterConfig.apiKey]),
     });
+  }
+  } finally {
+    chatAdmittingProjects.delete(req.params.id);
   }
 }));
 

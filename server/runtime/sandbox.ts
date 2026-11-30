@@ -369,14 +369,33 @@ export function getWorkspacePaths(projectId: string): {
   return { rootDir, workspaceDir, tmpDir, npmCacheDir, dbFile };
 }
 
+const MAX_OPEN_SANDBOX_DBS = 32;
+
 function getSandboxDb(projectId: string): DatabaseSync {
   const existing = sandboxDbs.get(projectId);
-  if (existing) return existing;
+  if (existing) {
+    // Refresh LRU recency
+    sandboxDbs.delete(projectId);
+    sandboxDbs.set(projectId, existing);
+    return existing;
+  }
+  while (sandboxDbs.size >= MAX_OPEN_SANDBOX_DBS) {
+    const oldestKey = sandboxDbs.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldestDb = sandboxDbs.get(oldestKey);
+    sandboxDbs.delete(oldestKey);
+    try {
+      oldestDb?.close();
+    } catch {
+      // Best-effort close on LRU eviction
+    }
+  }
   const { dbFile } = getWorkspacePaths(projectId);
   const instance = new DatabaseSync(dbFile);
   try {
     instance.exec('PRAGMA journal_mode = WAL;');
     instance.exec('PRAGMA synchronous = NORMAL;');
+    instance.exec('PRAGMA foreign_keys = ON;');
   } catch {
     // Fallback cleanly
   }
@@ -1691,10 +1710,16 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
       }
       const pragma = sdb.prepare(`PRAGMA table_info("${t.name}")`).all() as Array<{ name: string }>;
       const columns = pragma.map((c) => c.name);
-      const rows = sdb.prepare(`SELECT * FROM "${t.name}" ORDER BY rowid DESC LIMIT 100`).all() as Record<
-        string,
-        unknown
-      >[];
+      let rows: Record<string, unknown>[];
+      try {
+        rows = sdb.prepare(`SELECT * FROM "${t.name}" ORDER BY rowid DESC LIMIT 100`).all() as Record<
+          string,
+          unknown
+        >[];
+      } catch {
+        // Fallback for WITHOUT ROWID tables
+        rows = sdb.prepare(`SELECT * FROM "${t.name}" LIMIT 100`).all() as Record<string, unknown>[];
+      }
       const countRow = sdb.prepare(`SELECT COUNT(*) as c FROM "${t.name}"`).get() as { c: number };
       return {
         name: t.name,

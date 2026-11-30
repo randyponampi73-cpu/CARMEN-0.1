@@ -910,6 +910,7 @@ export function PreviewPane({
             <button
               type="button"
               aria-pressed={inspectMode}
+              aria-label={locale === 'id' ? 'Inspeksi elemen visual' : 'Inspect visual element'}
               onClick={() => setInspectMode((v) => !v)}
               title={locale === 'id' ? 'Pilih elemen di pratinjau untuk edit visual' : 'Select element in preview for visual editing'}
               className={`h-7 px-2 rounded-[6px] border text-[12px] font-medium flex items-center gap-1.5 cursor-pointer ${
@@ -926,6 +927,7 @@ export function PreviewPane({
             <button
               type="button"
               aria-disabled={!supportsVision}
+              aria-label={t.capturePreviewLabel}
               disabled={capturingScreenshot}
               onClick={handleTriggerScreenshotCapture}
               title={supportsVision ? t.capturePreviewTitle : t.capturePreviewNoVision}

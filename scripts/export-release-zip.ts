@@ -11,6 +11,8 @@ const EXCLUDED_DIRS = new Set([
   'dist',
   'data',
   'docs',
+  'artifacts',
+  'build',
   '.git',
   '.playwright-cli',
   '.aistudio',
@@ -20,12 +22,13 @@ const EXCLUDED_DIRS = new Set([
 
 function isExcludedRelPath(relPath: string): boolean {
   const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (norm === 'public/assets/aistudio' || norm.startsWith('public/assets/aistudio/')) return true;
   const parts = norm.split('/');
   if (parts.some((p) => EXCLUDED_DIRS.has(p))) return true;
   const base = parts[parts.length - 1] || '';
-  if (base === 'bun.lock' || base === 'bun.lockb') return true;
+  if (base === 'bun.lock' || base === 'bun.lockb' || base === '.DS_Store' || base === 'Thumbs.db') return true;
   if (base === '.env' || (base.startsWith('.env.') && base !== '.env.example')) return true;
-  if (/\.(db|db-wal|db-shm|sqlite|sqlite3|zip|apk|aab|jks|keystore|p12|pem|key|log)$/i.test(base)) return true;
+  if (/\.(db|db-wal|db-shm|wal|shm|sqlite|sqlite3|zip|apk|aab|jks|keystore|p12|pfx|pem|key|log|tmp|bak)$/i.test(base)) return true;
   return false;
 }
 

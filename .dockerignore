@@ -12,7 +12,17 @@ data
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+*.wal
+*.shm
+*.tmp
+*.bak
 docs
+public/assets/aistudio
+artifacts
+build
+coverage
 CARMEN_PROGRESS.md
 walkthrough.md
 bun.lock
@@ -23,3 +33,8 @@ bun.lockb
 *.jks
 *.keystore
 *.p12
+*.pfx
+*.pem
+*.key
+.DS_Store
+Thumbs.db

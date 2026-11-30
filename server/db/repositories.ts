@@ -81,11 +81,17 @@ export function createRepositories(client: AsyncDbClient) {
       }): Promise<{ user?: UserProfile; duplicate?: boolean }> {
         const id = input.id || `usr_${crypto.randomUUID().slice(0, 12)}`;
         const cleanEmail = input.email.trim().toLowerCase();
+        const atIdx = cleanEmail.lastIndexOf('@');
+        const emailCanonical =
+          atIdx > 0 && (cleanEmail.slice(atIdx + 1) === 'gmail.com' || cleanEmail.slice(atIdx + 1) === 'googlemail.com')
+            ? `${cleanEmail.slice(0, atIdx).replace(/\./g, '')}@gmail.com`
+            : cleanEmail;
         try {
           await client.run(
-            `INSERT INTO users (id, email, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, 'id', 'dark')`,
+            `INSERT INTO users (id, email, email_canonical, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, ?, 'id', 'dark')`,
             id,
             cleanEmail,
+            emailCanonical,
             input.passwordHash,
             input.name.trim().slice(0, 80) || cleanEmail.split('@')[0]
           );

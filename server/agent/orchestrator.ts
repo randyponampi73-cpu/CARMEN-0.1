@@ -1381,6 +1381,46 @@ export async function createVersionSnapshotAsync(
 }
 
 /**
+ * Deletes unreferenced content-addressed rows from `project_version_blobs` so deleting projects
+ * or user accounts does not leave historical source blobs retained in the database.
+ */
+export async function pruneOrphanedVersionBlobsAsync(): Promise<number> {
+  try {
+    const versionRows = await asyncDb.all<{ snapshot_json: string }>(
+      'SELECT snapshot_json FROM project_versions'
+    );
+    const referenced = new Set<string>();
+    for (const row of versionRows) {
+      const parsed = parseJsonColumn<unknown>(row.snapshot_json, null);
+      if (isSnapshotBlobManifest(parsed)) {
+        for (const hash of Object.values(parsed.files)) {
+          if (typeof hash === 'string' && hash) referenced.add(hash);
+        }
+      }
+    }
+    const allBlobs = await asyncDb.all<{ hash: string }>('SELECT hash FROM project_version_blobs');
+    const orphanHashes = allBlobs.map((b) => b.hash).filter((h) => !referenced.has(h));
+    if (orphanHashes.length === 0) return 0;
+
+    let deleted = 0;
+    const batchSize = 200;
+    for (let i = 0; i < orphanHashes.length; i += batchSize) {
+      const batch = orphanHashes.slice(i, i + batchSize);
+      const placeholders = batch.map(() => '?').join(', ');
+      const res = await asyncDb.run(
+        `DELETE FROM project_version_blobs WHERE hash IN (${placeholders})`,
+        ...batch
+      );
+      deleted += Number(res.changes || 0);
+    }
+    return deleted;
+  } catch {
+    // Graceful no-op on minimal test schemas without project_version_blobs
+    return 0;
+  }
+}
+
+/**
  * Creates a version snapshot only if the workspace differs from the latest saved snapshot,
  * preventing redundant duplicate snapshot rows when a turn leaves files identical.
  */
