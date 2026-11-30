@@ -612,13 +612,13 @@ export default function App() {
           onSelectModelKey={setSelectedModelKey}
           onStartFromPrompt={async ({ prompt, type, imageBase64, imageMimeType }) => {
             const created = await api.createProject({ type, initialPrompt: prompt });
-            await Promise.all([loadProjects(), loadActivity()]);
+            await Promise.all([loadProjects(), loadActivity()]).catch(() => {});
             setPendingPrompt({ prompt, imageBase64, imageMimeType });
             setActiveProjectId(created.project.id);
           }}
           onCreateFromTemplate={async (templateId) => {
             const created = await api.createProject({ templateId });
-            await Promise.all([loadProjects(), loadActivity()]);
+            await Promise.all([loadProjects(), loadActivity()]).catch(() => {});
             setActiveProjectId(created.project.id);
           }}
           onOpenProject={(id) => setActiveProjectId(id)}

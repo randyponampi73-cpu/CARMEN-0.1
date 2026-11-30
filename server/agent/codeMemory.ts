@@ -1073,32 +1073,6 @@ export async function getEngineeringMemoryAsync(projectId: string): Promise<Proj
   }
 }
 
-async function saveEngineeringMemoryAsync(
-  memory: ProjectEngineeringMemory,
-  activeSecrets: string[] = []
-): Promise<void> {
-  const archJson = scrubSecrets(JSON.stringify(memory.architecture), activeSecrets);
-  const decisionsJson = scrubSecrets(JSON.stringify(memory.decisions.slice(-MAX_DECISIONS)), activeSecrets);
-  const fixesJson = scrubSecrets(JSON.stringify(memory.errorFixes.slice(-MAX_ERROR_FIXES)), activeSecrets);
-  const indexJson = scrubSecrets(JSON.stringify(memory.codeIndex), activeSecrets);
-
-  await asyncDb.run(
-    `INSERT INTO project_architecture_memory (project_id, architecture_json, decisions_json, error_fixes_json, code_index_json, updated_at)
-     VALUES (?, ?, ?, ?, ?, datetime('now'))
-     ON CONFLICT(project_id) DO UPDATE SET
-       architecture_json = excluded.architecture_json,
-       decisions_json = excluded.decisions_json,
-       error_fixes_json = excluded.error_fixes_json,
-       code_index_json = excluded.code_index_json,
-       updated_at = datetime('now')`,
-    memory.projectId,
-    archJson,
-    decisionsJson,
-    fixesJson,
-    indexJson
-  );
-}
-
 async function fetchFileContentsBatchAsync(
   projectId: string,
   paths: string[],
@@ -1279,9 +1253,36 @@ export async function refreshProjectCodeIndexAsync(
     batchCount,
   });
 
-  mem.codeIndex = stagedIndex;
-  await saveEngineeringMemoryAsync(mem, activeSecrets);
+  await updateEngineeringMemoryColumnAsync(projectId, 'code_index_json', stagedIndex, activeSecrets);
   return stagedIndex;
+}
+
+async function updateEngineeringMemoryColumnAsync(
+  projectId: string,
+  column: 'architecture_json' | 'decisions_json' | 'error_fixes_json' | 'code_index_json',
+  value: unknown,
+  activeSecrets: string[] = []
+): Promise<void> {
+  const serialized = scrubSecrets(JSON.stringify(value), activeSecrets);
+  const defaults = {
+    architecture_json: '{}',
+    decisions_json: '[]',
+    error_fixes_json: '[]',
+    code_index_json: JSON.stringify({ indexedAt: new Date(0).toISOString(), fileCount: 0, files: {} }),
+    [column]: serialized,
+  };
+  await asyncDb.run(
+    `INSERT INTO project_architecture_memory (project_id, architecture_json, decisions_json, error_fixes_json, code_index_json, updated_at)
+     VALUES (?, ?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(project_id) DO UPDATE SET
+       ${column} = excluded.${column},
+       updated_at = datetime('now')`,
+    projectId,
+    defaults.architecture_json,
+    defaults.decisions_json,
+    defaults.error_fixes_json,
+    defaults.code_index_json
+  );
 }
 
 export async function saveProjectArchitectureSnapshotAsync(
@@ -1289,9 +1290,7 @@ export async function saveProjectArchitectureSnapshotAsync(
   architecture: Record<string, unknown>,
   activeSecrets: string[] = []
 ): Promise<void> {
-  const mem = await getEngineeringMemoryAsync(projectId);
-  mem.architecture = architecture;
-  await saveEngineeringMemoryAsync(mem, activeSecrets);
+  await updateEngineeringMemoryColumnAsync(projectId, 'architecture_json', architecture, activeSecrets);
 }
 
 export async function recordArchitectureDecisionAsync(
@@ -1299,19 +1298,22 @@ export async function recordArchitectureDecisionAsync(
   input: { title: string; decision: string; rationale: string },
   activeSecrets: string[] = []
 ): Promise<ArchitectureDecisionRecord> {
-  const mem = await getEngineeringMemoryAsync(projectId);
-  const rec: ArchitectureDecisionRecord = {
-    id: `adr_${crypto.randomUUID().slice(0, 8)}`,
-    title: scrubSecrets(input.title.trim().slice(0, 120), activeSecrets),
-    decision: scrubSecrets(input.decision.trim().slice(0, 400), activeSecrets),
-    rationale: scrubSecrets(input.rationale.trim().slice(0, 400), activeSecrets),
-    createdAt: new Date().toISOString(),
-  };
-  mem.decisions = [...mem.decisions.filter((d) => d.title.toLowerCase() !== rec.title.toLowerCase()), rec].slice(
-    -MAX_DECISIONS
-  );
-  await saveEngineeringMemoryAsync(mem, activeSecrets);
-  return rec;
+  return await asyncDb.transaction(async () => {
+    const mem = await getEngineeringMemoryAsync(projectId);
+    const rec: ArchitectureDecisionRecord = {
+      id: `adr_${crypto.randomUUID().slice(0, 8)}`,
+      title: scrubSecrets(input.title.trim().slice(0, 120), activeSecrets),
+      decision: scrubSecrets(input.decision.trim().slice(0, 400), activeSecrets),
+      rationale: scrubSecrets(input.rationale.trim().slice(0, 400), activeSecrets),
+      createdAt: new Date().toISOString(),
+    };
+    const nextDecisions = [
+      ...mem.decisions.filter((d) => d.title.toLowerCase() !== rec.title.toLowerCase()),
+      rec,
+    ].slice(-MAX_DECISIONS);
+    await updateEngineeringMemoryColumnAsync(projectId, 'decisions_json', nextDecisions, activeSecrets);
+    return rec;
+  });
 }
 
 export async function recordErrorFixAsync(
@@ -1319,18 +1321,20 @@ export async function recordErrorFixAsync(
   input: Omit<ErrorFixRecord, 'id' | 'createdAt'>,
   activeSecrets: string[] = []
 ): Promise<ErrorFixRecord> {
-  const mem = await getEngineeringMemoryAsync(projectId);
-  const rec: ErrorFixRecord = {
-    id: `fix_${crypto.randomUUID().slice(0, 8)}`,
-    errorSignature: scrubSecrets(input.errorSignature.trim().slice(0, 240), activeSecrets),
-    category: input.category,
-    failingFile: input.failingFile,
-    rootCause: scrubSecrets(input.rootCause.trim().slice(0, 400), activeSecrets),
-    fixSummary: scrubSecrets(input.fixSummary.trim().slice(0, 400), activeSecrets),
-    verified: Boolean(input.verified),
-    createdAt: new Date().toISOString(),
-  };
-  mem.errorFixes = [...mem.errorFixes, rec].slice(-MAX_ERROR_FIXES);
-  await saveEngineeringMemoryAsync(mem, activeSecrets);
-  return rec;
+  return await asyncDb.transaction(async () => {
+    const mem = await getEngineeringMemoryAsync(projectId);
+    const rec: ErrorFixRecord = {
+      id: `fix_${crypto.randomUUID().slice(0, 8)}`,
+      errorSignature: scrubSecrets(input.errorSignature.trim().slice(0, 240), activeSecrets),
+      category: input.category,
+      failingFile: input.failingFile,
+      rootCause: scrubSecrets(input.rootCause.trim().slice(0, 400), activeSecrets),
+      fixSummary: scrubSecrets(input.fixSummary.trim().slice(0, 400), activeSecrets),
+      verified: Boolean(input.verified),
+      createdAt: new Date().toISOString(),
+    };
+    const nextFixes = [...mem.errorFixes, rec].slice(-MAX_ERROR_FIXES);
+    await updateEngineeringMemoryColumnAsync(projectId, 'error_fixes_json', nextFixes, activeSecrets);
+    return rec;
+  });
 }

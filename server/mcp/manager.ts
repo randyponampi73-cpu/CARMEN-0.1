@@ -12,6 +12,7 @@ import {
   type McpHttpTransportDeps,
 } from './client';
 import {
+  formatMcpToolName,
   MAX_MCP_OUTPUT_BYTES,
   MAX_MCP_SERVERS_PER_PROJECT,
   parseMcpToolName,
@@ -487,8 +488,16 @@ export async function callApprovedMcpToolAsync(params: {
     };
   }
 
+  const discoveredTools = parseJsonColumn<McpDiscoveredTool[]>(row.discovered_tools_json, []);
+  const matchedDiscovered = discoveredTools.find(
+    (t) =>
+      t.name === parsed.toolName ||
+      formatMcpToolName(row.name, t.name) === params.fullToolName
+  );
+  const actualToolName = matchedDiscovered?.name || parsed.toolName;
+
   const approvedTools = new Set(parseJsonColumn<string[]>(row.approved_tools_json, []));
-  if (!approvedTools.has(parsed.toolName) && !approvedTools.has('*')) {
+  if (!approvedTools.has(actualToolName) && !approvedTools.has(parsed.toolName) && !approvedTools.has('*')) {
     return {
       ok: false,
       result: `[MCP_TOOL_APPROVAL_REQUIRED] Tool MCP "${params.fullToolName}" memerlukan persetujuan pengguna sebelum pemakaian pertama kali.`,
@@ -505,8 +514,8 @@ export async function callApprovedMcpToolAsync(params: {
 
   const client = buildClientForRow(row, secrets, allSecrets, params.deps);
   try {
-    const rawOutput = await client.callTool(parsed.toolName, params.args, params.signal);
-    const formatted = formatUntrustedMcpOutput(row.name, parsed.toolName, rawOutput, allSecrets, MAX_MCP_OUTPUT_BYTES);
+    const rawOutput = await client.callTool(actualToolName, params.args, params.signal);
+    const formatted = formatUntrustedMcpOutput(row.name, actualToolName, rawOutput, allSecrets, MAX_MCP_OUTPUT_BYTES);
     return { ok: true, result: formatted.text };
   } catch (err) {
     const msg = scrubSecrets(err instanceof Error ? err.message : String(err), allSecrets);

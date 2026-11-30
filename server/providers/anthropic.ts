@@ -343,6 +343,7 @@ export class AnthropicAdapter implements ProviderAdapter {
     let activeToolId = '';
     let activeToolName = '';
     let activeToolJson = '';
+    const completedToolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
     let tokensIn = 0;
     let tokensOut = 0;
     let cacheReadTokens = 0;
@@ -413,7 +414,7 @@ export class AnthropicAdapter implements ProviderAdapter {
                 }
                 parsedArgs = parsed as Record<string, unknown>;
               }
-              yield { type: 'tool_call', id: activeToolId, name: activeToolName, arguments: parsedArgs };
+              completedToolCalls.push({ id: activeToolId, name: activeToolName, arguments: parsedArgs });
               activeToolId = '';
               activeToolName = '';
               activeToolJson = '';
@@ -472,6 +473,12 @@ export class AnthropicAdapter implements ProviderAdapter {
         message: `Argumen JSON untuk tool "${activeToolName}" terpotong sebelum blok selesai.`,
       };
       return;
+    }
+
+    if (!signal?.aborted) {
+      for (const call of completedToolCalls) {
+        yield { type: 'tool_call', id: call.id, name: call.name, arguments: call.arguments };
+      }
     }
 
     if (tokensIn || tokensOut) {

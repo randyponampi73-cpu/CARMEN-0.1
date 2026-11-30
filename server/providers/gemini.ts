@@ -421,8 +421,8 @@ export class GeminiAdapter implements ProviderAdapter {
 
       const raw = scrubSecrets(err instanceof Error ? err.message : String(err), getSecretsToScrub(config));
       const statusMatch =
-        raw.match(/(?:http|status|code|error)[^\d]{0,12}\b(400|401|403|404|413|429|500|502|503)\b/i) ||
-        raw.match(/^\s*\[?(400|401|403|404|413|429|500|502|503)\b/);
+        raw.match(/(?:http|status|code|error)[^\d]{0,12}\b(400|401|402|403|404|413|429|500|502|503)\b/i) ||
+        raw.match(/^\s*\[?(400|401|402|403|404|413|429|500|502|503)\b/);
       const status = structuredStatus ?? (statusMatch ? Number(statusMatch[1]) : 500);
       const norm = normalizeProviderError(status, raw);
       yield { type: 'error', code: norm.code, message: norm.message };

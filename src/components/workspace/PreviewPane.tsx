@@ -436,6 +436,7 @@ export function PreviewPane({
 
   useEffect(() => {
     const fetchCredentials = resolvePreviewFetchCredentials(normalizedOrigin, window.location.origin);
+    const bridgeAbort = new AbortController();
 
     function handleMessage(event: MessageEvent) {
       if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return;
@@ -490,8 +491,10 @@ export function PreviewPane({
         void fetch(`${previewBasePath}${assetPath}`, {
           headers,
           credentials: fetchCredentials,
+          signal: bridgeAbort.signal,
         })
           .then(async (resp) => {
+            if (bridgeAbort.signal.aborted || bridgeNonceRef.current !== activeNonce) return;
             const ct = resp.headers.get('content-type') || '';
             if (!resp.ok || !ct.startsWith('image/')) {
               iframeRef.current?.contentWindow?.postMessage(
@@ -501,6 +504,7 @@ export function PreviewPane({
               return;
             }
             const blob = await resp.blob();
+            if (bridgeAbort.signal.aborted || bridgeNonceRef.current !== activeNonce) return;
             if (blob.size > 1024 * 1024) {
               iframeRef.current?.contentWindow?.postMessage(
                 { ...replyBase, type: 'carmen-preview-asset-result', reqId, ok: false, status: 413 },
@@ -510,6 +514,7 @@ export function PreviewPane({
             }
             const reader = new FileReader();
             reader.onload = () => {
+              if (bridgeAbort.signal.aborted || bridgeNonceRef.current !== activeNonce) return;
               iframeRef.current?.contentWindow?.postMessage(
                 {
                   ...replyBase,
@@ -523,6 +528,7 @@ export function PreviewPane({
               );
             };
             reader.onerror = () => {
+              if (bridgeAbort.signal.aborted || bridgeNonceRef.current !== activeNonce) return;
               iframeRef.current?.contentWindow?.postMessage(
                 { ...replyBase, type: 'carmen-preview-asset-result', reqId, ok: false, status: 500 },
                 replyOrigin
@@ -531,6 +537,7 @@ export function PreviewPane({
             reader.readAsDataURL(blob);
           })
           .catch(() => {
+            if (bridgeAbort.signal.aborted || bridgeNonceRef.current !== activeNonce) return;
             iframeRef.current?.contentWindow?.postMessage(
               { ...replyBase, type: 'carmen-preview-asset-result', reqId, ok: false },
               replyOrigin
@@ -596,11 +603,14 @@ export function PreviewPane({
           credentials: fetchCredentials,
           headers,
           body: hasBody ? data.body : undefined,
+          signal: bridgeAbort.signal,
         })
           .then(async (resp) => {
+            if (bridgeAbort.signal.aborted || bridgeNonceRef.current !== activeNonce) return;
             const contentType = resp.headers.get('content-type') || 'application/json';
             if (isTextLike(contentType)) {
               const text = await resp.text();
+              if (bridgeAbort.signal.aborted || bridgeNonceRef.current !== activeNonce) return;
               iframeRef.current?.contentWindow?.postMessage(
                 {
                   ...replyBase,
@@ -617,6 +627,7 @@ export function PreviewPane({
             }
 
             const buf = await resp.arrayBuffer();
+            if (bridgeAbort.signal.aborted || bridgeNonceRef.current !== activeNonce) return;
             if (buf.byteLength > MAX_BINARY_BRIDGE_BYTES) {
               iframeRef.current?.contentWindow?.postMessage(
                 {
@@ -649,6 +660,7 @@ export function PreviewPane({
             );
           })
           .catch((err) => {
+            if (bridgeAbort.signal.aborted || bridgeNonceRef.current !== activeNonce) return;
             iframeRef.current?.contentWindow?.postMessage(
               {
                 ...replyBase,
@@ -776,7 +788,10 @@ export function PreviewPane({
       }
     }
     window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
+    return () => {
+      bridgeAbort.abort();
+      window.removeEventListener('message', handleMessage);
+    };
   }, [projectId, normalizedOrigin, previewBasePath]);
 
   useEffect(() => {

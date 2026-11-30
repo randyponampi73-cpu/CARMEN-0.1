@@ -839,3 +839,82 @@ test('Master Audit B-13: pruneOrphanedVersionBlobsAsync deletes unreferenced ver
   );
 });
 
+test('Master Audit AI-12: AnthropicAdapter buffers parallel tool_use calls atomically and yields none if a subsequent block is truncated', async () => {
+  const { AnthropicAdapter } = await import('./providers/anthropic');
+  const adapter = new AnthropicAdapter(
+    (async () =>
+      sseResponse([
+        'data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_1","name":"read_file"}}',
+        'data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\"a.ts\\"}"}}',
+        'data: {"type":"content_block_stop"}',
+        'data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_2","name":"write_file"}}',
+        'data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\"b.ts\\""}}',
+      ])) as never
+  );
+  const events: Array<{ type: string; code?: string }> = [];
+  for await (const ev of adapter.chatStream({
+    config: {
+      providerKeyId: 'k_ant',
+      provider: 'anthropic',
+      label: 'Anthropic',
+      apiKey: 'sk-ant-test-1234567890',
+      tierDeclared: 'paid',
+    },
+    modelId: 'claude-sonnet-4-5',
+    systemPrompt: 'sys',
+    messages: [{ role: 'user', content: 'hi' }],
+  })) {
+    events.push(ev as never);
+  }
+  assert.equal(events.filter((e) => e.type === 'tool_call').length, 0, 'Must NOT yield partial toolu_1 when toolu_2 is truncated');
+  assert.equal(events.find((e) => e.type === 'error')?.code, 'TOOL_ARGS_TRUNCATED');
+});
+
+test('Master Audit AI-10: codeMemory targeted single-column upserts preserve concurrent ADR, error fix, and architecture writes', async () => {
+  const {
+    getEngineeringMemoryAsync,
+    recordArchitectureDecisionAsync,
+    recordErrorFixAsync,
+    saveProjectArchitectureSnapshotAsync,
+  } = await import('./agent/codeMemory');
+
+  const userId = `usr_cm_${crypto.randomUUID().slice(0, 8)}`;
+  const projId = `prj_cm_${crypto.randomUUID().slice(0, 8)}`;
+  await asyncDb.run(
+    `INSERT INTO users (id, email, email_canonical, password_hash, name) VALUES (?, ?, ?, ?, ?)`,
+    userId,
+    `${userId}@example.com`,
+    `${userId}@example.com`,
+    'hash',
+    'CM User'
+  );
+  await asyncDb.run(
+    `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, 'web', 'react', '', '{}')`,
+    projId,
+    userId,
+    projId
+  );
+
+  await Promise.all([
+    saveProjectArchitectureSnapshotAsync(projId, { style: 'modular-monolith' }),
+    recordArchitectureDecisionAsync(projId, {
+      title: 'Use SQLite WAL',
+      decision: 'Enable WAL mode',
+      rationale: 'Concurrent reads',
+    }),
+    recordErrorFixAsync(projId, {
+      errorSignature: 'TS2304: Cannot find name foo',
+      category: 'typecheck',
+      failingFile: 'src/App.tsx',
+      rootCause: 'Missing import',
+      fixSummary: 'Imported foo',
+      verified: true,
+    }),
+  ]);
+
+  const mem = await getEngineeringMemoryAsync(projId);
+  assert.equal((mem.architecture as { style?: string }).style, 'modular-monolith');
+  assert.equal(mem.decisions.length, 1);
+  assert.equal(mem.errorFixes.length, 1);
+});
+

@@ -182,8 +182,13 @@ function buildProjectArchitectureFromPaths(paths: string[]): ProjectArchitecture
     'server.ts',
     'server/index.ts',
     'server/index.js',
+    'server/server.ts',
+    'server/app.ts',
     'server.js',
+    'server.mjs',
+    'server.cjs',
     'src/server.ts',
+    'src/server.js',
     'api/index.ts',
     'api/index.js',
   ];

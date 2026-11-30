@@ -1290,6 +1290,15 @@ export function WorkspaceView({
       let mutated = false;
 
       if (patch.newText !== undefined && el.text.trim().length > 0) {
+        if (/[<>{}]/.test(patch.newText)) {
+          return {
+            ok: false,
+            message:
+              locale === 'id'
+                ? 'Teks edit visual tidak boleh mengandung karakter <, >, {, atau }. Gunakan "Edit dengan AI" untuk perubahan markup/ekspresi.'
+                : 'Visual text edits cannot contain <, >, {, or }. Use "Edit with AI" for markup or JSX expression changes.',
+          };
+        }
         const trimmedOld = el.text.trim();
         const tagWrapped = `>${trimmedOld}<`;
         const doubleQuoted = `"${trimmedOld}"`;
@@ -1298,10 +1307,10 @@ export function WorkspaceView({
           nextContent = nextContent.replace(tagWrapped, () => `>${patch.newText}<`);
           mutated = true;
         } else if (nextContent.includes(doubleQuoted)) {
-          nextContent = nextContent.replace(doubleQuoted, () => `"${patch.newText!.replace(/"/g, '\\"')}"`);
+          nextContent = nextContent.replace(doubleQuoted, () => `"${patch.newText!.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`);
           mutated = true;
         } else if (nextContent.includes(singleQuoted)) {
-          nextContent = nextContent.replace(singleQuoted, () => `'${patch.newText!.replace(/'/g, "\\'")}'`);
+          nextContent = nextContent.replace(singleQuoted, () => `'${patch.newText!.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`);
           mutated = true;
         }
       }

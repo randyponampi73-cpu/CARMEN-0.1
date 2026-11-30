@@ -1377,8 +1377,8 @@ export async function executeEngineeringWorkflowAsync(params: {
     await refreshProjectCodeIndexAsync(projectId, activeSecrets).catch(() => {});
 
     metrics.peakRssMb = Math.max(metrics.peakRssMb, Math.round(process.memoryUsage().rss / (1024 * 1024)));
-    metrics.buildSuccessRate = metrics.buildAttempts > 0 ? Math.round((metrics.buildSuccesses / metrics.buildAttempts) * 100) / 100 : 1;
-    metrics.testSuccessRate = metrics.testAttempts > 0 ? Math.round((metrics.testSuccesses / metrics.testAttempts) * 100) / 100 : 1;
+    metrics.buildSuccessRate = metrics.buildAttempts > 0 ? Math.round((metrics.buildSuccesses / metrics.buildAttempts) * 100) / 100 : 0;
+    metrics.testSuccessRate = metrics.testAttempts > 0 ? Math.round((metrics.testSuccesses / metrics.testAttempts) * 100) / 100 : 0;
 
     if (batchHadFailure) {
       metrics.durationMs += Date.now() - startedAt;

@@ -214,6 +214,7 @@ export function CodePane({
 
   const [openTabs, setOpenTabs] = useState<string[]>(() => (files[0]?.path ? [files[0].path] : []));
   const [activePath, setActivePath] = useState<string>(() => files[0]?.path || '');
+  const [allTabsClosed, setAllTabsClosed] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
 
@@ -287,14 +288,18 @@ export function CodePane({
 
   const effectiveOpenTabs = useMemo(() => {
     const existing = openTabs.filter((p) => fileMap.has(p));
-    if (existing.length === 0 && files[0]?.path) {
+    if (existing.length === 0 && !allTabsClosed && files[0]?.path) {
       return [files[0].path];
     }
     return existing;
-  }, [openTabs, fileMap, files]);
+  }, [openTabs, fileMap, files, allTabsClosed]);
 
   const effectiveActivePath =
-    activePath && fileMap.has(activePath) ? activePath : (files[0]?.path || '');
+    activePath && fileMap.has(activePath)
+      ? activePath
+      : !allTabsClosed
+        ? files[0]?.path || ''
+        : '';
 
   const currentFile = effectiveActivePath ? fileMap.get(effectiveActivePath) ?? null : null;
   const activeContent = currentFile ? (drafts[currentFile.path] ?? currentFile.content) : '';
@@ -340,6 +345,7 @@ export function CodePane({
 
   const openFile = useCallback(
     (path: string, line?: number) => {
+      setAllTabsClosed(false);
       setOpenTabs((prev) => {
         const base = prev.filter((p) => fileMap.has(p));
         return base.includes(path) ? base : [...base, path];
@@ -442,6 +448,7 @@ export function CodePane({
       if (idx === -1) return;
       const nextTabs = currentTabs.filter((p) => p !== path);
       setOpenTabs(nextTabs);
+      setAllTabsClosed(nextTabs.length === 0);
       if (effectiveActivePath === path) {
         const fallback = nextTabs[Math.min(idx, nextTabs.length - 1)] || '';
         setActivePath(fallback);
