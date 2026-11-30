@@ -10,6 +10,7 @@ import {
   getSecretsToScrub,
   normalizeProviderError,
   parseRetryAfterMs,
+  resolveStreamIdleTimeoutMs,
   type ChatStreamRequest,
   type ModelCapabilities,
   type ProviderAdapter,
@@ -482,7 +483,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
             signal,
           },
           STREAM_CONNECT_TIMEOUT_MS,
-          STREAM_IDLE_TIMEOUT_MS
+          resolveStreamIdleTimeoutMs(STREAM_IDLE_TIMEOUT_MS)
         );
       } catch (err) {
         if (signal?.aborted) {

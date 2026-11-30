@@ -12,6 +12,7 @@ import {
 import {
   getSecretsToScrub,
   normalizeProviderError,
+  resolveStreamIdleTimeoutMs,
   type ChatStreamRequest,
   type ModelCapabilities,
   type ProviderAdapter,
@@ -322,7 +323,7 @@ export class LocalProviderAdapter implements ProviderAdapter {
           signal: req.signal,
         },
         STREAM_CONNECT_TIMEOUT_MS,
-        STREAM_IDLE_TIMEOUT_MS
+        resolveStreamIdleTimeoutMs(STREAM_IDLE_TIMEOUT_MS, this.env)
       );
     } catch (err) {
       if (req.signal?.aborted) {

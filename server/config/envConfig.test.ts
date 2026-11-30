@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  detectRuntimeProfile,
+  formatEnvironmentStartupReport,
+  isLikelyPlaceholderSecret,
+  validateEnvironmentConfig,
+} from './envConfig';
+import { resolveStreamIdleTimeoutMs } from '../providers/types';
+import type { SandboxIsolationCapabilities } from '../runtime/isolation';
+
+const MOCK_DOCKER_ISO: SandboxIsolationCapabilities = {
+  driver: 'docker',
+  osLevelIsolation: true,
+  filesystemIsolated: true,
+  pidIsolated: true,
+  pidLimitEnforced: true,
+  privilegeDropped: true,
+  networkIsolated: true,
+  resourceQuotasEnforced: true,
+  details: 'docker',
+  dockerAvailable: true,
+  podmanAvailable: false,
+  linuxNamespacesAvailable: true,
+  prlimitAvailable: true,
+  setprivAvailable: true,
+};
+
+const MOCK_NO_ISO: SandboxIsolationCapabilities = {
+  driver: 'restricted-host',
+  osLevelIsolation: false,
+  filesystemIsolated: false,
+  pidIsolated: false,
+  pidLimitEnforced: false,
+  privilegeDropped: false,
+  networkIsolated: false,
+  resourceQuotasEnforced: false,
+  details: 'restricted-host',
+  dockerAvailable: false,
+  podmanAvailable: false,
+  linuxNamespacesAvailable: false,
+  prlimitAvailable: false,
+  setprivAvailable: false,
+};
+
+test('detectRuntimeProfile auto-detects development, preview (AI Studio), self-hosted, and production cleanly', () => {
+  assert.deepEqual(
+    detectRuntimeProfile({}, { isContainerEnv: () => false }),
+    { profile: 'development', source: 'auto' }
+  );
+  assert.deepEqual(
+    detectRuntimeProfile({ APPLET_ID: 'applet_123', DISABLE_HMR: 'true' }, { isContainerEnv: () => false }),
+    { profile: 'preview', source: 'auto' }
+  );
+  assert.deepEqual(
+    detectRuntimeProfile({ NODE_ENV: 'production' }, { isContainerEnv: () => true }),
+    { profile: 'self-hosted', source: 'auto' }
+  );
+  assert.deepEqual(
+    detectRuntimeProfile({ NODE_ENV: 'production', CARMEN_DOMAIN: 'carmen.example.com' }, { isContainerEnv: () => true }),
+    { profile: 'production', source: 'auto' }
+  );
+  assert.deepEqual(
+    detectRuntimeProfile({ CARMEN_PROFILE: 'preview' }, { isContainerEnv: () => false }),
+    { profile: 'preview', source: 'explicit' }
+  );
+});
+
+test('Zero-optional-vars SQLite startup succeeds with 0 fatal errors and never requires PostgreSQL or Redis', () => {
+  const summary = validateEnvironmentConfig({}, {
+    isolationCapabilities: MOCK_DOCKER_ISO,
+    isContainerEnv: () => false,
+    builtinSkillsDirExists: true,
+  });
+  assert.equal(summary.profile, 'development');
+  assert.equal(summary.database.driver, 'sqlite');
+  assert.equal(summary.redis.mode, 'memory-single-instance');
+  assert.equal(summary.secrets.demoEnabled, false);
+  assert.equal(summary.fatalErrors.length, 0);
+  assert.equal(summary.sandbox.osIsolationAvailable, true);
+});
+
+test('Unused or invalid PostgreSQL env vars do NOT break SQLite startup when CARMEN_DB_DRIVER is sqlite/unset', () => {
+  const summary = validateEnvironmentConfig(
+    {
+      CARMEN_DB_DRIVER: 'sqlite',
+      DATABASE_URL: 'not-a-valid-pg-url',
+      PGSSLMODE: 'invalid-mode',
+    },
+    { isolationCapabilities: MOCK_DOCKER_ISO, isContainerEnv: () => false, builtinSkillsDirExists: true }
+  );
+  assert.equal(summary.database.driver, 'sqlite');
+  assert.equal(summary.fatalErrors.length, 0);
+});
+
+test('Explicit CARMEN_DB_DRIVER=postgres without valid DATABASE_URL or invalid REDIS_URL fails fast', () => {
+  const pgMissing = validateEnvironmentConfig(
+    { CARMEN_DB_DRIVER: 'postgres' },
+    { isolationCapabilities: MOCK_DOCKER_ISO, isContainerEnv: () => false, builtinSkillsDirExists: true }
+  );
+  assert.ok(pgMissing.fatalErrors.some((e) => e.code === 'POSTGRES_CONFIG_INVALID'));
+
+  const badRedis = validateEnvironmentConfig(
+    { REDIS_URL: 'http://not-redis:6379' },
+    { isolationCapabilities: MOCK_DOCKER_ISO, isContainerEnv: () => false, builtinSkillsDirExists: true }
+  );
+  assert.ok(badRedis.fatalErrors.some((e) => e.code === 'REDIS_URL_INVALID'));
+});
+
+test('Production profile detects placeholder secrets, missing Redis multi-instance caveat, rotation status, and NEVER logs secret values', () => {
+  const strongSecret = '9f3c7e1a5b8d2046c4e8a1f7d3b95206a7c1e4f8b2d60935';
+  const prevSecret = '4a8b2c6d0e1f3579b2d4f6a8c0e24680f1a3b5c7d9e12345';
+
+  assert.equal(isLikelyPlaceholderSecret('change-me-please-make-it-32-chars-long'), true);
+  assert.equal(isLikelyPlaceholderSecret('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), true);
+  assert.equal(isLikelyPlaceholderSecret(strongSecret), false);
+
+  const summary = validateEnvironmentConfig(
+    {
+      NODE_ENV: 'production',
+      CARMEN_DOMAIN: 'carmen.example.com',
+      ENCRYPTION_SECRET: strongSecret,
+      ENCRYPTION_SECRET_PREVIOUS: prevSecret,
+      SESSION_SECRET: 'change-me-static-session-secret-value-1234',
+      CARMEN_ENABLE_DEMO: '1',
+      CARMEN_SANDBOX_ALLOW_NPM_SCRIPTS: '1',
+    },
+    { isolationCapabilities: MOCK_NO_ISO, isContainerEnv: () => true, builtinSkillsDirExists: true }
+  );
+
+  assert.equal(summary.profile, 'production');
+  assert.equal(summary.secrets.masterKeyConfigured, true);
+  assert.equal(summary.secrets.rotationConfigured, true);
+  assert.ok(summary.warnings.some((w) => w.code === 'REDIS_SINGLE_INSTANCE_FALLBACK'));
+  assert.ok(summary.warnings.some((w) => w.code === 'SESSION_SECRET_WEAK_PLACEHOLDER'));
+  assert.ok(summary.warnings.some((w) => w.code === 'DEMO_ENABLED_IN_PROD'));
+  assert.ok(summary.warnings.some((w) => w.code === 'SANDBOX_OS_ISOLATION_UNAVAILABLE'));
+  assert.ok(summary.warnings.some((w) => w.code === 'SANDBOX_NPM_SCRIPTS_ENABLED'));
+
+  const report = formatEnvironmentStartupReport(summary);
+  assert.equal(report.includes(strongSecret), false, 'Startup report must NEVER contain raw secrets');
+  assert.equal(report.includes(prevSecret), false, 'Startup report must NEVER contain previous secrets');
+  assert.equal(report.includes('change-me-static-session-secret'), false, 'Startup report must NEVER contain session secret');
+});
+
+test('resolveStreamIdleTimeoutMs honors CARMEN_STREAM_IDLE_TIMEOUT_MS across bounds and preserves per-provider defaults', () => {
+  assert.equal(resolveStreamIdleTimeoutMs(90_000, {}), 90_000);
+  assert.equal(resolveStreamIdleTimeoutMs(120_000, {}), 120_000);
+  assert.equal(resolveStreamIdleTimeoutMs(90_000, { CARMEN_STREAM_IDLE_TIMEOUT_MS: '45000' }), 45_000);
+  assert.equal(resolveStreamIdleTimeoutMs(90_000, { CARMEN_STREAM_IDLE_TIMEOUT_MS: '10' }), 90_000);
+  assert.equal(resolveStreamIdleTimeoutMs(90_000, { CARMEN_STREAM_IDLE_TIMEOUT_MS: '9999999' }), 90_000);
+  assert.equal(resolveStreamIdleTimeoutMs(90_000, { CARMEN_STREAM_IDLE_TIMEOUT_MS: 'invalid' }), 90_000);
+});

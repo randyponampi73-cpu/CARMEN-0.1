@@ -10,6 +10,7 @@ import {
   getSecretsToScrub,
   normalizeProviderError,
   parseRetryAfterMs,
+  resolveStreamIdleTimeoutMs,
   type ChatStreamRequest,
   type ModelCapabilities,
   type ProviderAdapter,
@@ -465,7 +466,7 @@ export class CoarenaAdapter implements ProviderAdapter {
           },
           {
             timeoutMs: STREAM_CONNECT_TIMEOUT_MS,
-            streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
+            streamIdleTimeoutMs: resolveStreamIdleTimeoutMs(STREAM_IDLE_TIMEOUT_MS),
             maxRedirects: 3,
             enforceCustomUrlPolicy: isCustomOverride,
           }

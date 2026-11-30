@@ -86,6 +86,20 @@ export function getSecretsToScrub(config: ProviderAdapterConfig): string[] {
     .filter(Boolean);
 }
 
+/**
+ * Resolves per-chunk stream idle timeout from CARMEN_STREAM_IDLE_TIMEOUT_MS (bounded 50 ms - 600,000 ms).
+ * Preserves each provider's default (90s cloud, 120s local) when unset or out of range.
+ */
+export function resolveStreamIdleTimeoutMs(
+  defaultMs = 90_000,
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const raw = env.CARMEN_STREAM_IDLE_TIMEOUT_MS;
+  if (raw === undefined || raw.trim() === '') return defaultMs;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 50 && parsed <= 600_000 ? Math.floor(parsed) : defaultMs;
+}
+
 export function parseRetryAfterMs(headers: Headers | Record<string, string | undefined> | null | undefined): number | null {
   if (!headers) return null;
   const get = (name: string): string | null => {

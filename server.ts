@@ -38,6 +38,7 @@ import {
 } from './server/agent/orchestrator';
 import { getEngineeringMemoryAsync, refreshProjectCodeIndexAsync } from './server/agent/codeMemory';
 import { listEngineeringRoles } from './server/agent/roles';
+import { formatEnvironmentStartupReport, validateEnvironmentConfig } from './server/config/envConfig';
 import {
   cancelEngineeringWorkflowAsync,
   createEngineeringWorkflowAsync,
@@ -1383,10 +1384,21 @@ app.get('/api/health', asyncHandler(async (req, res) => {
   const sandboxCaps = projectRuntime.getIsolationCapabilities();
   const activeAgentSessions = getActiveSessionCount();
   const resources = inspectRuntimeCapacitySnapshot(activeAgentSessions);
+  const envSummary = validateEnvironmentConfig(process.env);
   return res.status(ok ? 200 : 503).json({
     ok,
     service: 'carmen',
-    deploymentMode: 'single-instance',
+    deploymentMode: envSummary.redis.configured ? 'multi-instance-capable' : 'single-instance',
+    environment: {
+      profile: envSummary.profile,
+      profileSource: envSummary.profileSource,
+      masterKeyConfigured: envSummary.secrets.masterKeyConfigured,
+      rotationConfigured: envSummary.secrets.rotationConfigured,
+      previewSigningSecretConfigured: envSummary.secrets.previewSigningSecretConfigured,
+      demoEnabled: envSummary.secrets.demoEnabled,
+      redisMode: envSummary.redis.mode,
+      warningsCount: envSummary.warnings.length,
+    },
     uptimeSeconds: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
     database: {
       driver: driverStatus.activeDriver,
@@ -5600,9 +5612,9 @@ function resolveServerListenOptions(
 }
 
 async function startServer() {
-  const redisCheck = validateRedisConfiguration(process.env);
-  if (redisCheck.error) {
-    console.error(`[CARMEN] FATAL Redis config error: ${redisCheck.error}`);
+  const envSummary = validateEnvironmentConfig(process.env);
+  console.log(formatEnvironmentStartupReport(envSummary));
+  if (envSummary.fatalErrors.length > 0) {
     process.exit(1);
   }
   await initDatabaseAsync();
@@ -5612,12 +5624,6 @@ async function startServer() {
   let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;
 
   if (process.env.NODE_ENV === 'production') {
-    if (!isMasterKeyConfigured()) {
-      console.warn('[CARMEN] WARNING: CARMEN_MASTER_KEY is not set; encrypted server-side BYOK storage will return 503.');
-    }
-    if (!process.env.PREVIEW_TOKEN_SECRET?.trim() && !process.env.SESSION_SECRET?.trim()) {
-      console.warn('[CARMEN] WARNING: PREVIEW_TOKEN_SECRET/SESSION_SECRET is not set; signed preview tokens will invalidate on instance restart.');
-    }
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {

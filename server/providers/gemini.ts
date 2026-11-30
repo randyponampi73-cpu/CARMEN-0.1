@@ -6,6 +6,7 @@ import {
   getSecretsToScrub,
   normalizeProviderError,
   parseRetryAfterMs,
+  resolveStreamIdleTimeoutMs,
   type ChatStreamRequest,
   type ModelCapabilities,
   type ProviderAdapter,
@@ -18,8 +19,7 @@ const METADATA_TIMEOUT_MS = 20_000;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
 
 function getGeminiStreamIdleTimeoutMs(): number {
-  const raw = Number(process.env.CARMEN_STREAM_IDLE_TIMEOUT_MS || DEFAULT_STREAM_IDLE_TIMEOUT_MS);
-  return Number.isFinite(raw) && raw >= 50 && raw <= 600_000 ? Math.floor(raw) : DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+  return resolveStreamIdleTimeoutMs(DEFAULT_STREAM_IDLE_TIMEOUT_MS);
 }
 
 export type GeminiFetchFn = (

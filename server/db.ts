@@ -13,7 +13,9 @@ import { PROJECT_TEMPLATES } from './templates/projectTemplates';
 const DEFAULT_DATA_DIR = path.resolve(process.cwd(), 'data');
 export const DB_PATH = process.env.CARMEN_DB_PATH || path.join(DEFAULT_DATA_DIR, 'carmen.db');
 export const DATA_DIR = path.dirname(path.resolve(DB_PATH));
-export const SANDBOX_DIR = path.join(DATA_DIR, 'sandboxes');
+export const SANDBOX_DIR = process.env.CARMEN_SANDBOX_ROOT?.trim()
+  ? path.resolve(process.env.CARMEN_SANDBOX_ROOT.trim())
+  : path.join(DATA_DIR, 'sandboxes');
 export const ARTIFACT_DIR = path.join(DATA_DIR, 'artifacts');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
