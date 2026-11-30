@@ -1,4 +1,4 @@
-import { AlertCircle, ExternalLink, Loader2, Monitor, MousePointerClick, RefreshCw, ShieldCheck, Smartphone, Sparkles, Tablet, Wrench, X } from 'lucide-react';
+import { AlertCircle, Camera, ExternalLink, Loader2, Monitor, MousePointerClick, RefreshCw, ShieldCheck, Smartphone, Sparkles, Tablet, Wrench, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { COPY } from '../../i18n';
 import { api } from '../../lib/api';
@@ -6,8 +6,11 @@ import {
   classifyPreviewHttpResponse,
   createPreviewRequestId,
   logPreviewDiagnostic,
+  PREVIEW_CAPTURE_MAX_BYTES,
+  PREVIEW_CAPTURE_MAX_WIDTH,
   resolvePreviewFetchCredentials,
   scrubClientPreviewMessage,
+  validatePreviewCaptureResultMessage,
   type PreviewLifecycleStage,
 } from '../../lib/previewState';
 import type { Locale, VisualSelectedElement } from '../../types';
@@ -25,6 +28,7 @@ interface PreviewPaneProps {
   installPackageManager?: 'npm' | 'bun';
   missingPackages?: string[];
   lifecycleState?: 'active' | 'sleeping' | 'waking';
+  supportsVision?: boolean;
   onRefresh: () => void;
   onFixWithAi: (errorText: string) => void;
   onApplyVisualEdit?: (
@@ -32,6 +36,12 @@ interface PreviewPaneProps {
     patch: { newText?: string; newClassName?: string }
   ) => Promise<{ ok: boolean; filePath?: string; message: string }>;
   onVisualEditWithAi?: (element: VisualSelectedElement) => void;
+  onCaptureScreenshot?: (capture: {
+    imageBase64: string;
+    imageMimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+    width: number;
+    height: number;
+  }) => void;
   onTokenExpired?: () => Promise<string | null | void> | string | null | void;
   onPreviewStatusChange?: (status: 'ready' | 'error' | 'installing', errorMessage?: string) => void;
 }
@@ -68,16 +78,20 @@ export function PreviewPane({
   installPackageManager = 'npm',
   missingPackages = [],
   lifecycleState = 'active',
+  supportsVision = false,
   onRefresh,
   onFixWithAi,
   onApplyVisualEdit,
   onVisualEditWithAi,
+  onCaptureScreenshot,
   onTokenExpired,
   onPreviewStatusChange,
 }: PreviewPaneProps) {
   const t = COPY[locale];
   const [viewport, setViewport] = useState<ViewportPreset>('desktop');
   const [inspectMode, setInspectMode] = useState(false);
+  const [capturingScreenshot, setCapturingScreenshot] = useState(false);
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
   const [selectedElement, setSelectedElement] = useState<VisualSelectedElement | null>(null);
   const [editTextDraft, setEditTextDraft] = useState('');
   const [editClassDraft, setEditClassDraft] = useState('');
@@ -99,6 +113,8 @@ export function PreviewPane({
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const bridgeNonceRef = useRef<string>('');
   const previewRequestIdRef = useRef<string>('');
+  const pendingCaptureReqIdRef = useRef<string | null>(null);
+  const captureTimeoutRef = useRef<number | null>(null);
   const runCounterRef = useRef<number>(0);
   const loadStartMsRef = useRef<number>(0);
   const readyNotifiedRef = useRef<boolean>(false);
@@ -108,6 +124,7 @@ export function PreviewPane({
   const previewTokenRef = useRef<string | undefined>(previewToken);
   const onTokenExpiredRef = useRef(onTokenExpired);
   const onPreviewStatusChangeRef = useRef(onPreviewStatusChange);
+  const onCaptureScreenshotRef = useRef(onCaptureScreenshot);
   const lifecycleStateRef = useRef(lifecycleState);
   const copyRef = useRef(t);
 
@@ -122,6 +139,19 @@ export function PreviewPane({
   useEffect(() => {
     onPreviewStatusChangeRef.current = onPreviewStatusChange;
   }, [onPreviewStatusChange]);
+
+  useEffect(() => {
+    onCaptureScreenshotRef.current = onCaptureScreenshot;
+  }, [onCaptureScreenshot]);
+
+  useEffect(() => {
+    return () => {
+      if (captureTimeoutRef.current !== null) {
+        window.clearTimeout(captureTimeoutRef.current);
+        captureTimeoutRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     lifecycleStateRef.current = lifecycleState;
@@ -683,6 +713,46 @@ export function PreviewPane({
         return;
       }
 
+      if (data.type === 'carmen-preview-capture-result') {
+        const expectedReqId = pendingCaptureReqIdRef.current;
+        if (!expectedReqId) return;
+        const validated = validatePreviewCaptureResultMessage({
+          eventOrigin: event.origin,
+          allowedOrigins: expectedOrigins,
+          expectedProjectId: projectId,
+          expectedNonce: activeNonce,
+          expectedReqId,
+          data,
+        });
+        if (!validated.ok) {
+          // Only clear pending state if this reply actually carried our pending reqId (ignore forged/stale frames).
+          if (typeof data.reqId === 'string' && data.reqId === expectedReqId && activeNonce && data.bridgeNonce === activeNonce) {
+            pendingCaptureReqIdRef.current = null;
+            if (captureTimeoutRef.current !== null) {
+              window.clearTimeout(captureTimeoutRef.current);
+              captureTimeoutRef.current = null;
+            }
+            setCapturingScreenshot(false);
+            setCaptureNotice(validated.error);
+          }
+          return;
+        }
+        pendingCaptureReqIdRef.current = null;
+        if (captureTimeoutRef.current !== null) {
+          window.clearTimeout(captureTimeoutRef.current);
+          captureTimeoutRef.current = null;
+        }
+        setCapturingScreenshot(false);
+        setCaptureNotice(null);
+        onCaptureScreenshotRef.current?.({
+          imageBase64: validated.imageBase64,
+          imageMimeType: validated.imageMimeType,
+          width: validated.width,
+          height: validated.height,
+        });
+        return;
+      }
+
       if (data.type !== 'carmen-preview-error') return;
 
       if (typeof data.message === 'string' && data.message.trim()) {
@@ -743,6 +813,46 @@ export function PreviewPane({
     } finally {
       setApplyingVisualEdit(false);
     }
+  }
+
+  function handleTriggerScreenshotCapture() {
+    if (!supportsVision) {
+      setCaptureNotice(t.capturePreviewNoVision);
+      return;
+    }
+    if (capturingScreenshot || stage !== 'ready' || !iframeRef.current?.contentWindow || !bridgeNonceRef.current) {
+      return;
+    }
+    const reqId = `cap_${createPreviewRequestId()}`;
+    pendingCaptureReqIdRef.current = reqId;
+    setCapturingScreenshot(true);
+    setCaptureNotice(null);
+    if (captureTimeoutRef.current !== null) {
+      window.clearTimeout(captureTimeoutRef.current);
+    }
+    captureTimeoutRef.current = window.setTimeout(() => {
+      if (pendingCaptureReqIdRef.current === reqId) {
+        pendingCaptureReqIdRef.current = null;
+        captureTimeoutRef.current = null;
+        setCapturingScreenshot(false);
+        setCaptureNotice(
+          locale === 'id'
+            ? 'Tangkapan layar pratinjau melewati batas waktu. Coba muat ulang pratinjau.'
+            : 'Preview screenshot timed out. Try refreshing the preview.'
+        );
+      }
+    }, 10_000);
+    iframeRef.current.contentWindow.postMessage(
+      {
+        projectId,
+        bridgeNonce: bridgeNonceRef.current,
+        type: 'carmen-preview-capture',
+        reqId,
+        maxWidth: PREVIEW_CAPTURE_MAX_WIDTH,
+        maxBytes: PREVIEW_CAPTURE_MAX_BYTES,
+      },
+      '*'
+    );
   }
 
   const effectiveInstalling = installingDependencies || stage === 'installing';
@@ -812,6 +922,27 @@ export function PreviewPane({
               <span className="hidden md:inline">{locale === 'id' ? 'Inspeksi' : 'Inspect'}</span>
             </button>
           )}
+          {onCaptureScreenshot && stage === 'ready' && !isEmptyApp && (
+            <button
+              type="button"
+              aria-disabled={!supportsVision}
+              disabled={capturingScreenshot}
+              onClick={handleTriggerScreenshotCapture}
+              title={supportsVision ? t.capturePreviewTitle : t.capturePreviewNoVision}
+              className={`h-7 px-2 rounded-[6px] border text-[12px] font-medium flex items-center gap-1.5 ${
+                supportsVision
+                  ? 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer disabled:opacity-50'
+                  : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-muted)] opacity-55 cursor-not-allowed'
+              }`}
+            >
+              {capturingScreenshot ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.6} />
+              ) : (
+                <Camera className="w-3.5 h-3.5" strokeWidth={1.6} />
+              )}
+              <span className="hidden md:inline">{t.capturePreviewLabel}</span>
+            </button>
+          )}
           <div
             role="group"
             aria-label={t.previewViewportAria}
@@ -864,6 +995,23 @@ export function PreviewPane({
           </a>
         </div>
       </div>
+
+      {captureNotice && (
+        <div
+          role="status"
+          className="px-3 py-1.5 border-b border-[var(--border)] bg-[var(--surface-2)] text-[12px] text-[var(--text-muted)] flex items-center justify-between gap-2 shrink-0"
+        >
+          <span className="truncate">{captureNotice}</span>
+          <button
+            type="button"
+            onClick={() => setCaptureNotice(null)}
+            aria-label={locale === 'id' ? 'Tutup pemberitahuan' : 'Dismiss notice'}
+            className="h-5 w-5 rounded text-[var(--text-muted)] hover:text-[var(--text)] flex items-center justify-center shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" strokeWidth={1.5} />
+          </button>
+        </div>
+      )}
 
       {/* Visual Element Inspector Bar (Source-Synced Direct Edit + AI Handoff) */}
       {selectedElement && (

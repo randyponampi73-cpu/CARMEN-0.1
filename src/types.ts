@@ -8,7 +8,8 @@ export type AccentColorId = 'crimson' | 'cobalt' | 'emerald' | 'amber' | 'indigo
 export type ProjectType = 'web';
 
 export type BuiltInProviderId = 'anthropic' | 'openai' | 'openrouter' | 'groq' | 'gemini' | 'coarena';
-export type ProviderType = BuiltInProviderId | 'custom';
+export type LocalProviderId = 'ollama' | 'lmstudio';
+export type ProviderType = BuiltInProviderId | LocalProviderId | 'custom';
 
 export type ModelTier = 'free' | 'paid' | 'unknown';
 export type TriState = 'yes' | 'no' | 'unknown';
@@ -187,7 +188,9 @@ export interface ToolActionEvent {
     | 'read_logs'
     | 'query_code_index'
     | 'inspect_runtime'
-    | 'check_migrations';
+    | 'check_migrations'
+    | 'web_search'
+    | 'web_fetch';
   target: string;
   status: 'running' | 'success' | 'error';
   detail?: string;

@@ -893,6 +893,7 @@ export async function executeWorkflowToolWithEvidenceAsync(params: {
   enforceOwnedFiles?: boolean;
   deployAuthorized?: boolean;
   currentStateToolCalls?: number;
+  currentStateWebCalls?: number;
   activeSecrets?: string[];
   signal?: AbortSignal;
 }): Promise<{ ok: boolean; evidence: StateVerificationEvidence; rawOutput: string }> {
@@ -907,6 +908,7 @@ export async function executeWorkflowToolWithEvidenceAsync(params: {
     enforceOwnedFiles = false,
     deployAuthorized = false,
     currentStateToolCalls,
+    currentStateWebCalls,
     activeSecrets = [],
     signal,
   } = params;
@@ -931,6 +933,7 @@ export async function executeWorkflowToolWithEvidenceAsync(params: {
         enforceOwnedFiles,
         deployAuthorized,
         currentStateToolCalls,
+        currentStateWebCalls,
       });
       if (!authz.allowed) {
         return {
@@ -971,6 +974,7 @@ export async function executeWorkflowToolWithEvidenceAsync(params: {
         enforceOwnedFiles,
         deployAuthorized,
         currentStateToolCalls,
+        currentStateWebCalls,
       });
       return {
         ok: toolOut.ok,

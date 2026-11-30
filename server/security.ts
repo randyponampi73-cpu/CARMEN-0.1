@@ -478,6 +478,251 @@ export function validateCustomBaseUrl(rawUrl: string): { valid: boolean; normali
   return { valid: true, normalized };
 }
 
+export type OutboundUrlPolicy = 'custom_provider' | 'public_web' | 'local_provider';
+
+const ALWAYS_BLOCKED_METADATA_HOSTS = new Set([
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+]);
+
+function extractMappedIpv4(cleanV6: string): string | null {
+  const mappedMatch = cleanV6.match(/^(?:::|(?:0{1,4}:){5})ffff:(.+)$/i);
+  if (!mappedMatch) return null;
+  const rest = mappedMatch[1];
+  if (net.isIP(rest) === 4) return rest;
+  const hexParts = rest.split(':');
+  if (
+    hexParts.length === 2 &&
+    /^[0-9a-f]{1,4}$/i.test(hexParts[0]) &&
+    /^[0-9a-f]{1,4}$/i.test(hexParts[1])
+  ) {
+    const hi = parseInt(hexParts[0], 16);
+    const lo = parseInt(hexParts[1], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return null;
+}
+
+export function isLoopbackIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  const ipType = net.isIP(ip);
+  if (ipType === 4) {
+    const first = Number(ip.split('.')[0]);
+    return first === 127;
+  }
+  if (ipType === 6) {
+    if (ip === '::1') return true;
+    const mapped = extractMappedIpv4(ip);
+    if (mapped) return isLoopbackIp(mapped);
+    const stripped = ip.replace(/0/g, '').replace(/:/g, '');
+    return stripped === '1';
+  }
+  return false;
+}
+
+export function isCloudMetadataOrLinkLocalIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  const ipType = net.isIP(ip);
+  if (ipType === 4) {
+    const octets = ip.split('.').map(Number);
+    if (octets.length !== 4 || octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+    const [a, b] = octets;
+    return a === 0 || (a === 169 && b === 254) || a >= 224;
+  }
+  if (ipType === 6) {
+    if (ip === '::') return true;
+    const mapped = extractMappedIpv4(ip);
+    if (mapped) return isCloudMetadataOrLinkLocalIp(mapped);
+    if (
+      ip.startsWith('fe8') ||
+      ip.startsWith('fe9') ||
+      ip.startsWith('fea') ||
+      ip.startsWith('feb') ||
+      ip.startsWith('ff')
+    ) {
+      return true;
+    }
+    const stripped = ip.replace(/0/g, '').replace(/:/g, '');
+    return stripped === '';
+  }
+  return true;
+}
+
+function normalizeHostPortEntry(rawEntry: string): string | null {
+  const trimmed = rawEntry.trim().toLowerCase();
+  if (!trimmed) return null;
+  let host: string;
+  let portStr: string;
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx === -1 || trimmed[closeIdx + 1] !== ':') return null;
+    host = trimmed.slice(1, closeIdx);
+    portStr = trimmed.slice(closeIdx + 2);
+  } else {
+    const lastColon = trimmed.lastIndexOf(':');
+    if (lastColon <= 0) return null;
+    host = trimmed.slice(0, lastColon);
+    portStr = trimmed.slice(lastColon + 1);
+  }
+  host = host.replace(/\.+$/, '');
+  if (!host || !/^\d{1,5}$/.test(portStr)) return null;
+  const port = Number(portStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+
+  // Never permit cloud metadata hostnames or metadata/non-loopback private IPs in the allowlist
+  if (ALWAYS_BLOCKED_METADATA_HOSTS.has(host)) return null;
+  const ipType = net.isIP(host);
+  if (ipType === 4 || ipType === 6) {
+    if (isCloudMetadataOrLinkLocalIp(host) || !isLoopbackIp(host)) {
+      return null;
+    }
+    return ipType === 6 ? `[${host}]:${port}` : `${host}:${port}`;
+  }
+  return `${host}:${port}`;
+}
+
+/**
+ * Parses `CARMEN_LOCAL_PROVIDER_ALLOWLIST` (comma-separated `host:port`, e.g. `localhost:11434,127.0.0.1:1234`).
+ * Default OFF (empty set) when unset. Cloud metadata and non-loopback private IPs are unconditionally dropped.
+ */
+export function parseLocalProviderAllowlist(env: NodeJS.ProcessEnv = process.env): Set<string> {
+  const raw = String(env.CARMEN_LOCAL_PROVIDER_ALLOWLIST || '').trim();
+  const allowed = new Set<string>();
+  if (!raw) return allowed;
+  for (const part of raw.split(',')) {
+    const normalized = normalizeHostPortEntry(part);
+    if (normalized) allowed.add(normalized);
+  }
+  return allowed;
+}
+
+/**
+ * Validates a local LLM provider Base URL (Ollama / LM Studio) against the admin-configured
+ * `CARMEN_LOCAL_PROVIDER_ALLOWLIST`. Default OFF when the env var is empty.
+ * Never used for Custom Provider (`validateCustomBaseUrl`).
+ */
+export function validateLocalProviderUrl(
+  rawUrl: string,
+  env: NodeJS.ProcessEnv = process.env
+): { valid: boolean; normalized?: string; hostPort?: string; error?: string } {
+  const allowlist = parseLocalProviderAllowlist(env);
+  if (allowlist.size === 0) {
+    return {
+      valid: false,
+      error:
+        'Provider lokal dinonaktifkan secara default. Admin harus mengatur env CARMEN_LOCAL_PROVIDER_ALLOWLIST (contoh: localhost:11434,localhost:1234).',
+    };
+  }
+
+  const input = rawUrl.trim();
+  if (!input) {
+    return { valid: false, error: 'Base URL provider lokal wajib diisi.' };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(input);
+  } catch {
+    return { valid: false, error: 'Format Base URL provider lokal tidak valid.' };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { valid: false, error: 'Provider lokal hanya mendukung protokol HTTP atau HTTPS.' };
+  }
+
+  if (parsed.username || parsed.password) {
+    return { valid: false, error: 'Base URL provider lokal tidak boleh memuat kredensial di dalam URL.' };
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+  if (!host || ALWAYS_BLOCKED_METADATA_HOSTS.has(host)) {
+    return { valid: false, error: 'Host metadata cloud selalu diblokir (perlindungan SSRF).' };
+  }
+
+  const ipType = net.isIP(host);
+  if (ipType === 4 || ipType === 6) {
+    if (isCloudMetadataOrLinkLocalIp(host)) {
+      return { valid: false, error: 'Alamat IP metadata cloud / link-local selalu diblokir (perlindungan SSRF).' };
+    }
+    if (!isLoopbackIp(host)) {
+      return { valid: false, error: 'Rentang IP privat non-loopback tetap diblokir untuk provider lokal.' };
+    }
+  }
+
+  const hostPort = ipType === 6 ? `[${host}]:${port}` : `${host}:${port}`;
+  if (!allowlist.has(hostPort)) {
+    return {
+      valid: false,
+      error: `Host "${hostPort}" tidak terdaftar di CARMEN_LOCAL_PROVIDER_ALLOWLIST.`,
+    };
+  }
+
+  const normalized = parsed.toString().replace(/\/+$/, '');
+  return { valid: true, normalized, hostPort };
+}
+
+/**
+ * SSRF validation for public web fetching (`web_fetch` / `web_search`).
+ * Permits only public HTTP (port 80) and HTTPS (port 443) URLs without embedded credentials
+ * and blocks loopback, private, link-local, metadata, reserved, and single-label internal hosts.
+ */
+export function validatePublicWebUrl(rawUrl: string): { valid: boolean; normalized?: string; error?: string } {
+  const input = rawUrl.trim();
+  if (!input) {
+    return { valid: false, error: 'URL web wajib diisi.' };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(input);
+  } catch {
+    return { valid: false, error: 'Format URL tidak valid. Gunakan alamat HTTP atau HTTPS lengkap.' };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { valid: false, error: 'Hanya protokol HTTP dan HTTPS yang diizinkan untuk akses web.' };
+  }
+
+  const defaultPort = parsed.protocol === 'https:' ? '443' : '80';
+  if (parsed.port && parsed.port !== defaultPort) {
+    return { valid: false, error: 'Hanya port standar HTTP (80) dan HTTPS (443) yang diizinkan.' };
+  }
+
+  if (parsed.username || parsed.password) {
+    return { valid: false, error: 'URL tidak boleh memuat kredensial di dalam alamat.' };
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === 'ip6-localhost' ||
+    host === 'ip6-loopback' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.arpa') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog'
+  ) {
+    return { valid: false, error: 'Alamat jaringan lokal atau internal ditolak (perlindungan SSRF).' };
+  }
+
+  const ipType = net.isIP(host);
+  if (ipType === 4 || ipType === 6) {
+    if (isPrivateOrReservedIp(host)) {
+      return { valid: false, error: 'Alamat IP privat, internal, atau loopback ditolak (perlindungan SSRF).' };
+    }
+  } else if (!host.includes('.')) {
+    return { valid: false, error: 'Hostname internal tanpa domain publik ditolak (perlindungan SSRF).' };
+  }
+
+  return { valid: true, normalized: parsed.toString() };
+}
+
 export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 
 const defaultDnsLookup: DnsLookupFn = async (hostname: string) => {
@@ -496,24 +741,38 @@ export interface ResolvedOutboundTarget {
 
 /**
  * Resolves DNS for an outbound URL ONCE and blocks any hostname that resolves to private/internal/reserved IPs.
- * Returns the validated public IP address + family so the transport can pin the connection directly to that IP
+ * Returns the validated IP address + family so the transport can pin the connection directly to that IP
  * without performing a second DNS lookup (eliminates DNS rebinding TOCTOU).
  */
 export async function resolveAndValidateOutboundUrl(
   rawUrl: string,
-  lookupFn: DnsLookupFn = defaultDnsLookup
+  lookupFn: DnsLookupFn = defaultDnsLookup,
+  options?: { urlPolicy?: OutboundUrlPolicy; localAllowlistEnv?: NodeJS.ProcessEnv }
 ): Promise<ResolvedOutboundTarget> {
-  const staticCheck = validateCustomBaseUrl(rawUrl);
+  const urlPolicy = options?.urlPolicy ?? 'custom_provider';
+  const staticCheck =
+    urlPolicy === 'public_web'
+      ? validatePublicWebUrl(rawUrl)
+      : urlPolicy === 'local_provider'
+        ? validateLocalProviderUrl(rawUrl, options?.localAllowlistEnv)
+        : validateCustomBaseUrl(rawUrl);
   if (!staticCheck.valid || !staticCheck.normalized) {
     return staticCheck;
   }
 
   const parsed = new URL(staticCheck.normalized);
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
 
   const ipFamily = net.isIP(host);
   if (ipFamily === 4 || ipFamily === 6) {
-    if (isPrivateOrReservedIp(host)) {
+    if (urlPolicy === 'local_provider') {
+      if (isCloudMetadataOrLinkLocalIp(host) || !isLoopbackIp(host)) {
+        return {
+          valid: false,
+          error: 'Alamat IP metadata cloud atau jaringan privat non-loopback diblokir untuk provider lokal.',
+        };
+      }
+    } else if (isPrivateOrReservedIp(host)) {
       return { valid: false, error: 'Alamat IP tujuan termasuk rentang privat/internal (perlindungan SSRF).' };
     }
     return {
@@ -532,11 +791,27 @@ export async function resolveAndValidateOutboundUrl(
   }
 
   if (!records || records.length === 0) {
-    return { valid: false, error: `Host "${host}" tidak memiliki alamat IP publik.` };
+    return { valid: false, error: `Host "${host}" tidak memiliki alamat IP yang valid.` };
   }
 
   for (const rec of records) {
-    if (isPrivateOrReservedIp(rec.address)) {
+    if (urlPolicy === 'local_provider') {
+      if (isCloudMetadataOrLinkLocalIp(rec.address)) {
+        return {
+          valid: false,
+          error: `Host "${host}" mengarah ke alamat metadata cloud / link-local dan diblokir oleh perlindungan SSRF.`,
+        };
+      }
+      // Only `host.docker.internal` may resolve to a non-loopback Docker bridge gateway;
+      // all other allowlisted local hosts (including localhost) must resolve strictly to loopback.
+      const allowDockerGateway = host === 'host.docker.internal';
+      if (!allowDockerGateway && !isLoopbackIp(rec.address)) {
+        return {
+          valid: false,
+          error: `Host lokal "${host}" mengarah ke alamat non-loopback (${rec.address}) dan diblokir (perlindungan DNS rebinding & SSRF).`,
+        };
+      }
+    } else if (isPrivateOrReservedIp(rec.address)) {
       return {
         valid: false,
         error: `Host "${host}" mengarah ke alamat jaringan privat/internal dan diblokir oleh perlindungan SSRF.`,
@@ -790,6 +1065,9 @@ export interface SafeFetchOptions {
   streamIdleTimeoutMs?: number;
   maxRedirects?: number;
   enforceCustomUrlPolicy?: boolean;
+  urlPolicy?: OutboundUrlPolicy;
+  localAllowlistEnv?: NodeJS.ProcessEnv;
+  onFinalUrl?: (url: string) => void;
   lookupFn?: DnsLookupFn;
   transportFn?: PinnedTransportFn;
 }
@@ -899,9 +1177,13 @@ export async function safeOutboundFetch(
     timeoutMs = 30_000,
     streamIdleTimeoutMs,
     maxRedirects = 3,
+    urlPolicy = 'custom_provider',
+    localAllowlistEnv,
+    onFinalUrl,
     lookupFn = defaultDnsLookup,
     transportFn = defaultPinnedTransport,
   } = options;
+  const effectiveMaxRedirects = urlPolicy === 'local_provider' ? 0 : maxRedirects;
 
   let currentUrl = url;
   let currentMethod = (init.method || 'GET').toUpperCase();
@@ -918,15 +1200,16 @@ export async function safeOutboundFetch(
   const combinedSignal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
 
   try {
-    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    for (let hop = 0; hop <= effectiveMaxRedirects; hop += 1) {
       // Always validate URL + resolve DNS ONCE + pin IP on EVERY hop (initial and redirects)
-      const check = await resolveAndValidateOutboundUrl(currentUrl, lookupFn);
+      const check = await resolveAndValidateOutboundUrl(currentUrl, lookupFn, { urlPolicy, localAllowlistEnv });
       if (!check.valid || !check.resolvedAddress || !check.resolvedFamily) {
         throw new Error(check.error || 'URL tujuan ditolak oleh kebijakan SSRF.');
       }
 
+      const resolvedUrl = check.normalized || currentUrl;
       const res = await transportFn({
-        url: check.normalized || currentUrl,
+        url: resolvedUrl,
         pinnedAddress: check.resolvedAddress,
         pinnedFamily: check.resolvedFamily,
         method: currentMethod,
@@ -939,6 +1222,7 @@ export async function safeOutboundFetch(
         const location = res.headers.get('location');
         if (!location) {
           if (connectTimer) clearTimeout(connectTimer);
+          onFinalUrl?.(resolvedUrl);
           return res;
         }
         // Drain/cancel redirect body so underlying socket closes cleanly
@@ -947,7 +1231,7 @@ export async function safeOutboundFetch(
         } catch {
           // Ignore
         }
-        if (hop === maxRedirects) {
+        if (hop === effectiveMaxRedirects) {
           throw new Error('Terlalu banyak pengalihan (redirect) dari endpoint tujuan.');
         }
 
@@ -979,6 +1263,7 @@ export async function safeOutboundFetch(
       }
 
       if (connectTimer) clearTimeout(connectTimer);
+      onFinalUrl?.(resolvedUrl);
       if (streamIdleTimeoutMs && res.body) {
         const wrappedBody = wrapBodyWithIdleTimeout(res.body, streamIdleTimeoutMs, init.signal ?? undefined);
         return new Response(wrappedBody, {

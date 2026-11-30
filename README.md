@@ -65,6 +65,7 @@ Salin `.env.example` menjadi `.env` atau atur melalui panel **Secrets**:
 | `CARMEN_ENABLE_DEMO` | Opsional | Setel `1` untuk mengaktifkan akun demo (`POST /api/auth/demo`, default: mati). |
 | `CARMEN_SHARED_KEY_MAX_*_PER_DAY` & `CARMEN_SHARED_KEY_GLOBAL_MAX_*_PER_DAY` | Opsional | Batas harian per pengguna dan batas **global** untuk delegasi API key server bersama (`server/providers/sharedQuota.ts`). |
 | `CARMEN_MAX_TURN_TOKENS`, `CARMEN_MAX_TURN_DURATION_MS` | Opsional | Batas anggaran token dan durasi maksimum per giliran agent. |
+| `CARMEN_MAX_WEB_CALLS_PER_RUN`, `CARMEN_MAX_WEB_CALLS_PER_STATE` | Opsional | Batas maksimum pemanggilan tool `web_search`/`web_fetch` per run (default `8`) dan per state workflow (default `5`). |
 | `CARMEN_ROLLBACK_ON_VERIFY_FAIL` | Opsional | Setel `1` untuk rollback otomatis ke pre-turn checkpoint bila verifikasi gagal (default: `0`). |
 
 ---
@@ -121,6 +122,18 @@ npm test
 npm run build
 npm start
 ```
+
+---
+
+## Fitur Ekstensi Keamanan (MCP, Screenshot Preview & Provider Lokal)
+
+- **MCP per proyek (`server/mcp/`)**: Endpoint `/api/projects/:id/mcp` mendukung server MCP `http`/`sse` (wajib via `safeOutboundFetch`) dan `stdio` (hanya berjalan di dalam sandbox terisolasi dengan allowlist biner ketat). Kredensial disimpan terenkripsi di vault, dan setiap server/tool `mcp__<server>__<tool>` wajib mendapat persetujuan pengguna sebelum dipakai.
+- **Tangkapan Layar Pratinjau (Screenshot Preview)**: Tombol tangkap layar pada toolbar `PreviewPane` menggunakan bridge `carmen-preview-capture` / `carmen-preview-capture-result` ber-nonce dari dalam iframe sandbox (tanpa `allow-same-origin` dan tanpa CDN), membatasi ukuran hasil (maks. 1280px / 1.5 MB), dan hanya aktif jika model terpilih mendukung *vision* (`supportsVision`).
+- **Provider Lokal (Ollama & LM Studio — Default Nonaktif)**:
+  - Demi proteksi SSRF, provider `ollama` dan `lmstudio` **mati secara default**. Admin harus mengatur variabel lingkungan `CARMEN_LOCAL_PROVIDER_ALLOWLIST` dengan daftar `host:port` dipisahkan koma (misalnya `CARMEN_LOCAL_PROVIDER_ALLOWLIST=localhost:11434,localhost:1234`).
+  - `Custom Provider` **tidak pernah** dapat diarahkan ke host lokal atau allowlist ini; alamat metadata cloud (`169.254.169.254`, `metadata.google.internal`) serta rentang privat non-loopback tetap diblokir.
+  - Endpoint health check tersedia di `GET /api/providers/local/health`.
+  - **Catatan Docker**: Bila CARMEN berjalan di dalam container Docker, alamat `localhost` menunjuk ke container CARMEN sendiri, **bukan** ke komputer host. Untuk mengakses Ollama/LM Studio yang berjalan di host dari dalam Docker, gunakan `host.docker.internal:<port>` (dengan konfigurasi Docker `extra_hosts: ["host.docker.internal:host-gateway"]`) dan cantumkan `host.docker.internal:11434` pada `CARMEN_LOCAL_PROVIDER_ALLOWLIST`.
 
 ---
 

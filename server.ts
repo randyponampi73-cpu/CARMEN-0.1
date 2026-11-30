@@ -95,14 +95,17 @@ import {
 import { exportProjectZip, isExcludedFromExport } from './server/export/zipExporter';
 import {
   buildPlatformFallbackAdapterConfig,
+  DEFAULT_LOCAL_PROVIDER_URLS,
   deduplicateModels,
   getCachedModels,
   getProviderAdapter,
   invalidateCachedModels,
+  isLocalProviderId,
   isNonChatModel,
   getAllBrandCatalogSummary,
   listAvailablePlatformFallbackProviders,
   loadModelCatalog,
+  registerLocalProviderRoutes,
   resolveEffectiveProviderConfig,
   resolveModelIdentity,
   resolveModelTier,
@@ -150,6 +153,7 @@ import {
   scrubSecrets,
   sha256,
   validateCustomBaseUrl,
+  validateLocalProviderUrl,
   validateProviderChatPath,
   validateProviderExtraHeaders,
   validateProviderHeaderName,
@@ -158,6 +162,8 @@ import {
   verifyPreviewToken,
 } from './server/security';
 import { buildBlankProjectFiles, PROJECT_TEMPLATES } from './server/templates/projectTemplates';
+import { resolveProjectTemplateForCreation } from './server/templates/selectStarterTemplate';
+import { registerMcpRoutes } from './server/mcp/routes';
 import { listRegisteredTools } from './server/agent/toolRegistry';
 import {
   approveSkillPermissions,
@@ -1498,10 +1504,17 @@ app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequ
     supportsVision?: TriState;
   };
 
-  if (!provider || !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'custom'].includes(provider)) {
+  if (
+    !provider ||
+    !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'ollama', 'lmstudio', 'custom'].includes(provider)
+  ) {
     return res.status(400).json({ error: 'Provider tidak valid.' });
   }
-  if (typeof apiKey !== 'string' || apiKey.trim().length < 4) {
+  const effectiveApiKey =
+    isLocalProviderId(provider) && (typeof apiKey !== 'string' || !apiKey.trim())
+      ? `${provider}-local`
+      : apiKey;
+  if (typeof effectiveApiKey !== 'string' || effectiveApiKey.trim().length < 4) {
     return res.status(400).json({ error: 'API key wajib diisi.' });
   }
   if (!['free', 'paid', 'unknown'].includes(tierDeclared)) {
@@ -1517,6 +1530,13 @@ app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequ
   let normalizedBaseUrl: string | null = null;
   if (provider === 'custom') {
     const check = validateCustomBaseUrl(typeof baseUrl === 'string' ? baseUrl : '');
+    if (!check.valid) {
+      return res.status(400).json({ error: check.error });
+    }
+    normalizedBaseUrl = check.normalized ?? null;
+  } else if (isLocalProviderId(provider)) {
+    const candidate = typeof baseUrl === 'string' && baseUrl.trim() ? baseUrl : DEFAULT_LOCAL_PROVIDER_URLS[provider];
+    const check = validateLocalProviderUrl(candidate);
     if (!check.valid) {
       return res.status(400).json({ error: check.error });
     }
@@ -1553,17 +1573,21 @@ app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequ
     (typeof label === 'string' ? label : '').trim().slice(0, 80) ||
     (provider === 'coarena'
       ? 'Coarena AI'
-      : provider === 'custom'
-        ? 'Custom Provider'
-        : provider.charAt(0).toUpperCase() + provider.slice(1));
+      : provider === 'ollama'
+        ? 'Ollama'
+        : provider === 'lmstudio'
+          ? 'LM Studio'
+          : provider === 'custom'
+            ? 'Custom Provider'
+            : provider.charAt(0).toUpperCase() + provider.slice(1));
 
   const keyConfigErr = getMasterKeyConfigurationError();
   if (keyConfigErr) {
     return res.status(503).json({ error: keyConfigErr });
   }
 
-  const encryptedKey = encryptSecret(apiKey.trim());
-  const keyLast4 = maskSecretLast4(apiKey.trim());
+  const encryptedKey = encryptSecret(effectiveApiKey.trim());
+  const keyLast4 = maskSecretLast4(effectiveApiKey.trim());
   const extraHeadersEnc =
     extraHeadersCheck.normalized && Object.keys(extraHeadersCheck.normalized).length > 0
       ? encryptSecret(JSON.stringify(extraHeadersCheck.normalized))
@@ -1645,6 +1669,11 @@ app.patch('/api/providers/keys/:id', requireAuth, asyncHandler(async (req: Authe
   if (row.provider === 'custom' && baseUrl !== undefined) {
     if (typeof baseUrl !== 'string') return res.status(400).json({ error: 'Base URL harus berupa teks.' });
     const check = validateCustomBaseUrl(baseUrl);
+    if (!check.valid) return res.status(400).json({ error: check.error });
+    nextBaseUrl = check.normalized ?? null;
+  } else if (isLocalProviderId(row.provider) && baseUrl !== undefined) {
+    const candidate = typeof baseUrl === 'string' && baseUrl.trim() ? baseUrl : DEFAULT_LOCAL_PROVIDER_URLS[row.provider];
+    const check = validateLocalProviderUrl(candidate);
     if (!check.valid) return res.status(400).json({ error: check.error });
     nextBaseUrl = check.normalized ?? null;
   } else if (row.provider === 'coarena' && baseUrl !== undefined) {
@@ -1811,15 +1840,27 @@ app.post('/api/providers/test-ephemeral', requireAuth, asyncHandler(async (req: 
       extraHeaders?: Record<string, string>;
       tierDeclared?: ModelTier;
     };
-  if (!provider || !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'custom'].includes(provider)) {
+  if (
+    !provider ||
+    !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'ollama', 'lmstudio', 'custom'].includes(provider)
+  ) {
     return res.status(400).json({ ok: false, message: 'Provider tidak valid.' });
   }
-  if (typeof apiKey !== 'string' || !apiKey.trim()) {
+  const effectiveTestApiKey =
+    isLocalProviderId(provider) && (typeof apiKey !== 'string' || !apiKey.trim())
+      ? `${provider}-local`
+      : apiKey;
+  if (typeof effectiveTestApiKey !== 'string' || !effectiveTestApiKey.trim()) {
     return res.status(400).json({ ok: false, message: 'Provider dan API key wajib diisi.' });
   }
   let normalizedBaseUrl: string | undefined;
   if (provider === 'custom') {
     const check = validateCustomBaseUrl(typeof baseUrl === 'string' ? baseUrl : '');
+    if (!check.valid) return res.status(400).json({ ok: false, message: check.error });
+    normalizedBaseUrl = check.normalized;
+  } else if (isLocalProviderId(provider)) {
+    const candidate = typeof baseUrl === 'string' && baseUrl.trim() ? baseUrl : DEFAULT_LOCAL_PROVIDER_URLS[provider];
+    const check = validateLocalProviderUrl(candidate);
     if (!check.valid) return res.status(400).json({ ok: false, message: check.error });
     normalizedBaseUrl = check.normalized;
   } else if (provider === 'coarena' && typeof baseUrl === 'string' && baseUrl.trim()) {
@@ -1845,7 +1886,7 @@ app.post('/api/providers/test-ephemeral', requireAuth, asyncHandler(async (req: 
     providerKeyId: 'ephemeral',
     provider,
     label: (typeof label === 'string' ? label.trim().slice(0, 80) : '') || provider,
-    apiKey: apiKey.trim(),
+    apiKey: effectiveTestApiKey.trim(),
     tierDeclared,
     baseUrl: normalizedBaseUrl,
     authHeader: normalizedAuthHeader,
@@ -1866,6 +1907,8 @@ app.get('/api/providers/shared-quota', requireAuth, asyncHandler(async (req: Aut
   const quota = await getSharedKeyQuotaStatus(req.user!.id);
   return res.json({ quota });
 }));
+
+registerLocalProviderRoutes(app, { requireAuth, asyncHandler });
 
 app.post('/api/providers/models/ephemeral', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const {
@@ -1895,15 +1938,27 @@ app.post('/api/providers/models/ephemeral', requireAuth, asyncHandler(async (req
     supportsTools?: TriState;
     supportsVision?: TriState;
   };
-  if (!provider || !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'custom'].includes(provider)) {
+  if (
+    !provider ||
+    !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'ollama', 'lmstudio', 'custom'].includes(provider)
+  ) {
     return res.status(400).json({ error: 'Provider tidak valid.' });
   }
-  if (typeof apiKey !== 'string' || !apiKey.trim()) {
+  const effectiveEphApiKey =
+    isLocalProviderId(provider) && (typeof apiKey !== 'string' || !apiKey.trim())
+      ? `${provider}-local`
+      : apiKey;
+  if (typeof effectiveEphApiKey !== 'string' || !effectiveEphApiKey.trim()) {
     return res.status(400).json({ error: 'API key wajib diisi.' });
   }
   let normalizedBaseUrl: string | undefined;
   if (provider === 'custom') {
     const check = validateCustomBaseUrl(typeof baseUrl === 'string' ? baseUrl : '');
+    if (!check.valid) return res.status(400).json({ error: check.error });
+    normalizedBaseUrl = check.normalized;
+  } else if (isLocalProviderId(provider)) {
+    const candidate = typeof baseUrl === 'string' && baseUrl.trim() ? baseUrl : DEFAULT_LOCAL_PROVIDER_URLS[provider];
+    const check = validateLocalProviderUrl(candidate);
     if (!check.valid) return res.status(400).json({ error: check.error });
     normalizedBaseUrl = check.normalized;
   } else if (provider === 'coarena' && typeof baseUrl === 'string' && baseUrl.trim()) {
@@ -1930,7 +1985,7 @@ app.post('/api/providers/models/ephemeral', requireAuth, asyncHandler(async (req
     providerKeyId: resolvedKeyId,
     provider,
     label: (typeof label === 'string' ? label.trim().slice(0, 80) : '') || provider,
-    apiKey: apiKey.trim(),
+    apiKey: effectiveEphApiKey.trim(),
     tierDeclared,
     baseUrl: normalizedBaseUrl,
     authHeader: normalizedAuthHeader,
@@ -2366,9 +2421,12 @@ app.post('/api/projects', requireAuth, asyncHandler(async (req: AuthedRequest, r
     initialPrompt?: string;
   };
 
-  const tpl = typeof templateId === 'string' ? PROJECT_TEMPLATES.find((t) => t.id === templateId) : undefined;
-  const projectType: ProjectType = 'web';
   const safeInitialPrompt = typeof initialPrompt === 'string' ? initialPrompt : undefined;
+  const tpl = resolveProjectTemplateForCreation({
+    templateId: typeof templateId === 'string' ? templateId : undefined,
+    initialPrompt: safeInitialPrompt,
+  });
+  const projectType: ProjectType = 'web';
   const cleanName =
     (typeof name === 'string' ? name : '').trim().slice(0, 80) ||
     tpl?.name ||
@@ -3145,7 +3203,9 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
   if (localProviderConfig && typeof localProviderConfig === 'object' && typeof localProviderConfig.apiKey === 'string' && localProviderConfig.apiKey.trim()) {
     if (
       !localProviderConfig.provider ||
-      !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'custom'].includes(localProviderConfig.provider)
+      !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'ollama', 'lmstudio', 'custom'].includes(
+        localProviderConfig.provider
+      )
     ) {
       return res.status(400).json({ error: 'Provider lokal tidak valid.' });
     }
@@ -3154,6 +3214,16 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
       const check = validateCustomBaseUrl(typeof localProviderConfig.baseUrl === 'string' ? localProviderConfig.baseUrl : '');
       if (!check.valid) {
         return res.status(400).json({ error: check.error || 'Base URL Custom Provider tidak valid.' });
+      }
+      normalizedLocalBaseUrl = check.normalized;
+    } else if (isLocalProviderId(localProviderConfig.provider)) {
+      const candidate =
+        typeof localProviderConfig.baseUrl === 'string' && localProviderConfig.baseUrl.trim()
+          ? localProviderConfig.baseUrl
+          : DEFAULT_LOCAL_PROVIDER_URLS[localProviderConfig.provider];
+      const check = validateLocalProviderUrl(candidate);
+      if (!check.valid) {
+        return res.status(400).json({ error: check.error || 'Base URL provider lokal tidak valid.' });
       }
       normalizedLocalBaseUrl = check.normalized;
     } else if (
@@ -3556,6 +3626,9 @@ app.delete('/api/projects/:id/env/:envId', requireAuth, requireProjectOwner, asy
   await asyncDb.run('DELETE FROM env_vars WHERE id = ? AND project_id = ?', req.params.envId, req.params.id);
   return res.json({ ok: true });
 }));
+
+// Project-scoped MCP server configuration & approval routes (Phase 3)
+registerMcpRoutes(app, { requireAuth, requireProjectOwner, asyncHandler });
 
 // Terminal & Database Inspector (WS-4 & Database Tab) — ISOLATED PROCESS EXECUTION
 app.post('/api/projects/:id/terminal/run', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {

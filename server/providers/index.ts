@@ -3,6 +3,7 @@ import { maskSecretLast4 } from '../security';
 import { AnthropicAdapter } from './anthropic';
 import { CoarenaAdapter } from './coarena';
 import { GeminiAdapter } from './gemini';
+import { LMStudioAdapter, OllamaAdapter } from './localProviders';
 import { OpenAICompatibleAdapter } from './openaiCompatible';
 import type { ProviderAdapter, ProviderAdapterConfig } from './types';
 
@@ -12,6 +13,8 @@ const adapters: Record<ProviderType, ProviderAdapter> = {
   openrouter: new OpenAICompatibleAdapter('openrouter'),
   groq: new OpenAICompatibleAdapter('groq'),
   coarena: new CoarenaAdapter(),
+  ollama: new OllamaAdapter(),
+  lmstudio: new LMStudioAdapter(),
   custom: new OpenAICompatibleAdapter('custom'),
   gemini: new GeminiAdapter(),
 };
@@ -35,7 +38,7 @@ export function getPlatformFallbackKey(
   provider: ProviderType,
   env: NodeJS.ProcessEnv = process.env
 ): string | null {
-  if (provider === 'custom') return null;
+  if (provider === 'custom' || provider === 'ollama' || provider === 'lmstudio') return null;
   const envName = PLATFORM_ENV_KEY_MAP[provider];
   if (!envName) return null;
   const raw = (env[envName] || '').trim();
@@ -129,5 +132,6 @@ export function getProviderAdapter(provider: ProviderType): ProviderAdapter {
 
 export * from './catalog';
 export * from './coarena';
+export * from './localProviders';
 export * from './types';
 export * from '../../shared/modelIdentity';

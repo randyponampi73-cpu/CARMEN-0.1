@@ -82,6 +82,26 @@ export const PROVIDER_CATALOG_META: ProviderMeta[] = [
     noteId: 'Status gratis/berbayar bergantung pada tier proyek Google AI. Batas dapat berbeda per paket.',
     noteEn: 'Free/paid status depends on your Google AI project tier. Limits may vary per plan.',
   },
+  {
+    id: 'ollama',
+    name: 'Ollama (Lokal)',
+    adapterType: 'Local (Opt-in Allowlist)',
+    keyUrl: 'https://ollama.com',
+    docsUrl: 'https://github.com/ollama/ollama/blob/main/docs/api.md',
+    supportsAccountTier: false,
+    noteId: 'Provider lokal (default nonaktif). Aktif hanya bila admin mengatur CARMEN_LOCAL_PROVIDER_ALLOWLIST (mis. localhost:11434).',
+    noteEn: 'Local provider (disabled by default). Active only when admin configures CARMEN_LOCAL_PROVIDER_ALLOWLIST (e.g. localhost:11434).',
+  },
+  {
+    id: 'lmstudio',
+    name: 'LM Studio (Lokal)',
+    adapterType: 'Local (Opt-in Allowlist)',
+    keyUrl: 'https://lmstudio.ai',
+    docsUrl: 'https://lmstudio.ai/docs/api',
+    supportsAccountTier: false,
+    noteId: 'Provider lokal (default nonaktif). Aktif hanya bila admin mengatur CARMEN_LOCAL_PROVIDER_ALLOWLIST (mis. localhost:1234).',
+    noteEn: 'Local provider (disabled by default). Active only when admin configures CARMEN_LOCAL_PROVIDER_ALLOWLIST (e.g. localhost:1234).',
+  },
 ];
 
 export const PROVIDER_KEY_PLACEHOLDERS: Record<ProviderType, string> = {
@@ -91,6 +111,8 @@ export const PROVIDER_KEY_PLACEHOLDERS: Record<ProviderType, string> = {
   openrouter: 'sk-or-...',
   openai: 'sk-...',
   coarena: 'coa_...',
+  ollama: 'ollama-local (opsional)',
+  lmstudio: 'lm-studio (opsional)',
   custom: 'API key...',
 };
 
@@ -181,6 +203,10 @@ export function formatActionVerb(tool: ToolActionEvent['tool'], locale: Locale):
       return id ? 'Memeriksa runtime' : 'Inspect runtime';
     case 'check_migrations':
       return id ? 'Memeriksa migrasi DB' : 'Check DB migrations';
+    case 'web_search':
+      return id ? 'Mencari di web' : 'Search web';
+    case 'web_fetch':
+      return id ? 'Membaca halaman web' : 'Fetch web page';
     default:
       return String(tool);
   }
@@ -391,6 +417,11 @@ export const COPY = {
     colVision: 'Visi',
     colContext: 'Konteks',
     noModelsForFilter: 'Belum ada model tersedia untuk filter ini.',
+    capturePreviewLabel: 'Tangkap',
+    capturePreviewTitle: 'Tangkap gambar pratinjau dan lampirkan ke chat',
+    capturePreviewNoVision: 'Model aktif tidak mendukung vision. Pilih model yang mendukung vision untuk melampirkan screenshot pratinjau.',
+    capturePreviewAttached: 'Tangkapan pratinjau terlampir',
+    removeAttachedImage: 'Hapus lampiran gambar',
     appearanceThemeLabel: 'Tema antarmuka',
     appearanceDarkOpt: 'Gelap (default)',
     appearanceLightOpt: 'Terang',
@@ -901,6 +932,11 @@ export const COPY = {
     colVision: 'Vision',
     colContext: 'Context',
     noModelsForFilter: 'No models available for this filter.',
+    capturePreviewLabel: 'Capture',
+    capturePreviewTitle: 'Capture preview screenshot and attach to chat',
+    capturePreviewNoVision: 'Active model does not support vision. Select a vision-capable model to attach preview screenshots.',
+    capturePreviewAttached: 'Preview screenshot attached',
+    removeAttachedImage: 'Remove attached image',
     appearanceThemeLabel: 'Interface theme',
     appearanceDarkOpt: 'Dark (default)',
     appearanceLightOpt: 'Light',

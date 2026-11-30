@@ -25,6 +25,8 @@ const VALID_PROVIDERS = new Set<ProviderType>([
   'openrouter',
   'groq',
   'coarena',
+  'ollama',
+  'lmstudio',
   'custom',
 ]);
 const VALID_TIERS = new Set<ModelTier>(['free', 'paid', 'unknown']);

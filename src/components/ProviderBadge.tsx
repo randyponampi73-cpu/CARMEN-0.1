@@ -10,6 +10,8 @@ const PROVIDER_DISPLAY_NAMES: Record<ProviderType, string> = {
   groq: 'Groq',
   gemini: 'Gemini',
   coarena: 'Coarena AI',
+  ollama: 'Ollama',
+  lmstudio: 'LM Studio',
   custom: 'Custom',
 };
 

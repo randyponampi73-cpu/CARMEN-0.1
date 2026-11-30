@@ -16,6 +16,8 @@ export type ProviderId =
   | 'openrouter'
   | 'groq'
   | 'coarena'
+  | 'ollama'
+  | 'lmstudio'
   | 'custom';
 
 export type ModelCreatorId =
@@ -317,6 +319,28 @@ export const PROVIDER_BRANDS: Record<ProviderId, BrandMarkDefinition> = {
     license: 'MIT (CARMEN geometric emblem)',
     source: 'local',
   },
+  ollama: {
+    id: 'ollama',
+    displayName: 'Ollama',
+    shortName: 'Ollama',
+    logoPath: '/logos/ollama.svg',
+    monochrome: true,
+    fallbackMonogram: 'OL',
+    accentColor: '#475569',
+    license: 'MIT (CARMEN neutral mark)',
+    source: 'local',
+  },
+  lmstudio: {
+    id: 'lmstudio',
+    displayName: 'LM Studio',
+    shortName: 'LM Studio',
+    logoPath: '/logos/lmstudio.svg',
+    monochrome: true,
+    fallbackMonogram: 'LM',
+    accentColor: '#4F46E5',
+    license: 'MIT (CARMEN neutral mark)',
+    source: 'local',
+  },
   custom: {
     id: 'custom',
     displayName: 'Custom Provider',
@@ -380,6 +404,10 @@ function normalizeProvider(provider?: string): ProviderId {
       return 'groq';
     case 'coarena':
       return 'coarena';
+    case 'ollama':
+      return 'ollama';
+    case 'lmstudio':
+      return 'lmstudio';
     default:
       return 'custom';
   }

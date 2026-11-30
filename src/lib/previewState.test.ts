@@ -140,3 +140,137 @@ test('scrubClientPreviewMessage redacts tokens, cookies, and API keys while crea
     assert.equal(htmlErr.fallbackMessage, 'Dependensi "missing-pkg" tidak ditemukan');
   }
 });
+
+test('validatePreviewCaptureResultMessage accepts valid bounded captures and rejects forged origin/nonce/project/oversized messages', async () => {
+  const {
+    PREVIEW_CAPTURE_MAX_BYTES,
+    PREVIEW_CAPTURE_MAX_WIDTH,
+    validatePreviewCaptureResultMessage,
+  } = await import('./previewState');
+
+  const allowedOrigins = new Set(['null', 'https://app.carmen.test']);
+  const validBase64 = Buffer.from('fake-png-bytes-1234').toString('base64');
+  const basePayload = {
+    type: 'carmen-preview-capture-result',
+    projectId: 'prj_123',
+    bridgeNonce: 'nonce_abc123',
+    reqId: 'cap_01',
+    ok: true,
+    imageBase64: validBase64,
+    imageMimeType: 'image/png',
+    width: 800,
+    height: 600,
+    byteLength: 19,
+  };
+
+  // Valid message accepted
+  const ok = validatePreviewCaptureResultMessage({
+    eventOrigin: 'null',
+    allowedOrigins,
+    expectedProjectId: 'prj_123',
+    expectedNonce: 'nonce_abc123',
+    expectedReqId: 'cap_01',
+    data: basePayload,
+  });
+  assert.equal(ok.ok, true);
+  if (ok.ok) {
+    assert.equal(ok.imageMimeType, 'image/png');
+    assert.equal(ok.width, 800);
+    assert.equal(ok.imageBase64, validBase64);
+  }
+
+  // Missing nonce rejected
+  const noNonce = validatePreviewCaptureResultMessage({
+    eventOrigin: 'null',
+    allowedOrigins,
+    expectedProjectId: 'prj_123',
+    expectedNonce: 'nonce_abc123',
+    expectedReqId: 'cap_01',
+    data: { ...basePayload, bridgeNonce: undefined },
+  });
+  assert.equal(noNonce.ok, false);
+  if (!noNonce.ok) assert.equal(noNonce.reason, 'missing_or_invalid_nonce');
+
+  // Wrong nonce rejected
+  const wrongNonce = validatePreviewCaptureResultMessage({
+    eventOrigin: 'null',
+    allowedOrigins,
+    expectedProjectId: 'prj_123',
+    expectedNonce: 'nonce_abc123',
+    expectedReqId: 'cap_01',
+    data: { ...basePayload, bridgeNonce: 'forged_nonce' },
+  });
+  assert.equal(wrongNonce.ok, false);
+  if (!wrongNonce.ok) assert.equal(wrongNonce.reason, 'missing_or_invalid_nonce');
+
+  // Wrong origin rejected
+  const wrongOrigin = validatePreviewCaptureResultMessage({
+    eventOrigin: 'https://evil.attacker.example',
+    allowedOrigins,
+    expectedProjectId: 'prj_123',
+    expectedNonce: 'nonce_abc123',
+    expectedReqId: 'cap_01',
+    data: basePayload,
+  });
+  assert.equal(wrongOrigin.ok, false);
+  if (!wrongOrigin.ok) assert.equal(wrongOrigin.reason, 'invalid_origin');
+
+  // Wrong projectId & reqId rejected
+  const wrongProject = validatePreviewCaptureResultMessage({
+    eventOrigin: 'null',
+    allowedOrigins,
+    expectedProjectId: 'prj_123',
+    expectedNonce: 'nonce_abc123',
+    expectedReqId: 'cap_01',
+    data: { ...basePayload, projectId: 'prj_other' },
+  });
+  assert.equal(wrongProject.ok, false);
+  if (!wrongProject.ok) assert.equal(wrongProject.reason, 'invalid_project');
+
+  const wrongReqId = validatePreviewCaptureResultMessage({
+    eventOrigin: 'null',
+    allowedOrigins,
+    expectedProjectId: 'prj_123',
+    expectedNonce: 'nonce_abc123',
+    expectedReqId: 'cap_01',
+    data: { ...basePayload, reqId: 'cap_stale' },
+  });
+  assert.equal(wrongReqId.ok, false);
+  if (!wrongReqId.ok) assert.equal(wrongReqId.reason, 'invalid_req_id');
+
+  // Disallowed MIME (e.g. image/svg+xml) rejected
+  const badMime = validatePreviewCaptureResultMessage({
+    eventOrigin: 'null',
+    allowedOrigins,
+    expectedProjectId: 'prj_123',
+    expectedNonce: 'nonce_abc123',
+    expectedReqId: 'cap_01',
+    data: { ...basePayload, imageMimeType: 'image/svg+xml' },
+  });
+  assert.equal(badMime.ok, false);
+  if (!badMime.ok) assert.equal(badMime.reason, 'invalid_mime');
+
+  // Oversized width & oversized payload rejected
+  const wide = validatePreviewCaptureResultMessage({
+    eventOrigin: 'null',
+    allowedOrigins,
+    expectedProjectId: 'prj_123',
+    expectedNonce: 'nonce_abc123',
+    expectedReqId: 'cap_01',
+    data: { ...basePayload, width: PREVIEW_CAPTURE_MAX_WIDTH + 1 },
+  });
+  assert.equal(wide.ok, false);
+  if (!wide.ok) assert.equal(wide.reason, 'oversized_dimensions');
+
+  const hugeBase64 = Buffer.alloc(PREVIEW_CAPTURE_MAX_BYTES + 128, 1).toString('base64');
+  const huge = validatePreviewCaptureResultMessage({
+    eventOrigin: 'null',
+    allowedOrigins,
+    expectedProjectId: 'prj_123',
+    expectedNonce: 'nonce_abc123',
+    expectedReqId: 'cap_01',
+    data: { ...basePayload, imageBase64: hugeBase64 },
+  });
+  assert.equal(huge.ok, false);
+  if (!huge.ok) assert.equal(huge.reason, 'oversized_payload');
+});

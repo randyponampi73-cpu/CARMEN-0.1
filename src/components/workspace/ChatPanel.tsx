@@ -12,6 +12,7 @@ import {
   RefreshCw,
   Square,
   Wrench,
+  X,
 } from 'lucide-react';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { COPY, formatActionVerb } from '../../i18n';
@@ -51,6 +52,8 @@ interface ChatPanelProps {
   onSelectModelKey: (k: string) => void;
   inputValue: string;
   onInputChange: (val: string) => void;
+  attachedImage?: { base64: string; mimeType: string; previewUrl: string; label?: string } | null;
+  onClearAttachedImage?: () => void;
   canRetry?: boolean;
   onRetry?: () => void;
   onSend: (prompt: string) => void;
@@ -237,6 +240,8 @@ export function ChatPanel({
   onSelectModelKey,
   inputValue,
   onInputChange,
+  attachedImage = null,
+  onClearAttachedImage,
   canRetry = false,
   onRetry,
   onSend,
@@ -824,6 +829,31 @@ export function ChatPanel({
         )}
         {mode === 'discuss' && (
           <div className="text-[12px] text-[var(--text-muted)] px-0.5">{t.promptDiscussHint}</div>
+        )}
+        {attachedImage && (
+          <div className="flex items-center justify-between gap-2 rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <img
+                src={attachedImage.previewUrl}
+                alt={attachedImage.label || t.capturePreviewAttached}
+                className="w-10 h-10 rounded-[4px] object-cover border border-[var(--border)] shrink-0 bg-[var(--bg)]"
+              />
+              <span className="text-[12px] text-[var(--text)] truncate">
+                {attachedImage.label || t.capturePreviewAttached}
+              </span>
+            </div>
+            {onClearAttachedImage && (
+              <button
+                type="button"
+                onClick={onClearAttachedImage}
+                aria-label={t.removeAttachedImage}
+                title={t.removeAttachedImage}
+                className="h-6 w-6 rounded-[4px] text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface)] flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" strokeWidth={1.6} />
+              </button>
+            )}
+          </div>
         )}
         <div className="rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] focus-within:ring-2 focus-within:ring-[var(--accent)] focus-within:border-[var(--accent)]">
           <label htmlFor="workspace-chat-input" className="sr-only">

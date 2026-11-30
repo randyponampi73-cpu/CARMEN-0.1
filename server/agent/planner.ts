@@ -418,6 +418,8 @@ export function advancePlanForTool(
     run_command: 'verify',
     read_logs: 'inspect',
     query_code_index: 'inspect',
+    web_search: 'inspect',
+    web_fetch: 'inspect',
     inspect_runtime: 'verify',
     check_migrations: 'verify',
     rollback_checkpoint: 'repair',

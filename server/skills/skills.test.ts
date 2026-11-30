@@ -502,7 +502,7 @@ test('HTTP Integration: Skill APIs enforce Auth, RBAC/IDOR, ADMIN rejection, Cre
   const skillsArr = listRes.json.skills as Array<{ id: string; slug: string }>;
   const toolsArr = listRes.json.tools as Array<{ name: string }>;
   assert.equal(skillsArr.length, 71);
-  assert.equal(toolsArr.length, 20);
+  assert.equal(toolsArr.length, 22);
 
   // ADMIN permission rejected via API
   const adminCreate = await apiJson('/api/skills', {

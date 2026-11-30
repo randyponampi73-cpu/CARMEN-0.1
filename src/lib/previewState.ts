@@ -255,3 +255,124 @@ export function logPreviewDiagnostic(event: PreviewDiagnosticEvent): void {
   if (event.reason) payload.reason = scrubClientPreviewMessage(event.reason).slice(0, 240);
   console.info('[CARMEN Preview]', payload);
 }
+
+export const PREVIEW_CAPTURE_MAX_WIDTH = 1280;
+export const PREVIEW_CAPTURE_MAX_BYTES = 1_572_864; // 1.5 MB
+const ALLOWED_CAPTURE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const SAFE_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+export type PreviewCaptureValidationResult =
+  | {
+      ok: true;
+      reqId: string;
+      imageBase64: string;
+      imageMimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+      width: number;
+      height: number;
+      byteLength: number;
+    }
+  | {
+      ok: false;
+      reason:
+        | 'invalid_origin'
+        | 'invalid_payload'
+        | 'invalid_project'
+        | 'missing_or_invalid_nonce'
+        | 'invalid_req_id'
+        | 'capture_failed'
+        | 'invalid_mime'
+        | 'oversized_dimensions'
+        | 'oversized_payload';
+      error: string;
+    };
+
+/**
+ * Strictly validates a `carmen-preview-capture-result` postMessage from the sandboxed preview iframe.
+ * Rejects forged messages missing/mismatching `bridgeNonce`, wrong origin, wrong projectId,
+ * mismatched reqId, non-image MIME types, or dimensions/bytes exceeding safe limits.
+ */
+export function validatePreviewCaptureResultMessage(params: {
+  eventOrigin: string;
+  allowedOrigins: ReadonlySet<string>;
+  expectedProjectId: string;
+  expectedNonce: string;
+  expectedReqId?: string | null;
+  data: unknown;
+}): PreviewCaptureValidationResult {
+  const { eventOrigin, allowedOrigins, expectedProjectId, expectedNonce, expectedReqId, data } = params;
+
+  if (!eventOrigin || !allowedOrigins.has(eventOrigin)) {
+    return { ok: false, reason: 'invalid_origin', error: 'Origin pesan screenshot tidak diizinkan.' };
+  }
+
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { ok: false, reason: 'invalid_payload', error: 'Payload pesan screenshot tidak valid.' };
+  }
+
+  const msg = data as Record<string, unknown>;
+  if (msg.type !== 'carmen-preview-capture-result') {
+    return { ok: false, reason: 'invalid_payload', error: 'Tipe pesan bukan hasil tangkapan pratinjau.' };
+  }
+
+  if (typeof msg.projectId !== 'string' || !expectedProjectId || msg.projectId !== expectedProjectId) {
+    return { ok: false, reason: 'invalid_project', error: 'projectId pesan screenshot tidak cocok.' };
+  }
+
+  // Nonce is strictly required (fail-closed if missing or mismatched)
+  if (!expectedNonce || typeof msg.bridgeNonce !== 'string' || msg.bridgeNonce !== expectedNonce) {
+    return { ok: false, reason: 'missing_or_invalid_nonce', error: 'Nonce keamanan bridge tidak valid atau hilang.' };
+  }
+
+  const reqId = typeof msg.reqId === 'string' ? msg.reqId.trim() : '';
+  if (!reqId || (expectedReqId && reqId !== expectedReqId)) {
+    return { ok: false, reason: 'invalid_req_id', error: 'reqId tangkapan tidak cocok.' };
+  }
+
+  if (msg.ok !== true) {
+    const errText =
+      typeof msg.error === 'string' && msg.error.trim()
+        ? scrubClientPreviewMessage(msg.error.trim()).slice(0, 240)
+        : 'Gagal menangkap pratinjau.';
+    return { ok: false, reason: 'capture_failed', error: errText };
+  }
+
+  const mime = typeof msg.imageMimeType === 'string' ? msg.imageMimeType.trim().toLowerCase() : '';
+  if (!ALLOWED_CAPTURE_MIME_TYPES.has(mime)) {
+    return { ok: false, reason: 'invalid_mime', error: 'Format gambar screenshot tidak didukung.' };
+  }
+
+  const width = Number(msg.width);
+  const height = Number(msg.height);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0 || width > PREVIEW_CAPTURE_MAX_WIDTH || height > 2400) {
+    return {
+      ok: false,
+      reason: 'oversized_dimensions',
+      error: `Dimensi screenshot melebihi batas maksimum (${PREVIEW_CAPTURE_MAX_WIDTH}px).`,
+    };
+  }
+
+  const imageBase64 = typeof msg.imageBase64 === 'string' ? msg.imageBase64.trim() : '';
+  if (!imageBase64 || imageBase64.length % 4 !== 0 || !SAFE_BASE64_RE.test(imageBase64)) {
+    return { ok: false, reason: 'invalid_payload', error: 'Data gambar base64 tidak valid.' };
+  }
+
+  const padding = imageBase64.endsWith('==') ? 2 : imageBase64.endsWith('=') ? 1 : 0;
+  const decodedBytes = Math.floor((imageBase64.length * 3) / 4) - padding;
+  if (decodedBytes <= 0 || decodedBytes > PREVIEW_CAPTURE_MAX_BYTES) {
+    return {
+      ok: false,
+      reason: 'oversized_payload',
+      error: `Ukuran screenshot melebihi batas maksimum (${Math.round(PREVIEW_CAPTURE_MAX_BYTES / 1024)} KB).`,
+    };
+  }
+
+  return {
+    ok: true,
+    reqId,
+    imageBase64,
+    imageMimeType: mime as 'image/png' | 'image/jpeg' | 'image/webp',
+    width: Math.round(width),
+    height: Math.round(height),
+    byteLength: decodedBytes,
+  };
+}

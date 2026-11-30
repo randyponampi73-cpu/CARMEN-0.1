@@ -1,4 +1,11 @@
 import type { ProjectType } from '../../src/types';
+import {
+  EXPRESS_API_SQLITE_FILES,
+  NODE_API_SQLITE_FILES,
+  REACT_VITE_TS_FILES,
+  STATIC_HTML_FILES,
+  VANILLA_VITE_TS_FILES,
+} from './starterFiles';
 
 export interface ProjectTemplate {
   id: string;
@@ -392,7 +399,68 @@ export const PROJECT_TEMPLATES: ProjectTemplate[] = [
       ),
     },
   },
+  {
+    id: 'web-react-vite-ts',
+    name: 'React + Vite + TypeScript',
+    nameEn: 'React + Vite + TypeScript',
+    description: 'Starter React 19, Vite, TypeScript, dan Tailwind CSS v4 siap pratinjau instan di CARMEN.',
+    descriptionEn: 'React 19, Vite, TypeScript, and Tailwind CSS v4 starter with instant preview in CARMEN.',
+    type: 'web',
+    stack: 'React + Vite + TypeScript + Tailwind',
+    defaultRules: 'Gunakan komponen React modular dengan TypeScript ketat dan utility Tailwind CSS v4.',
+    files: REACT_VITE_TS_FILES,
+  },
+  {
+    id: 'web-static-html',
+    name: 'HTML / CSS / JS Statis',
+    nameEn: 'Static HTML / CSS / JS',
+    description: 'Halaman web statis ringan tanpa framework atau dependensi eksternal, langsung siap tayang.',
+    descriptionEn: 'Lightweight static website with zero frameworks or external dependencies, ready to preview.',
+    type: 'web',
+    stack: 'HTML + CSS + Vanilla JS',
+    defaultRules: 'Pertahankan HTML semantik, CSS responsif, dan manipulasi DOM aman tanpa innerHTML mentah.',
+    files: STATIC_HTML_FILES,
+  },
+  {
+    id: 'web-vanilla-vite-ts',
+    name: 'Vanilla TypeScript + Vite',
+    nameEn: 'Vanilla TypeScript + Vite',
+    description: 'Starter TypeScript murni dengan Vite tanpa framework UI untuk aplikasi web modular ringan.',
+    descriptionEn: 'Pure TypeScript + Vite starter without a UI framework for lightweight modular web apps.',
+    type: 'web',
+    stack: 'TypeScript + Vite',
+    defaultRules: 'Gunakan TypeScript ketat dengan manipulasi DOM aman (textContent/createElement).',
+    files: VANILLA_VITE_TS_FILES,
+  },
+  {
+    id: 'web-node-api-sqlite',
+    name: 'Node REST API + SQLite',
+    nameEn: 'Node REST API + SQLite',
+    description: 'Backend REST API Node 22 (node:http + node:sqlite) tanpa dependensi eksternal, lengkap /api/health dan UI uji.',
+    descriptionEn: 'Zero-dependency Node 22 REST API (node:http + node:sqlite) with /api/health and interactive tester UI.',
+    type: 'web',
+    stack: 'Node 22 API + SQLite',
+    defaultRules: 'Pertahankan endpoint /api/health, query SQL berparameter dengan node:sqlite, dan dengarkan pada process.env.PORT di 127.0.0.1.',
+    files: NODE_API_SQLITE_FILES,
+  },
+  {
+    id: 'web-express-api-sqlite',
+    name: 'Express API + SQLite',
+    nameEn: 'Express API + SQLite',
+    description: 'Backend Express REST API dengan node:sqlite, validasi input, /api/health, dan halaman explorer.',
+    descriptionEn: 'Express REST API backend with node:sqlite, input validation, /api/health, and explorer page.',
+    type: 'web',
+    stack: 'Express + Node 22 + SQLite',
+    defaultRules: 'Gunakan Express + node:sqlite dengan query berparameter, validasi body, dan pertahankan /api/health.',
+    files: EXPRESS_API_SQLITE_FILES,
+  },
 ];
+
+export function findProjectTemplateById(id: string): ProjectTemplate | undefined {
+  const clean = id.trim();
+  if (!clean) return undefined;
+  return PROJECT_TEMPLATES.find((t) => t.id === clean);
+}
 
 export function buildBlankProjectFiles(name: string, _type: ProjectType = 'web', _prompt?: string): Record<string, string> {
   const safeName = name.replace(/[<>"]/g, '');

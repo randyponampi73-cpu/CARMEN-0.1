@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { AnthropicAdapter } from './anthropic';
 import { CoarenaAdapter, COARENA_DEFAULT_BASE_URL } from './coarena';
 import { GeminiAdapter } from './gemini';
+import { LMStudioAdapter, LocalProviderHealthMonitor, OllamaAdapter } from './localProviders';
 import { OpenAICompatibleAdapter } from './openaiCompatible';
 import { getProviderAdapter } from './index';
 import type { ProviderAdapterConfig, StreamEvent } from './types';
@@ -1375,3 +1376,144 @@ test('Phase 4 (A12): OpenAI-compatible and Coarena send max_tokens/max_completio
   assert.ok(caErr && caErr.type === 'error');
   assert.equal(caErr.code, 'TOOL_ARGS_TRUNCATED');
 });
+
+// ============================================================
+// 9. LOCAL PROVIDERS (OLLAMA & LM STUDIO) + HEALTH MONITOR
+// ============================================================
+test('Local providers: Ollama & LM Studio registry, model discovery, streaming chat, and health monitor (mocked transport)', async () => {
+  assert.equal(getProviderAdapter('ollama').id, 'ollama');
+  assert.equal(getProviderAdapter('lmstudio').id, 'lmstudio');
+
+  const localEnv: NodeJS.ProcessEnv = {
+    CARMEN_LOCAL_PROVIDER_ALLOWLIST: 'localhost:11434,localhost:1234',
+  };
+  const loopbackLookup = async () => [{ address: '127.0.0.1', family: 4 }];
+
+  const ollama = new OllamaAdapter({
+    env: localEnv,
+    lookupFn: loopbackLookup,
+    transportFn: async (ctx) => {
+      assert.equal(ctx.pinnedAddress, '127.0.0.1');
+      if (ctx.url.endsWith('/api/tags')) {
+        return makeJsonResponse({
+          models: [
+            { name: 'qwen2.5-coder:7b', details: { parameter_size: '7B' } },
+            { name: 'llava:latest', details: { parameter_size: '7B' } },
+          ],
+        });
+      }
+      if (ctx.url.endsWith('/v1/chat/completions')) {
+        return makeSseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'Halo dari Ollama' } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 12, completion_tokens: 4 } })}\n\n`,
+          'data: [DONE]\n\n',
+        ]);
+      }
+      return makeJsonResponse({}, 404);
+    },
+  });
+
+  const ollamaCfg: ProviderAdapterConfig = {
+    providerKeyId: 'k_ollama_1',
+    provider: 'ollama',
+    label: 'Ollama Local',
+    apiKey: 'ollama-local',
+    tierDeclared: 'free',
+    baseUrl: 'http://localhost:11434',
+  };
+
+  const ollamaConn = await ollama.testConnection(ollamaCfg);
+  assert.equal(ollamaConn.ok, true);
+  assert.match(ollamaConn.message, /2 model/i);
+
+  const ollamaModels = await ollama.listModels(ollamaCfg);
+  assert.equal(ollamaModels.length, 2);
+  assert.equal(ollamaModels[0].id, 'qwen2.5-coder:7b');
+  assert.equal(ollamaModels[0].provider, 'ollama');
+  assert.equal(ollamaModels[0].tier, 'free');
+  assert.equal(ollamaModels[1].vision, 'yes', 'llava model should infer vision=yes');
+
+  const ollamaEvents = await collectEvents(
+    ollama.chatStream({
+      config: ollamaCfg,
+      modelId: 'qwen2.5-coder:7b',
+      systemPrompt: 'Kamu asisten.',
+      messages: [{ role: 'user', content: 'Halo' }],
+    })
+  );
+  assert.deepEqual(
+    ollamaEvents.filter((e) => e.type === 'text_delta').map((e) => e.text),
+    ['Halo dari Ollama']
+  );
+  assert.equal(ollamaEvents.some((e) => e.type === 'done'), true);
+
+  const lmStudio = new LMStudioAdapter({
+    env: localEnv,
+    lookupFn: loopbackLookup,
+    transportFn: async (ctx) => {
+      assert.equal(ctx.pinnedAddress, '127.0.0.1');
+      if (ctx.url.endsWith('/v1/models')) {
+        return makeJsonResponse({
+          data: [{ id: 'meta-llama-3.1-8b-instruct' }, { id: 'qwen2.5-vl-7b-instruct' }],
+        });
+      }
+      if (ctx.url.endsWith('/v1/chat/completions')) {
+        return makeSseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'Hello from LM Studio' } }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ]);
+      }
+      return makeJsonResponse({}, 404);
+    },
+  });
+
+  const lmCfg: ProviderAdapterConfig = {
+    providerKeyId: 'k_lm_1',
+    provider: 'lmstudio',
+    label: 'LM Studio Local',
+    apiKey: 'lmstudio-local',
+    tierDeclared: 'free',
+    baseUrl: 'http://localhost:1234',
+  };
+
+  const lmModels = await lmStudio.listModels(lmCfg);
+  assert.equal(lmModels.length, 2);
+  assert.equal(lmModels[0].id, 'meta-llama-3.1-8b-instruct');
+  assert.equal(lmModels[0].provider, 'lmstudio');
+  assert.equal(lmModels[1].vision, 'yes');
+
+  const lmEvents = await collectEvents(
+    lmStudio.chatStream({
+      config: lmCfg,
+      modelId: 'meta-llama-3.1-8b-instruct',
+      systemPrompt: 'System',
+      messages: [{ role: 'user', content: 'Hi' }],
+    })
+  );
+  assert.deepEqual(
+    lmEvents.filter((e) => e.type === 'text_delta').map((e) => e.text),
+    ['Hello from LM Studio']
+  );
+
+  // Health monitor: healthy vs unhealthy (connection down)
+  const monitor = new LocalProviderHealthMonitor({
+    lookupFn: loopbackLookup,
+    transportFn: async (ctx) => {
+      if (ctx.url.includes(':11434')) {
+        return makeJsonResponse({ models: [{ name: 'llama3.2:latest' }] });
+      }
+      throw new Error('ECONNREFUSED');
+    },
+  });
+
+  const healthy = await monitor.checkHealth('ollama', 'http://localhost:11434', { env: localEnv });
+  assert.equal(healthy.status, 'healthy');
+  assert.deepEqual(healthy.availableModels, ['llama3.2:latest']);
+  assert.equal(typeof healthy.responseTimeMs, 'number');
+
+  const unhealthy = await monitor.checkHealth('lmstudio', 'http://localhost:1234', { env: localEnv });
+  assert.equal(unhealthy.status, 'unhealthy');
+  assert.match(unhealthy.error || '', /ECONNREFUSED/i);
+  assert.equal(monitor.getAllStatuses().length, 2);
+});
+

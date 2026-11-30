@@ -770,7 +770,7 @@ export function HomeView({
                   >
                     <div>
                       <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--text-muted)] mb-1">
-                        <span>Web · Fullstack</span>
+                        <span className="truncate">{tpl.stack}</span>
                       </div>
                       <h3 className="text-[14px] font-semibold text-[var(--text)]">
                         {locale === 'id' ? tpl.name : tpl.nameEn}

@@ -45,6 +45,19 @@ import {
 import { diagnoseFailure, formatDiagnosisForPrompt } from './selfHealing';
 import { CANONICAL_AGENT_TOOLS, isParallelReadOnlyTool, validateToolArguments } from './toolRegistry';
 import {
+  createWebCallBudget,
+  DEFAULT_MAX_WEB_CALLS_PER_RUN,
+  formatWebFetchToolOutput,
+  formatWebSearchToolOutput,
+  webFetch,
+  webSearch,
+  WebToolError,
+  type SearchProvider,
+  type WebCallBudget,
+  type WebNetworkOptions,
+} from './webTools';
+import { callApprovedMcpToolAsync, type McpExecutionDeps } from '../mcp/manager';
+import {
   prepareSkillsForAgentTurn,
   recordSkillExecutionResult,
   type SkillInvocationMode,
@@ -305,13 +318,21 @@ export async function restoreWorkspaceSnapshotMapAsync(projectId: string, snapsh
   await projectRuntime.ensureReadyAsync(projectId);
 }
 
+export interface WebToolExecutionOptions {
+  budget?: WebCallBudget;
+  provider?: SearchProvider;
+  network?: Pick<WebNetworkOptions, 'lookupFn' | 'transportFn' | 'timeoutMs' | 'maxRedirects'>;
+  mcpDeps?: McpExecutionDeps;
+}
+
 export async function executeTool(
   projectId: string,
   name: string,
   args: Record<string, unknown>,
   activeSecrets: string[],
   signal?: AbortSignal,
-  roleContext?: RoleExecutionGuardContext
+  roleContext?: RoleExecutionGuardContext,
+  webOptions?: WebToolExecutionOptions
 ): Promise<{
   ok: boolean;
   target: string;
@@ -325,9 +346,10 @@ export async function executeTool(
   }
   const validation = validateToolArguments(name, args);
   if (!validation.valid) {
+    const rawTarget = String((args && typeof args === 'object' ? args.path || args.cmd || args.url || args.query : '') || name);
     return {
       ok: false,
-      target: String((args && typeof args === 'object' ? args.path || args.cmd || args.query : '') || name),
+      target: scrubSecrets(rawTarget, activeSecrets),
       result: validation.error || `Argumen tool "${name}" tidak valid.`,
       mutated: false,
       errorClass: 'validation',
@@ -345,11 +367,13 @@ export async function executeTool(
       enforceOwnedFiles: roleContext.enforceOwnedFiles,
       deployAuthorized: roleContext.deployAuthorized,
       currentStateToolCalls: roleContext.currentStateToolCalls,
+      currentStateWebCalls: roleContext.currentStateWebCalls,
     });
     if (!authz.allowed) {
+      const rawTarget = String((safeArgs.path || safeArgs.cmd || safeArgs.url || safeArgs.query || name) ?? name);
       return {
         ok: false,
-        target: String((safeArgs.path || safeArgs.cmd || safeArgs.query || name) ?? name),
+        target: scrubSecrets(rawTarget, activeSecrets),
         result: `[ROLE_DENIED:${authz.code}] ${authz.reason}`,
         mutated: false,
         errorClass: 'permission',
@@ -1025,6 +1049,119 @@ export async function executeTool(
       target: 'schema.sql',
       result: lines.join('\n'),
       mutated: false,
+    };
+  }
+
+  if (name === 'web_search') {
+    const query = String(safeArgs.query || '').trim();
+    const safeTarget = scrubSecrets(query, activeSecrets);
+    const maxResults = typeof safeArgs.max_results === 'number' ? safeArgs.max_results : undefined;
+
+    if (webOptions?.budget) {
+      const slot = webOptions.budget.tryConsume('web_search');
+      if (!slot.ok) {
+        return {
+          ok: false,
+          target: safeTarget,
+          result: slot.error,
+          mutated: false,
+          errorClass: 'permission',
+        };
+      }
+    }
+
+    try {
+      const results = await webSearch(query, {
+        maxResults,
+        provider: webOptions?.provider,
+        signal,
+        activeSecrets,
+        lookupFn: webOptions?.network?.lookupFn,
+        transportFn: webOptions?.network?.transportFn,
+        timeoutMs: webOptions?.network?.timeoutMs,
+        maxRedirects: webOptions?.network?.maxRedirects,
+      });
+      return {
+        ok: true,
+        target: safeTarget,
+        result: formatWebSearchToolOutput(query, results, activeSecrets),
+        mutated: false,
+      };
+    } catch (err) {
+      const message = scrubSecrets(err instanceof Error ? err.message : String(err), activeSecrets);
+      const errorClass: AgentErrorClass = err instanceof WebToolError ? err.errorClass : 'transient';
+      return {
+        ok: false,
+        target: safeTarget,
+        result: message,
+        mutated: false,
+        errorClass,
+      };
+    }
+  }
+
+  if (name === 'web_fetch') {
+    const rawUrl = String(safeArgs.url || '').trim();
+    const safeTarget = scrubSecrets(rawUrl, activeSecrets);
+    const maxChars = typeof safeArgs.max_chars === 'number' ? safeArgs.max_chars : undefined;
+
+    if (webOptions?.budget) {
+      const slot = webOptions.budget.tryConsume('web_fetch');
+      if (!slot.ok) {
+        return {
+          ok: false,
+          target: safeTarget,
+          result: slot.error,
+          mutated: false,
+          errorClass: 'permission',
+        };
+      }
+    }
+
+    try {
+      const fetched = await webFetch(rawUrl, {
+        maxChars,
+        signal,
+        activeSecrets,
+        lookupFn: webOptions?.network?.lookupFn,
+        transportFn: webOptions?.network?.transportFn,
+        timeoutMs: webOptions?.network?.timeoutMs,
+        maxRedirects: webOptions?.network?.maxRedirects,
+      });
+      return {
+        ok: true,
+        target: scrubSecrets(fetched.finalUrl, activeSecrets),
+        result: formatWebFetchToolOutput(fetched, activeSecrets),
+        mutated: false,
+      };
+    } catch (err) {
+      const message = scrubSecrets(err instanceof Error ? err.message : String(err), activeSecrets);
+      const errorClass: AgentErrorClass = err instanceof WebToolError ? err.errorClass : 'transient';
+      return {
+        ok: false,
+        target: safeTarget,
+        result: message,
+        mutated: false,
+        errorClass,
+      };
+    }
+  }
+
+  if (name.startsWith('mcp__')) {
+    const mcpRes = await callApprovedMcpToolAsync({
+      projectId,
+      fullToolName: name,
+      args: safeArgs,
+      activeSecrets,
+      signal,
+      deps: webOptions?.mcpDeps,
+    });
+    return {
+      ok: mcpRes.ok,
+      target: name,
+      result: mcpRes.result,
+      mutated: false,
+      ...(mcpRes.errorClass ? { errorClass: mcpRes.errorClass } : {}),
     };
   }
 
@@ -2219,28 +2356,33 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   }
 
   const VERIFICATION_TOOL_NAMES = new Set(['validate_project', 'build_project', 'run_tests', 'run_command']);
+  const runWebBudget = createWebCallBudget(DEFAULT_MAX_WEB_CALLS_PER_RUN);
 
   // Shared tool execution & outcome recording helper used by native tool-calls, structured fallback, and auto-verification (A7)
   const prepareAndExecuteToolCall = async (
     tc: UnifiedToolCallSpec,
     secretList: string[]
   ): Promise<{ tc: UnifiedToolCallSpec; targetLabel: string; actionEvent: ToolActionEvent; execRes: ExecutedToolResult }> => {
-    const targetLabel = String(
+    const rawTargetLabel = String(
       tc.arguments.path ||
         tc.arguments.cmd ||
         tc.arguments.command ||
+        tc.arguments.url ||
         tc.arguments.query ||
         tc.arguments.dir ||
         tc.arguments.packages ||
         tc.name
     );
+    const targetLabel = scrubSecrets(rawTargetLabel, secretList);
 
     if (
       tc.name === 'list_files' ||
       tc.name === 'read_file' ||
       tc.name === 'search_files' ||
       tc.name === 'inspect_dependencies' ||
-      tc.name === 'workspace_diff'
+      tc.name === 'workspace_diff' ||
+      tc.name === 'web_search' ||
+      tc.name === 'web_fetch'
     ) {
       setTaskState('executing', targetLabel);
       emit('status', { stage: 'inspecting', target: targetLabel });
@@ -2288,12 +2430,23 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
     let execRes: ExecutedToolResult;
     try {
-      execRes = await executeTool(projectId, tc.name, tc.arguments, secretList, abortController.signal);
+      execRes = await executeTool(
+        projectId,
+        tc.name,
+        tc.arguments,
+        secretList,
+        abortController.signal,
+        undefined,
+        { budget: runWebBudget }
+      );
     } catch (toolErr) {
       execRes = {
         ok: false,
         target: targetLabel,
-        result: `Tool ${tc.name} error: ${toolErr instanceof Error ? toolErr.message : String(toolErr)}`,
+        result: scrubSecrets(
+          `Tool ${tc.name} error: ${toolErr instanceof Error ? toolErr.message : String(toolErr)}`,
+          secretList
+        ),
         mutated: false,
       };
     }

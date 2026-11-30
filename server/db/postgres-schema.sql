@@ -343,6 +343,27 @@ CREATE TABLE IF NOT EXISTS project_git_remotes (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS project_mcp_servers (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  transport TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  url TEXT,
+  command TEXT,
+  args_json TEXT NOT NULL DEFAULT '[]',
+  encrypted_secrets TEXT,
+  timeout_ms INTEGER NOT NULL DEFAULT 15000,
+  approved INTEGER NOT NULL DEFAULT 0,
+  approved_at TEXT,
+  approved_tools_json TEXT NOT NULL DEFAULT '[]',
+  discovered_tools_json TEXT NOT NULL DEFAULT '[]',
+  last_status TEXT NOT NULL DEFAULT 'untested',
+  last_error TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE(project_id, name)
+);
+
 CREATE INDEX IF NOT EXISTS idx_project_workflows_project ON project_workflows(project_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_project_workflow_tasks_workflow ON project_workflow_tasks(workflow_id, status);
 CREATE INDEX IF NOT EXISTS idx_project_workflow_tasks_project ON project_workflow_tasks(project_id);

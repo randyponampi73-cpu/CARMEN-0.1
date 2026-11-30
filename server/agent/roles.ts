@@ -4,8 +4,11 @@ import { normalizeProjectPath, scrubSecrets } from '../security';
 import {
   CANONICAL_AGENT_TOOLS,
   getRegisteredTool,
+  resolveToolNamesForSkill,
+  type RegisteredToolSpec,
   type SkillToolPermission,
 } from './toolRegistry';
+import { DEFAULT_MAX_WEB_CALLS_PER_STATE } from './webTools';
 import type { ProviderHealthMonitor, RouteCandidate } from './router';
 import { makeCredentialFingerprint, providerHealthMonitor } from './router';
 import type { EngineeringWorkflowState, WorkflowClassification } from './workflowStateMachine';
@@ -36,9 +39,12 @@ export interface EngineeringRoleSpec {
   restrictedPathPatterns?: string[];
   defaultWorkflowStates: EngineeringWorkflowState[];
   maxToolCallsPerState: number;
+  maxWebCallsPerState: number;
   modelPreference: RoleModelTierPreference;
   requiresTools: boolean;
 }
+
+const WEB_NETWORK_TOOLS = new Set(['web_search', 'web_fetch']);
 
 const FILE_MUTATING_TOOLS = new Set([
   'write_file',
@@ -100,6 +106,8 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'validate_project',
       'read_logs',
       'update_project_memory',
+      'web_search',
+      'web_fetch',
     ],
     deniedTools: [
       'write_file',
@@ -110,7 +118,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'install_dependencies',
       'rollback_checkpoint',
     ],
-    allowedPermissions: ['READ', 'WRITE'],
+    allowedPermissions: ['READ', 'WRITE', 'NETWORK'],
     canMutateFiles: false,
     defaultWorkflowStates: [
       'REQUEST_RECEIVED',
@@ -123,6 +131,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'RESULT_REPORTING',
     ],
     maxToolCallsPerState: 12,
+    maxWebCallsPerState: DEFAULT_MAX_WEB_CALLS_PER_STATE,
     modelPreference: 'reasoning_heavy',
     requiresTools: false,
   },
@@ -154,7 +163,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'read_logs',
       'inspect_runtime',
     ],
-    deniedTools: ['delete_file', 'install_dependencies', 'rollback_checkpoint'],
+    deniedTools: ['delete_file', 'install_dependencies', 'rollback_checkpoint', 'web_search', 'web_fetch'],
     allowedPermissions: ['READ', 'WRITE', 'DATABASE', 'EXECUTE'],
     canMutateFiles: true,
     restrictedPathPatterns: [
@@ -163,6 +172,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     ],
     defaultWorkflowStates: ['IMPLEMENTATION', 'TOOL_EXECUTION'],
     maxToolCallsPerState: 20,
+    maxWebCallsPerState: 0,
     modelPreference: 'coding_balanced',
     requiresTools: true,
   },
@@ -195,13 +205,16 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'run_tests',
       'build_project',
       'run_command',
+      'web_search',
+      'web_fetch',
     ],
     deniedTools: ['rollback_checkpoint'],
-    allowedPermissions: ['READ', 'WRITE', 'DATABASE', 'EXECUTE'],
+    allowedPermissions: ['READ', 'WRITE', 'DATABASE', 'EXECUTE', 'NETWORK'],
     canMutateFiles: true,
     restrictedPathPatterns: ['^(?:Dockerfile|docker-compose.*\\.ya?ml|Caddyfile|\\.github/workflows/)'],
     defaultWorkflowStates: ['IMPLEMENTATION', 'TOOL_EXECUTION'],
     maxToolCallsPerState: 25,
+    maxWebCallsPerState: DEFAULT_MAX_WEB_CALLS_PER_STATE,
     modelPreference: 'coding_balanced',
     requiresTools: true,
   },
@@ -232,15 +245,18 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'validate_project',
       'build_project',
       'run_tests',
+      'web_search',
+      'web_fetch',
     ],
     deniedTools: ['run_command', 'install_dependencies', 'check_migrations', 'rollback_checkpoint'],
-    allowedPermissions: ['READ', 'WRITE', 'EXECUTE'],
+    allowedPermissions: ['READ', 'WRITE', 'EXECUTE', 'NETWORK'],
     canMutateFiles: true,
     restrictedPathPatterns: [
       '^(?:schema\\.sql|migrations?/|server/db|Dockerfile|docker-compose.*\\.ya?ml|Caddyfile|\\.env(?:\\.|$))',
     ],
     defaultWorkflowStates: ['IMPLEMENTATION', 'TOOL_EXECUTION'],
     maxToolCallsPerState: 25,
+    maxWebCallsPerState: DEFAULT_MAX_WEB_CALLS_PER_STATE,
     modelPreference: 'coding_balanced',
     requiresTools: true,
   },
@@ -271,11 +287,12 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'run_tests',
       'build_project',
     ],
-    deniedTools: ['delete_file', 'install_dependencies', 'run_command', 'rollback_checkpoint'],
+    deniedTools: ['delete_file', 'install_dependencies', 'run_command', 'rollback_checkpoint', 'web_search', 'web_fetch'],
     allowedPermissions: ['READ', 'WRITE', 'DATABASE', 'EXECUTE'],
     canMutateFiles: true,
     defaultWorkflowStates: ['SECURITY_REVIEW'],
     maxToolCallsPerState: 20,
+    maxWebCallsPerState: 0,
     modelPreference: 'reasoning_heavy',
     requiresTools: true,
   },
@@ -305,7 +322,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'run_tests',
       'build_project',
     ],
-    deniedTools: ['delete_file', 'run_command', 'install_dependencies', 'rollback_checkpoint'],
+    deniedTools: ['delete_file', 'run_command', 'install_dependencies', 'rollback_checkpoint', 'web_search', 'web_fetch'],
     allowedPermissions: ['READ', 'WRITE', 'EXECUTE'],
     canMutateFiles: true,
     writablePathPatterns: [
@@ -314,6 +331,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     ],
     defaultWorkflowStates: ['TEST_VERIFICATION', 'REGRESSION_REVIEW'],
     maxToolCallsPerState: 20,
+    maxWebCallsPerState: 0,
     modelPreference: 'fast_verify',
     requiresTools: true,
   },
@@ -345,12 +363,15 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'build_project',
       'run_command',
       'rollback_checkpoint',
+      'web_search',
+      'web_fetch',
     ],
     deniedTools: ['delete_file', 'install_dependencies'],
-    allowedPermissions: ['READ', 'WRITE', 'DATABASE', 'EXECUTE'],
+    allowedPermissions: ['READ', 'WRITE', 'DATABASE', 'EXECUTE', 'NETWORK'],
     canMutateFiles: true,
     defaultWorkflowStates: ['IMPLEMENTATION', 'TOOL_EXECUTION'],
     maxToolCallsPerState: 25,
+    maxWebCallsPerState: DEFAULT_MAX_WEB_CALLS_PER_STATE,
     modelPreference: 'reasoning_heavy',
     requiresTools: true,
   },
@@ -383,11 +404,12 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'install_dependencies',
       'run_command',
     ],
-    deniedTools: ['delete_file', 'rollback_checkpoint'],
+    deniedTools: ['delete_file', 'rollback_checkpoint', 'web_search', 'web_fetch'],
     allowedPermissions: ['READ', 'WRITE', 'EXECUTE', 'DEPLOY'],
     canMutateFiles: true,
     defaultWorkflowStates: ['BUILD_VERIFICATION'],
     maxToolCallsPerState: 20,
+    maxWebCallsPerState: 0,
     modelPreference: 'fast_verify',
     requiresTools: true,
   },
@@ -416,6 +438,7 @@ export type RoleDenialCode =
   | 'PATH_OUTSIDE_OWNED_FILES'
   | 'PATH_RESTRICTED_FOR_ROLE'
   | 'TOOL_CALL_BUDGET_EXCEEDED'
+  | 'WEB_CALL_BUDGET_EXCEEDED'
   | 'DEPLOY_APPROVAL_REQUIRED';
 
 export type RoleToolAuthorizationResult =
@@ -457,6 +480,7 @@ export interface RoleExecutionGuardContext {
   enforceOwnedFiles?: boolean;
   deployAuthorized?: boolean;
   currentStateToolCalls?: number;
+  currentStateWebCalls?: number;
 }
 
 /**
@@ -532,6 +556,7 @@ export function authorizeRoleToolCall(params: {
   enforceOwnedFiles?: boolean;
   deployAuthorized?: boolean;
   currentStateToolCalls?: number;
+  currentStateWebCalls?: number;
 }): RoleToolAuthorizationResult {
   const {
     role,
@@ -542,6 +567,7 @@ export function authorizeRoleToolCall(params: {
     enforceOwnedFiles = false,
     deployAuthorized = false,
     currentStateToolCalls,
+    currentStateWebCalls,
   } = params;
   const spec = ENGINEERING_ROLES[role];
   if (!spec) {
@@ -582,6 +608,8 @@ export function authorizeRoleToolCall(params: {
     };
   }
 
+  const isDynamicMcpTool = toolSpec.name.startsWith('mcp__');
+
   if (spec.deniedTools.includes(toolSpec.name)) {
     return {
       allowed: false,
@@ -593,7 +621,7 @@ export function authorizeRoleToolCall(params: {
     };
   }
 
-  if (!spec.allowedTools.includes(toolSpec.name)) {
+  if (!isDynamicMcpTool && !spec.allowedTools.includes(toolSpec.name)) {
     return {
       allowed: false,
       code: 'TOOL_NOT_ALLOWED_FOR_ROLE',
@@ -615,6 +643,22 @@ export function authorizeRoleToolCall(params: {
     };
   }
 
+  if (
+    WEB_NETWORK_TOOLS.has(toolSpec.name) &&
+    typeof currentStateWebCalls === 'number' &&
+    Number.isFinite(currentStateWebCalls) &&
+    currentStateWebCalls >= spec.maxWebCallsPerState
+  ) {
+    return {
+      allowed: false,
+      code: 'WEB_CALL_BUDGET_EXCEEDED',
+      reason: `Role "${role}" mencapai batas maksimum ${spec.maxWebCallsPerState} panggilan web pada state "${state || 'active'}".`,
+      role,
+      state,
+      toolName: toolSpec.name,
+    };
+  }
+
   if (toolSpec.requiredPermission === 'DEPLOY' && !deployAuthorized) {
     return {
       allowed: false,
@@ -626,7 +670,7 @@ export function authorizeRoleToolCall(params: {
     };
   }
 
-  const isFileMutating = FILE_MUTATING_TOOLS.has(toolSpec.name);
+  const isFileMutating = FILE_MUTATING_TOOLS.has(toolSpec.name) || (isDynamicMcpTool && toolSpec.mutating);
   if (isFileMutating && !spec.canMutateFiles) {
     return {
       allowed: false,
@@ -775,6 +819,23 @@ export function getToolDefinitionsForRoleInState(
 ): AdapterToolDefinition[] {
   const allowed = new Set(getAllowedToolsForRoleInState(role, state));
   return CANONICAL_AGENT_TOOLS.filter((tool) => allowed.has(tool.name));
+}
+
+/**
+ * Resolves a skill's declared `tools` list intersected with the role's permitted tools for `(role, state)`.
+ * Declaring a permission (such as `NETWORK`) never auto-grants tools not declared by the skill or denied by the role.
+ */
+export function resolveRoleAuthorizedToolsForSkill(
+  role: EngineeringRole,
+  requestedTools: string[],
+  state?: EngineeringWorkflowState
+): {
+  validTools: RegisteredToolSpec[];
+  unknownTools: string[];
+  deniedTools: string[];
+} {
+  const allowedForRole = getAllowedToolsForRoleInState(role, state);
+  return resolveToolNamesForSkill(requestedTools, allowedForRole);
 }
 
 // ============================================================================

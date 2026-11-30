@@ -140,6 +140,12 @@ export function WorkspaceView({
     imageBase64?: string;
     imageMimeType?: string;
   } | null>(null);
+  const [attachedImage, setAttachedImage] = useState<{
+    base64: string;
+    mimeType: string;
+    previewUrl: string;
+    label?: string;
+  } | null>(null);
   const [availableSkills, setAvailableSkills] = useState<SkillMetadataItem[]>([]);
   const [skillModeOption, setSkillModeOption] = useState<'auto' | 'manual' | 'builtin'>('auto');
   const [streamingSkillTrace, setStreamingSkillTrace] = useState<SkillTurnTraceItem[]>([]);
@@ -1043,6 +1049,8 @@ export function WorkspaceView({
       onSelectModelKey={onSelectModelKey}
       inputValue={chatInput}
       onInputChange={setChatInput}
+      attachedImage={attachedImage}
+      onClearAttachedImage={() => setAttachedImage(null)}
       canRetry={Boolean(lastPrompt)}
       onRetry={() =>
         lastPrompt &&
@@ -1051,7 +1059,13 @@ export function WorkspaceView({
           mimeType: lastPrompt.imageMimeType,
         })
       }
-      onSend={(p) => void handleSendPrompt(p)}
+      onSend={(p) => {
+        const imgPayload = attachedImage
+          ? { base64: attachedImage.base64, mimeType: attachedImage.mimeType }
+          : undefined;
+        setAttachedImage(null);
+        void handleSendPrompt(p, imgPayload);
+      }}
       onStop={handleStopStream}
       onRestoreVersion={(vid) => {
         setRestoreVersionError(null);
@@ -1172,6 +1186,10 @@ export function WorkspaceView({
     else setDesktopChatOpen(true);
   };
 
+  const activeModel =
+    models.find((m) => `${m.providerKeyId}::${m.id}` === selectedModelKey) ?? models[0] ?? null;
+  const activeModelSupportsVision = Boolean(activeModel && activeModel.vision === 'yes');
+
   const previewPaneElement = (
     <PreviewPane
       projectId={projectId}
@@ -1186,11 +1204,22 @@ export function WorkspaceView({
       installPackageManager={previewHealth?.installPackageManager}
       missingPackages={previewHealth?.missingPackages}
       lifecycleState={previewHealth?.lifecycleState}
+      supportsVision={activeModelSupportsVision}
       onRefresh={() => void handleRefreshPreview(false, effectiveStatus === 'error')}
       onTokenExpired={handleTokenExpired}
       onPreviewStatusChange={handlePreviewStatusChange}
       onApplyVisualEdit={handleApplyVisualEdit}
       onVisualEditWithAi={handleVisualEditWithAi}
+      onCaptureScreenshot={(cap) => {
+        setAttachedImage({
+          base64: cap.imageBase64,
+          mimeType: cap.imageMimeType,
+          previewUrl: `data:${cap.imageMimeType};base64,${cap.imageBase64}`,
+          label: t.capturePreviewAttached,
+        });
+        if (isMobile) setMobileTab('chat');
+        else setDesktopChatOpen(true);
+      }}
       onFixWithAi={(err) => {
         if (isMobile) setMobileTab('chat');
         void handleSendPrompt(`${t.fixWithAiPromptPrefix}${err}`);

@@ -2997,7 +2997,7 @@ test('Model Identity API, Local SVG Logos & Expanded Skills Marketplace/History 
   const catalogRes = await apiJson('/api/models/identity', { token });
   assert.equal(catalogRes.status, 200);
   assert.ok(Array.isArray(catalogRes.json.creators) && (catalogRes.json.creators as unknown[]).length >= 14);
-  assert.ok(Array.isArray(catalogRes.json.providers) && (catalogRes.json.providers as unknown[]).length === 7);
+  assert.ok(Array.isArray(catalogRes.json.providers) && (catalogRes.json.providers as unknown[]).length === 9);
 
   const resolveRes = await apiJson(
     '/api/models/identity?provider=openrouter&modelId=anthropic/claude-3.7-sonnet',

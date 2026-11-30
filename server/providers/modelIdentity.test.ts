@@ -18,7 +18,7 @@ test('Model Identity: every registered creator & provider logoPath points to an 
   const publicDir = path.resolve(process.cwd(), 'public');
   const summary = getAllBrandCatalogSummary();
   assert.ok(summary.creators.length >= 14, 'Expected at least 14 creator brands');
-  assert.equal(summary.providers.length, 7, 'Expected all 7 CARMEN providers');
+  assert.equal(summary.providers.length, 9, 'Expected all 9 CARMEN providers');
 
   for (const brand of [...Object.values(MODEL_CREATOR_BRANDS), ...Object.values(PROVIDER_BRANDS)]) {
     assert.ok(validateSafeLogoUrl(brand.logoPath), `Logo path must pass safety check: ${brand.logoPath}`);
