@@ -48,5 +48,25 @@ Gunakan ketika pengguna meminta peninjauan perubahan, inspeksi kualitas kode mod
 - Mode tinjauan tidak boleh menghapus atau menimpa kode tanpa persetujuan pengguna.
 - Jangan mengeklaim pengujian lulus jika `run_tests` tidak dijalankan.
 
+## When NOT to use
+- Jangan gunakan untuk menulis fitur baru dari awal (gunakan `/code-generation` atau `/fullstack-development`).
+- Jangan gunakan untuk pengujian browser E2E otomatis (gunakan `/e2e-testing`).
+
+## Best Practices
+- Fokus pada kebenaran logika, edge case, keamanan (auth/input/XSS/SQLi/SSRF), manajemen error, konkurensi, dan keterawatan jangka panjang.
+- Sajikan setiap temuan dengan tingkat keparahan, path file + nomor baris, dampak konkret, dan saran perbaikan presisi.
+
+## Anti-Patterns
+- Terjebak pada komentar gaya penulisan sepele sambil melewatkan bug logika, celah keamanan, atau kebocoran resource.
+- Melaporkan temuan yang tidak diverifikasi langsung pada isi kode.
+
+## Performance Considerations
+- Periksa pola mahal pada diff: query dalam loop, re-render tidak perlu, alokasi buffer tanpa batas, atau listener yang tidak dibersihkan.
+
+## Checklist
+- [ ] Logika inti, edge case, error handling, dan keamanan telah diperiksa langsung pada kode.
+- [ ] Seluruh temuan diklasifikasikan berdasarkan tingkat keparahan dengan bukti baris kode.
+- [ ] Kompatibilitas backward dan kecukupan test telah dievaluasi.
+
 ## Examples
 - "/code-review Tinjau seluruh perubahan API di server dan komponen form utama"

@@ -43,5 +43,25 @@ Gunakan ketika menyiapkan konfigurasi rilis ke Cloud Run, VPS (Caddy/Nginx + Doc
 ## Safety constraints
 - Dilarang memaksa deployment tanpa persetujuan pengguna atau menyisipkan secret produksi ke file konfigurasi.
 
+## When NOT to use
+- Jangan gunakan untuk menulis komponen UI atau fitur bisnis baru (gunakan `/fullstack-development`).
+- Jangan gunakan untuk membuat skema database dari nol (gunakan `/database-design`).
+
+## Best Practices
+- Pastikan server mendengarkan `PORT` dari environment, menyediakan endpoint healthcheck (`/api/health`), menangani `SIGTERM`/`SIGINT` dengan graceful shutdown, serta mengonfigurasi reverse proxy (`TRUST_PROXY`, `APP_URL`, cookie `Secure`) dengan benar.
+- Verifikasi kesiapan mode produksi dengan build aktual sebelum menyimpulkan siap rilis.
+
+## Anti-Patterns
+- Menggunakan nilai default development (secret lemah, SQLite ephemeral tanpa volume persisten, atau `http://localhost`) di lingkungan produksi.
+- Menonaktifkan proteksi keamanan (CSRF/rate-limit/cookie flags) demi mempermudah deploy.
+
+## Performance Considerations
+- Pastikan build frontend teroptimasi (minified assets), kompresi/caching header statis tepat, dan batas konkurensi/memori disesuaikan kapasitas instance.
+
+## Checklist
+- [ ] Healthcheck, graceful shutdown, dan konfigurasi reverse proxy/HTTPS terverifikasi.
+- [ ] Seluruh variabel environment produksi wajib terdokumentasi dan tervalidasi saat startup.
+- [ ] Production build berjalan bersih tanpa error.
+
 ## Examples
 - "/deployment-management Periksa kesiapan Cloud Run proyek ini dan siapkan endpoint healthcheck serta Dockerfile"

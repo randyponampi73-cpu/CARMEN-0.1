@@ -47,5 +47,25 @@ Gunakan ketika membangun server Node/Express, endpoint CRUD API, autentikasi ses
 - Dilarang menggabungkan input pengguna langsung ke string SQL atau perintah shell.
 - Jangan pernah mengembalikan password hash atau secret dalam payload JSON.
 
+## When NOT to use
+- Jangan gunakan untuk perubahan tampilan antarmuka/CSS murni di frontend (gunakan `/frontend-design`).
+- Jangan gunakan untuk konfigurasi Dockerfile atau pipeline CI/CD semata (gunakan `/docker-management` atau `/ci-cd-automation`).
+
+## Best Practices
+- Pisahkan validasi input, otorisasi kepemilikan resource, logika bisnis, dan akses database agar setiap lapisan mudah diuji.
+- Gunakan query terparameterisasi, kode status HTTP akurat, dan penanganan error terpusat yang membersihkan informasi sensitif.
+
+## Anti-Patterns
+- Mempercayai `userId`, harga, role, atau status kepemilikan dari body request klien tanpa verifikasi sesi di server.
+- Menulis operasi blocking sinkron berat pada jalur request Express yang memblokir event loop.
+
+## Performance Considerations
+- Gunakan operasi async non-blocking, pagination/limit pada query list, rate limiting pada endpoint sensitif, dan cache bounded bila perlu.
+
+## Checklist
+- [ ] Validasi input ketat (HTTP 400), autentikasi (401), dan otorisasi kepemilikan (403) terverifikasi.
+- [ ] Seluruh query SQL terparameterisasi dan transaksi digunakan untuk mutasi multi-langkah.
+- [ ] `validate_project` dan `run_tests` lulus tanpa error.
+
 ## Examples
 - "/backend-development Tambahkan endpoint CRUD /api/invoices dengan validasi status dan total terhitung di server"

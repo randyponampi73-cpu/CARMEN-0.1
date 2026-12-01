@@ -43,5 +43,25 @@ Gunakan saat memverifikasi alur login, pembuatan data, navigasi multi-layar, res
 ## Safety constraints
 - Jangan menggunakan kredensial produksi sungguhan di file uji E2E; gunakan data uji terisolasi.
 
+## When NOT to use
+- Jangan gunakan untuk menguji fungsi utilitas murni yang lebih cepat dan tepat diuji lewat unit test (gunakan `/test-generation`).
+- Jangan gunakan untuk perbaikan bug kode tanpa menjalankan atau menulis skenario E2E (gunakan `/bug-fixing`).
+
+## Best Practices
+- Uji alur nyata pengguna dari awal hingga akhir (autentikasi, interaksi form/UI, persistensi data setelah reload, dan status error) pada browser atau server HTTP nyata.
+- Pasang deteksi error console, `pageerror`, asset/image rusak, dan kegagalan HTTP 5xx di setiap skenario.
+
+## Anti-Patterns
+- Menggunakan jeda waktu tetap (`sleep`/`waitForTimeout`) yang membuat test flaky, atau melewati assertion penting agar tes cepat selesai.
+- Membiarkan proses server/browser yatim (orphan) tetap berjalan setelah tes berakhir.
+
+## Performance Considerations
+- Jalankan ulang instance server/browser dengan konteks terisolasi per skenario dan pastikan cleanup di blok `finally` agar suite E2E cepat dan stabil.
+
+## Checklist
+- [ ] Alur kritis pengguna diverifikasi end-to-end dengan selector semantik stabil.
+- [ ] Nol `console.error`, nol `pageerror`, dan nol HTTP 5xx tak terduga.
+- [ ] Seluruh resource browser/server dibersihkan rapi di akhir eksekusi.
+
 ## Examples
 - "/e2e-testing Buat uji alur Playwright untuk registrasi pengguna, tambah item todo, dan muat ulang halaman"

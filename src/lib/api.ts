@@ -323,9 +323,14 @@ export const api = {
     return request<{
       enabled?: boolean;
       message?: string;
-      providers?: Array<{ provider: string; status: string; baseUrl?: string; error?: string }>;
+      providers?: Array<{ provider: string; status: string; baseUrl?: string; error?: string; availableModels?: string[] }>;
     }>(`/api/providers/local/health${q ? `?${q}` : ''}`);
   },
+  showLocalProviderModel: (model: string, baseUrl?: string) =>
+    request<{ metadata: import('../types').OllamaModelMetadata }>('/api/providers/local/show', {
+      method: 'POST',
+      body: JSON.stringify({ model, baseUrl }),
+    }),
   getModelIdentityCatalog: () =>
     request<{
       creators: Array<{
@@ -715,6 +720,7 @@ export interface LocalOnlyKey {
   customModels?: string[];
   supportsTools?: TriState;
   supportsVision?: TriState;
+  ollamaOptions?: import('../types').OllamaModelOptions;
   lastTestStatus?: 'ok' | 'error' | null;
   lastTestMessage?: string | null;
   createdAt: string;

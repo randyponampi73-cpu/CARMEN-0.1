@@ -42,5 +42,25 @@ Gunakan ketika memulai proyek berfitur data persisten, menambah tabel baru, atau
 ## Safety constraints
 - Dilarang menyertakan perintah `ATTACH`, `DETACH`, `PRAGMA`, atau `load_extension` di dalam `schema.sql`.
 
+## When NOT to use
+- Jangan gunakan untuk mengaudit data rusak pada tabel yang sudah berjalan (gunakan `/data-integrity-audit`).
+- Jangan gunakan untuk tuning query lambat pada skema eksisting tanpa perubahan struktur tabel (gunakan `/sql-optimization`).
+
+## Best Practices
+- Definisikan primary key yang jelas, foreign key dengan kebijakan `ON DELETE`/`ON UPDATE` yang tepat, constraint `NOT NULL`/`UNIQUE`/`CHECK`, dan timestamp konsisten.
+- Jaga kompatibilitas tipe data dan sintaks DDL untuk SQLite dan PostgreSQL bila proyek mendukung keduanya.
+
+## Anti-Patterns
+- Menyimpan relasi penting sebagai string dipisahkan koma tanpa normalisasi atau tanpa foreign key.
+- Mengubah tipe kolom secara destruktif tanpa rencana migrasi data.
+
+## Performance Considerations
+- Rancang indeks sejak awal untuk pola query utama (filter tenant/user, sorting waktu, join foreign key) tanpa membuat indeks berlebihan yang memperlambat operasi tulis.
+
+## Checklist
+- [ ] Setiap tabel memiliki primary key, tipe data konsisten, dan constraint integritas.
+- [ ] Indeks mencakup kolom filter, foreign key, dan pengurutan utama.
+- [ ] `schema.sql` valid dan kompatibel dengan lapisan database proyek.
+
 ## Examples
 - "/database-design Rancang schema.sql untuk sistem peminjaman buku dengan tabel members, books, dan loans"

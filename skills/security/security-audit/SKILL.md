@@ -45,5 +45,25 @@ Gunakan ketika pengguna meminta audit keamanan aplikasi, pemeriksaan risiko OWAS
 ## Safety constraints
 - Mode audit bersifat read-only; jangan menyisipkan payload destruktif ke sistem produksi atau membocorkan isi rahasia.
 
+## When NOT to use
+- Jangan gunakan untuk implementasi fitur bisnis baru yang tidak meminta tinjauan keamanan (gunakan `/fullstack-development`).
+- Jangan gunakan jika hanya ingin mendiagnosis satu kerentanan spesifik yang sudah diketahui lokasinya (gunakan `/vulnerability-analysis`).
+
+## Best Practices
+- Audit secara sistematis seluruh permukaan serangan: autentikasi & sesi, otorisasi/IDOR, CSRF & CORS, SSRF & validasi URL, injeksi SQL/Command, XSS, path traversal, enkripsi rahasia, dan isolasi sandbox.
+- Verifikasi setiap klaim kontrol keamanan dengan membaca jalur kode aktual serta pengujian adversarial.
+
+## Anti-Patterns
+- Menyatakan sistem aman hanya karena header keamanan dasar terpasang tanpa memeriksa bypass pada middleware, reverse proxy, atau preview bridge.
+- Melemahkan kontrol keamanan (wildcard CORS/origin, pengecualian validasi origin CSRF, atau menonaktifkan validasi URL) untuk menghilangkan error.
+
+## Performance Considerations
+- Pastikan kontrol keamanan seperti rate limiting, hashing kriptografis, dan validasi payload tidak menimbulkan ReDoS atau konsumsi memori tak terbatas.
+
+## Checklist
+- [ ] Seluruh kategori OWASP relevan dan batas kepercayaan (trust boundaries) telah diperiksa pada kode aktual.
+- [ ] Temuan diklasifikasikan berdasarkan tingkat risiko (P0–P3) lengkap dengan bukti file/baris dan remediasi konkret.
+- [ ] Test keamanan/adversarial dijalankan dan lulus.
+
 ## Examples
 - "/security-audit Audit seluruh endpoint API dan rendering HTML proyek terhadap XSS, SQLi, dan IDOR"

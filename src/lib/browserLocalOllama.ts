@@ -3,13 +3,16 @@
  * No credentials are sent; the user's server must allow this origin (OLLAMA_ORIGINS / CORS).
  * All network functions accept an injectable fetch for testing.
  */
+import type { OllamaModelMetadata, OllamaModelOptions } from '../types';
 
 export type BrowserLocalFetch = (input: string, init?: RequestInit) => Promise<Response>;
 export type BrowserLocalApiStyle = 'ollama' | 'openai';
 
 export interface BrowserLocalMessage {
-  role: 'system' | 'user' | 'assistant';
+  role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  images?: string[];
+  tool_name?: string;
 }
 
 export interface BrowserLocalMessageText {
@@ -27,11 +30,39 @@ export interface BrowserLocalConnectionResult {
   models?: string[];
 }
 
+export interface BrowserLocalToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
 export interface BrowserLocalChunk {
   text: string;
+  thinking?: string;
+  toolCalls?: BrowserLocalToolCall[];
   done: boolean;
+  doneReason?: string;
   tokensIn?: number;
   tokensOut?: number;
+}
+
+export interface BrowserLocalChatRequest {
+  baseUrl: string;
+  model: string;
+  messages: BrowserLocalMessage[];
+  options?: OllamaModelOptions;
+  tools?: Array<Record<string, unknown>>;
+  signal?: AbortSignal;
+  fetchImpl?: BrowserLocalFetch;
+}
+
+export interface BrowserLocalChatResult {
+  text: string;
+  thinking?: string;
+  toolCalls: BrowserLocalToolCall[];
+  tokensIn: number;
+  tokensOut: number;
+  doneReason?: string;
 }
 
 const CORS_HINT: BrowserLocalMessageText = {
@@ -95,6 +126,110 @@ function root(baseUrl: string): string {
   return baseUrl.replace(/\/v1$/i, '').replace(/\/+$/, '');
 }
 
+function extractContextLength(modelInfo: unknown): number | null {
+  if (!modelInfo || typeof modelInfo !== 'object') return null;
+  for (const [k, v] of Object.entries(modelInfo as Record<string, unknown>)) {
+    if (k.endsWith('.context_length') || k === 'context_length') {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) return Math.floor(n);
+    }
+  }
+  return null;
+}
+
+function buildNativeOptionsObject(opts?: OllamaModelOptions): Record<string, unknown> | undefined {
+  if (!opts) return undefined;
+  const out: Record<string, unknown> = {};
+  if (typeof opts.num_ctx === 'number' && Number.isFinite(opts.num_ctx)) out.num_ctx = Math.floor(opts.num_ctx);
+  if (typeof opts.num_predict === 'number' && Number.isFinite(opts.num_predict)) out.num_predict = Math.floor(opts.num_predict);
+  if (typeof opts.temperature === 'number' && Number.isFinite(opts.temperature)) out.temperature = opts.temperature;
+  if (typeof opts.top_p === 'number' && Number.isFinite(opts.top_p)) out.top_p = opts.top_p;
+  if (typeof opts.top_k === 'number' && Number.isFinite(opts.top_k)) out.top_k = Math.floor(opts.top_k);
+  if (typeof opts.repeat_penalty === 'number' && Number.isFinite(opts.repeat_penalty)) out.repeat_penalty = opts.repeat_penalty;
+  if (typeof opts.seed === 'number' && Number.isFinite(opts.seed)) out.seed = Math.floor(opts.seed);
+  if (Array.isArray(opts.stop) && opts.stop.length > 0) out.stop = opts.stop;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function buildBrowserChatPayload(opts: BrowserLocalChatRequest, style: BrowserLocalApiStyle, stream: boolean): Record<string, unknown> {
+  if (style === 'openai') {
+    const payload: Record<string, unknown> = {
+      model: opts.model,
+      messages: opts.messages.map((m) => ({ role: m.role, content: m.content })),
+      stream,
+    };
+    if (typeof opts.options?.temperature === 'number') payload.temperature = opts.options.temperature;
+    if (typeof opts.options?.top_p === 'number') payload.top_p = opts.options.top_p;
+    if (typeof opts.options?.seed === 'number') payload.seed = opts.options.seed;
+    if (typeof opts.options?.num_predict === 'number' && opts.options.num_predict > 0) {
+      payload.max_tokens = opts.options.num_predict;
+    }
+    if (Array.isArray(opts.options?.stop) && opts.options.stop.length > 0) payload.stop = opts.options.stop;
+    if (opts.options?.format === 'json') payload.response_format = { type: 'json_object' };
+    if (opts.tools && opts.tools.length > 0) payload.tools = opts.tools;
+    return payload;
+  }
+
+  const payload: Record<string, unknown> = {
+    model: opts.model,
+    messages: opts.messages,
+    stream,
+  };
+  const nativeOptions = buildNativeOptionsObject(opts.options);
+  if (nativeOptions) payload.options = nativeOptions;
+  if (typeof opts.options?.think === 'boolean') payload.think = opts.options.think;
+  if (opts.options?.format !== undefined) payload.format = opts.options.format;
+  if (opts.options?.keep_alive !== undefined) payload.keep_alive = opts.options.keep_alive;
+  if (opts.tools && opts.tools.length > 0) payload.tools = opts.tools;
+  return payload;
+}
+
+function parseOllamaToolCalls(rawCalls: unknown): BrowserLocalToolCall[] | undefined {
+  if (!Array.isArray(rawCalls) || rawCalls.length === 0) return undefined;
+  const out: BrowserLocalToolCall[] = [];
+  rawCalls.forEach((tc: unknown, idx: number) => {
+    const entry = tc as { id?: string; function?: { name?: string; arguments?: Record<string, unknown> | string } };
+    const name = String(entry?.function?.name || '').trim();
+    if (!name) return;
+    let args: Record<string, unknown> = {};
+    const rawArgs = entry?.function?.arguments;
+    if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      args = rawArgs;
+    } else if (typeof rawArgs === 'string' && rawArgs.trim()) {
+      try {
+        const parsed = JSON.parse(rawArgs);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          args = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Keep empty object if malformed
+      }
+    }
+    out.push({
+      id: entry?.id || `browser_ollama_tc_${idx}_${Date.now()}`,
+      name,
+      arguments: args,
+    });
+  });
+  return out.length > 0 ? out : undefined;
+}
+
+async function formatHttpError(res: Response, model: string): Promise<string> {
+  const body = await res.text().catch(() => '');
+  let detail = body.trim();
+  try {
+    const j = JSON.parse(body) as { error?: string | { message?: string } };
+    if (typeof j.error === 'string') detail = j.error;
+    else if (j.error && typeof j.error.message === 'string') detail = j.error.message;
+  } catch {
+    // Keep raw text
+  }
+  if (res.status === 404 || /model\b[^.]{0,80}\bnot found/i.test(detail)) {
+    return `HTTP 404: Model "${model}" tidak ditemukan di Ollama (${detail || 'not found'}). Jalankan "ollama pull ${model}".`;
+  }
+  return detail ? `HTTP ${res.status}: ${detail.slice(0, 300)}` : `HTTP ${res.status}`;
+}
+
 export async function listBrowserLocalModels(
   baseUrl: string,
   fetchImpl: BrowserLocalFetch = (i, init) => fetch(i, init),
@@ -111,6 +246,47 @@ export async function listBrowserLocalModels(
     ? (data.data || []).map((m) => m.id || '')
     : (data.models || []).map((m) => m.name || m.model || '');
   return names.filter(Boolean);
+}
+
+export async function showBrowserLocalModel(
+  baseUrl: string,
+  model: string,
+  fetchImpl: BrowserLocalFetch = (i, init) => fetch(i, init),
+  signal?: AbortSignal
+): Promise<OllamaModelMetadata | null> {
+  const v = validateBrowserLocalUrl(baseUrl);
+  if (!v.ok || detectStyle(v.url) === 'openai') return null;
+  const cleanModel = (model || '').trim();
+  if (!cleanModel) return null;
+  try {
+    const res = await fetchImpl(`${root(v.url)}/api/show`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: cleanModel }),
+      signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      details?: { parameter_size?: string; family?: string; quantization_level?: string };
+      model_info?: Record<string, unknown>;
+      capabilities?: unknown;
+      parameters?: string;
+    };
+    const capabilities = Array.isArray(data.capabilities)
+      ? data.capabilities.filter((c): c is string => typeof c === 'string').map((c) => c.toLowerCase())
+      : [];
+    return {
+      model: cleanModel,
+      contextLength: extractContextLength(data.model_info),
+      parameterSize: data.details?.parameter_size,
+      quantization: data.details?.quantization_level,
+      family: data.details?.family,
+      capabilities,
+      parameters: typeof data.parameters === 'string' ? data.parameters.slice(0, 2000) : undefined,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function testBrowserLocalConnection(
@@ -142,13 +318,7 @@ export async function testBrowserLocalConnection(
   }
 }
 
-export async function* streamBrowserLocalChat(opts: {
-  baseUrl: string;
-  model: string;
-  messages: BrowserLocalMessage[];
-  signal?: AbortSignal;
-  fetchImpl?: BrowserLocalFetch;
-}): AsyncGenerator<BrowserLocalChunk, void, void> {
+export async function chatBrowserLocal(opts: BrowserLocalChatRequest): Promise<BrowserLocalChatResult> {
   const v = validateBrowserLocalUrl(opts.baseUrl);
   if (!v.ok) throw new Error(v.error.en);
   const fetchImpl = opts.fetchImpl ?? ((i, init) => fetch(i, init));
@@ -157,10 +327,57 @@ export async function* streamBrowserLocalChat(opts: {
   const res = await fetchImpl(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: opts.model, messages: opts.messages, stream: true }),
+    body: JSON.stringify(buildBrowserChatPayload(opts, style, false)),
     signal: opts.signal,
   });
-  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) throw new Error(await formatHttpError(res, opts.model));
+  const j = (await res.json()) as {
+    error?: string;
+    message?: { content?: string; thinking?: string; tool_calls?: unknown };
+    choices?: Array<{ message?: { content?: string; tool_calls?: unknown }; finish_reason?: string }>;
+    prompt_eval_count?: number;
+    eval_count?: number;
+    usage?: { prompt_tokens?: number; completion_tokens?: number };
+    done_reason?: string;
+  };
+  if (j.error) throw new Error(String(j.error));
+  if (style === 'openai') {
+    const choice = j.choices?.[0];
+    return {
+      text: choice?.message?.content ?? '',
+      toolCalls: parseOllamaToolCalls(choice?.message?.tool_calls) || [],
+      tokensIn: Number(j.usage?.prompt_tokens || 0),
+      tokensOut: Number(j.usage?.completion_tokens || 0),
+      doneReason: choice?.finish_reason,
+    };
+  }
+  return {
+    text: j.message?.content ?? '',
+    ...(j.message?.thinking ? { thinking: j.message.thinking } : {}),
+    toolCalls: parseOllamaToolCalls(j.message?.tool_calls) || [],
+    tokensIn: Number(j.prompt_eval_count || 0),
+    tokensOut: Number(j.eval_count || 0),
+    ...(j.done_reason ? { doneReason: j.done_reason } : {}),
+  };
+}
+
+export async function* streamBrowserLocalChat(
+  opts: BrowserLocalChatRequest
+): AsyncGenerator<BrowserLocalChunk, void, void> {
+  const v = validateBrowserLocalUrl(opts.baseUrl);
+  if (!v.ok) throw new Error(v.error.en);
+  const fetchImpl = opts.fetchImpl ?? ((i, init) => fetch(i, init));
+  const style = detectStyle(v.url);
+  const url = style === 'openai' ? `${v.url}/chat/completions` : `${root(v.url)}/api/chat`;
+  const res = await fetchImpl(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(buildBrowserChatPayload(opts, style, true)),
+    signal: opts.signal,
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(!res.ok ? await formatHttpError(res, opts.model) : `HTTP ${res.status}`);
+  }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = '';
@@ -174,7 +391,7 @@ export async function* streamBrowserLocalChat(opts: {
       line = line.slice(5).trim();
       if (line === '[DONE]') return { text: '', done: true };
     }
-    let j: any;
+    let j: Record<string, any>;
     try {
       j = JSON.parse(line);
     } catch {
@@ -182,18 +399,26 @@ export async function* streamBrowserLocalChat(opts: {
     }
     if (style === 'openai') {
       const text: string = j?.choices?.[0]?.delta?.content ?? '';
+      const thinking: string | undefined = j?.choices?.[0]?.delta?.reasoning_content || undefined;
       const fin = Boolean(j?.choices?.[0]?.finish_reason);
       return {
         text,
+        ...(thinking ? { thinking } : {}),
         done: fin,
+        doneReason: j?.choices?.[0]?.finish_reason || undefined,
         tokensIn: j?.usage?.prompt_tokens,
         tokensOut: j?.usage?.completion_tokens,
       };
     }
     if (j?.error) throw new Error(String(j.error));
+    const toolCalls = parseOllamaToolCalls(j?.message?.tool_calls);
+    const thinking: string | undefined = typeof j?.message?.thinking === 'string' && j.message.thinking ? j.message.thinking : undefined;
     return {
       text: j?.message?.content ?? '',
+      ...(thinking ? { thinking } : {}),
+      ...(toolCalls ? { toolCalls } : {}),
       done: Boolean(j?.done),
+      doneReason: typeof j?.done_reason === 'string' ? j.done_reason : undefined,
       tokensIn: j?.prompt_eval_count,
       tokensOut: j?.eval_count,
     };
@@ -215,9 +440,12 @@ export async function* streamBrowserLocalChat(opts: {
         }
       }
     }
-    if (!finished && buf.trim()) {
-      const c = parseLine(buf);
-      if (c) yield c;
+    if (!finished) {
+      buf += decoder.decode();
+      if (buf.trim()) {
+        const c = parseLine(buf);
+        if (c) yield c;
+      }
     }
   } finally {
     try {

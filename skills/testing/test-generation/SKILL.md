@@ -43,5 +43,25 @@ Gunakan saat pengguna meminta penambahan pengujian otomatis untuk fungsi bisnis,
 ## Safety constraints
 - Dilarang menulis test kosong, `assert(true)`, atau melewati assertion kegagalan nyata.
 
+## When NOT to use
+- Jangan gunakan untuk eksekusi pasif suite yang sudah ada tanpa menambah kasus uji (gunakan `/test-execution`).
+- Jangan gunakan untuk perbaikan tampilan visual murni tanpa kebutuhan tes otomatis (gunakan `/frontend-design`).
+
+## Best Practices
+- Tulis pengujian deterministik berbasis runner proyek (`node:test` / `tsx --test`) yang mencakup happy path, edge case, input invalid, error recovery, serta skenario keamanan/isolasi.
+- Gunakan database/direktori sementara terisolasi (`os.tmpdir()`) dan bersihkan seluruh resource pada `test.after`.
+
+## Anti-Patterns
+- Menulis test yang hanya menguji mock buatan sendiri tanpa mengeksekusi logika produksi yang sebenarnya.
+- Bergantung pada jaringan eksternal, jam dinding tak stabil, atau urutan eksekusi antar-test yang saling mencemari state.
+
+## Performance Considerations
+- Hindari delay waktu nyata yang panjang di unit test; gunakan server mock lokal di loopback atau timer singkat yang deterministik agar suite berjalan cepat.
+
+## Checklist
+- [ ] Kasus uji mencakup jalur sukses, kasus batas, dan penanganan error nyata.
+- [ ] Test bersifat deterministik, terisolasi, dan membersihkan state sementara.
+- [ ] Seluruh test baru dijalankan dan lulus bersama `npm run typecheck` dan `npm run lint`.
+
 ## Examples
 - "/test-generation Buat unit test komprehensif untuk modul kalkulasi diskon di lib/pricing.mjs"

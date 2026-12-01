@@ -118,7 +118,7 @@ import {
   setCachedModels,
   type ProviderAdapterConfig,
 } from './server/providers';
-import { getSecretsToScrub } from './server/providers/types';
+import { getSecretsToScrub, sanitizeOllamaModelOptions } from './server/providers/types';
 import {
   checkAndReserveSharedKeyQuota,
   closeSharedQuotaRedis,
@@ -3274,6 +3274,7 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
     imageBase64,
     imageMimeType,
     localProviderConfig,
+    ollamaOptions: rawTopLevelOllamaOptions,
     skillMode: rawSkillMode,
     selectedSkillNames: rawSelectedSkillNames,
     disableAllSkills: rawDisableAllSkills,
@@ -3284,6 +3285,7 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
     modelId?: string;
     imageBase64?: unknown;
     imageMimeType?: unknown;
+    ollamaOptions?: unknown;
     skillMode?: SkillInvocationMode;
     selectedSkillNames?: string[];
     disableAllSkills?: boolean;
@@ -3295,6 +3297,7 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
       baseUrl?: string;
       authHeader?: string;
       chatPath?: string;
+      ollamaOptions?: unknown;
     };
   };
 
@@ -3313,8 +3316,12 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
   if (typeof prompt !== 'string' || !prompt.trim()) {
     return res.status(400).json({ error: 'Prompt wajib berupa teks dan tidak boleh kosong.' });
   }
-  if (prompt.length > 100_000) {
-    return res.status(400).json({ error: 'Prompt melebihi batas maksimal 100.000 karakter.' });
+  const maxPromptCharsInitial =
+    localProviderConfig && typeof localProviderConfig === 'object' && localProviderConfig.provider === 'ollama'
+      ? 1_000_000
+      : 100_000;
+  if (prompt.length > maxPromptCharsInitial && !(providerKeyId && !localProviderConfig)) {
+    return res.status(400).json({ error: `Prompt melebihi batas maksimal ${maxPromptCharsInitial.toLocaleString('id-ID')} karakter.` });
   }
 
   let validatedImageBase64: string | undefined;
@@ -3408,6 +3415,10 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
       localRaw.supportsVision === 'yes' || localRaw.supportsVision === 'no' || localRaw.supportsVision === 'unknown'
         ? localRaw.supportsVision
         : undefined;
+    const sanitizedLocalOllamaOptions =
+      localProviderConfig.provider === 'ollama'
+        ? sanitizeOllamaModelOptions(localRaw.ollamaOptions ?? rawTopLevelOllamaOptions)
+        : undefined;
 
     adapterConfig = {
       providerKeyId: 'local_device',
@@ -3424,6 +3435,7 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
       customModels: localCustomModels,
       supportsTools: localSupportsTools,
       supportsVision: localSupportsVision,
+      ...(sanitizedLocalOllamaOptions ? { ollamaOptions: sanitizedLocalOllamaOptions } : {}),
     };
   } else {
     const userByokConfigs = await getUserByokAdapterConfigs(req.user!.id);
@@ -3457,6 +3469,19 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
         error: 'Belum ada API key provider yang terhubung. Tambahkan key di Pengaturan > Provider & Key atau atur key platform di .env.',
       });
     }
+    if (adapterConfig.provider === 'ollama') {
+      const sanitizedOllama = sanitizeOllamaModelOptions(rawTopLevelOllamaOptions);
+      if (sanitizedOllama) {
+        adapterConfig = { ...adapterConfig, ollamaOptions: sanitizedOllama };
+      }
+    }
+  }
+
+  const maxPromptCharsFinal = adapterConfig.provider === 'ollama' ? 1_000_000 : 100_000;
+  if (prompt.length > maxPromptCharsFinal) {
+    return res.status(400).json({
+      error: `Prompt melebihi batas maksimal ${maxPromptCharsFinal.toLocaleString('id-ID')} karakter.`,
+    });
   }
 
   const defaultModelForProvider =

@@ -43,5 +43,25 @@ Gunakan ketika pengguna meminta menjalankan pengujian, memverifikasi hasil perub
 ## Safety constraints
 - Jangan pernah mengeklaim pengujian lulus tanpa bukti eksekusi nyata.
 
+## When NOT to use
+- Jangan gunakan untuk menulis skenario test baru dari nol (gunakan `/test-generation` atau `/e2e-testing`).
+- Jangan gunakan untuk merancang arsitektur aplikasi (gunakan `/system-design`).
+
+## Best Practices
+- Jalankan skrip pengujian resmi proyek (`typecheck`, `lint`, `test`, `test:e2e`, `build`) di lingkungan terisolasi dan laporkan jumlah lulus/gagal serta output ringkas secara jujur.
+- Jika ada kegagalan, sertakan nama test, pesan error eksak, dan file/baris terkait.
+
+## Anti-Patterns
+- Mengklaim pengujian lulus tanpa benar-benar mengeksekusinya, atau melewatkan suite yang gagal tanpa melaporkan.
+- Mengubah kode test semata-mata agar hasil terlihat hijau.
+
+## Performance Considerations
+- Jalankan suite terfokus saat iterasi perbaikan cepat, lalu jalankan seluruh suite pengujian penuh untuk verifikasi akhir.
+
+## Checklist
+- [ ] Seluruh perintah uji aktual dijalankan dan exit code dicatat.
+- [ ] Hasil lulus, gagal, dan skipped dilaporkan secara transparan tanpa fabrikasi.
+- [ ] Tidak ada file sementara atau proses background uji yang tertinggal.
+
 ## Examples
 - "/test-execution Jalankan seluruh unit test proyek dan tampilkan ringkasan hasilnya"

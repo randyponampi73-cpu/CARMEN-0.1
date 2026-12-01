@@ -43,5 +43,25 @@ Gunakan saat menambah variabel environment baru, memperbaiki kegagalan startup a
 ## Safety constraints
 - Dilarang menulis nilai rahasia asli ke `.env.example`, kode sumber, maupun log.
 
+## When NOT to use
+- Jangan gunakan untuk merancang endpoint API atau logika bisnis aplikasi (gunakan `/backend-development`).
+- Jangan gunakan untuk memindai seluruh repo mencari kebocoran secret hardcoded (gunakan `/secret-detection`).
+
+## Best Practices
+- Sinkronkan setiap `process.env.*` yang dibaca server ke `.env.example` lengkap dengan komentar tujuan, nilai contoh aman, dan perilaku default.
+- Pisahkan tegas variabel publik frontend (`VITE_*`) dari rahasia backend, serta validasi konfigurasi kritis saat startup (fail-closed di produksi).
+
+## Anti-Patterns
+- Memberi awalan `VITE_` pada API key rahasia, master key enkripsi, atau kredensial database sehingga ikut ter-bundle ke browser.
+- Membiarkan env var baru di kode tidak terdokumentasi di `.env.example` atau `docs/CONFIGURATION.md`.
+
+## Performance Considerations
+- Parse dan normalisasi konfigurasi environment sekali saat startup/in-memory cache agar tidak mengulang parsing string atau regex di setiap request HTTP.
+
+## Checklist
+- [ ] Seluruh env var di kode terdokumentasi di `.env.example` tanpa nilai secret nyata.
+- [ ] Tidak ada kredensial server yang diekspos melalui prefix `VITE_`.
+- [ ] Validasi startup menolak konfigurasi produksi yang tidak aman secara jelas.
+
 ## Examples
 - "/environment-configuration Sinkronkan semua process.env server ke .env.example dan pastikan tidak ada secret berawalan VITE_"

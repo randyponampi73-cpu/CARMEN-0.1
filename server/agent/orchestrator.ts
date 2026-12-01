@@ -168,6 +168,70 @@ export const MAX_TOOL_EVENT_DETAIL_CHARS = 1000;
 export const MAX_PRETURN_CHECKPOINTS = 50;
 export const PRETURN_CHECKPOINT_TTL_MS = 30 * 60 * 1000;
 
+export interface ProviderAgentPolicy {
+  isUnrestrictedLocal: boolean;
+  maxSteps: number;
+  maxTurnTokens: number;
+  maxTurnDurationMs: number;
+  requestTimeoutMs: number;
+  maxAutoFixCycles: number;
+  maxTruncationContinuations: number;
+  preemptiveCompaction: boolean;
+  allowSlowFallback: boolean;
+  historyLimit: number;
+  historyMaxCharsPerMessage: number;
+  contextAppendixMaxChars: number;
+}
+
+/**
+ * Resolves provider-aware agent execution policy.
+ * Local Ollama runs on the user's own hardware and must NOT be restricted by artificial
+ * CARMEN cloud caps (token/duration/step/timeout/auto-fix/preemptive-compaction/slow-fallback).
+ * Explicit caller overrides (e.g., from unit tests) are still respected.
+ */
+export function resolveProviderAgentPolicy(
+  provider: ProviderType,
+  overrides?: {
+    maxSteps?: number;
+    maxTurnTokens?: number;
+    maxTurnDurationMs?: number;
+    requestTimeoutMs?: number;
+    maxAutoFixCycles?: number;
+  }
+): ProviderAgentPolicy {
+  const isUnrestrictedLocal = provider === 'ollama';
+  if (isUnrestrictedLocal) {
+    return {
+      isUnrestrictedLocal: true,
+      maxSteps: overrides?.maxSteps ?? Number.POSITIVE_INFINITY,
+      maxTurnTokens: overrides?.maxTurnTokens ?? Number.POSITIVE_INFINITY,
+      maxTurnDurationMs: overrides?.maxTurnDurationMs ?? Number.POSITIVE_INFINITY,
+      requestTimeoutMs: overrides?.requestTimeoutMs ?? 0,
+      maxAutoFixCycles: overrides?.maxAutoFixCycles ?? Number.POSITIVE_INFINITY,
+      maxTruncationContinuations: Number.POSITIVE_INFINITY,
+      preemptiveCompaction: false,
+      allowSlowFallback: false,
+      historyLimit: 64,
+      historyMaxCharsPerMessage: Number.POSITIVE_INFINITY,
+      contextAppendixMaxChars: 16_000,
+    };
+  }
+  return {
+    isUnrestrictedLocal: false,
+    maxSteps: overrides?.maxSteps ?? DEFAULT_MAX_AGENT_STEPS,
+    maxTurnTokens: overrides?.maxTurnTokens ?? MAX_TURN_TOKENS,
+    maxTurnDurationMs: overrides?.maxTurnDurationMs ?? MAX_TURN_DURATION_MS,
+    requestTimeoutMs: overrides?.requestTimeoutMs ?? MODEL_REQUEST_TIMEOUT_MS,
+    maxAutoFixCycles: overrides?.maxAutoFixCycles ?? MAX_AUTO_FIX_CYCLES,
+    maxTruncationContinuations: 32,
+    preemptiveCompaction: true,
+    allowSlowFallback: true,
+    historyLimit: 16,
+    historyMaxCharsPerMessage: 3000,
+    contextAppendixMaxChars: 2400,
+  };
+}
+
 export function formatByteLimitLabel(bytes: number): string {
   const kb = Math.round(bytes / 1024);
   if (kb >= 1024 && kb % 1024 === 0) {
@@ -1484,7 +1548,8 @@ export function truncateSafeForPrompt(text: string, maxChars = 3000): string {
 }
 
 function buildRecentHistoryFromRows(
-  rows: Array<{ id: string; role: string; content: string; tool_events_json?: unknown }>
+  rows: Array<{ id: string; role: string; content: string; tool_events_json?: unknown }>,
+  maxCharsPerMessage = 3000
 ): Array<{ role: 'user' | 'assistant'; content: string }> {
   const out: Array<{ role: 'user' | 'assistant'; content: string }> = [];
   for (const h of rows.reverse()) {
@@ -1520,7 +1585,9 @@ function buildRecentHistoryFromRows(
     if (!combined) continue;
     out.push({
       role,
-      content: truncateSafeForPrompt(combined, 3000),
+      content: Number.isFinite(maxCharsPerMessage)
+        ? truncateSafeForPrompt(combined, maxCharsPerMessage)
+        : combined,
     });
   }
   return out;
@@ -1529,7 +1596,8 @@ function buildRecentHistoryFromRows(
 export function getRecentHistoryForPrompt(
   projectId: string,
   excludeMessageId: string,
-  limit = 16
+  limit = 16,
+  maxCharsPerMessage = 3000
 ): Array<{ role: 'user' | 'assistant'; content: string }> {
   const rows = db
     .prepare(
@@ -1541,13 +1609,14 @@ export function getRecentHistoryForPrompt(
     content: string;
     tool_events_json?: unknown;
   }>;
-  return buildRecentHistoryFromRows(rows);
+  return buildRecentHistoryFromRows(rows, maxCharsPerMessage);
 }
 
 export async function getRecentHistoryForPromptAsync(
   projectId: string,
   excludeMessageId: string,
-  limit = 16
+  limit = 16,
+  maxCharsPerMessage = 3000
 ): Promise<Array<{ role: 'user' | 'assistant'; content: string }>> {
   const rows = await asyncDb.all<{
     id: string;
@@ -1560,7 +1629,7 @@ export async function getRecentHistoryForPromptAsync(
     excludeMessageId,
     limit
   );
-  return buildRecentHistoryFromRows(rows);
+  return buildRecentHistoryFromRows(rows, maxCharsPerMessage);
 }
 
 function sanitizeToolCallId(rawId: string | undefined, idx: number): string {
@@ -2118,11 +2187,11 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     modelId,
     fallbackCandidates = [],
     sessionId = `sess_${crypto.randomUUID().slice(0, 12)}`,
-    maxSteps = DEFAULT_MAX_AGENT_STEPS,
-    maxTurnTokens = MAX_TURN_TOKENS,
-    maxTurnDurationMs = MAX_TURN_DURATION_MS,
+    maxSteps: explicitMaxSteps,
+    maxTurnTokens: explicitMaxTurnTokens,
+    maxTurnDurationMs: explicitMaxTurnDurationMs,
     autoVerifyAfterMutation = true,
-    requestTimeoutMs = MODEL_REQUEST_TIMEOUT_MS,
+    requestTimeoutMs: explicitRequestTimeoutMs,
     skillMode = 'auto',
     requestedSkillNames,
     disableAllSkills = false,
@@ -2137,6 +2206,19 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     roleContext,
     emit,
   } = params;
+
+  const explicitPolicyOverrides = {
+    ...(explicitMaxSteps !== undefined ? { maxSteps: explicitMaxSteps } : {}),
+    ...(explicitMaxTurnTokens !== undefined ? { maxTurnTokens: explicitMaxTurnTokens } : {}),
+    ...(explicitMaxTurnDurationMs !== undefined ? { maxTurnDurationMs: explicitMaxTurnDurationMs } : {}),
+    ...(explicitRequestTimeoutMs !== undefined ? { requestTimeoutMs: explicitRequestTimeoutMs } : {}),
+  };
+  const providerPolicy = resolveProviderAgentPolicy(adapterConfig.provider, explicitPolicyOverrides);
+  const maxSteps = providerPolicy.maxSteps;
+  const maxTurnTokens = providerPolicy.maxTurnTokens;
+  const maxTurnDurationMs = providerPolicy.maxTurnDurationMs;
+  const maxAutoFixCycles = providerPolicy.maxAutoFixCycles;
+  const maxTruncationContinuations = providerPolicy.maxTruncationContinuations;
 
   const project = await asyncDb.get<{ id: string; user_id: string; name: string; type: ProjectType; stack: string; rules: string }>(
     'SELECT id, user_id, name, type, stack, rules FROM projects WHERE id = ?',
@@ -2430,7 +2512,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       projectMemory: await getProjectMemoryAsync(projectId),
       projectHandoff: await getProjectHandoffAsync(projectId),
       skillInstructions: skillPreflight.promptInstructions,
-      maxAutoFixCycles: MAX_AUTO_FIX_CYCLES,
+      maxAutoFixCycles: Number.isFinite(maxAutoFixCycles) ? maxAutoFixCycles : undefined,
     });
     const memoryIsFresh = cachedEngMemory !== null && cachedEngMemoryMutationIdx === lastMutationEventIdx;
     const contextResult = await buildOrchestratorContextAppendixAsync({
@@ -2440,7 +2522,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       errorOutput: currentLastError,
       fileCountHint: currentFilePaths.length,
       activeSecrets: Array.from(activeSecrets),
-      maxChars: 2400,
+      maxChars: providerPolicy.contextAppendixMaxChars,
       signal: abortController.signal,
       cachedMemory: memoryIsFresh ? cachedEngMemory : null,
     });
@@ -2461,7 +2543,12 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   };
 
   // Load LATEST messages in chronological order without duplicating the new user message
-  let loopMessages: AdapterMessage[] = await getRecentHistoryForPromptAsync(projectId, userMessageId, 16);
+  let loopMessages: AdapterMessage[] = await getRecentHistoryForPromptAsync(
+    projectId,
+    userMessageId,
+    providerPolicy.historyLimit,
+    providerPolicy.historyMaxCharsPerMessage
+  );
   loopMessages.push({
     role: 'user',
     content: prompt,
@@ -2727,8 +2814,8 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       if (execRes.isVerificationCmd && !options?.skipCycleCount) {
         failedVerificationCycles += 1;
         setTaskState('repairing', tc.name);
-        if (failedVerificationCycles > MAX_AUTO_FIX_CYCLES) {
-          loopBrokenReason = `Batas maksimal perbaikan otomatis (${MAX_AUTO_FIX_CYCLES} siklus build/test) tercapai. Periksa log error di tab Terminal.`;
+        if (Number.isFinite(maxAutoFixCycles) && failedVerificationCycles > maxAutoFixCycles) {
+          loopBrokenReason = `Batas maksimal perbaikan otomatis (${maxAutoFixCycles} siklus build/test) tercapai. Periksa log error di tab Terminal.`;
           emit('status', { warning: loopBrokenReason });
           return false;
         }
@@ -2820,8 +2907,8 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       // One repair cycle per verification pass, regardless of how many checks failed in it
       failedVerificationCycles += 1;
       setTaskState('repairing', 'verification');
-      if (failedVerificationCycles > MAX_AUTO_FIX_CYCLES) {
-        loopBrokenReason = `Batas maksimal perbaikan otomatis (${MAX_AUTO_FIX_CYCLES} siklus build/test) tercapai. Periksa log error di tab Terminal.`;
+      if (Number.isFinite(maxAutoFixCycles) && failedVerificationCycles > maxAutoFixCycles) {
+        loopBrokenReason = `Batas maksimal perbaikan otomatis (${maxAutoFixCycles} siklus build/test) tercapai. Periksa log error di tab Terminal.`;
         emit('status', { warning: loopBrokenReason });
         return 'done';
       }
@@ -2857,9 +2944,10 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       const currentSnapshot = preRepairSnapshot ?? (await captureWorkspaceSnapshotMapAsync(projectId));
       const diagnosis = diagnoseFailure(failedReports.join('\n\n'), currentSnapshot);
       const formattedDiag = formatDiagnosisForPrompt(diagnosis);
+      const cycleBudgetLabel = Number.isFinite(maxAutoFixCycles) ? `${failedVerificationCycles}/${maxAutoFixCycles}` : `${failedVerificationCycles}`;
       emit('status', {
         stage: 'repairing',
-        warning: `Verifikasi otomatis pasca-perubahan mendeteksi kegagalan (${failedReports.length}, kategori=${diagnosis.category}); meminta model memperbaiki (siklus ${failedVerificationCycles}/${MAX_AUTO_FIX_CYCLES}).`,
+        warning: `Verifikasi otomatis pasca-perubahan mendeteksi kegagalan (${failedReports.length}, kategori=${diagnosis.category}); meminta model memperbaiki (siklus ${cycleBudgetLabel}).`,
       });
       if (assistantStepSummary.trim()) {
         loopMessages.push({ role: 'assistant', content: assistantStepSummary.trim() });
@@ -2877,13 +2965,13 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   };
 
   while (stepCount < maxSteps && !abortController.signal.aborted) {
-    // A5: Enforce per-turn token & wall-clock duration budgets
-    if (tokensIn + tokensOut >= maxTurnTokens) {
+    // A5: Enforce per-turn token & wall-clock duration budgets (disabled for unrestricted local Ollama)
+    if (Number.isFinite(maxTurnTokens) && tokensIn + tokensOut >= maxTurnTokens) {
       loopBrokenReason = `Batas anggaran token per giliran (${maxTurnTokens.toLocaleString('en-US')} token) tercapai. Kirim "lanjutkan" untuk meneruskan dari checkpoint ini.`;
       emit('status', { warning: loopBrokenReason });
       break;
     }
-    if (Date.now() - turnStartedAtMs >= maxTurnDurationMs) {
+    if (Number.isFinite(maxTurnDurationMs) && Date.now() - turnStartedAtMs >= maxTurnDurationMs) {
       const secs = Math.max(1, Math.round(maxTurnDurationMs / 1000));
       loopBrokenReason = `Batas durasi maksimal per giliran (${secs} detik) tercapai. Kirim "lanjutkan" untuk meneruskan dari checkpoint ini.`;
       emit('status', { warning: loopBrokenReason });
@@ -2893,6 +2981,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     stepCount += 1;
     lastStepHadToolCalls = false;
     const routeKey = `${activeRoute.adapterConfig.providerKeyId}::${activeRoute.modelId}`;
+    const stepPolicy = resolveProviderAgentPolicy(activeRoute.adapterConfig.provider, explicitPolicyOverrides);
     const currentAdapter = resolveAdapter(activeRoute.adapterConfig.provider);
     const { systemPrompt, useStructuredFallback, toolCallingCapability, maxContext } = await getActiveSystemPrompt(activeRoute);
 
@@ -2907,8 +2996,11 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         ? Math.max(16_000, Math.floor(maxContext * 3) - systemPrompt.length)
         : 120_000;
 
-    const optimizedLoopMessages = optimizeLoopMessagesForTokens(loopMessages);
+    const optimizedLoopMessages = stepPolicy.preemptiveCompaction
+      ? optimizeLoopMessagesForTokens(loopMessages)
+      : loopMessages;
     const compactedForBudget =
+      stepPolicy.preemptiveCompaction &&
       estimateMessagesChars(systemPrompt, optimizedLoopMessages) > systemPrompt.length + routeMaxContentChars
         ? compactLoopMessages(optimizedLoopMessages, routeMaxContentChars)
         : optimizedLoopMessages;
@@ -2931,26 +3023,35 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     let streamError: { code: ProviderErrorCode; message: string } | null = null;
     let stepTruncated = false;
 
-    // Per-step idle watchdog (resets on stream progress) plus hard upper ceiling
+    // Per-step idle watchdog (resets on stream progress) plus hard upper ceiling.
+    // Disabled when stepPolicy.requestTimeoutMs <= 0 (unrestricted local Ollama).
     const stepAbort = new AbortController();
     let stepTimedOut = false;
     const onParentAbort = () => stepAbort.abort();
     abortController.signal.addEventListener('abort', onParentAbort, { once: true });
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    const effectiveStepTimeoutMs = stepPolicy.requestTimeoutMs;
+    const hasStepTimeout = Number.isFinite(effectiveStepTimeoutMs) && effectiveStepTimeoutMs > 0;
     const armIdleWatchdog = () => {
+      if (!hasStepTimeout) return;
       if (timeoutHandle) clearTimeout(timeoutHandle);
       timeoutHandle = setTimeout(() => {
         stepTimedOut = true;
         stepAbort.abort();
-      }, requestTimeoutMs);
+      }, effectiveStepTimeoutMs);
     };
-    const remainingTurnMs = Math.max(1_000, maxTurnDurationMs - (Date.now() - turnStartedAtMs));
-    const hardCeilingMs = Math.min(Math.max(requestTimeoutMs * 4, 600_000), remainingTurnMs + 5_000);
-    const hardCeilingHandle = setTimeout(() => {
-      stepTimedOut = true;
-      stepAbort.abort();
-    }, hardCeilingMs);
-    armIdleWatchdog();
+    let hardCeilingHandle: ReturnType<typeof setTimeout> | null = null;
+    if (hasStepTimeout) {
+      const remainingTurnMs = Number.isFinite(maxTurnDurationMs)
+        ? Math.max(1_000, maxTurnDurationMs - (Date.now() - turnStartedAtMs))
+        : Math.max(effectiveStepTimeoutMs * 4, 600_000);
+      const hardCeilingMs = Math.min(Math.max(effectiveStepTimeoutMs * 4, 600_000), remainingTurnMs + 5_000);
+      hardCeilingHandle = setTimeout(() => {
+        stepTimedOut = true;
+        stepAbort.abort();
+      }, hardCeilingMs);
+      armIdleWatchdog();
+    }
     const stepStartMs = Date.now();
     modelCallCount += 1;
 
@@ -2961,11 +3062,14 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         systemPrompt,
         messages: preparedMessages,
         tools: mode === 'build' && !useStructuredFallback ? AGENT_TOOLS : undefined,
+        ollamaOptions: activeRoute.adapterConfig.ollamaOptions,
         signal: stepAbort.signal,
       })) {
         if (abortController.signal.aborted || stepTimedOut) break;
         armIdleWatchdog();
-        if (evt.type === 'text_delta') {
+        if (evt.type === 'thinking_delta') {
+          emit('thinking_delta', { text: evt.text });
+        } else if (evt.type === 'text_delta') {
           stepText += evt.text;
           if (structuredFilter) {
             const visibleText = structuredFilter.push(evt.text);
@@ -3029,13 +3133,13 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       }
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
-      clearTimeout(hardCeilingHandle);
+      if (hardCeilingHandle) clearTimeout(hardCeilingHandle);
       abortController.signal.removeEventListener('abort', onParentAbort);
     }
 
     if (stepTimedOut) {
       timedOut = true;
-      const secs = Math.max(1, Math.round(requestTimeoutMs / 1000));
+      const secs = Math.max(1, Math.round(effectiveStepTimeoutMs / 1000));
       streamError = {
         code: 'PROVIDER_DOWN',
         message: `Permintaan ke model melebihi batas waktu (${secs} detik). Silakan coba lagi atau pilih model lain.`,
@@ -3108,8 +3212,12 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       continue;
     }
 
-    // Automatic multi-provider / multi-model fallback while preserving task context & plan
+    // Automatic multi-provider / multi-model fallback while preserving task context & plan.
+    // Never force fallback away from local Ollama solely due to slow response/timeout.
     if (streamError && !abortController.signal.aborted) {
+      const suppressSlowLocalFallback =
+        !stepPolicy.allowSlowFallback &&
+        (stepTimedOut || /\b(timeout|batas waktu|timed out|aborted)\b/i.test(streamError.message));
       healthMonitor.recordFailure(
         activeRoute.adapterConfig.provider,
         activeRoute.modelId,
@@ -3117,13 +3225,15 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         Date.now(),
         makeCredentialFingerprint(activeRoute.adapterConfig)
       );
-      const { next, decision } = selectNextFallbackRoute({
-        chain: orderedChain,
-        attemptedIds: attemptedRoutes,
-        failedCandidate: activeRoute,
-        errorCode: streamError.code,
-        health: healthMonitor,
-      });
+      const { next, decision } = suppressSlowLocalFallback
+        ? { next: null, decision: { reason: 'Local Ollama slow-response fallback suppressed by policy.' } }
+        : selectNextFallbackRoute({
+            chain: orderedChain,
+            attemptedIds: attemptedRoutes,
+            failedCandidate: activeRoute,
+            errorCode: streamError.code,
+            health: healthMonitor,
+          });
 
       if (next) {
         const previous = activeRoute;
@@ -3209,7 +3319,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         continue;
       }
 
-      if (stepTruncated && truncationContinuations < 32 && stepCount < maxSteps) {
+      if (stepTruncated && truncationContinuations < maxTruncationContinuations && stepCount < maxSteps) {
         if (!parsed.cleanText.trim()) {
           consecutiveStagnantTruncations += 1;
           if (consecutiveStagnantTruncations >= 2) {
@@ -3258,7 +3368,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     }
 
     if (stepToolCalls.length === 0) {
-      if (stepTruncated && truncationContinuations < 32 && stepCount < maxSteps) {
+      if (stepTruncated && truncationContinuations < maxTruncationContinuations && stepCount < maxSteps) {
         if (!stepText.trim()) {
           consecutiveStagnantTruncations += 1;
           if (consecutiveStagnantTruncations >= 2) {

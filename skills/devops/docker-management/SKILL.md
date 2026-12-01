@@ -43,5 +43,24 @@ Gunakan ketika membuat atau memperbarui `Dockerfile`, `docker-compose.yml`, `.do
 ## Safety constraints
 - Container wajib berjalan sebagai non-root dan dilarang meng-COPY file `.env` atau kunci privat ke dalam image.
 
+## When NOT to use
+- Jangan gunakan untuk pengembangan fitur aplikasi web tanpa kebutuhan containerisasi (gunakan `/fullstack-development`).
+- Jangan gunakan untuk manajemen pipeline CI non-Docker semata (gunakan `/ci-cd-automation`).
+
+## Best Practices
+- Gunakan multi-stage build untuk memisahkan build toolchain dari image runtime, jalankan proses sebagai user non-root, tambahkan `HEALTHCHECK`, dan rapikan `.dockerignore`.
+- Pin tag base image secara jelas dan jangan pernah menyalin file `.env` atau secret lokal ke layer image.
+
+## Anti-Patterns
+- Menjalankan container sebagai `root`, menyalin seluruh `node_modules` atau `.git` ke context build, atau menanamkan API key via `ARG`/`ENV` di `Dockerfile`.
+
+## Performance Considerations
+- Urutkan instruksi `COPY package*.json` dan instalasi dependensi sebelum menyalin seluruh source code agar Docker layer cache bekerja optimal dan ukuran image akhir tetap ramping.
+
+## Checklist
+- [ ] Multi-stage build, non-root user, dan `HEALTHCHECK` terkonfigurasi.
+- [ ] `.dockerignore` mengecualikan `.git`, `.env`, `node_modules`, dan file sementara.
+- [ ] Tidak ada secret yang masuk ke layer image.
+
 ## Examples
 - "/docker-management Buat Dockerfile multi-stage Node 22 non-root dan .dockerignore untuk proyek ini"

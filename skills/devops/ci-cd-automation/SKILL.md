@@ -42,5 +42,24 @@ Gunakan saat menyiapkan otomatisasi pengujian, linting, build Docker/Web, atau b
 ## Safety constraints
 - Jangan mencetak nilai `${{ secrets.* }}` ke log stdout maupun mengekspos token di pull request fork.
 
+## When NOT to use
+- Jangan gunakan untuk membangun logika aplikasi frontend/backend (gunakan `/fullstack-development`).
+- Jangan gunakan untuk debugging runtime lokal yang tidak berkaitan dengan pipeline CI/CD (gunakan `/error-diagnosis`).
+
+## Best Practices
+- Terapkan prinsip least-privilege pada `permissions` GitHub Actions, pin versi action secara aman, gunakan caching dependensi deterministik (`npm ci`), dan pisahkan tahap verifikasi (typecheck, lint, test, build).
+- Pastikan rahasia selalu dibaca dari secrets manager CI dan tidak pernah dicetak ke log.
+
+## Anti-Patterns
+- Menggunakan `permissions: write-all`, menjalankan skrip tak tepercaya dari fork PR dengan akses secrets, atau melewati test/lint agar pipeline cepat hijau.
+
+## Performance Considerations
+- Jalankan job independen secara paralel (mis. lint/typecheck paralel dengan test) dan aktifkan cache dependensi serta `concurrency.cancel-in-progress`.
+
+## Checklist
+- [ ] Workflow menjalankan typecheck, lint, test, dan build secara deterministik.
+- [ ] Izin token minimal dan tidak ada kebocoran secret ke log CI.
+- [ ] Sintaks YAML valid dan selaras dengan skrip di `package.json`.
+
 ## Examples
 - "/ci-cd-automation Buat workflow GitHub Actions untuk menjalankan typecheck, lint, unit test, dan Vite build"

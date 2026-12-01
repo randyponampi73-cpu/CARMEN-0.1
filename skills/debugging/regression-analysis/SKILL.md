@@ -44,5 +44,25 @@ Gunakan ketika fitur yang sebelumnya berjalan mendadak rusak setelah serangkaian
 ## Safety constraints
 - Jangan mengedit file unrelated saat melakukan isolasi regresi.
 
+## When NOT to use
+- Jangan gunakan untuk membangun fitur baru yang belum pernah ada sebelumnya (gunakan `/code-generation`).
+- Jangan gunakan untuk audit keamanan awal tanpa perubahan yang memicu regresi (gunakan `/security-audit`).
+
+## Best Practices
+- Bandingkan perilaku sebelum vs sesudah perubahan menggunakan diff kode, riwayat commit/versi, dan output test yang gagal.
+- Isolasi tepat perubahan simbol, kontrak data, atau urutan middleware yang memicu regresi.
+
+## Anti-Patterns
+- Melakukan rollback membabi buta seluruh perubahan bernilai tanpa mengidentifikasi bagian kecil yang menyebabkan regresi.
+- Mengubah ekspektasi test lama hanya untuk menyembunyikan regresi kontrak.
+
+## Performance Considerations
+- Jalankan test target yang gagal terlebih dahulu untuk mempercepat siklus isolasi sebelum menjalankan seluruh test suite.
+
+## Checklist
+- [ ] Perubahan pemicu regresi teridentifikasi hingga file dan fungsi spesifik.
+- [ ] Perbaikan memulihkan perilaku sebelumnya tanpa menghapus perbaikan baru yang valid.
+- [ ] Regression test ditambahkan dan seluruh test terkait lulus.
+
 ## Examples
 - "/regression-analysis Analisis perubahan terakhir yang membuat pengujian login gagal"

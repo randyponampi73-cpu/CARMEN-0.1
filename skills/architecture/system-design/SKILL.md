@@ -42,5 +42,25 @@ Gunakan ketika merencanakan aplikasi kompleks baru, memecah layanan besar, atau 
 ## Safety constraints
 - Jangan mendesain alur yang bergantung pada secret sisi klien atau melewati batas isolasi tenant.
 
+## When NOT to use
+- Jangan gunakan untuk memperbaiki bug kecil pada fungsi yang sudah berjalan (gunakan `/bug-fixing`).
+- Jangan gunakan untuk menulis tes unit semata tanpa kebutuhan perancangan sistem (gunakan `/test-generation`).
+
+## Best Practices
+- Mulai dari kebutuhan fungsional, batas skala, model data inti, kontrak antar-komponen, dan strategi kegagalan/pemulihan.
+- Selaraskan desain dengan kemampuan stack dan runtime proyek aktual (mis. SQLite default + opsi PostgreSQL, Express, Vite).
+
+## Anti-Patterns
+- Over-engineering dengan microservice, broker pesan, atau infrastruktur tambahan yang tidak dibutuhkan oleh skala dan runtime saat ini.
+- Merancang komponen tanpa mendefinisikan batas autentikasi, otorisasi, dan observabilitas.
+
+## Performance Considerations
+- Perhitungkan latensi I/O, strategi caching terukur, batasan memori, dan backpressure sejak tahap desain.
+
+## Checklist
+- [ ] Diagram/alur komponen, model data, dan batas kepercayaan keamanan terdokumentasi jelas.
+- [ ] Trade-off utama dan mode kegagalan (failure modes) tercatat.
+- [ ] Desain selaras dengan struktur proyek yang ada tanpa memecah fitur eksisting.
+
 ## Examples
 - "/system-design Rancang arsitektur sistem antrean job ekspor laporan dengan fallback lokal yang aman"

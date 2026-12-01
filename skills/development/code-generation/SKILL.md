@@ -50,5 +50,25 @@ Gunakan ketika pengguna meminta pembuatan aplikasi baru, penambahan fitur baru d
 - Dilarang menyematkan API key, token, atau kredensial hardcoded di file mana pun.
 - Seluruh path harus relatif terhadap root workspace proyek.
 
+## When NOT to use
+- Jangan gunakan untuk sekadar meninjau kode tanpa melakukan modifikasi (gunakan `/code-review`).
+- Jangan gunakan untuk refactoring besar tanpa perubahan perilaku (gunakan `/refactoring`).
+
+## Best Practices
+- Baca struktur proyek, konvensi penamaan, dan abstraksi eksisting terlebih dahulu sebelum menulis file baru agar kode baru menyatu mulus.
+- Tulis modul lengkap yang langsung berfungsi secara end-to-end dengan penanganan state loading, empty, dan error yang nyata.
+
+## Anti-Patterns
+- Menghasilkan stub kosong, fungsi dummy, atau tombol mati yang tidak tersambung ke state/API.
+- Menulis ulang seluruh file proyek secara tidak perlu ketika perubahan terarah sudah cukup.
+
+## Performance Considerations
+- Pecah modul besar menjadi unit yang kohesif, hindari duplikasi komputasi di dalam render/loop, dan pastikan pembersihan resource (timer/listener/stream) selalu dilakukan.
+
+## Checklist
+- [ ] Kode mengikuti konvensi TypeScript/ESLint dan abstraksi eksisting proyek.
+- [ ] Tidak ada dead control, mock fiktif, atau kode tak terpakai.
+- [ ] Typecheck, lint, test, dan build lulus.
+
 ## Examples
 - "/code-generation Buat modul manajemen inventaris barang lengkap dengan schema.sql dan filter kategori"

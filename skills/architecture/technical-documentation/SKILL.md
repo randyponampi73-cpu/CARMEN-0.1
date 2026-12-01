@@ -42,5 +42,25 @@ Gunakan saat pengguna meminta pembuatan atau sinkronisasi `README.md`, catatan r
 ## Safety constraints
 - Dilarang mencantumkan kredensial asli, token, atau URL internal sensitif ke dalam dokumentasi.
 
+## When NOT to use
+- Jangan gunakan untuk mengubah logika bisnis atau memperbaiki bug kode tanpa diminta (gunakan `/bug-fixing` atau `/code-generation`).
+- Jangan gunakan jika hanya ingin menambahkan komentar inline singkat pada satu fungsi.
+
+## Best Practices
+- Verifikasi setiap endpoint, variabel environment, skrip CLI, dan contoh kode langsung terhadap implementasi aktual sebelum menulis dokumentasi.
+- Cantumkan langkah reproduksi, prasyarat, serta perilaku default vs produksi secara akurat.
+
+## Anti-Patterns
+- Menyalin dokumentasi lama yang sudah tidak sinkron dengan kode aktual atau mengarang nama env var/endpoint yang tidak ada.
+- Menyertakan API key, password, atau kredensial nyata dalam contoh dokumentasi.
+
+## Performance Considerations
+- Susun dokumentasi secara modular dengan daftar isi dan tabel ringkas agar cepat dibaca oleh engineer maupun agen AI tanpa membebani konteks.
+
+## Checklist
+- [ ] Seluruh path file, perintah CLI, endpoint, dan env var telah diverifikasi pada kode aktual.
+- [ ] Tidak ada kredensial nyata atau informasi sensitif dalam contoh.
+- [ ] Langkah instalasi, konfigurasi, dan verifikasi dapat direproduksi.
+
 ## Examples
 - "/technical-documentation Perbarui README.md agar sesuai dengan skrip npm dan endpoint API terbaru"

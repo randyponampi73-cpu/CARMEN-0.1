@@ -43,5 +43,25 @@ Gunakan saat endpoint daftar/laporan lambat, ditemukan query di dalam loop, atau
 ## Safety constraints
 - Jangan pernah mengganti placeholder parameterisasi (`?` / `$1`) dengan interpolasi string literal saat merapikan query.
 
+## When NOT to use
+- Jangan gunakan untuk perubahan arsitektur UI/frontend atau styling (gunakan `/frontend-design`).
+- Jangan gunakan untuk audit kerentanan non-SQL seperti XSS atau CORS (gunakan `/security-audit`).
+
+## Best Practices
+- Eliminasi query N+1 dengan `JOIN`, agregasi SQL, atau batch query `IN (...)`, dan gunakan indeks komposit sesuai urutan kolom `WHERE`/`ORDER BY`.
+- Pertahankan 100% parameterized query (`?` / `$1`) dan pilih hanya kolom yang dibutuhkan alih-alih `SELECT *`.
+
+## Anti-Patterns
+- Menambah indeks pada setiap kolom secara membabi buta yang memperlambat `INSERT`/`UPDATE` dan membengkakkan ukuran database.
+- Mengorbankan parameterized query demi optimasi atau interpolasi string dinamis.
+
+## Performance Considerations
+- Gunakan `EXPLAIN QUERY PLAN` / `EXPLAIN ANALYZE` untuk memverifikasi indeks benar-benar dipakai dan terapkan `LIMIT`/`OFFSET` atau keyset pagination pada tabel besar.
+
+## Checklist
+- [ ] Pola N+1 dan full table scan yang tidak perlu telah diidentifikasi dan diperbaiki.
+- [ ] Seluruh query tetap terparameterisasi dan aman dari SQL injection.
+- [ ] Hasil query fungsional tetap identik dan lulus seluruh test.
+
 ## Examples
 - "/sql-optimization Hilangkan query N+1 pada endpoint riwayat pesanan dan tambahkan indeks komposit"

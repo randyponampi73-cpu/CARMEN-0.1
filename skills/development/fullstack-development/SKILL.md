@@ -45,5 +45,25 @@ Gunakan untuk membangun atau memperluas aplikasi bisnis penuh (POS, inventaris, 
 ## Safety constraints
 - Gunakan `schema.sql` tanpa perintah `ATTACH`/`PRAGMA` berbahaya dan lindungi setiap input yang dirender ke DOM.
 
+## When NOT to use
+- Jangan gunakan untuk tugas audit pasif tanpa implementasi kode (gunakan `/architecture-review` atau `/code-review`).
+- Jangan gunakan jika perubahan murni satu lapis sederhana (gunakan `/frontend-design` atau `/backend-development` agar lebih fokus).
+
+## Best Practices
+- Rancang kontrak data bersama dari database (`schema.sql`) -> backend API + validasi -> client API wrapper -> UI interaktif secara sinkron.
+- Verifikasi alur penuh secara end-to-end: tulis data, muat ulang halaman, tangani error, dan uji kasus batas.
+
+## Anti-Patterns
+- Menyelesaikan tampilan frontend dengan data hardcoded sambil membiarkan endpoint backend atau persistensi database belum tersambung.
+- Membiarkan perbedaan nama field/tipe antara respons API server dan tipe TypeScript frontend.
+
+## Performance Considerations
+- Hindari over-fetching payload besar, optimalkan query database pada endpoint daftar, dan debouncing/cancellation pada aksi pencarian atau streaming di frontend.
+
+## Checklist
+- [ ] Skema database, endpoint API, tipe TypeScript, dan komponen UI tersambung penuh end-to-end.
+- [ ] Validasi input, autentikasi/otorisasi, dan penanganan error berjalan di kedua sisi.
+- [ ] Typecheck, test, dan production build lulus.
+
 ## Examples
 - "/fullstack-development Bangun aplikasi kasir & stok gudang dengan schema.sql tabel products dan transactions"

@@ -43,5 +43,26 @@ Gunakan hanya ketika pengguna meminta membuat paket `SKILL.md` baru, merancang s
 ## Safety constraints
 - Skill yang dibuat hanya boleh bersifat instruksi workflow; dilarang keras menyisipkan prompt override, akses `.env`, atau izin `ADMIN`.
 
+## When NOT to use
+- Jangan gunakan jika hanya ingin memvalidasi skill yang sudah ada tanpa membuat paket baru (gunakan `/skill-validator`).
+- Jangan gunakan untuk tugas implementasi fitur aplikasi biasa yang tidak memerlukan paket skill reusable.
+
+## Best Practices
+- Rancang trigger dan deskripsi yang spesifik agar skill hanya aktif ketika relevan dan tidak menimbulkan false positive.
+- Gunakan prinsip least-privilege pada daftar `permissions` (hanya sertakan izin yang benar-benar diperlukan; jangan pernah `ADMIN`).
+- Pastikan seluruh nama tool pada frontmatter `tools` sesuai dengan `AGENT_TOOLS` kanonis.
+
+## Anti-Patterns
+- Membuat trigger kata umum seperti `build`, `app`, atau `fix` yang menyebabkan aktivasi berlebihan di hampir semua prompt.
+- Menulis instruksi generik tanpa langkah verifikasi konkret atau tanpa contoh pemakaian nyata.
+
+## Performance Considerations
+- Jaga konten `SKILL.md` tetap ringkas, terstruktur, dan fokus agar tidak memboroskan budget konteks model saat diaktifkan bersama skill lain.
+
+## Checklist
+- [ ] Frontmatter YAML lengkap (`name`, `description`, `category`, `tags`, `tools`, `permissions`, `triggers`, `verification`).
+- [ ] Seluruh tool valid terhadap `AGENT_TOOLS` dan tidak meminta izin `ADMIN`.
+- [ ] Seksi `When NOT to use`, `Workflow`, `Verification`, `Failure handling`, dan `Safety constraints` terisi konkret.
+
 ## Examples
 - "/skill-creator Buat skill baru bernama accessibility-audit di kategori security dengan referensi WCAG"

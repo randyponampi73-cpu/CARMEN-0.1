@@ -27,6 +27,7 @@ import type {
   AccentColorId,
   Locale,
   ModelTier,
+  OllamaModelOptions,
   ProviderKeyRecord,
   ProviderModel,
   ProviderType,
@@ -95,6 +96,66 @@ export function SettingsView({
   const [formExtraHeaderKey, setFormExtraHeaderKey] = useState('');
   const [formExtraHeaderVal, setFormExtraHeaderVal] = useState('');
   const [formLocalOnly, setFormLocalOnly] = useState(false);
+  const [formOllamaNumCtx, setFormOllamaNumCtx] = useState('');
+  const [formOllamaNumPredict, setFormOllamaNumPredict] = useState('');
+  const [formOllamaTemperature, setFormOllamaTemperature] = useState('');
+  const [formOllamaTopP, setFormOllamaTopP] = useState('');
+  const [formOllamaTopK, setFormOllamaTopK] = useState('');
+  const [formOllamaRepeatPenalty, setFormOllamaRepeatPenalty] = useState('');
+  const [formOllamaSeed, setFormOllamaSeed] = useState('');
+  const [formOllamaStop, setFormOllamaStop] = useState('');
+  const [formOllamaThink, setFormOllamaThink] = useState<'default' | 'on' | 'off'>('default');
+  const [formOllamaFormatJson, setFormOllamaFormatJson] = useState(false);
+
+  const loadOllamaOptionsToForm = (opts?: OllamaModelOptions) => {
+    setFormOllamaNumCtx(opts?.num_ctx !== undefined ? String(opts.num_ctx) : '');
+    setFormOllamaNumPredict(opts?.num_predict !== undefined ? String(opts.num_predict) : '');
+    setFormOllamaTemperature(opts?.temperature !== undefined ? String(opts.temperature) : '');
+    setFormOllamaTopP(opts?.top_p !== undefined ? String(opts.top_p) : '');
+    setFormOllamaTopK(opts?.top_k !== undefined ? String(opts.top_k) : '');
+    setFormOllamaRepeatPenalty(opts?.repeat_penalty !== undefined ? String(opts.repeat_penalty) : '');
+    setFormOllamaSeed(opts?.seed !== undefined ? String(opts.seed) : '');
+    setFormOllamaStop(Array.isArray(opts?.stop) ? opts.stop.join(', ') : '');
+    setFormOllamaThink(opts?.think === true ? 'on' : opts?.think === false ? 'off' : 'default');
+    setFormOllamaFormatJson(opts?.format === 'json');
+  };
+
+  const buildOllamaOptionsFromForm = (): OllamaModelOptions | undefined => {
+    if (formProvider !== 'ollama') return undefined;
+    const out: OllamaModelOptions = {};
+    const parseNum = (s: string): number | undefined => {
+      const trimmed = s.trim();
+      if (!trimmed) return undefined;
+      const n = Number(trimmed);
+      return Number.isFinite(n) ? n : undefined;
+    };
+    const numCtx = parseNum(formOllamaNumCtx);
+    if (numCtx !== undefined && numCtx >= 256) out.num_ctx = Math.floor(numCtx);
+    const numPredict = parseNum(formOllamaNumPredict);
+    if (numPredict !== undefined && (numPredict === -1 || numPredict === -2 || numPredict >= 1)) {
+      out.num_predict = Math.floor(numPredict);
+    }
+    const temp = parseNum(formOllamaTemperature);
+    if (temp !== undefined && temp >= 0 && temp <= 5) out.temperature = temp;
+    const topP = parseNum(formOllamaTopP);
+    if (topP !== undefined && topP > 0 && topP <= 1) out.top_p = topP;
+    const topK = parseNum(formOllamaTopK);
+    if (topK !== undefined && topK >= 0) out.top_k = Math.floor(topK);
+    const rep = parseNum(formOllamaRepeatPenalty);
+    if (rep !== undefined && rep >= 0 && rep <= 5) out.repeat_penalty = rep;
+    const seed = parseNum(formOllamaSeed);
+    if (seed !== undefined) out.seed = Math.floor(seed);
+    const stops = formOllamaStop
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 16);
+    if (stops.length > 0) out.stop = stops;
+    if (formOllamaThink === 'on') out.think = true;
+    else if (formOllamaThink === 'off') out.think = false;
+    if (formOllamaFormatJson) out.format = 'json';
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
 
   const [formError, setFormError] = useState<string | null>(null);
   const [formTestResult, setFormTestResult] = useState<{ ok: boolean; message: string } | null>(null);
@@ -214,6 +275,7 @@ export function SettingsView({
           : 'paid'
     );
     setFormLocalOnly(false);
+    loadOllamaOptionsToForm(undefined);
     setFormError(null);
     setFormTestResult(null);
   }
@@ -234,6 +296,7 @@ export function SettingsView({
     setFormExtraHeaderKey('');
     setFormExtraHeaderVal('');
     setFormLocalOnly(false);
+    loadOllamaOptionsToForm(undefined);
     setFormError(null);
     setFormTestResult(null);
   }
@@ -254,6 +317,7 @@ export function SettingsView({
     setFormExtraHeaderKey('');
     setFormExtraHeaderVal('');
     setFormLocalOnly(Boolean(keyRecord.localOnly));
+    loadOllamaOptionsToForm(keyRecord.ollamaOptions);
     setFormError(null);
     setFormTestResult(null);
   }
@@ -339,6 +403,7 @@ export function SettingsView({
         formProvider === 'custom'
           ? formCustomModels.split(',').map((s) => s.trim()).filter(Boolean)
           : undefined;
+      const ollamaOptions = buildOllamaOptionsFromForm();
       const fallbackDefaultLabel =
         formProvider === 'coarena'
           ? 'Coarena AI'
@@ -359,6 +424,7 @@ export function SettingsView({
             customModels: parsedCustomModels,
             supportsTools: formTools,
             supportsVision: formVision,
+            ollamaOptions,
           });
           savedEphemeralOnly = persistRes.ephemeralOnly;
         } else {
@@ -391,6 +457,7 @@ export function SettingsView({
           customModels: parsedCustomModels,
           supportsTools: formTools,
           supportsVision: formVision,
+          ollamaOptions,
           createdAt: new Date().toISOString(),
         });
         savedEphemeralOnly = persistRes.ephemeralOnly;
@@ -1354,6 +1421,165 @@ export function SettingsView({
                 className="w-full h-8 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-2.5 text-[13px] font-mono text-[var(--text)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
               />
               <p className="mt-1 text-[11px] text-[var(--text-muted)]">{t.localCorsHint}</p>
+              {formProvider === 'ollama' && (
+                <details className="mt-3 rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)]/60 px-3 py-2">
+                  <summary className="cursor-pointer text-[12px] font-medium text-[var(--text)] select-none">
+                    {locale === 'id'
+                      ? 'Parameter Model Ollama (Opsional — Tanpa Batas CARMEN)'
+                      : 'Ollama Model Parameters (Optional — Unrestricted Local Mode)'}
+                  </summary>
+                  <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
+                    {locale === 'id'
+                      ? 'Biarkan kosong untuk memakai kapasitas bawaan model & hardware lokal Anda. CARMEN tidak membatasi token, durasi, atau langkah agen untuk Ollama lokal.'
+                      : 'Leave blank to use your local model and hardware defaults. CARMEN applies zero artificial token, duration, or step caps for local Ollama.'}
+                  </p>
+                  <div className="mt-2.5 grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label htmlFor="ollama-num-ctx" className="block text-[11px] text-[var(--text-muted)] mb-0.5">
+                        num_ctx (Context)
+                      </label>
+                      <input
+                        id="ollama-num-ctx"
+                        type="number"
+                        min={256}
+                        value={formOllamaNumCtx}
+                        onChange={(e) => setFormOllamaNumCtx(e.target.value)}
+                        placeholder="e.g. 32768"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="ollama-num-predict" className="block text-[11px] text-[var(--text-muted)] mb-0.5">
+                        num_predict (-1 = unlimited)
+                      </label>
+                      <input
+                        id="ollama-num-predict"
+                        type="number"
+                        min={-2}
+                        value={formOllamaNumPredict}
+                        onChange={(e) => setFormOllamaNumPredict(e.target.value)}
+                        placeholder="-1"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="ollama-temperature" className="block text-[11px] text-[var(--text-muted)] mb-0.5">
+                        temperature
+                      </label>
+                      <input
+                        id="ollama-temperature"
+                        type="number"
+                        step="0.05"
+                        min={0}
+                        max={5}
+                        value={formOllamaTemperature}
+                        onChange={(e) => setFormOllamaTemperature(e.target.value)}
+                        placeholder="0.7"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="ollama-top-p" className="block text-[11px] text-[var(--text-muted)] mb-0.5">
+                        top_p
+                      </label>
+                      <input
+                        id="ollama-top-p"
+                        type="number"
+                        step="0.05"
+                        min={0.01}
+                        max={1}
+                        value={formOllamaTopP}
+                        onChange={(e) => setFormOllamaTopP(e.target.value)}
+                        placeholder="0.9"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="ollama-top-k" className="block text-[11px] text-[var(--text-muted)] mb-0.5">
+                        top_k
+                      </label>
+                      <input
+                        id="ollama-top-k"
+                        type="number"
+                        min={0}
+                        value={formOllamaTopK}
+                        onChange={(e) => setFormOllamaTopK(e.target.value)}
+                        placeholder="40"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="ollama-repeat-penalty" className="block text-[11px] text-[var(--text-muted)] mb-0.5">
+                        repeat_penalty
+                      </label>
+                      <input
+                        id="ollama-repeat-penalty"
+                        type="number"
+                        step="0.05"
+                        min={0}
+                        max={5}
+                        value={formOllamaRepeatPenalty}
+                        onChange={(e) => setFormOllamaRepeatPenalty(e.target.value)}
+                        placeholder="1.1"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="ollama-seed" className="block text-[11px] text-[var(--text-muted)] mb-0.5">
+                        seed
+                      </label>
+                      <input
+                        id="ollama-seed"
+                        type="number"
+                        value={formOllamaSeed}
+                        onChange={(e) => setFormOllamaSeed(e.target.value)}
+                        placeholder="auto"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="ollama-think" className="block text-[11px] text-[var(--text-muted)] mb-0.5">
+                        think (Reasoning)
+                      </label>
+                      <select
+                        id="ollama-think"
+                        value={formOllamaThink}
+                        onChange={(e) => setFormOllamaThink(e.target.value as 'default' | 'on' | 'off')}
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] text-[var(--text)]"
+                      >
+                        <option value="default">{locale === 'id' ? 'Default model' : 'Model default'}</option>
+                        <option value="on">{locale === 'id' ? 'Aktif (true)' : 'Enabled (true)'}</option>
+                        <option value="off">{locale === 'id' ? 'Nonaktif (false)' : 'Disabled (false)'}</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="mt-2.5">
+                    <label htmlFor="ollama-stop" className="block text-[11px] text-[var(--text-muted)] mb-0.5">
+                      stop ({locale === 'id' ? 'pisahkan dengan koma' : 'comma-separated'})
+                    </label>
+                    <input
+                      id="ollama-stop"
+                      type="text"
+                      value={formOllamaStop}
+                      onChange={(e) => setFormOllamaStop(e.target.value)}
+                      placeholder="</end>, ###"
+                      className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                    />
+                  </div>
+                  <label className="mt-2 flex items-center gap-2 text-[11px] text-[var(--text-muted)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={formOllamaFormatJson}
+                      onChange={(e) => setFormOllamaFormatJson(e.target.checked)}
+                    />
+                    <span>
+                      {locale === 'id'
+                        ? 'Paksa format output JSON terstruktur (format: "json")'
+                        : 'Enforce structured JSON output (format: "json")'}
+                    </span>
+                  </label>
+                </details>
+              )}
             </div>
           )}
 

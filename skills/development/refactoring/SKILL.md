@@ -47,5 +47,25 @@ Gunakan saat pengguna meminta perapian struktur modul, ekstraksi komponen/utilit
 ## Safety constraints
 - Dilarang menghapus fitur eksisting yang sedang berfungsi dengan alasan penyederhanaan.
 
+## When NOT to use
+- Jangan gunakan untuk menambah fitur fungsional baru secara bersamaan dalam satu langkah besar (pisahkan dari `/code-generation`).
+- Jangan gunakan jika proyek belum memiliki cara memverifikasi perilaku sebelum & sesudah refactor tanpa menyiapkan tes terlebih dahulu.
+
+## Best Practices
+- Pastikan perilaku awal terverifikasi oleh test sebelum merestrukturisasi kode, lalu lakukan perubahan dalam langkah kecil yang tetap dapat dikompilasi dan diuji.
+- Pertahankan ekspor publik, kontrak API, dan komentar dokumentasi penting yang masih relevan.
+
+## Anti-Patterns
+- Menggabungkan perubahan perilaku tersembunyi di tengah refactor sehingga sulit melacak sumber regresi.
+- Memecah kode secara berlebihan menjadi terlalu banyak file kecil tanpa batas tanggung jawab yang jelas.
+
+## Performance Considerations
+- Pastikan abstraksi hasil refactor tidak menambah alokasi objek/kloning berlebihan atau lapisan async tak perlu di dalam jalur panas.
+
+## Checklist
+- [ ] Perilaku fungsional dan kontrak publik tetap 100% kompatibel.
+- [ ] Kompleksitas dan duplikasi kode berkurang secara nyata.
+- [ ] Seluruh test suite, typecheck, dan lint lulus tanpa perubahan assertion fungsional.
+
 ## Examples
 - "/refactoring Pisahkan fungsi kalkulasi harga ke lib/pricing.mjs beserta ekspor yang kompatibel"

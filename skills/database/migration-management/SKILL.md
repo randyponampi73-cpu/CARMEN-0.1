@@ -42,5 +42,25 @@ Gunakan ketika menambah tabel, mengubah constraint, menambah kolom pada skema ek
 ## Safety constraints
 - Dilarang menulis migrasi destruktif (`DROP TABLE` produksi atau `TRUNCATE`) tanpa persetujuan pengguna.
 
+## When NOT to use
+- Jangan gunakan untuk membuat desain skema awal dari nol pada proyek baru (gunakan `/database-design`).
+- Jangan gunakan untuk refactoring kode aplikasi yang tidak menyentuh skema database (gunakan `/refactoring`).
+
+## Best Practices
+- Buat migrasi bersifat idempoten (`IF NOT EXISTS`, pemeriksaan kolom/indeks sebelum alter), terurut dengan versi jelas, dan aman dijalankan ulang.
+- Uji migrasi pada database kosong maupun database yang sudah berisi data eksisting.
+
+## Anti-Patterns
+- Mengedit file migrasi yang sudah diterapkan di produksi alih-alih membuat migrasi inkremental baru.
+- Melakukan `DROP TABLE` atau `DROP COLUMN` tanpa strategi backup/backfill dan kompatibilitas aplikasi.
+
+## Performance Considerations
+- Hindari lock tabel berkepanjangan saat menambah indeks atau melakukan backfill besar; pecah backfill data besar menjadi batch kecil jika diperlukan.
+
+## Checklist
+- [ ] Migrasi idempoten dan kompatibel dengan SQLite serta PostgreSQL (bila didukung).
+- [ ] Data eksisting tetap utuh setelah migrasi diterapkan.
+- [ ] Pengujian migrasi/skema lulus tanpa error.
+
 ## Examples
 - "/migration-management Tambahkan kolom due_date dan status_priority ke tabel tasks dengan migrasi aman"

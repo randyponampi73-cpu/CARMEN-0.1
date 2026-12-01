@@ -1,4 +1,11 @@
-import type { ModelTier, ProviderErrorCode, ProviderModel, ProviderType, TriState } from '../../src/types';
+import type {
+  ModelTier,
+  OllamaModelOptions,
+  ProviderErrorCode,
+  ProviderModel,
+  ProviderType,
+  TriState,
+} from '../../src/types';
 
 export interface ProviderAdapterConfig {
   providerKeyId: string;
@@ -13,6 +20,7 @@ export interface ProviderAdapterConfig {
   extraHeaders?: Record<string, string>;
   supportsTools?: TriState;
   supportsVision?: TriState;
+  ollamaOptions?: OllamaModelOptions;
 }
 
 export interface AdapterToolDefinition {
@@ -48,11 +56,13 @@ export interface ChatStreamRequest {
   systemPrompt: string;
   messages: AdapterMessage[];
   tools?: AdapterToolDefinition[];
+  ollamaOptions?: OllamaModelOptions;
   signal?: AbortSignal;
 }
 
 export type StreamEvent =
   | { type: 'text_delta'; text: string }
+  | { type: 'thinking_delta'; text: string }
   | { type: 'tool_call'; id: string; name: string; arguments: Record<string, unknown>; thoughtSignature?: string }
   | { type: 'usage'; tokensIn: number; tokensOut: number; cacheReadTokens?: number; cacheCreationTokens?: number }
   | { type: 'truncated'; reason?: string }
@@ -68,6 +78,7 @@ export interface TestConnectionResult {
 export interface ModelCapabilities {
   toolCalling: TriState;
   vision: TriState;
+  thinking?: TriState;
   maxContext: number | 'unknown';
   maxOutput: number | 'unknown';
 }
@@ -87,8 +98,119 @@ export function getSecretsToScrub(config: ProviderAdapterConfig): string[] {
 }
 
 /**
+ * Validates and normalizes user-configured Ollama model parameters without imposing artificial
+ * low ceilings on context length (num_ctx) or output length (num_predict, including -1 unlimited).
+ */
+export function sanitizeOllamaModelOptions(raw: unknown): OllamaModelOptions | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const out: OllamaModelOptions = {};
+  let hasAny = false;
+
+  const num = (v: unknown): number | undefined => {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string' && v.trim() !== '') {
+      const parsed = Number(v.trim());
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return undefined;
+  };
+
+  const numCtx = num(src.num_ctx);
+  if (numCtx !== undefined && numCtx >= 256) {
+    out.num_ctx = Math.floor(numCtx);
+    hasAny = true;
+  }
+
+  const numPredict = num(src.num_predict);
+  if (numPredict !== undefined && (numPredict === -1 || numPredict === -2 || numPredict >= 1)) {
+    out.num_predict = Math.floor(numPredict);
+    hasAny = true;
+  }
+
+  const temperature = num(src.temperature);
+  if (temperature !== undefined && temperature >= 0 && temperature <= 5) {
+    out.temperature = temperature;
+    hasAny = true;
+  }
+
+  const topP = num(src.top_p);
+  if (topP !== undefined && topP > 0 && topP <= 1) {
+    out.top_p = topP;
+    hasAny = true;
+  }
+
+  const topK = num(src.top_k);
+  if (topK !== undefined && topK >= 0) {
+    out.top_k = Math.floor(topK);
+    hasAny = true;
+  }
+
+  const repeatPenalty = num(src.repeat_penalty);
+  if (repeatPenalty !== undefined && repeatPenalty >= 0 && repeatPenalty <= 5) {
+    out.repeat_penalty = repeatPenalty;
+    hasAny = true;
+  }
+
+  const seed = num(src.seed);
+  if (seed !== undefined) {
+    out.seed = Math.floor(seed);
+    hasAny = true;
+  }
+
+  if (Array.isArray(src.stop)) {
+    const stops = src.stop
+      .filter((s): s is string => typeof s === 'string')
+      .map((s) => s.slice(0, 128))
+      .filter((s) => s.length > 0)
+      .slice(0, 16);
+    if (stops.length > 0) {
+      out.stop = stops;
+      hasAny = true;
+    }
+  } else if (typeof src.stop === 'string' && src.stop.trim()) {
+    const stops = src.stop
+      .split(',')
+      .map((s) => s.trim().slice(0, 128))
+      .filter(Boolean)
+      .slice(0, 16);
+    if (stops.length > 0) {
+      out.stop = stops;
+      hasAny = true;
+    }
+  }
+
+  if (typeof src.think === 'boolean') {
+    out.think = src.think;
+    hasAny = true;
+  }
+
+  if (src.format === 'json') {
+    out.format = 'json';
+    hasAny = true;
+  } else if (src.format && typeof src.format === 'object' && !Array.isArray(src.format)) {
+    out.format = src.format as Record<string, unknown>;
+    hasAny = true;
+  }
+
+  if (typeof src.keep_alive === 'string' && src.keep_alive.trim()) {
+    out.keep_alive = src.keep_alive.trim().slice(0, 32);
+    hasAny = true;
+  } else {
+    const ka = num(src.keep_alive);
+    if (ka !== undefined && ka >= -1) {
+      out.keep_alive = Math.floor(ka);
+      hasAny = true;
+    }
+  }
+
+  return hasAny ? out : undefined;
+}
+
+/**
  * Resolves per-chunk stream idle timeout from CARMEN_STREAM_IDLE_TIMEOUT_MS (bounded 50 ms - 600,000 ms).
- * Preserves each provider's default (90s cloud, 120s local) when unset or out of range.
+ * For unrestricted local Ollama streams where defaultMs is 0, returning 0 disables artificial idle timeouts
+ * unless CARMEN_STREAM_IDLE_TIMEOUT_MS is explicitly set.
  */
 export function resolveStreamIdleTimeoutMs(
   defaultMs = 90_000,
@@ -97,6 +219,7 @@ export function resolveStreamIdleTimeoutMs(
   const raw = env.CARMEN_STREAM_IDLE_TIMEOUT_MS;
   if (raw === undefined || raw.trim() === '') return defaultMs;
   const parsed = Number(raw);
+  if (parsed === 0 && defaultMs === 0) return 0;
   return Number.isFinite(parsed) && parsed >= 50 && parsed <= 600_000 ? Math.floor(parsed) : defaultMs;
 }
 

@@ -608,8 +608,10 @@ export function WorkspaceView({
       let timedOut = false;
       let idleTimeoutId: number | null = null;
       let pendingFilesMutated = false;
+      const isUnrestrictedLocalOllama = activeModel.provider === 'ollama';
 
       const resetIdleTimeout = () => {
+        if (isUnrestrictedLocalOllama) return;
         if (idleTimeoutId !== null) window.clearTimeout(idleTimeoutId);
         idleTimeoutId = window.setTimeout(() => {
           timedOut = true;
@@ -647,6 +649,8 @@ export function WorkspaceView({
 
       try {
         const localKey = loadLocalOnlyKeys().find((k) => k.id === activeModel.providerKeyId);
+        const ollamaOptionsForTurn =
+          activeModel.provider === 'ollama' ? localKey?.ollamaOptions : undefined;
         const res = await fetch(`/api/projects/${projectId}/chat`, {
           method: 'POST',
           credentials: 'include',
@@ -661,6 +665,7 @@ export function WorkspaceView({
             imageMimeType: img?.mimeType,
             skillMode: skillModeOption === 'manual' ? 'manual' : 'auto',
             disableAllSkills: skillModeOption === 'builtin',
+            ...(ollamaOptionsForTurn ? { ollamaOptions: ollamaOptionsForTurn } : {}),
             ...(localKey
               ? {
                   localProviderConfig: {
@@ -674,6 +679,7 @@ export function WorkspaceView({
                     customModels: localKey.customModels,
                     supportsTools: localKey.supportsTools,
                     supportsVision: localKey.supportsVision,
+                    ...(localKey.ollamaOptions ? { ollamaOptions: localKey.ollamaOptions } : {}),
                   },
                 }
               : {}),
@@ -707,11 +713,11 @@ export function WorkspaceView({
               (localKey.provider === 'ollama' ? 'http://localhost:11434' : 'http://localhost:1234');
             setStreamWarning(
               locale === 'id'
-                ? 'Mode Browser-Direct: streaming langsung dari Ollama/LM Studio lokal Anda (chat tanpa tool workspace server).'
-                : 'Browser-Direct mode: streaming directly from your local Ollama/LM Studio (plain chat without server workspace tools).'
+                ? 'Mode Browser-Direct: streaming langsung dari Ollama/LM Studio lokal Anda (tanpa batas CARMEN; chat tanpa tool workspace server).'
+                : 'Browser-Direct mode: streaming directly from your local Ollama/LM Studio (unrestricted local generation; plain chat without server workspace tools).'
             );
             setStreamingTaskState('executing');
-            const priorMsgs = (data?.messages || []).slice(-12).map((m) => ({
+            const priorMsgs = (data?.messages || []).map((m) => ({
               role: (m.role === 'assistant' ? 'assistant' : 'user') as 'assistant' | 'user',
               content: m.content,
             }));
@@ -721,11 +727,23 @@ export function WorkspaceView({
             for await (const chunk of streamBrowserLocalChat({
               baseUrl: localBase,
               model: activeModel.id,
-              messages: [...priorMsgs, { role: 'user', content: promptText }],
+              messages: [
+                ...priorMsgs,
+                {
+                  role: 'user',
+                  content: promptText,
+                  ...(img?.base64 ? { images: [img.base64] } : {}),
+                },
+              ],
+              options: localKey.ollamaOptions,
               signal: abortController.signal,
             })) {
               resetIdleTimeout();
+              if (chunk.thinking) {
+                setStreamingTaskState('planning');
+              }
               if (chunk.text) {
+                setStreamingTaskState('executing');
                 directAcc += chunk.text;
                 setStreamingText(directAcc);
               }
@@ -783,7 +801,9 @@ export function WorkspaceView({
           if (!payloadStr) return;
           try {
             const payload = JSON.parse(payloadStr);
-            if (eventName === 'text_delta' && payload.text) {
+            if (eventName === 'thinking_delta' && payload.text) {
+              setStreamingTaskState('planning');
+            } else if (eventName === 'text_delta' && payload.text) {
               setStreamingText((prev) => prev + payload.text);
             } else if (eventName === 'text_reset') {
               setStreamingText(typeof payload.text === 'string' ? payload.text : '');

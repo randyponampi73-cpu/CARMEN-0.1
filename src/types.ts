@@ -37,6 +37,30 @@ export interface UserProfile {
   createdAt: string;
 }
 
+export interface OllamaModelOptions {
+  num_ctx?: number;
+  num_predict?: number;
+  temperature?: number;
+  top_p?: number;
+  top_k?: number;
+  repeat_penalty?: number;
+  seed?: number;
+  stop?: string[];
+  think?: boolean;
+  format?: 'json' | Record<string, unknown>;
+  keep_alive?: string | number;
+}
+
+export interface OllamaModelMetadata {
+  model: string;
+  contextLength: number | null;
+  parameterSize?: string;
+  quantization?: string;
+  family?: string;
+  capabilities: string[];
+  parameters?: string;
+}
+
 export interface ProviderKeyRecord {
   id: string;
   provider: ProviderType;
@@ -50,6 +74,7 @@ export interface ProviderKeyRecord {
   supportsTools: TriState;
   supportsVision: TriState;
   extraHeaderKeys?: string[];
+  ollamaOptions?: OllamaModelOptions;
   isServerEnv?: boolean;
   localOnly?: boolean;
   lastTestStatus?: 'ok' | 'error' | null;
@@ -68,6 +93,7 @@ export interface ProviderModel {
   tierNote?: string;
   toolCalling: TriState;
   vision: TriState;
+  thinking?: TriState;
   streaming?: boolean;
   structuredOutput?: TriState;
   availability?: ModelAvailability;
@@ -79,6 +105,7 @@ export interface ProviderModel {
   lastVerified: string;
   isNonChat?: boolean;
   identity?: ModelIdentity;
+  ollamaMetadata?: OllamaModelMetadata;
 }
 
 export interface ProjectSummary {

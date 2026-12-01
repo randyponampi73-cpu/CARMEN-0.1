@@ -43,5 +43,25 @@ Gunakan pada mode Diskusi atau sebelum perubahan besar untuk memahami dampak lin
 ## Safety constraints
 - Dalam mode diskusi atau tinjauan, jangan memodifikasi kode sumber aplikasi maupun menyimpan rahasia ke project memory.
 
+## When NOT to use
+- Jangan gunakan untuk perbaikan typo, styling minor, atau bug satu baris yang akar masalahnya sudah jelas (gunakan `/bug-fixing`).
+- Jangan gunakan jika proyek belum memiliki kode atau spesifikasi awal untuk ditinjau (gunakan `/system-design`).
+
+## Best Practices
+- Tinjau batas modul, arah dependensi, manajemen state, isolasi keamanan, dan titik kegagalan tunggal (single point of failure) berbasis kode aktual.
+- Bedakan temuan kritis (P0/P1) dari perbaikan inkremental (P2/P3) agar prioritas remediasi jelas.
+
+## Anti-Patterns
+- Merekomendasikan rewrite total atau pergantian framework tanpa bukti bottleneck atau kelemahan arsitektur nyata di kode.
+- Menilai arsitektur hanya dari README tanpa membaca entry point dan alur eksekusi sebenarnya.
+
+## Performance Considerations
+- Evaluasi jalur panas (hot path), penggunaan memori cache/map (apakah bounded LRU/TTL), dan konkurensi request sebelum mengusulkan abstraksi baru.
+
+## Checklist
+- [ ] Seluruh temuan merujuk file dan simbol kode aktual.
+- [ ] Batas keamanan, persistensi data, dan lifecycle proses telah dievaluasi.
+- [ ] Rekomendasi bersifat inkremental dan mempertahankan kompatibilitas.
+
 ## Examples
 - "/architecture-review Evaluasi pemisahan lapisan database dan runtime pratinjau proyek ini"

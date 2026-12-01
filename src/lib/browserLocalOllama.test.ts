@@ -121,3 +121,86 @@ test('streamBrowserLocalChat parses openai sse and honors abort', async () => {
     }
   });
 });
+
+test('showBrowserLocalModel inspects real context_length and capabilities from /api/show', async () => {
+  const { showBrowserLocalModel } = await import('./browserLocalOllama');
+  const meta = await showBrowserLocalModel('http://localhost:11434', 'qwen2.5-coder:32b', async (u, init) => {
+    assert.equal(u, 'http://localhost:11434/api/show');
+    assert.equal(init?.method, 'POST');
+    return new Response(
+      JSON.stringify({
+        details: { parameter_size: '32.8B', family: 'qwen2', quantization_level: 'Q4_K_M' },
+        model_info: { 'qwen2.context_length': 131072 },
+        capabilities: ['completion', 'tools', 'thinking'],
+      }),
+      { status: 200 }
+    );
+  });
+  assert.ok(meta);
+  assert.equal(meta.contextLength, 131072);
+  assert.deepEqual(meta.capabilities, ['completion', 'tools', 'thinking']);
+  assert.equal(meta.parameterSize, '32.8B');
+});
+
+test('chatBrowserLocal and streamBrowserLocalChat forward Ollama options, format, think, images, and 404 pull hint', async () => {
+  const { chatBrowserLocal } = await import('./browserLocalOllama');
+  let capturedBody: Record<string, unknown> | null = null;
+  const res = await chatBrowserLocal({
+    baseUrl: 'http://localhost:11434',
+    model: 'deepseek-r1:14b',
+    messages: [{ role: 'user', content: 'Return JSON', images: ['AQID'] }],
+    options: {
+      num_ctx: 65536,
+      num_predict: -1,
+      temperature: 0.2,
+      top_p: 0.9,
+      top_k: 40,
+      repeat_penalty: 1.1,
+      seed: 7,
+      stop: ['END'],
+      think: true,
+      format: 'json',
+    },
+    fetchImpl: async (_u, init) => {
+      capturedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          message: { content: '{"ok":true}', thinking: 'checked' },
+          done: true,
+          done_reason: 'stop',
+          prompt_eval_count: 10,
+          eval_count: 5,
+        }),
+        { status: 200 }
+      );
+    },
+  });
+  const body = capturedBody as Record<string, unknown> | null;
+  assert.ok(body);
+  assert.equal(res.text, '{"ok":true}');
+  assert.equal(res.thinking, 'checked');
+  assert.equal(body.stream, false);
+  assert.equal(body.think, true);
+  assert.equal(body.format, 'json');
+  assert.deepEqual(body.options, {
+    num_ctx: 65536,
+    num_predict: -1,
+    temperature: 0.2,
+    top_p: 0.9,
+    top_k: 40,
+    repeat_penalty: 1.1,
+    seed: 7,
+    stop: ['END'],
+  });
+
+  await assert.rejects(
+    () =>
+      chatBrowserLocal({
+        baseUrl: 'http://localhost:11434',
+        model: 'missing:7b',
+        messages: [{ role: 'user', content: 'hi' }],
+        fetchImpl: async () => new Response(JSON.stringify({ error: "model 'missing:7b' not found" }), { status: 404 }),
+      }),
+    /ollama pull missing:7b/i
+  );
+});

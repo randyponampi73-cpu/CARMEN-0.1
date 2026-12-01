@@ -43,5 +43,25 @@ Gunakan saat ada fitur rusak, error runtime, tombol tidak merespons, atau kegaga
 ## Safety constraints
 - Jangan melewati pengujian yang gagal dengan menghapus assertion atau mematikan validasi keamanan.
 
+## When NOT to use
+- Jangan gunakan untuk membangun fitur besar baru dari nol (gunakan `/fullstack-development` atau `/code-generation`).
+- Jangan gunakan sebelum akar masalah dipahami pada error yang kompleks (gunakan `/error-diagnosis` terlebih dahulu).
+
+## Best Practices
+- Reproduksi bug secara konkret, temukan akar masalah (bukan sekadar gejalanya), terapkan patch minimal yang terarah, lalu tambahkan regression test.
+- Verifikasi tidak ada efek samping dengan menjalankan typecheck, test terkait, dan build proyek.
+
+## Anti-Patterns
+- Membungkus error dengan `try { ... } catch {}` kosong atau menghapus assertion test agar tampak lulus.
+- Melakukan refactor besar di luar area bug yang menyulitkan pelacakan regresi.
+
+## Performance Considerations
+- Pastikan perbaikan bug tidak memperkenalkan polling berlebihan, memory leak, atau pengulangan I/O pada jalur eksekusi panas.
+
+## Checklist
+- [ ] Akar penyebab bug teridentifikasi langsung pada baris kode aktual.
+- [ ] Patch bersifat minimal dan tidak merusak perilaku fitur lain.
+- [ ] Regression test dan verifikasi proyek lulus seluruhnya.
+
 ## Examples
 - "/bug-fixing Perbaiki error filter tanggal pada daftar transaksi yang menyebabkan halaman kosong"

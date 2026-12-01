@@ -42,5 +42,25 @@ Gunakan ketika `npm test` atau perintah pengujian melaporkan kegagalan assertion
 ## Safety constraints
 - DILARANG menyembunyikan kegagalan test dengan `.skip()`, mock palsu untuk hasil produksi, atau melonggarkan assertion keamanan.
 
+## When NOT to use
+- Jangan gunakan untuk membuat test suite baru ketika tidak ada kegagalan (gunakan `/test-generation`).
+- Jangan gunakan untuk refactoring umum tanpa test yang gagal (gunakan `/refactoring`).
+
+## Best Practices
+- Bedakan dengan tegas antara bug nyata di kode produksi, perubahan kontrak yang sah pada test usang, atau masalah determinisme/lingkungan (port, waktu, state bocor antar test).
+- Perbaiki akar penyebabnya secara minimal lalu verifikasi ulang suite yang gagal serta suite terkait lainnya.
+
+## Anti-Patterns
+- Menghapus, men-skip (`test.skip`), atau melonggarkan assertion keamanan/fungsional untuk membungkam kegagalan test.
+- Menebak penyebab kegagalan tanpa membaca seluruh pesan diff assertion dan stack trace.
+
+## Performance Considerations
+- Isolasi dan jalankan ulang hanya file/kasus test yang gagal selama investigasi untuk mempercepat umpan balik sebelum verifikasi penuh.
+
+## Checklist
+- [ ] Klasifikasi penyebab (bug kode vs test usang vs flakiness lingkungan) terverifikasi dengan bukti.
+- [ ] Perbaikan menyasar akar masalah tanpa memalsukan atau melemahkan assertion.
+- [ ] Test yang tadinya gagal kini lulus konsisten bersama seluruh suite terkait.
+
 ## Examples
 - "/test-failure-analysis Cari tahu kenapa assertion migrasi di postgres.test.ts gagal lalu perbaiki"

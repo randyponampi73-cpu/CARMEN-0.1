@@ -8,7 +8,7 @@ import { ToastContainer } from './components/ToastContainer';
 import { COPY } from './i18n';
 import { useViewportBreakpoints } from './hooks/useMediaQuery';
 import { api, hydrateLocalOnlyKeys, setDefaultUnauthorizedMessage, setUnauthorizedHandler } from './lib/api';
-import { listBrowserLocalModels } from './lib/browserLocalOllama';
+import { listBrowserLocalModels, showBrowserLocalModel } from './lib/browserLocalOllama';
 import { applyAccentCssVariables, getStoredAccentId, saveStoredAccentId } from './lib/theme';
 import type {
   AccentColorId,
@@ -258,6 +258,7 @@ export default function App() {
         customModels: lk.customModels,
         supportsTools: lk.supportsTools ?? 'unknown',
         supportsVision: lk.supportsVision ?? 'unknown',
+        ...(lk.ollamaOptions ? { ollamaOptions: lk.ollamaOptions } : {}),
         localOnly: true,
         lastTestStatus: lk.lastTestStatus ?? null,
         lastTestMessage: lk.lastTestMessage ?? null,
@@ -292,23 +293,52 @@ export default function App() {
               const directNames = await listBrowserLocalModels(localBase);
               if (directNames.length > 0) {
                 const today = new Date().toISOString().slice(0, 10);
+                const metaMap = new Map<string, Awaited<ReturnType<typeof showBrowserLocalModel>>>();
+                if (lk.provider === 'ollama') {
+                  const inspectIds = directNames.slice(0, 16);
+                  const inspected = await Promise.all(
+                    inspectIds.map((id) => showBrowserLocalModel(localBase, id))
+                  );
+                  inspectIds.forEach((id, mIdx) => {
+                    if (inspected[mIdx]) metaMap.set(id, inspected[mIdx]);
+                  });
+                }
                 for (const id of directNames) {
                   const composite = `${lk.id}::${id}`;
                   if (seenModelKeys.has(composite)) continue;
                   seenModelKeys.add(composite);
+                  const meta = metaMap.get(id) ?? null;
+                  const inferredTools =
+                    lk.supportsTools && lk.supportsTools !== 'unknown'
+                      ? lk.supportsTools
+                      : meta?.capabilities?.includes('tools')
+                        ? 'yes'
+                        : 'unknown';
+                  const inferredVision =
+                    lk.supportsVision && lk.supportsVision !== 'unknown'
+                      ? lk.supportsVision
+                      : meta?.capabilities?.includes('vision')
+                        ? 'yes'
+                        : 'unknown';
+                  const inferredThinking = meta?.capabilities?.includes('thinking') ? 'yes' : 'unknown';
                   mergedModels.push({
                     id,
-                    name: id,
+                    name: meta?.parameterSize ? `${id} (${meta.parameterSize})` : id,
                     provider: lk.provider,
                     providerKeyId: lk.id,
                     providerLabel: lk.label,
                     tier: 'free',
-                    toolCalling: lk.supportsTools ?? 'unknown',
-                    vision: lk.supportsVision ?? 'unknown',
-                    maxContext: 'unknown',
+                    tierNote: lk.provider === 'ollama' ? 'Browser-Direct (Ollama)' : 'Browser-Direct (LM Studio)',
+                    toolCalling: inferredTools,
+                    vision: inferredVision,
+                    thinking: inferredThinking,
+                    streaming: true,
+                    structuredOutput: lk.provider === 'ollama' ? 'yes' : 'unknown',
+                    maxContext: meta?.contextLength && meta.contextLength > 0 ? meta.contextLength : 'unknown',
                     maxOutput: 'unknown',
                     source: 'browser-direct',
                     lastVerified: today,
+                    ...(meta ? { ollamaMetadata: meta } : {}),
                   });
                 }
                 continue;

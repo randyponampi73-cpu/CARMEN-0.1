@@ -42,5 +42,26 @@ Gunakan saat mendesain endpoint API baru, menyelaraskan tipe TypeScript client-s
 ## Safety constraints
 - Setiap endpoint mutasi harus mengasumsikan autentikasi, pemeriksaan kepemilikan tenant, serta perlindungan CSRF.
 
+## When NOT to use
+- Jangan gunakan untuk perubahan tampilan CSS/UI murni tanpa perubahan kontrak API (gunakan `/frontend-design`).
+- Jangan gunakan untuk optimasi indeks/query SQL internal tanpa perubahan kontrak endpoint (gunakan `/sql-optimization`).
+
+## Best Practices
+- Terapkan semantik HTTP yang konsisten (kode status tepat, idempotensi pada `PUT`/`DELETE`, pagination berbasis cursor/limit).
+- Definisikan validasi skema input/output yang eksplisit serta format error JSON yang seragam dan aman tanpa membocorkan stack trace.
+- Rancang versioning dan perubahan yang backward-compatible agar klien lama tidak rusak.
+
+## Anti-Patterns
+- Mengembalikan HTTP 200 untuk error bisnis/validasi atau mengekspos field internal sensitif (hash password, token) pada respons API.
+- Mengubah bentuk payload publik secara breaking tanpa migrasi atau fallback.
+
+## Performance Considerations
+- Batasi ukuran payload permintaan dan halaman respons (limit/max page size) serta dukung filtering di server agar tidak mengirim dataset mentah berukuran besar.
+
+## Checklist
+- [ ] Kontrak request/response, status HTTP, dan kode error terdokumentasi jelas.
+- [ ] Validasi input ketat dan otorisasi per resource diterapkan pada setiap endpoint.
+- [ ] Kompatibilitas backward klien eksisting terjaga.
+
 ## Examples
 - "/api-design Rancang kontrak endpoint manajemen webhook termasuk paginasi, validasi, dan kode error"

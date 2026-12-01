@@ -44,5 +44,25 @@ Gunakan saat pengguna mengeluhkan UI terasa patah-patah, respons API lambat, pem
 ## Safety constraints
 - Jangan menonaktifkan validasi atau kontrol keamanan demi mempercepat eksekusi.
 
+## When NOT to use
+- Jangan gunakan untuk bug fungsional yang menghasilkan output salah tanpa masalah latensi/memori (gunakan `/bug-fixing`).
+- Jangan gunakan untuk optimasi prematur sebelum ada bukti bottleneck yang terukur.
+
+## Best Practices
+- Ukur baseline sebelum dan sesudah optimasi (latensi endpoint, waktu render, jumlah query, pertumbuhan memori/cache).
+- Prioritaskan bottleneck terbesar terlebih dahulu: I/O berulang, N+1 query, unbounded cache/array, atau re-render berlebih di React.
+
+## Anti-Patterns
+- Melakukan micro-optimization yang mengorbankan keterbacaan kode tanpa dampak terukur pada hot path.
+- Menambahkan cache tanpa batas ukuran (LRU) atau TTL yang justru memicu memory leak.
+
+## Performance Considerations
+- Selalu batasi ukuran buffer, cache, concurrency batch, dan ukuran payload untuk menjaga penggunaan memori dan CPU tetap stabil di bawah beban.
+
+## Checklist
+- [ ] Bottleneck utama teridentifikasi dengan bukti konkret dari kode/pengukuran.
+- [ ] Perbaikan tidak merusak kebenaran fungsional maupun batas keamanan.
+- [ ] Test dan build lulus tanpa regresi.
+
 ## Examples
 - "/performance-debugging Optimalkan query laporan penjualan bulanan dan tambahkan indeks yang sesuai"

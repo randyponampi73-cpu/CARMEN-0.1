@@ -1207,14 +1207,25 @@ export async function safeOutboundFetch(
   let currentHeaders = normalizeHeadersToRecord(init.headers);
   let currentBody = await normalizeBodyToBuffer(init.body);
 
-  const connectAbortController = streamIdleTimeoutMs ? new AbortController() : null;
+  const hasConnectTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
+  const hasStreamIdleTimeout =
+    typeof streamIdleTimeoutMs === 'number' && Number.isFinite(streamIdleTimeoutMs) && streamIdleTimeoutMs > 0;
+
+  const connectAbortController = hasConnectTimeout && hasStreamIdleTimeout ? new AbortController() : null;
   const connectTimer = connectAbortController
     ? setTimeout(() => {
         connectAbortController.abort(new Error('Batas waktu koneksi awal ke endpoint tercapai.'));
       }, timeoutMs)
     : null;
-  const timeoutSignal = connectAbortController ? connectAbortController.signal : AbortSignal.timeout(timeoutMs);
-  const combinedSignal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
+  const timeoutSignal = connectAbortController
+    ? connectAbortController.signal
+    : hasConnectTimeout
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined;
+  const combinedSignal: AbortSignal =
+    init.signal && timeoutSignal
+      ? AbortSignal.any([init.signal, timeoutSignal])
+      : init.signal ?? timeoutSignal ?? new AbortController().signal;
 
   try {
     for (let hop = 0; hop <= effectiveMaxRedirects; hop += 1) {
@@ -1281,7 +1292,7 @@ export async function safeOutboundFetch(
 
       if (connectTimer) clearTimeout(connectTimer);
       onFinalUrl?.(resolvedUrl);
-      if (streamIdleTimeoutMs && res.body) {
+      if (hasStreamIdleTimeout && res.body) {
         const wrappedBody = wrapBodyWithIdleTimeout(res.body, streamIdleTimeoutMs, init.signal ?? undefined);
         return new Response(wrappedBody, {
           status: res.status,

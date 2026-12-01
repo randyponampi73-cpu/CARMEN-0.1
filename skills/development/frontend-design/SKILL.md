@@ -47,5 +47,25 @@ Gunakan ketika pengguna membangun atau memperbarui halaman web, dashboard, formu
 ## Safety constraints
 - Gunakan binding framework yang aman atau `textContent` untuk data pengguna; hindari `innerHTML` dengan input mentah.
 
+## When NOT to use
+- Jangan gunakan untuk perubahan skema SQL, migrasi database, atau endpoint backend murni (gunakan `/backend-development` atau `/database-design`).
+- Jangan gunakan untuk konfigurasi container/CI/CD (gunakan `/docker-management`).
+
+## Best Practices
+- Bangun hierarki visual yang jelas, kontras warna memenuhi WCAG AA di mode terang dan gelap, dukungan navigasi keyboard/ARIA, serta tata letak responsif (mobile hingga desktop).
+- Gunakan token CSS/tema proyek eksisting secara konsisten dan tampilkan feedback jelas untuk state loading, kosong, dan error.
+
+## Anti-Patterns
+- Menggunakan warna kontras rendah, teks terpotong/overflow horizontal di layar kecil, atau elemen interaktif tanpa label aksesibilitas.
+- Mengubah komponen UI di luar cakupan tugas yang diminta.
+
+## Performance Considerations
+- Hindari re-render berlebih, muat aset secara efisien, pastikan gambar memiliki ukuran/fallback valid, dan hindari animasi layout-thrashing.
+
+## Checklist
+- [ ] Tata letak responsif tanpa overflow horizontal pada desktop dan mobile.
+- [ ] Kontras warna, fokus keyboard, dan label ARIA/form lengkap.
+- [ ] Build frontend lulus tanpa error TypeScript atau console error.
+
 ## Examples
 - "/frontend-design Perbarui tampilan dashboard keuangan agar responsif dengan tabel tabular-nums dan dark/light contrast tinggi"

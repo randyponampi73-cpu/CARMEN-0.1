@@ -43,5 +43,25 @@ Gunakan hanya saat pengguna meminta memeriksa, mengaudit, atau memperbaiki paket
 ## Safety constraints
 - Jangan pernah mengeksekusi script dari skill yang sedang diaudit selama proses validasi.
 
+## When NOT to use
+- Jangan gunakan untuk membuat paket skill baru dari nol (gunakan `/skill-creator`).
+- Jangan gunakan untuk audit kode aplikasi non-skill seperti API Express atau komponen React (gunakan `/code-review` atau `/security-audit`).
+
+## Best Practices
+- Validasi sintaks frontmatter YAML, kesesuaian tool terhadap `AGENT_TOOLS`, batas izin keamanan, dan keutuhan seluruh bagian wajib secara deterministik.
+- Laporkan temuan disertai path file, baris, dan rekomendasi perbaikan yang dapat langsung diterapkan.
+
+## Anti-Patterns
+- Meloloskan skill dengan permission berlebihan, referensi file rusak, atau instruksi yang mengabaikan kontrol keamanan sandbox.
+- Mengubah isi fungsional skill secara sepihak ketika diminta hanya memvalidasi.
+
+## Performance Considerations
+- Jalankan pemeriksaan statis frontmatter dan struktur terlebih dahulu sebelum memuat file referensi tambahan.
+
+## Checklist
+- [ ] Parser dan validator paket skill lulus tanpa error.
+- [ ] Tidak ada tool tidak dikenal, permission `ADMIN`, atau referensi lokal yang hilang.
+- [ ] Skor kualitas skill memenuhi standar Grade A (>= 85).
+
 ## Examples
 - "/skill-validator Validasi seluruh file SKILL.md kustom sebelum disetujui untuk tim"

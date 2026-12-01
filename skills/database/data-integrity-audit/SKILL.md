@@ -42,5 +42,25 @@ Gunakan saat melakukan peninjauan keamanan/keandalan lapisan database atau menye
 ## Safety constraints
 - Audit dilakukan secara read-only; jangan mengubah atau menghapus data pengguna.
 
+## When NOT to use
+- Jangan gunakan untuk merancang tabel baru dari awal (gunakan `/database-design`).
+- Jangan gunakan untuk optimasi kecepatan query tanpa indikasi anomali integritas data (gunakan `/sql-optimization`).
+
+## Best Practices
+- Periksa konsistensi foreign key, constraint `NOT NULL`/`UNIQUE`/`CHECK`, transaksi atomik pada operasi multi-tabel, serta potensi orphan record.
+- Verifikasi penanganan konkurensi (race condition / lost update) pada counter, saldo, kuota, dan status transisi.
+
+## Anti-Patterns
+- Menjalankan query perbaikan data destruktif (`DELETE`/`UPDATE` massal) tanpa transaksi atau tanpa verifikasi kondisi `WHERE` yang presisi.
+- Mengandalkan validasi sisi klien saja untuk menjaga integritas relasional.
+
+## Performance Considerations
+- Pastikan indeks tersedia pada kolom foreign key dan kolom join yang dipakai saat audit agar pemeriksaan integritas tidak memicu full table scan berat.
+
+## Checklist
+- [ ] Relasi foreign key, constraint unik, dan aturan bisnis diverifikasi di level skema & query.
+- [ ] Operasi multi-langkah kritis dibungkus transaksi atomik.
+- [ ] Tidak ada celah race condition atau orphan record pada alur utama.
+
 ## Examples
 - "/data-integrity-audit Periksa transaksi transfer saldo dan foreign key di seluruh endpoint API"
