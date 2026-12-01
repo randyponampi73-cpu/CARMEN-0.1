@@ -1285,10 +1285,84 @@ export async function executePersistedStateMachineAsync(params: {
   }
 }
 
+export type VerificationGateStatus = 'PASS' | 'FAIL' | 'BLOCKED' | 'NOT_RUN' | 'NOT_APPLICABLE';
+
+export type VerificationGateCategory =
+  | 'typecheck'
+  | 'lint'
+  | 'dependency'
+  | 'syntax'
+  | 'unit_tests'
+  | 'integration_tests'
+  | 'build'
+  | 'runtime_health'
+  | 'browser_e2e'
+  | 'api_contract'
+  | 'database_integrity'
+  | 'security_regression';
+
+export interface VerificationGateCheck {
+  name: string;
+  category: VerificationGateCategory;
+  status: VerificationGateStatus;
+  required?: boolean;
+  command?: string;
+  exitCode?: number | null;
+  detail?: string;
+}
+
+export interface VerificationGateSummary {
+  overallStatus: VerificationGateStatus;
+  counts: Record<VerificationGateStatus, number>;
+  blockingReasons: string[];
+}
+
+export function summarizeVerificationGates(gates: VerificationGateCheck[]): VerificationGateSummary {
+  const counts: Record<VerificationGateStatus, number> = {
+    PASS: 0,
+    FAIL: 0,
+    BLOCKED: 0,
+    NOT_RUN: 0,
+    NOT_APPLICABLE: 0,
+  };
+  const blockingReasons: string[] = [];
+
+  for (const g of gates) {
+    counts[g.status] = (counts[g.status] || 0) + 1;
+    const isRequired = g.required !== false;
+    if (g.status === 'FAIL') {
+      blockingReasons.push(`Gate "${g.name}" (${g.category}) FAIL${g.detail ? `: ${g.detail}` : ''}`);
+    } else if (g.status === 'BLOCKED' && isRequired) {
+      blockingReasons.push(`Gate "${g.name}" (${g.category}) BLOCKED${g.detail ? `: ${g.detail}` : ''}`);
+    } else if (g.status === 'NOT_RUN' && isRequired) {
+      blockingReasons.push(`Gate wajib "${g.name}" (${g.category}) NOT_RUN (tidak boleh dianggap PASS).`);
+    }
+  }
+
+  let overallStatus: VerificationGateStatus = 'NOT_APPLICABLE';
+  if (counts.FAIL > 0) {
+    overallStatus = 'FAIL';
+  } else if (blockingReasons.some((r) => r.includes('BLOCKED'))) {
+    overallStatus = 'BLOCKED';
+  } else if (blockingReasons.some((r) => r.includes('NOT_RUN'))) {
+    overallStatus = 'NOT_RUN';
+  } else if (counts.PASS > 0) {
+    overallStatus = 'PASS';
+  } else if (counts.NOT_RUN > 0) {
+    overallStatus = 'NOT_RUN';
+  } else if (counts.BLOCKED > 0) {
+    overallStatus = 'BLOCKED';
+  }
+
+  return { overallStatus, counts, blockingReasons };
+}
+
 export interface WorkflowTaskVerificationReport {
   changedFiles: string[];
   build: { executed: boolean; passed: boolean };
   tests: { executed: boolean; passed: boolean };
+  gates?: VerificationGateCheck[];
+  overallGateStatus?: VerificationGateStatus;
   acceptanceCriteria: Array<{ criterion: string; met: boolean; evidence?: string }>;
   verificationEvidence: string[];
   failureReasons: string[];
@@ -1343,7 +1417,8 @@ function classifyWorkflowTaskKind(task: PersistedWorkflowTask): 'docs_or_plannin
 
 /**
  * Evaluates structured verification evidence for a workflow task outcome so "no exception"
- * is never equated with verified completion on code/test/build tasks.
+ * is never equated with verified completion on code/test/build tasks, and BLOCKED/NOT_RUN gates
+ * are NEVER silently promoted to PASS.
  */
 export function evaluateTaskVerification(
   task: PersistedWorkflowTask,
@@ -1375,15 +1450,51 @@ export function evaluateTaskVerification(
     failureReasons.push('Verifikasi pengujian gagal.');
   }
 
+  // Synthesize canonical 5-state verification gates when caller didn't supply explicit gates
+  const effectiveGates: VerificationGateCheck[] =
+    Array.isArray(normalizedReport.gates) && normalizedReport.gates.length > 0
+      ? normalizedReport.gates
+      : [
+          {
+            name: 'build',
+            category: 'build',
+            status: normalizedReport.build.executed
+              ? normalizedReport.build.passed
+                ? 'PASS'
+                : 'FAIL'
+              : 'NOT_RUN',
+            required: false,
+          },
+          {
+            name: 'tests',
+            category: 'unit_tests',
+            status: normalizedReport.tests.executed
+              ? normalizedReport.tests.passed
+                ? 'PASS'
+                : 'FAIL'
+              : 'NOT_RUN',
+            required: false,
+          },
+        ];
+
+  const gateSummary = summarizeVerificationGates(effectiveGates);
+  for (const reason of gateSummary.blockingReasons) {
+    if (!failureReasons.includes(reason)) {
+      failureReasons.push(reason);
+    }
+  }
+
   const kind = classifyWorkflowTaskKind(task);
   if (requireStructuredVerification && outcome.ok) {
+    const hasExplicitGatePass = Array.isArray(normalizedReport.gates) && normalizedReport.gates.some((g) => g.status === 'PASS');
     const hasVerificationPass =
       (normalizedReport.build.executed && normalizedReport.build.passed) ||
       (normalizedReport.tests.executed && normalizedReport.tests.passed) ||
+      hasExplicitGatePass ||
       normalizedReport.verificationEvidence.length > 0;
 
     if (kind === 'qa_or_test') {
-      if (!(normalizedReport.tests.executed && normalizedReport.tests.passed) && normalizedReport.verificationEvidence.length === 0) {
+      if (!(normalizedReport.tests.executed && normalizedReport.tests.passed) && !hasExplicitGatePass && normalizedReport.verificationEvidence.length === 0) {
         failureReasons.push('Tugas pengujian/QA wajib menyertakan bukti eksekusi pengujian yang lolos.');
       }
     } else if (kind === 'build_or_release') {
@@ -1401,6 +1512,8 @@ export function evaluateTaskVerification(
 
   const finalReport: WorkflowTaskVerificationReport = {
     ...normalizedReport,
+    gates: effectiveGates,
+    overallGateStatus: gateSummary.overallStatus,
     failureReasons,
   };
   return {

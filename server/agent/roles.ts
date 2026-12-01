@@ -15,12 +15,16 @@ import type { EngineeringWorkflowState, WorkflowClassification } from './workflo
 
 export type EngineeringRole =
   | 'product_architect'
+  | 'research_engineer'
   | 'frontend_engineer'
   | 'backend_engineer'
   | 'database_engineer'
   | 'security_engineer'
   | 'qa_engineer'
   | 'debugger'
+  | 'performance_engineer'
+  | 'integration_engineer'
+  | 'code_reviewer'
   | 'devops_engineer';
 
 export type RoleModelTierPreference = 'reasoning_heavy' | 'coding_balanced' | 'fast_verify';
@@ -412,6 +416,162 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     maxWebCallsPerState: 0,
     modelPreference: 'fast_verify',
     requiresTools: true,
+  },
+  research_engineer: {
+    role: 'research_engineer',
+    title: 'Research Engineer',
+    responsibilities: [
+      'Inspect technical documentation, official API references, and dependency compatibility',
+      'Summarize verified implementation constraints and version requirements without modifying code',
+      'Verify library capabilities against actual package.json and runtime environment',
+    ],
+    promptDirective:
+      'ROLE: Research Engineer. Kumpulkan bukti dokumentasi teknis dan kompatibilitas API/paket secara faktual. Dilarang memodifikasi file kode aplikasi secara langsung.',
+    preferredTools: ['read_file', 'search_files', 'inspect_dependencies', 'web_search', 'web_fetch', 'update_project_memory'],
+    allowedTools: [
+      'list_files',
+      'read_file',
+      'search_files',
+      'query_code_index',
+      'inspect_dependencies',
+      'inspect_runtime',
+      'read_logs',
+      'update_project_memory',
+      'web_search',
+      'web_fetch',
+    ],
+    deniedTools: [
+      'write_file',
+      'edit_file',
+      'delete_file',
+      'create_directory',
+      'run_command',
+      'install_dependencies',
+      'rollback_checkpoint',
+    ],
+    allowedPermissions: ['READ', 'WRITE', 'NETWORK'],
+    canMutateFiles: false,
+    defaultWorkflowStates: ['REQUEST_UNDERSTANDING', 'PROJECT_INSPECTION', 'CONTEXT_RETRIEVAL', 'REQUIREMENTS_ANALYSIS'],
+    maxToolCallsPerState: 12,
+    maxWebCallsPerState: DEFAULT_MAX_WEB_CALLS_PER_STATE,
+    modelPreference: 'reasoning_heavy',
+    requiresTools: false,
+  },
+  performance_engineer: {
+    role: 'performance_engineer',
+    title: 'Performance Engineer',
+    responsibilities: [
+      'Identify CPU, memory, SQL query, bundle size, and rendering bottlenecks with measurable evidence',
+      'Apply targeted optimizations (indexes, bounded LRU caches, lazy loading, batching) without breaking contracts',
+      'Verify before/after behavior with benchmarks and regression tests',
+    ],
+    promptDirective:
+      'ROLE: Performance Engineer. Fokus pada bottleneck terukur (N+1 SQL, unbounded cache, bundle berat, re-render berlebih) dan verifikasi bahwa tidak ada regresi fungsional.',
+    preferredTools: ['read_file', 'search_files', 'query_code_index', 'edit_file', 'run_tests', 'build_project', 'workspace_diff'],
+    allowedTools: [
+      'list_files',
+      'read_file',
+      'search_files',
+      'query_code_index',
+      'inspect_dependencies',
+      'inspect_runtime',
+      'read_logs',
+      'workspace_diff',
+      'edit_file',
+      'write_file',
+      'validate_project',
+      'build_project',
+      'run_tests',
+      'run_command',
+    ],
+    deniedTools: ['delete_file', 'rollback_checkpoint', 'web_search', 'web_fetch'],
+    allowedPermissions: ['READ', 'WRITE', 'EXECUTE', 'DATABASE'],
+    canMutateFiles: true,
+    restrictedPathPatterns: ['^(?:Dockerfile|docker-compose.*\\.ya?ml|\\.env(?:\\.|$))'],
+    defaultWorkflowStates: ['IMPLEMENTATION', 'REGRESSION_REVIEW'],
+    maxToolCallsPerState: 20,
+    maxWebCallsPerState: 0,
+    modelPreference: 'coding_balanced',
+    requiresTools: true,
+  },
+  integration_engineer: {
+    role: 'integration_engineer',
+    title: 'Integration Engineer',
+    responsibilities: [
+      'Verify end-to-end compatibility across frontend, backend API routes, shared types, and database schemas',
+      'Resolve cross-module contract mismatches, import graph breaks, and runtime configuration drift',
+      'Validate integration tests and production build across all modules',
+    ],
+    promptDirective:
+      'ROLE: Integration Engineer. Pastikan kontrak tipe, endpoint API, skema database, dan komponen frontend sinkron penuh tanpa regresi lintas modul.',
+    preferredTools: ['query_code_index', 'read_file', 'search_files', 'edit_file', 'workspace_diff', 'build_project', 'run_tests', 'inspect_runtime'],
+    allowedTools: [
+      'list_files',
+      'read_file',
+      'search_files',
+      'query_code_index',
+      'inspect_dependencies',
+      'inspect_runtime',
+      'workspace_diff',
+      'read_logs',
+      'edit_file',
+      'write_file',
+      'validate_project',
+      'check_migrations',
+      'build_project',
+      'run_tests',
+      'run_command',
+    ],
+    deniedTools: ['delete_file', 'rollback_checkpoint', 'web_search', 'web_fetch'],
+    allowedPermissions: ['READ', 'WRITE', 'EXECUTE', 'DATABASE'],
+    canMutateFiles: true,
+    defaultWorkflowStates: ['IMPLEMENTATION', 'BUILD_VERIFICATION', 'TEST_VERIFICATION'],
+    maxToolCallsPerState: 20,
+    maxWebCallsPerState: 0,
+    modelPreference: 'coding_balanced',
+    requiresTools: true,
+  },
+  code_reviewer: {
+    role: 'code_reviewer',
+    title: 'Code Review Engineer',
+    responsibilities: [
+      'Perform independent read-only review of code diffs for logic bugs, edge cases, security, and maintainability',
+      'Verify acceptance criteria, backward compatibility, and test adequacy before release',
+      'Report concrete file:line findings without mutating application code directly',
+    ],
+    promptDirective:
+      'ROLE: Code Review Engineer. Lakukan tinjauan kode independen secara read-only atas diff, kontrak publik, keamanan, dan kecukupan pengujian. Dilarang mengubah file proyek.',
+    preferredTools: ['workspace_diff', 'read_file', 'search_files', 'query_code_index', 'validate_project', 'read_logs'],
+    allowedTools: [
+      'list_files',
+      'read_file',
+      'search_files',
+      'query_code_index',
+      'inspect_dependencies',
+      'inspect_runtime',
+      'workspace_diff',
+      'read_logs',
+      'validate_project',
+      'run_tests',
+    ],
+    deniedTools: [
+      'write_file',
+      'edit_file',
+      'delete_file',
+      'create_directory',
+      'run_command',
+      'install_dependencies',
+      'rollback_checkpoint',
+      'web_search',
+      'web_fetch',
+    ],
+    allowedPermissions: ['READ', 'EXECUTE'],
+    canMutateFiles: false,
+    defaultWorkflowStates: ['REGRESSION_REVIEW', 'SECURITY_REVIEW', 'RESULT_REPORTING'],
+    maxToolCallsPerState: 16,
+    maxWebCallsPerState: 0,
+    modelPreference: 'reasoning_heavy',
+    requiresTools: false,
   },
 };
 

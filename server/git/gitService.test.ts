@@ -362,3 +362,23 @@ test('Preview runtime bridge injects nonce-authenticated Visual Element Inspecto
   assert.ok(injected.includes('carmen-preview-element-selected'), 'Must post selected element payload');
   assert.ok(injected.includes('nonce_abc123def456'), 'Must bind inspector messages to bridgeNonce');
 });
+
+test('Pre-commit reviewProjectGitChangesAsync reports diff stats, conflict markers, regression importers, and security alerts', async () => {
+  const { reviewProjectGitChangesAsync } = await import('./gitService');
+  const { projectId } = createUserAndProject('git_review_unit');
+  seedFile(projectId, 'src/utils.ts', 'export const fmt = (n: number) => String(n);\n');
+  seedFile(projectId, 'src/index.ts', 'import { fmt } from "./utils";\nconsole.log(fmt(1));\n');
+  await ensureProjectGitRepoAsync(projectId);
+  await commitProjectChangesAsync({ projectId, message: 'base commit' });
+
+  seedFile(projectId, 'src/utils.ts', 'export const fmt = (n: number) => `$${n}`;\n');
+  seedFile(projectId, 'src/unsafe.ts', 'const html = el.innerHTML = userInput;\n');
+  const review = await reviewProjectGitChangesAsync(projectId);
+
+  assert.equal(review.totalChangedFiles, 2);
+  assert.ok(review.addedLines >= 1);
+  assert.ok(review.potentialRegressions.some((r) => r.includes('src/index.ts')));
+  assert.ok(review.securityImplications.some((s) => /XSS|innerHTML/i.test(s)));
+  assert.equal(review.mergeConflictFiles.length, 0);
+  assert.ok(review.suggestedCommitMessage.startsWith('feat'));
+});

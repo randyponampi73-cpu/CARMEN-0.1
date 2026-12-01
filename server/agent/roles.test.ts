@@ -85,7 +85,7 @@ test.after(() => {
 
 test('3.2 Role catalog integrity: all allowed/denied tools are canonical, disjoint, and JSON-safe', () => {
   const roles = listEngineeringRoles();
-  assert.equal(roles.length, 8);
+  assert.equal(roles.length, 12);
 
   for (const spec of roles) {
     assert.ok(spec.allowedTools.length > 0, `${spec.role} must declare allowedTools`);
@@ -106,6 +106,28 @@ test('3.2 Role catalog integrity: all allowed/denied tools are canonical, disjoi
   const serialized = JSON.stringify(roles);
   assert.equal(serialized.includes('{}'), false, 'Role specs must serialize cleanly without empty RegExp objects');
   assert.equal(ENGINEERING_ROLES.product_architect.canMutateFiles, false);
+  assert.equal(ENGINEERING_ROLES.research_engineer.canMutateFiles, false);
+  assert.equal(ENGINEERING_ROLES.code_reviewer.canMutateFiles, false);
+  assert.equal(ENGINEERING_ROLES.performance_engineer.canMutateFiles, true);
+  assert.equal(ENGINEERING_ROLES.integration_engineer.canMutateFiles, true);
+
+  // Verify independent read-only enforcement on code_reviewer and research_engineer
+  assert.equal(
+    authorizeRoleToolCall({ role: 'code_reviewer', toolName: 'write_file', state: 'REGRESSION_REVIEW', args: { path: 'src/App.tsx' } }).allowed,
+    false
+  );
+  assert.equal(
+    authorizeRoleToolCall({ role: 'code_reviewer', toolName: 'workspace_diff', state: 'REGRESSION_REVIEW' }).allowed,
+    true
+  );
+  assert.equal(
+    authorizeRoleToolCall({ role: 'research_engineer', toolName: 'edit_file', state: 'CONTEXT_RETRIEVAL', args: { path: 'server.ts' } }).allowed,
+    false
+  );
+  assert.equal(
+    authorizeRoleToolCall({ role: 'research_engineer', toolName: 'web_search', state: 'CONTEXT_RETRIEVAL' }).allowed,
+    true
+  );
 });
 
 test('3.2 Fail-closed role authorization enforces tool allowlists, read-only states, domain path guardrails, and ownedFiles scope', () => {

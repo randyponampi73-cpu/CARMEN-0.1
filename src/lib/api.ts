@@ -628,6 +628,19 @@ export const api = {
     request<{ diff: string; truncated: boolean }>(
       `/api/projects/${encodeURIComponent(projectId)}/git/diff${filePath ? `?path=${encodeURIComponent(filePath)}` : ''}`
     ),
+  getGitReview: (projectId: string) =>
+    request<{
+      branch: string;
+      totalChangedFiles: number;
+      changedFiles: { added: string[]; modified: string[]; untracked: string[]; deleted: string[]; conflicted: string[] };
+      addedLines: number;
+      deletedLines: number;
+      mergeConflictFiles: string[];
+      functionalSummary: string[];
+      potentialRegressions: string[];
+      securityImplications: string[];
+      suggestedCommitMessage: string;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/git/review`),
   getGitLog: (projectId: string, limit = 30) =>
     request<{ commits: GitCommitSummary[] }>(
       `/api/projects/${encodeURIComponent(projectId)}/git/log?limit=${Math.max(1, Math.min(100, limit))}`

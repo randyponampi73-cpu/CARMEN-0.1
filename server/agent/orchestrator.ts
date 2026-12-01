@@ -199,7 +199,7 @@ export function resolveProviderAgentPolicy(
     maxAutoFixCycles?: number;
   }
 ): ProviderAgentPolicy {
-  const isUnrestrictedLocal = provider === 'ollama';
+  const isUnrestrictedLocal = provider === 'ollama' || provider === 'lmstudio';
   if (isUnrestrictedLocal) {
     return {
       isUnrestrictedLocal: true,

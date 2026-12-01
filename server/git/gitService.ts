@@ -711,6 +711,176 @@ export async function getProjectGitDiffAsync(projectId: string, targetPath?: str
   };
 }
 
+export interface GitChangeReviewSummary {
+  branch: string;
+  totalChangedFiles: number;
+  changedFiles: {
+    added: string[];
+    modified: string[];
+    untracked: string[];
+    deleted: string[];
+    conflicted: string[];
+  };
+  addedLines: number;
+  deletedLines: number;
+  mergeConflictFiles: string[];
+  functionalSummary: string[];
+  potentialRegressions: string[];
+  securityImplications: string[];
+  suggestedCommitMessage: string;
+}
+
+const CONFLICT_MARKER_RE = /^(?:<<<<<<<\s|=======\s*$|>>>>>>>\s)/m;
+const DIFF_SECURITY_CHECKS: Array<{ label: string; pattern: RegExp }> = [
+  { label: 'Potensi secret/API key hardcoded pada baris baru', pattern: /(?:sk-(?:ant|proj|live)-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|BEGIN (?:RSA|EC|OPENSSH) PRIVATE KEY)/ },
+  { label: 'Penggunaan eval() atau new Function() terdeteksi pada diff', pattern: /\b(?:eval\s*\(|new\s+Function\s*\()/ },
+  { label: 'Sink HTML raw (dangerouslySetInnerHTML / innerHTML =) perlu sanitasi XSS', pattern: /(?:dangerouslySetInnerHTML|\.innerHTML\s*=)/ },
+  { label: 'Potensi interpolasi SQL langsung di dalam query', pattern: /\.(?:prepare|exec|query)\s*\(\s*`[^`]*\$\{/ },
+  { label: 'Wildcard CORS (Access-Control-Allow-Origin: *) terdeteksi', pattern: /Access-Control-Allow-Origin['"\s:,]+\*/i },
+];
+
+/**
+ * Generates a deterministic pre-commit engineering change review summary:
+ * files changed, line delta, merge conflict markers, AST reverse-dependency regression hints,
+ * diff security implications, and a conventional commit message suggestion.
+ */
+export async function reviewProjectGitChangesAsync(projectId: string): Promise<GitChangeReviewSummary> {
+  const status = await getProjectGitStatusAsync(projectId);
+  const { diff } = await getProjectGitDiffAsync(projectId);
+  const allChanged = Array.from(
+    new Set([...status.added, ...status.modified, ...status.untracked, ...status.deleted, ...status.conflicted])
+  );
+
+  let addedLines = 0;
+  let deletedLines = 0;
+  const addedContentLines: string[] = [];
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('+++') || line.startsWith('---')) continue;
+    if (line.startsWith('+')) {
+      addedLines += 1;
+      addedContentLines.push(line.slice(1));
+    } else if (line.startsWith('-')) {
+      deletedLines += 1;
+    }
+  }
+
+  // Inspect project files from DB for merge conflict markers & AST dependency impact
+  const projectRows = await asyncDb.all<{ path: string; content: string }>(
+    'SELECT path, content FROM project_files WHERE project_id = ?',
+    projectId
+  );
+  const fileMap = new Map(projectRows.map((r) => [r.path, r.content]));
+  const mergeConflictSet = new Set<string>(status.conflicted);
+  for (const f of allChanged) {
+    const content = fileMap.get(f);
+    if (content && CONFLICT_MARKER_RE.test(content)) {
+      mergeConflictSet.add(f);
+    }
+  }
+  const mergeConflictFiles = Array.from(mergeConflictSet);
+
+  // Categorize functional areas touched
+  const areaCounts = {
+    frontend: 0,
+    backend: 0,
+    database: 0,
+    tests: 0,
+    config: 0,
+    docs: 0,
+  };
+  for (const f of allChanged) {
+    const lower = f.toLowerCase();
+    if (/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(lower)) areaCounts.tests += 1;
+    else if (lower.endsWith('.sql') || lower.includes('migration') || lower.includes('schema')) areaCounts.database += 1;
+    else if (lower.endsWith('.md')) areaCounts.docs += 1;
+    else if (/^(?:package\.json|tsconfig\.json|\.env|dockerfile|docker-compose|vite\.config|eslint)/i.test(lower)) areaCounts.config += 1;
+    else if (lower.startsWith('server/') || lower === 'server.ts' || lower === 'server.js' || lower.startsWith('api/')) areaCounts.backend += 1;
+    else areaCounts.frontend += 1;
+  }
+
+  const functionalSummary: string[] = [];
+  if (areaCounts.backend > 0) functionalSummary.push(`Backend/API (${areaCounts.backend} file)`);
+  if (areaCounts.frontend > 0) functionalSummary.push(`Frontend/UI (${areaCounts.frontend} file)`);
+  if (areaCounts.database > 0) functionalSummary.push(`Database/Schema (${areaCounts.database} file)`);
+  if (areaCounts.tests > 0) functionalSummary.push(`Tests (${areaCounts.tests} file)`);
+  if (areaCounts.config > 0) functionalSummary.push(`Konfigurasi/Build (${areaCounts.config} file)`);
+  if (areaCounts.docs > 0) functionalSummary.push(`Dokumentasi (${areaCounts.docs} file)`);
+  if (functionalSummary.length === 0) functionalSummary.push('Tidak ada perubahan belum di-commit.');
+
+  // Detect potential regressions via reverse import references across project files
+  const potentialRegressions: string[] = [];
+  const changedSet = new Set(allChanged);
+  for (const changedPath of allChanged) {
+    if (!/\.[cm]?[jt]sx?$/.test(changedPath) || /\.(?:test|spec)\./.test(changedPath)) continue;
+    const stem = changedPath.replace(/\.[^.]+$/, '').split('/').pop() || '';
+    if (stem.length < 3) continue;
+    const importers: string[] = [];
+    for (const [otherPath, otherContent] of fileMap.entries()) {
+      if (otherPath === changedPath || changedSet.has(otherPath)) continue;
+      if (new RegExp(`from\\s+['"][^'"]*/${stem}(?:\\.[cm]?[jt]sx?)?['"]`).test(otherContent)) {
+        importers.push(otherPath);
+      }
+    }
+    if (importers.length > 0) {
+      potentialRegressions.push(
+        `Perubahan pada ${changedPath} dipakai oleh ${importers.length} file lain (${importers.slice(0, 4).join(', ')}). Jalankan uji regresi.`
+      );
+    }
+  }
+  if (areaCounts.database > 0) {
+    potentialRegressions.push('Perubahan skema/migrasi database terdeteksi — verifikasi kompatibilitas data eksisting & idempotensi migrasi.');
+  }
+  if (mergeConflictFiles.length > 0) {
+    potentialRegressions.unshift(`Konflik merge aktif terdeteksi pada: ${mergeConflictFiles.join(', ')}. Selesaikan sebelum commit.`);
+  }
+
+  // Scan added lines & untracked files for security implications
+  const securityImplications: string[] = [];
+  const addedBlob = addedContentLines.join('\n');
+  const untrackedBlob = status.untracked
+    .map((u) => fileMap.get(u) || '')
+    .join('\n');
+  const combinedInspect = `${addedBlob}\n${untrackedBlob}`;
+  for (const check of DIFF_SECURITY_CHECKS) {
+    if (check.pattern.test(combinedInspect)) {
+      securityImplications.push(check.label);
+    }
+  }
+
+  const scopes: string[] = [];
+  if (areaCounts.backend > 0) scopes.push('backend');
+  if (areaCounts.frontend > 0) scopes.push('ui');
+  if (areaCounts.database > 0) scopes.push('db');
+  if (areaCounts.tests > 0) scopes.push('test');
+  if (areaCounts.config > 0) scopes.push('config');
+  if (areaCounts.docs > 0 && scopes.length === 0) scopes.push('docs');
+  const scopePart = scopes.length > 0 ? `(${scopes.slice(0, 3).join(',')})` : '';
+  const commitPrefix = areaCounts.tests > 0 && scopes.length === 1 ? 'test' : areaCounts.docs > 0 && scopes.length === 1 ? 'docs' : 'feat';
+  const suggestedCommitMessage =
+    allChanged.length === 0
+      ? 'chore: no pending changes'
+      : `${commitPrefix}${scopePart}: update ${allChanged.slice(0, 3).join(', ')}${allChanged.length > 3 ? ` (+${allChanged.length - 3} files)` : ''}`;
+
+  return {
+    branch: status.branch,
+    totalChangedFiles: allChanged.length,
+    changedFiles: {
+      added: status.added,
+      modified: status.modified,
+      untracked: status.untracked,
+      deleted: status.deleted,
+      conflicted: status.conflicted,
+    },
+    addedLines,
+    deletedLines,
+    mergeConflictFiles,
+    functionalSummary,
+    potentialRegressions,
+    securityImplications,
+    suggestedCommitMessage,
+  };
+}
+
 export async function getProjectGitLogAsync(projectId: string, limit = 30): Promise<GitCommitSummary[]> {
   const workspaceDir = await ensureProjectGitRepoAsync(projectId);
   const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));

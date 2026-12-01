@@ -67,6 +67,7 @@ import {
   importGitHubRepositoryAsync,
   pullProjectFromGitHubAsync,
   pushProjectToGitHubAsync,
+  reviewProjectGitChangesAsync,
   rollbackProjectToCommitAsync,
   saveUserGitHubTokenAsync,
 } from './server/git/gitService';
@@ -4479,6 +4480,15 @@ app.get('/api/projects/:id/git/diff', requireAuth, requireProjectOwner, asyncHan
     return res.json(result);
   } catch (err) {
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal membaca diff Git.' });
+  }
+}));
+
+app.get('/api/projects/:id/git/review', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  try {
+    const summary = await reviewProjectGitChangesAsync(req.params.id);
+    return res.json(summary);
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal membuat ringkasan tinjauan perubahan Git.' });
   }
 }));
 

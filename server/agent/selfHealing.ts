@@ -7,7 +7,11 @@ export type FailureCategory =
   | 'runtime'
   | 'test_assertion'
   | 'schema'
+  | 'migration'
   | 'dependency'
+  | 'import_resolution'
+  | 'lint'
+  | 'http_contract'
   | 'build'
   | 'unknown';
 
@@ -21,14 +25,65 @@ export interface FailureDiagnosis {
   rootCauseHint: string;
 }
 
+export interface VerificationErrorDelta {
+  beforeCount: number;
+  afterCount: number;
+  improved: boolean;
+  regressed: boolean;
+  unchanged: boolean;
+  resolvedSignatures: string[];
+  newSignatures: string[];
+}
+
+export function extractErrorSignatures(output: string): string[] {
+  const lines = String(output || '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) =>
+      /(?:error\s+TS\d+:|SyntaxError:|TypeError:|ReferenceError:|AssertionError|ERR_ASSERTION|ERR_MODULE_NOT_FOUND|SQLITE_ERROR|not ok \d+|Cannot find module|HTTP\s+[45]\d\d)/i.test(
+        l
+      )
+    );
+  return Array.from(new Set(lines.map((l) => l.slice(0, 180))));
+}
+
+export function compareVerificationDelta(beforeOutput: string, afterOutput: string): VerificationErrorDelta {
+  const before = extractErrorSignatures(beforeOutput);
+  const after = extractErrorSignatures(afterOutput);
+  const beforeSet = new Set(before);
+  const afterSet = new Set(after);
+  const resolvedSignatures = before.filter((s) => !afterSet.has(s));
+  const newSignatures = after.filter((s) => !beforeSet.has(s));
+  return {
+    beforeCount: before.length,
+    afterCount: after.length,
+    improved: after.length < before.length,
+    regressed: after.length > before.length || (after.length === before.length && newSignatures.length > 0 && resolvedSignatures.length === 0),
+    unchanged: after.length === before.length && newSignatures.length === 0 && resolvedSignatures.length === 0,
+    resolvedSignatures,
+    newSignatures,
+  };
+}
+
 export function classifyFailureCategory(errorOutput: string): FailureCategory {
   const text = String(errorOutput || '');
   if (/\bSyntaxError\b|Unexpected token|Unterminated string/i.test(text)) return 'syntax';
   if (/\berror\s+TS\d+:|Type ['"].*is not assignable/i.test(text)) return 'type';
+  if (/\bmigration\b.*(?:failed|error|conflict)|duplicate column name|already exists.*migration/i.test(text)) {
+    return 'migration';
+  }
   if (/\bSQLITE_ERROR\b|\bschema\.sql\b|no such table|no such column|UNIQUE constraint|FOREIGN KEY constraint/i.test(text)) {
     return 'schema';
   }
-  if (/\bERR_MODULE_NOT_FOUND\b|Cannot find (?:module|package)|Could not resolve/i.test(text)) return 'dependency';
+  if (/\bERR_MODULE_NOT_FOUND\b|Failed to resolve import|Cannot resolve ['"]\.{1,2}\//i.test(text)) {
+    return 'import_resolution';
+  }
+  if (/Cannot find (?:module|package)|Could not resolve|ERESOLVE|peer dep/i.test(text)) return 'dependency';
+  if (/\beslint\b|@\w+\/[\w-]+|no-unused-vars|preserve-caught-error/i.test(text)) return 'lint';
+  if (/\bHTTP\s+[45]\d\d\b|status\s+(?:400|401|403|404|422|500|502|503)|ECONNREFUSED/i.test(text) && !/\bAssertionError\b/i.test(text)) {
+    return 'http_contract';
+  }
   if (/\bERR_ASSERTION\b|\bAssertionError\b|\bnot ok \d+\b|Expected .* to (?:equal|be|match)/i.test(text)) {
     return 'test_assertion';
   }
@@ -114,7 +169,11 @@ export function diagnoseFailure(
     syntax: 'Periksa tanda kurung, titik koma, string literal, atau sintaks ESM pada file dan baris yang dilaporkan.',
     type: 'Periksa ketidakcocokan tipe TypeScript/kontrak antarmuka antara caller dan callee.',
     schema: 'Periksa definisi tabel/kolom pada schema.sql dan kesesuaian nama kolom pada query SQL.',
-    dependency: 'Periksa path impor relatif (termasuk ekstensi ESM) atau pastikan paket tercantum di package.json.',
+    migration: 'Pastikan migrasi idempoten (IF NOT EXISTS / cek kolom eksisting) dan tidak mengulang ALTER yang sudah diterapkan.',
+    dependency: 'Pastikan paket tercantum di package.json, versi peer dependency cocok, dan tersedia di runtime.',
+    import_resolution: 'Periksa path impor relatif, nama ekspor, dan kesesuaian huruf besar/kecil file target.',
+    lint: 'Perbaiki pelanggaran aturan ESLint (unused vars, preserve-caught-error, hook deps) tanpa menonaktifkan aturan secara global.',
+    http_contract: 'Periksa status HTTP, path endpoint, middleware auth/CSRF, dan format payload antara frontend dan backend.',
     test_assertion: 'Bandingkan nilai aktual vs ekspektasi pada assertion uji untuk menemukan logika bisnis yang menyimpang.',
     runtime: 'Periksa null/undefined guard, urutan inisialisasi, atau argumen fungsi pada stack trace.',
     build: 'Periksa konfigurasi bundler/entry point dan impor yang tidak valid saat kompilasi.',
@@ -155,7 +214,9 @@ export interface SelfHealingCycleResult {
   healed: boolean;
   rolledBack: boolean;
   regressionFailed: boolean;
+  skippedRepeatedSignature?: boolean;
   diagnosis: FailureDiagnosis;
+  delta?: VerificationErrorDelta;
   fixSummary: string;
   targetedOutput: string;
   regressionOutput: string;
@@ -165,11 +226,12 @@ export interface SelfHealingCycleResult {
  * Controlled self-healing pipeline (Phase 6):
  * 1. Capture pre-fix workspace snapshot.
  * 2. Diagnose failing component & inspect relevant source code.
- * 3. Apply minimal targeted fix.
- * 4. Run targeted verification.
- * 5. Run regression verification.
- * 6. Preserve the fix ONLY if both targeted and regression checks pass; otherwise rollback cleanly.
- * 7. Record verified/unverified repair telemetry into project architecture memory.
+ * 3. Detect repeated identical ineffective repair signatures.
+ * 4. Apply minimal targeted fix.
+ * 5. Run targeted verification & compare before/after error delta.
+ * 6. Run regression verification.
+ * 7. Preserve the fix ONLY if both targeted and regression checks pass; otherwise rollback cleanly.
+ * 8. Record verified/unverified repair telemetry into project architecture memory.
  */
 export async function executeSelfHealingCycle(params: {
   projectId: string;
@@ -179,6 +241,7 @@ export async function executeSelfHealingCycle(params: {
   applyMinimalFix: (diagnosis: FailureDiagnosis) => Promise<{ applied: boolean; rootCause: string; fixSummary: string }>;
   runTargetedVerification: () => Promise<SelfHealingVerificationResult>;
   runRegressionVerification: () => Promise<SelfHealingVerificationResult>;
+  attemptedSignatures?: Set<string>;
   activeSecrets?: string[];
 }): Promise<SelfHealingCycleResult> {
   const {
@@ -189,11 +252,26 @@ export async function executeSelfHealingCycle(params: {
     applyMinimalFix,
     runTargetedVerification,
     runRegressionVerification,
+    attemptedSignatures,
     activeSecrets = [],
   } = params;
 
   const preFixSnapshot = await captureSnapshot();
   const diagnosis = diagnoseFailure(errorOutput, preFixSnapshot);
+  const sigKey = `${diagnosis.category}::${diagnosis.failingFile || 'unknown'}::${diagnosis.errorSignature}`;
+  if (attemptedSignatures?.has(sigKey)) {
+    return {
+      healed: false,
+      rolledBack: false,
+      regressionFailed: false,
+      skippedRepeatedSignature: true,
+      diagnosis,
+      fixSummary: `Perbaikan dihentikan untuk menghindari pengulangan patch identik pada signature error yang sama (${diagnosis.category}).`,
+      targetedOutput: '',
+      regressionOutput: '',
+    };
+  }
+  attemptedSignatures?.add(sigKey);
 
   let fixResult: { applied: boolean; rootCause: string; fixSummary: string };
   try {
@@ -238,6 +316,7 @@ export async function executeSelfHealingCycle(params: {
   }
 
   const targeted = await runTargetedVerification();
+  const delta = compareVerificationDelta(errorOutput, targeted.output);
   if (!targeted.ok) {
     await restoreSnapshot(preFixSnapshot);
     await recordErrorFixAsync(
@@ -257,6 +336,7 @@ export async function executeSelfHealingCycle(params: {
       rolledBack: true,
       regressionFailed: false,
       diagnosis,
+      delta,
       fixSummary: fixResult.fixSummary,
       targetedOutput: scrubSecrets(targeted.output, activeSecrets),
       regressionOutput: '',
@@ -283,6 +363,7 @@ export async function executeSelfHealingCycle(params: {
       rolledBack: true,
       regressionFailed: true,
       diagnosis,
+      delta,
       fixSummary: fixResult.fixSummary,
       targetedOutput: scrubSecrets(targeted.output, activeSecrets),
       regressionOutput: scrubSecrets(regression.output, activeSecrets),
@@ -309,6 +390,7 @@ export async function executeSelfHealingCycle(params: {
     rolledBack: false,
     regressionFailed: false,
     diagnosis,
+    delta,
     fixSummary: fixResult.fixSummary,
     targetedOutput: scrubSecrets(targeted.output, activeSecrets),
     regressionOutput: scrubSecrets(regression.output, activeSecrets),

@@ -3,11 +3,24 @@ import type { ProviderErrorCode, ProviderType } from '../../src/types';
 import type { ProviderAdapterConfig } from '../providers/types';
 import type { TaskComplexity } from './planner';
 
+export type RoutingTaskIntent =
+  | 'planning'
+  | 'coding'
+  | 'debugging'
+  | 'code_review'
+  | 'vision'
+  | 'documentation'
+  | 'large_context';
+
 export interface RouteCandidate {
   adapterConfig: ProviderAdapterConfig;
   modelId: string;
   priority?: number;
   supportsTools?: boolean;
+  supportsVision?: boolean;
+  supportsStructuredOutput?: boolean;
+  supportsThinking?: boolean;
+  estimatedCostPerMillion?: number;
   maxContext?: number | 'unknown';
   reason?: string;
 }
@@ -248,10 +261,25 @@ export function buildOrderedFallbackChain(params: {
   candidates: RouteCandidate[];
   complexity: TaskComplexity;
   requireTools: boolean;
+  taskIntent?: RoutingTaskIntent;
+  requireVision?: boolean;
+  requireStructuredOutput?: boolean;
+  estimatedContextTokens?: number;
   health?: ProviderHealthMonitor;
   nowMs?: number;
 }): RouteCandidate[] {
-  const { primary, candidates, complexity, requireTools, health = providerHealthMonitor, nowMs = Date.now() } = params;
+  const {
+    primary,
+    candidates,
+    complexity,
+    requireTools,
+    taskIntent,
+    requireVision = false,
+    requireStructuredOutput = false,
+    estimatedContextTokens,
+    health = providerHealthMonitor,
+    nowMs = Date.now(),
+  } = params;
 
   const dedup = new Map<string, RouteCandidate>();
   const addCandidate = (c: RouteCandidate) => {
@@ -284,10 +312,37 @@ export function buildOrderedFallbackChain(params: {
       else if (c.supportsTools === false) score -= 250;
     }
 
-    // Prefer larger context windows for medium/high complexity full-stack tasks
+    // Vision requirement (screenshot/UI reference analysis)
+    if (requireVision || taskIntent === 'vision') {
+      if (c.supportsVision === true) score += 180;
+      else if (c.supportsVision === false) score -= 350;
+    }
+
+    // Structured output requirement
+    if (requireStructuredOutput) {
+      if (c.supportsStructuredOutput === true) score += 70;
+      else if (c.supportsStructuredOutput === false) score -= 120;
+    }
+
+    // Task-intent reasoning & context affinity (never overrides healthy explicit primary)
+    if ((taskIntent === 'planning' || taskIntent === 'debugging' || taskIntent === 'code_review') && c.supportsThinking === true) {
+      score += 65;
+    }
+
+    // Prefer larger context windows for medium/high complexity or explicit large-context tasks
     if (typeof c.maxContext === 'number') {
-      if (complexity === 'high' && c.maxContext >= 128_000) score += 80;
+      if (typeof estimatedContextTokens === 'number' && estimatedContextTokens > 0) {
+        if (c.maxContext >= estimatedContextTokens * 1.25) score += 110;
+        else if (c.maxContext < estimatedContextTokens) score -= 280;
+      }
+      if (taskIntent === 'large_context' && c.maxContext >= 128_000) score += 120;
+      else if (complexity === 'high' && c.maxContext >= 128_000) score += 80;
       else if (complexity === 'medium' && c.maxContext >= 64_000) score += 40;
+    }
+
+    // Mild cost-efficiency tie-breaker for lightweight documentation tasks
+    if (taskIntent === 'documentation' && typeof c.estimatedCostPerMillion === 'number' && c.estimatedCostPerMillion <= 2) {
+      score += 25;
     }
 
     // Penalize routes currently in active cooldown or with recent consecutive failures for THIS credential
@@ -308,6 +363,40 @@ export function buildOrderedFallbackChain(params: {
   };
 
   return all.sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
+}
+
+export interface OptimalRouteDecision {
+  selected: RouteCandidate;
+  orderedChain: RouteCandidate[];
+  usedPrimary: boolean;
+  reason: string;
+}
+
+/**
+ * Selects the optimal route for a specific engineering task intent while strictly respecting
+ * the user's explicit primary selection (and never silently swapping out a healthy local provider).
+ */
+export function selectOptimalRouteForTask(params: {
+  primary: RouteCandidate;
+  candidates: RouteCandidate[];
+  taskIntent: RoutingTaskIntent;
+  complexity: TaskComplexity;
+  requireTools: boolean;
+  requireVision?: boolean;
+  requireStructuredOutput?: boolean;
+  estimatedContextTokens?: number;
+  health?: ProviderHealthMonitor;
+  nowMs?: number;
+}): OptimalRouteDecision {
+  const orderedChain = buildOrderedFallbackChain(params);
+  const selected = orderedChain[0] ?? params.primary;
+  const primaryId = `${params.primary.adapterConfig.providerKeyId}::${params.primary.modelId}`;
+  const selectedId = `${selected.adapterConfig.providerKeyId}::${selected.modelId}`;
+  const usedPrimary = selectedId === primaryId;
+  const reason = usedPrimary
+    ? `Menggunakan model utama pilihan pengguna (${selected.adapterConfig.provider}/${selected.modelId}) untuk tugas ${params.taskIntent}.`
+    : `Model utama (${params.primary.adapterConfig.provider}/${params.primary.modelId}) sedang cooldown; beralih ke ${selected.adapterConfig.provider}/${selected.modelId} untuk tugas ${params.taskIntent}.`;
+  return { selected, orderedChain, usedPrimary, reason };
 }
 
 /**
