@@ -728,5 +728,101 @@ test('validateRawPreviewRequestUrl rejects all raw/encoded traversal on /preview
   }
 });
 
+test('CSRF origin & reverse-proxy normalization helpers enforce exact origins, rightmost hops, and anti-spoofing', async () => {
+  const {
+    evaluateCsrfOrigin,
+    extractTrustedProxyHeaderHop,
+    normalizeHostHeader,
+    normalizeHttpOrigin,
+    parseForwardedHeader,
+    resolveExplicitTrustedAppOrigins,
+  } = await import('./security');
+
+  // Default port stripping & invalid/wildcard rejection
+  assert.equal(normalizeHttpOrigin('https://my-space-3000.app.github.dev:443/api/projects'), 'https://my-space-3000.app.github.dev');
+  assert.equal(normalizeHttpOrigin('http://localhost:80/'), 'http://localhost');
+  assert.equal(normalizeHttpOrigin('*'), null);
+  assert.equal(normalizeHttpOrigin('null'), null);
+  assert.equal(normalizeHttpOrigin('javascript:alert(1)'), null);
+  assert.equal(normalizeHttpOrigin('https://user:pass@app.example.com'), null);
+
+  assert.equal(normalizeHostHeader('my-space-3000.app.github.dev:443', 'https')?.origin, 'https://my-space-3000.app.github.dev');
+  assert.equal(normalizeHostHeader('evil.com/path', 'https'), null);
+  assert.equal(normalizeHostHeader('user@evil.com', 'https'), null);
+  assert.equal(normalizeHostHeader('evil.com:99999', 'https'), null);
+
+  // Rightmost hop selection prevents client-prepended X-Forwarded-Host spoofing
+  assert.equal(extractTrustedProxyHeaderHop('evil.attacker.example, real-app.vercel.app', 1), 'real-app.vercel.app');
+  assert.deepEqual(
+    parseForwardedHeader('for=1.2.3.4;proto=http;host=evil.example, for=10.0.0.1;proto=https;host="cs-3000.app.github.dev:443"', 1),
+    { proto: 'https', host: 'cs-3000.app.github.dev:443' }
+  );
+
+  // Explicit trusted origins ignore wildcards '*' and auto-detect platform envs
+  const explicit = resolveExplicitTrustedAppOrigins(
+    {
+      CARMEN_TRUSTED_ORIGINS: '*, https://carmen.mycompany.com:443, invalid-origin',
+      APP_URL: 'https://ais-dev-abc123.us-west1.run.app',
+      CARMEN_DOMAIN: 'studio.example.org',
+      CODESPACE_NAME: 'my-space',
+      PORT: '3000',
+      VERCEL_URL: 'carmen-preview.vercel.app',
+      DEPLOY_PRIME_URL: 'https://deploy-42--carmen.netlify.app',
+    },
+    3000
+  );
+  assert.equal(explicit.has('*'), false);
+  assert.equal(explicit.has('https://carmen.mycompany.com'), true);
+  assert.equal(explicit.has('https://ais-dev-abc123.us-west1.run.app'), true);
+  assert.equal(explicit.has('https://ais-pre-abc123.us-west1.run.app'), true);
+  assert.equal(explicit.has('https://studio.example.org'), true);
+  assert.equal(explicit.has('https://my-space-3000.app.github.dev'), true);
+  assert.equal(explicit.has('https://carmen-preview.vercel.app'), true);
+  assert.equal(explicit.has('https://deploy-42--carmen.netlify.app'), true);
+
+  // Direct public peer (peerIsTrustedProxy: false) MUST ignore X-Forwarded-Host even for Codespaces host
+  const untrustedPeer = evaluateCsrfOrigin({
+    originHeader: 'https://my-space-3000.app.github.dev',
+    hostHeader: '127.0.0.1:3000',
+    forwardedHostHeader: 'my-space-3000.app.github.dev:443',
+    forwardedProtoHeader: 'https',
+    isHttps: false,
+    trustProxyEnabled: true,
+    trustProxyHops: 1,
+    peerIsTrustedProxy: false,
+    env: {},
+  });
+  assert.equal(untrustedPeer.allowed, false);
+
+  // Trusted proxy forwarding Codespaces HTTPS origin with :443 MUST pass
+  const codespacesOk = evaluateCsrfOrigin({
+    originHeader: 'https://my-space-3000.app.github.dev',
+    hostHeader: 'localhost:3000',
+    forwardedHostHeader: 'my-space-3000.app.github.dev:443',
+    forwardedProtoHeader: 'https',
+    isHttps: true,
+    trustProxyEnabled: true,
+    trustProxyHops: 1,
+    peerIsTrustedProxy: true,
+    env: {},
+  });
+  assert.equal(codespacesOk.allowed, true);
+
+  // Scheme downgrade (http:// against https://) MUST be blocked
+  const schemeDowngrade = evaluateCsrfOrigin({
+    originHeader: 'http://my-space-3000.app.github.dev',
+    hostHeader: 'localhost:3000',
+    forwardedHostHeader: 'my-space-3000.app.github.dev:443',
+    forwardedProtoHeader: 'https',
+    isHttps: true,
+    trustProxyEnabled: true,
+    trustProxyHops: 1,
+    peerIsTrustedProxy: true,
+    env: {},
+  });
+  assert.equal(schemeDowngrade.allowed, false);
+});
+
+
 
 

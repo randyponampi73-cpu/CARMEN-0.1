@@ -3399,6 +3399,287 @@ test('P0 Security: Backend rejects encoded /preview/* traversal, isolates /api/*
   assert.equal(rowsJson.rows?.[0]?.name, 'scoped-ok');
 });
 
+test('CSRF Origin Validation & Reverse Proxy Compatibility (all 12 required deployment & attack scenarios)', async () => {
+  resetRateLimitsForTest();
+  const email = `csrf-proxy-${Date.now()}@example.com`;
+  const reg = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: { email, password: 'Password123!', name: 'CSRF Proxy Tester' },
+  });
+  assert.equal(reg.status, 201);
+  assert.ok(reg.cookieToken, 'Registration must issue HttpOnly carmen_session cookie');
+  const cookie = `carmen_session=${reg.cookieToken}`;
+
+  const envKeys = [
+    'CARMEN_TRUST_PROXY',
+    'CARMEN_TRUSTED_ORIGINS',
+    'APP_URL',
+    'CARMEN_DOMAIN',
+    'CODESPACE_NAME',
+    'GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN',
+    'VERCEL_URL',
+    'URL',
+    'DEPLOY_PRIME_URL',
+    'PORT',
+  ] as const;
+  const savedEnv: Record<string, string | undefined> = {};
+  for (const k of envKeys) savedEnv[k] = process.env[k];
+
+  const resetCsrfEnv = () => {
+    for (const k of envKeys) delete process.env[k];
+  };
+
+  const cookiePost = async (headers: Record<string, string>, name = 'CSRF Test Project') => {
+    const res = await fetch(`${baseUrl}/api/projects`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+        ...headers,
+      },
+      body: JSON.stringify({ name, type: 'web', templateId: 'web-blank' }),
+    });
+    const json = (await res.json().catch(() => ({}))) as { error?: string; code?: string; project?: { id?: string } };
+    return { status: res.status, json };
+  };
+
+  try {
+    // 1. Same-origin request: PASS
+    resetCsrfEnv();
+    const sameOrigin = await cookiePost({ Origin: baseUrl }, 'Same Origin OK');
+    assert.equal(sameOrigin.status, 201, `Expected 201 for same-origin, got ${sameOrigin.status}: ${JSON.stringify(sameOrigin.json)}`);
+
+    // 2. GitHub Codespaces forwarded HTTPS origin (including default :443 port, RFC 7239 Forwarded, and CODESPACE_NAME): PASS
+    resetCsrfEnv();
+    const csWithPort = await cookiePost(
+      {
+        Origin: 'https://bug-free-space-3000.app.github.dev',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'bug-free-space-3000.app.github.dev:443',
+      },
+      'Codespaces Port 443 OK'
+    );
+    assert.equal(csWithPort.status, 201, `Codespaces :443 forwarded origin failed: ${JSON.stringify(csWithPort.json)}`);
+
+    const csRfc7239 = await cookiePost(
+      {
+        Origin: 'https://bug-free-space-3000.app.github.dev',
+        Forwarded: 'for=10.0.0.1;proto=https;host="bug-free-space-3000.app.github.dev:443"',
+      },
+      'Codespaces RFC7239 OK'
+    );
+    assert.equal(csRfc7239.status, 201, `Codespaces Forwarded header failed: ${JSON.stringify(csRfc7239.json)}`);
+
+    // Cross-codespace CSRF MUST still be blocked (NEVER bypass CSRF just because it is Codespaces!)
+    const csCrossSpace = await cookiePost({
+      Origin: 'https://attacker-space-3000.app.github.dev',
+      'X-Forwarded-Proto': 'https',
+      'X-Forwarded-Host': 'bug-free-space-3000.app.github.dev',
+    });
+    assert.equal(csCrossSpace.status, 403);
+    assert.equal(csCrossSpace.json.code, 'CSRF_FORBIDDEN');
+
+    // Codespaces via CODESPACE_NAME env var when proxy omits X-Forwarded-Host (container Host: 127.0.0.1:<port>)
+    resetCsrfEnv();
+    process.env.CODESPACE_NAME = 'dev-carmen';
+    process.env.PORT = '3000';
+    const csEnvOnly = await cookiePost(
+      {
+        Origin: 'https://dev-carmen-3000.app.github.dev',
+      },
+      'Codespaces Env OK'
+    );
+    assert.equal(csEnvOnly.status, 201, `Codespaces CODESPACE_NAME env failed: ${JSON.stringify(csEnvOnly.json)}`);
+
+    // 3. Google AI Studio preview origin (direct forwarded + paired ais-dev <-> ais-pre): PASS
+    resetCsrfEnv();
+    const aisDirect = await cookiePost(
+      {
+        Origin: 'https://ais-dev-abc123.asia-northeast1.run.app',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'ais-dev-abc123.asia-northeast1.run.app:443',
+      },
+      'AI Studio Direct OK'
+    );
+    assert.equal(aisDirect.status, 201, `AI Studio direct failed: ${JSON.stringify(aisDirect.json)}`);
+
+    process.env.APP_URL = 'https://ais-dev-abc123.asia-northeast1.run.app';
+    const aisPaired = await cookiePost(
+      {
+        Origin: 'https://ais-pre-abc123.asia-northeast1.run.app',
+        'X-Forwarded-Proto': 'https',
+      },
+      'AI Studio Paired OK'
+    );
+    assert.equal(aisPaired.status, 201, `AI Studio paired origin failed: ${JSON.stringify(aisPaired.json)}`);
+
+    // 4. Vercel deployment origin (forwarded HTTPS & VERCEL_URL env): PASS
+    resetCsrfEnv();
+    const vercelForwarded = await cookiePost(
+      {
+        Origin: 'https://carmen-prod.vercel.app',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'carmen-prod.vercel.app:443',
+      },
+      'Vercel Forwarded OK'
+    );
+    assert.equal(vercelForwarded.status, 201, `Vercel forwarded origin failed: ${JSON.stringify(vercelForwarded.json)}`);
+
+    resetCsrfEnv();
+    process.env.VERCEL_URL = 'carmen-git-main.vercel.app';
+    const vercelEnv = await cookiePost({ Origin: 'https://carmen-git-main.vercel.app' }, 'Vercel Env OK');
+    assert.equal(vercelEnv.status, 201, `Vercel VERCEL_URL env failed: ${JSON.stringify(vercelEnv.json)}`);
+
+    // 5. Netlify deployment origin (forwarded HTTPS & DEPLOY_PRIME_URL env): PASS
+    resetCsrfEnv();
+    const netlifyForwarded = await cookiePost(
+      {
+        Origin: 'https://carmen-app.netlify.app',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'carmen-app.netlify.app',
+      },
+      'Netlify Forwarded OK'
+    );
+    assert.equal(netlifyForwarded.status, 201, `Netlify forwarded origin failed: ${JSON.stringify(netlifyForwarded.json)}`);
+
+    resetCsrfEnv();
+    process.env.DEPLOY_PRIME_URL = 'https://deploy-preview-7--carmen-app.netlify.app';
+    const netlifyEnv = await cookiePost(
+      { Origin: 'https://deploy-preview-7--carmen-app.netlify.app' },
+      'Netlify Env OK'
+    );
+    assert.equal(netlifyEnv.status, 201, `Netlify DEPLOY_PRIME_URL env failed: ${JSON.stringify(netlifyEnv.json)}`);
+
+    // 6. Allowed custom domain (via CARMEN_TRUSTED_ORIGINS, APP_URL fallback, and CARMEN_DOMAIN): PASS
+    resetCsrfEnv();
+    process.env.CARMEN_TRUSTED_ORIGINS = 'https://carmen.mycompany.com, https://staging.carmen.mycompany.com:443';
+    const customTrusted = await cookiePost(
+      { Origin: 'https://carmen.mycompany.com' },
+      'Custom Trusted Origin OK'
+    );
+    assert.equal(customTrusted.status, 201, `Custom CARMEN_TRUSTED_ORIGINS failed: ${JSON.stringify(customTrusted.json)}`);
+
+    resetCsrfEnv();
+    process.env.APP_URL = 'https://app.custom-fallback.example:443';
+    const customAppUrl = await cookiePost(
+      { Origin: 'https://app.custom-fallback.example' },
+      'Custom APP_URL Fallback OK'
+    );
+    assert.equal(customAppUrl.status, 201, `Custom APP_URL fallback failed: ${JSON.stringify(customAppUrl.json)}`);
+
+    resetCsrfEnv();
+    process.env.CARMEN_DOMAIN = 'builder.custom-domain.example';
+    const customDomain = await cookiePost(
+      { Origin: 'https://builder.custom-domain.example' },
+      'Custom CARMEN_DOMAIN OK'
+    );
+    assert.equal(customDomain.status, 201, `Custom CARMEN_DOMAIN failed: ${JSON.stringify(customDomain.json)}`);
+
+    // 7. Foreign origin: BLOCKED (even if wildcard '*' is mistakenly put in CARMEN_TRUSTED_ORIGINS)
+    resetCsrfEnv();
+    process.env.CARMEN_TRUSTED_ORIGINS = '*';
+    const foreignOrigin = await cookiePost({ Origin: 'https://foreign-attacker.example' });
+    assert.equal(foreignOrigin.status, 403);
+    assert.equal(foreignOrigin.json.code, 'CSRF_FORBIDDEN');
+
+    // 8. Origin spoofing (suffix/prefix/scheme-downgrade/null): BLOCKED
+    resetCsrfEnv();
+    process.env.APP_URL = 'https://carmen.mycompany.com';
+    const spoofedOrigins = [
+      'https://carmen.mycompany.com.evil.example',
+      'https://evil-carmen.mycompany.com',
+      'http://carmen.mycompany.com',
+      'null',
+      'https://bug-free-space-3000.app.github.dev.evil.example',
+    ];
+    for (const badOrigin of spoofedOrigins) {
+      const spoofRes = await cookiePost({
+        Origin: badOrigin,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'carmen.mycompany.com',
+      });
+      assert.equal(spoofRes.status, 403, `Expected 403 for spoofed origin "${badOrigin}", got ${spoofRes.status}`);
+      assert.equal(spoofRes.json.code, 'CSRF_FORBIDDEN');
+    }
+
+    // 9. X-Forwarded-Host spoofing: BLOCKED
+    // 9a) Arbitrary client-spoofed X-Forwarded-Host on default server
+    resetCsrfEnv();
+    const xfhArbitrary = await cookiePost({
+      Origin: 'https://evil-spoof.attacker.example',
+      'X-Forwarded-Proto': 'https',
+      'X-Forwarded-Host': 'evil-spoof.attacker.example',
+    });
+    assert.equal(xfhArbitrary.status, 403, 'Arbitrary spoofed X-Forwarded-Host MUST be blocked');
+    assert.equal(xfhArbitrary.json.code, 'CSRF_FORBIDDEN');
+
+    // 9b) Multi-hop client-prepended X-Forwarded-Host spoofing
+    const xfhMultiHop = await cookiePost({
+      Origin: 'https://evil-spoof.attacker.example',
+      'X-Forwarded-Proto': 'https',
+      'X-Forwarded-Host': 'evil-spoof.attacker.example, carmen-prod.vercel.app',
+    });
+    assert.equal(xfhMultiHop.status, 403, 'Client-prepended multi-hop X-Forwarded-Host MUST be blocked');
+
+    // 9c) Trust proxy disabled (CARMEN_TRUST_PROXY=0) MUST completely ignore X-Forwarded-Host
+    process.env.CARMEN_TRUST_PROXY = '0';
+    const xfhNoTrustProxy = await cookiePost({
+      Origin: 'https://bug-free-space-3000.app.github.dev',
+      'X-Forwarded-Proto': 'https',
+      'X-Forwarded-Host': 'bug-free-space-3000.app.github.dev',
+    });
+    assert.equal(xfhNoTrustProxy.status, 403, 'X-Forwarded-Host MUST be ignored when CARMEN_TRUST_PROXY=0');
+
+    // 9d) Pinned CODESPACE_NAME MUST reject spoofed X-Forwarded-Host for another codespace
+    resetCsrfEnv();
+    process.env.CODESPACE_NAME = 'my-real-space';
+    const xfhOtherCodespace = await cookiePost({
+      Origin: 'https://evil-other-space-3000.app.github.dev',
+      'X-Forwarded-Proto': 'https',
+      'X-Forwarded-Host': 'evil-other-space-3000.app.github.dev',
+    });
+    assert.equal(xfhOtherCodespace.status, 403, 'Pinned CODESPACE_NAME MUST reject different codespace X-Forwarded-Host');
+
+    // 10. Cookie-authenticated cross-origin POST (via Origin AND via Referer): BLOCKED
+    resetCsrfEnv();
+    const crossOriginPost = await cookiePost({ Origin: 'https://evil-csrf.example' });
+    assert.equal(crossOriginPost.status, 403);
+    const crossRefererPost = await cookiePost({ Referer: 'https://evil-csrf.example/attack.html' });
+    assert.equal(crossRefererPost.status, 403);
+
+    // 11. Missing Origin and Referer with Sec-Fetch-Site: cross-site: BLOCKED
+    const missingOriginCrossSite = await cookiePost({ 'Sec-Fetch-Site': 'cross-site' });
+    assert.equal(missingOriginCrossSite.status, 403);
+    assert.equal(missingOriginCrossSite.json.code, 'CSRF_FORBIDDEN');
+
+    // 12. Session authentication still works end-to-end (cookie GET /me, cookie POST, Bearer POST, logout invalidation): PASS
+    resetCsrfEnv();
+    const meRes = await apiJson('/api/auth/me', { cookie });
+    assert.equal(meRes.status, 200);
+    assert.equal((meRes.json.user as { email?: string } | undefined)?.email, email);
+
+    const bearerPost = await apiJson('/api/projects', {
+      method: 'POST',
+      token: reg.cookieToken,
+      origin: 'https://native-cli-or-embedded.example',
+      body: { name: 'Bearer Auth OK', type: 'web', templateId: 'web-blank' },
+    });
+    assert.equal(bearerPost.status, 201);
+
+    const logoutRes = await apiJson('/api/auth/logout', { method: 'POST', cookie, origin: baseUrl });
+    assert.equal(logoutRes.status, 200);
+
+    const meAfterLogout = await apiJson('/api/auth/me', { cookie });
+    assert.equal(meAfterLogout.status, 401);
+  } finally {
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+
 
 
 

@@ -148,13 +148,19 @@ import {
   createPreviewToken,
   decryptSecret,
   encryptSecret,
+  evaluateCsrfOrigin,
+  extractTrustedProxyHeaderHop,
   getMasterKeyConfigurationError,
   hashPasswordAsync,
   isMasterKeyConfigured,
+  isPrivateOrReservedIp,
   maskSecretLast4,
   MASTER_KEY_MISSING_ERROR,
+  normalizeHostHeader,
   normalizeProjectPath,
+  parseForwardedHeader,
   passwordNeedsRehash,
+  resolveExplicitTrustedAppOrigins,
   sanitizeDownloadFilename,
   scrubSecrets,
   sha256,
@@ -650,14 +656,65 @@ function mapUserRow(row: Record<string, unknown>): UserProfile {
   };
 }
 
+function getEffectiveTrustProxySetting(): boolean | number | string {
+  const rawEnv = process.env.CARMEN_TRUST_PROXY;
+  if (rawEnv !== undefined && rawEnv.trim() !== '') {
+    return resolveTrustProxySetting(process.env);
+  }
+  return app.get('trust proxy') as boolean | number | string;
+}
+
 function isTrustProxyEnabled(): boolean {
-  const setting = app.get('trust proxy');
-  return Boolean(setting);
+  return Boolean(getEffectiveTrustProxySetting());
+}
+
+function getTrustProxyHops(): number {
+  const setting = getEffectiveTrustProxySetting();
+  if (typeof setting === 'number' && Number.isInteger(setting) && setting >= 1) {
+    return setting;
+  }
+  return 1;
+}
+
+function isSocketFromTrustedProxy(req: Request): boolean {
+  const setting = getEffectiveTrustProxySetting();
+  if (!setting) return false;
+  const remoteAddr = (req.socket?.remoteAddress || '').trim();
+  if (!remoteAddr) return false;
+
+  // When a specific IP/CIDR/subnet list is configured on Express, honor its compiled trust proxy fn
+  if (typeof setting === 'string' && process.env.CARMEN_TRUST_PROXY === undefined) {
+    const fn = app.get('trust proxy fn') as ((addr: string, i: number) => boolean) | undefined;
+    if (typeof fn === 'function') {
+      try {
+        return Boolean(fn(remoteAddr, 0));
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  // Only trust proxy headers when the immediate TCP peer is a loopback, link-local, or private network proxy
+  return isPrivateOrReservedIp(remoteAddr);
 }
 
 function getTrustedForwardedHeader(req: Request, headerName: 'x-forwarded-proto' | 'x-forwarded-host'): string {
-  if (!isTrustProxyEnabled()) return '';
-  return String(req.headers[headerName] || '').split(',')[0].trim();
+  if (!isTrustProxyEnabled() || !isSocketFromTrustedProxy(req)) return '';
+  const hops = getTrustProxyHops();
+  const direct = extractTrustedProxyHeaderHop(
+    typeof req.headers[headerName] === 'string' ? req.headers[headerName] : '',
+    hops
+  );
+  if (direct) return direct;
+
+  // Fallback to standard RFC 7239 Forwarded header when X-Forwarded-* is absent
+  const forwarded = parseForwardedHeader(
+    typeof req.headers.forwarded === 'string' ? req.headers.forwarded : '',
+    hops
+  );
+  if (headerName === 'x-forwarded-host' && forwarded.host) return forwarded.host;
+  if (headerName === 'x-forwarded-proto' && forwarded.proto) return forwarded.proto;
+  return '';
 }
 
 function isHttpsRequest(req: Request): boolean {
@@ -805,6 +862,8 @@ async function getAuthenticatedUserFromRequest(req: Request): Promise<UserProfil
 /**
  * CSRF Origin/Referer validation for cookie-authenticated state-changing requests.
  * Requests using explicit Authorization: Bearer headers are inherently protected against browser CSRF.
+ * Supports reverse proxies (GitHub Codespaces, Google AI Studio, Cloud Run, Vercel, Netlify, Caddy/Nginx)
+ * using full normalized origin comparison and strict trusted-proxy anti-spoofing rules.
  */
 function csrfOriginCheck(req: Request, res: Response, next: NextFunction): void {
   const method = req.method.toUpperCase();
@@ -823,40 +882,44 @@ function csrfOriginCheck(req: Request, res: Response, next: NextFunction): void 
     return;
   }
 
-  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-  const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
-  const sourceHeader = originHeader || refererHeader;
-  if (!sourceHeader) {
-    const fetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
-    if (fetchSite === 'cross-site') {
-      res.status(403).json({ error: 'Permintaan lintas situs ditolak (perlindungan CSRF).' });
-      return;
-    }
-    next();
-    return;
-  }
+  const result = evaluateCsrfOrigin({
+    originHeader: typeof req.headers.origin === 'string' ? req.headers.origin : '',
+    refererHeader: typeof req.headers.referer === 'string' ? req.headers.referer : '',
+    secFetchSite: typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : '',
+    hostHeader: typeof req.headers.host === 'string' ? req.headers.host : '',
+    forwardedHostHeader: typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'] : '',
+    forwardedProtoHeader: typeof req.headers['x-forwarded-proto'] === 'string' ? req.headers['x-forwarded-proto'] : '',
+    forwardedHeader: typeof req.headers.forwarded === 'string' ? req.headers.forwarded : '',
+    isHttps: isHttpsRequest(req),
+    trustProxyEnabled: isTrustProxyEnabled(),
+    trustProxyHops: getTrustProxyHops(),
+    peerIsTrustedProxy: isSocketFromTrustedProxy(req),
+    localPort: req.socket?.localPort,
+    env: process.env,
+  });
 
-  try {
-    const sourceHost = new URL(sourceHeader).host.toLowerCase();
-    const requestHost = (getTrustedForwardedHeader(req, 'x-forwarded-host') || String(req.headers.host || ''))
-      .split(',')[0]
-      .trim()
-      .toLowerCase();
-    const allowedHosts = new Set<string>();
-    if (requestHost) allowedHosts.add(requestHost);
-    if (process.env.APP_URL) {
-      try {
-        allowedHosts.add(new URL(process.env.APP_URL).host.toLowerCase());
-      } catch {
-        // Ignore invalid APP_URL
-      }
+  if (!result.allowed) {
+    if (process.env.NODE_ENV !== 'test') {
+      const requestId = (req as Request & { requestId?: string }).requestId || 'unknown';
+      console.warn(
+        '[CARMEN CSRF]',
+        JSON.stringify({
+          requestId,
+          method,
+          path: req.path,
+          reason: result.diagnostic.reason,
+          sourceOrigin: scrubSecrets(result.diagnostic.sourceOrigin),
+          requestHost: scrubSecrets(result.diagnostic.requestHost),
+          forwardedHostAccepted: scrubSecrets(result.diagnostic.forwardedHostAccepted),
+          trustProxyEnabled: result.diagnostic.trustProxyEnabled,
+          peerIsTrustedProxy: result.diagnostic.peerIsTrustedProxy,
+        })
+      );
     }
-    if (!allowedHosts.has(sourceHost)) {
-      res.status(403).json({ error: 'Permintaan lintas origin ditolak (perlindungan CSRF).' });
-      return;
-    }
-  } catch {
-    res.status(403).json({ error: 'Header Origin/Referer tidak valid (perlindungan CSRF).' });
+    res.status(403).json({
+      error: result.message,
+      code: result.code,
+    });
     return;
   }
 
@@ -5059,12 +5122,13 @@ function getPreviewCookieName(projectId: string): string {
 }
 
 function getPreviewOriginBase(req: Request): { proto: string; host: string; origin: string } {
-  const proto = isHttpsRequest(req) ? 'https' : 'http';
-  const rawHost = (getTrustedForwardedHeader(req, 'x-forwarded-host') || String(req.headers.host || 'localhost:3000'))
-    .split(',')[0]
-    .trim();
-  const host = /^[a-zA-Z0-9._:-]+$/.test(rawHost) ? rawHost : 'localhost:3000';
-  return { proto, host, origin: `${proto}://${host}` };
+  const proto: 'http' | 'https' = isHttpsRequest(req) ? 'https' : 'http';
+  const rawHost = getTrustedForwardedHeader(req, 'x-forwarded-host') || String(req.headers.host || 'localhost:3000');
+  const normalized = normalizeHostHeader(rawHost, proto);
+  if (normalized) {
+    return { proto, host: normalized.host, origin: normalized.origin };
+  }
+  return { proto, host: 'localhost:3000', origin: `${proto}://localhost:3000` };
 }
 
 function isSafeHttpOrigin(candidate: string): boolean {
@@ -5083,33 +5147,30 @@ function isSafeHttpOrigin(candidate: string): boolean {
 }
 
 function getTrustedPreviewOrigins(req: Request): Set<string> {
-  const origins = new Set<string>();
+  const origins = new Set<string>(resolveExplicitTrustedAppOrigins(process.env, req.socket?.localPort));
   const { origin, host } = getPreviewOriginBase(req);
   origins.add(origin);
   if (host && !host.startsWith('localhost') && !host.startsWith('127.0.0.1') && !host.startsWith('0.0.0.0')) {
-    origins.add(`https://${host}`);
+    const httpsNorm = normalizeHostHeader(host, 'https');
+    if (httpsNorm) origins.add(httpsNorm.origin);
   }
-  if (typeof req.headers.host === 'string' && /^[a-zA-Z0-9._:-]+$/.test(req.headers.host)) {
-    const proto = isHttpsRequest(req) ? 'https' : 'http';
-    origins.add(`${proto}://${req.headers.host}`);
-    if (!req.headers.host.startsWith('localhost') && !req.headers.host.startsWith('127.0.0.1')) {
-      origins.add(`https://${req.headers.host}`);
+  if (typeof req.headers.host === 'string') {
+    const proto: 'http' | 'https' = isHttpsRequest(req) ? 'https' : 'http';
+    const directNorm = normalizeHostHeader(req.headers.host, proto);
+    if (directNorm) {
+      origins.add(directNorm.origin);
+      if (directNorm.hostname !== 'localhost' && directNorm.hostname !== '127.0.0.1') {
+        const directHttps = normalizeHostHeader(req.headers.host, 'https');
+        if (directHttps) origins.add(directHttps.origin);
+      }
     }
   }
-  for (const envUrl of [process.env.APP_URL, process.env.PREVIEW_ORIGIN]) {
-    if (!envUrl) continue;
+  if (process.env.PREVIEW_ORIGIN) {
     try {
-      const parsed = new URL(envUrl);
-      origins.add(parsed.origin);
-      // Pair Google AI Studio dev/pre preview hostnames for the exact same applet ID & region
-      if (/^ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i.test(parsed.hostname)) {
-        const pairedHost = parsed.hostname.startsWith('ais-dev-')
-          ? parsed.hostname.replace(/^ais-dev-/i, 'ais-pre-')
-          : parsed.hostname.replace(/^ais-pre-/i, 'ais-dev-');
-        origins.add(`${parsed.protocol}//${pairedHost}`);
-      }
+      const parsed = new URL(process.env.PREVIEW_ORIGIN);
+      origins.add(parsed.origin.toLowerCase());
     } catch {
-      // Ignore invalid env URL
+      // Ignore invalid PREVIEW_ORIGIN
     }
   }
   return origins;

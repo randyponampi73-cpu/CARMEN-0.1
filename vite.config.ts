@@ -24,12 +24,20 @@ function resolveAllowedViteHosts(env: NodeJS.ProcessEnv): true | string[] {
     'localhost',
     '127.0.0.1',
     '.localhost',
+    '.app.github.dev',
+    '.githubpreview.dev',
     '.aistudio.google.com',
     '.usercontent.goog',
     '.scf.usercontent.com',
     '.run.app',
+    '.vercel.app',
+    '.netlify.app',
   ]);
-  for (const urlVal of [env.APP_URL, env.PREVIEW_ORIGIN]) {
+  const trustedOriginsList = (env.CARMEN_TRUSTED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s && s !== '*');
+  for (const urlVal of [env.APP_URL, env.PREVIEW_ORIGIN, ...trustedOriginsList]) {
     if (!urlVal) continue;
     try {
       hosts.add(new URL(urlVal).hostname);

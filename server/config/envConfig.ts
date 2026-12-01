@@ -355,6 +355,15 @@ export function validateEnvironmentConfig(
       message: 'PREVIEW_ORIGIN belum diatur: preview berjalan same-origin dengan CSP ketat. Untuk isolasi origin penuh di produksi publik, konfigurasikan PREVIEW_ORIGIN & PREVIEW_DOMAIN terpisah.',
     });
   }
+  const rawTrustedOrigins = (env.CARMEN_TRUSTED_ORIGINS || '').trim();
+  if (rawTrustedOrigins && rawTrustedOrigins.split(',').some((item) => item.trim() === '*')) {
+    warnings.push({
+      level: 'warn',
+      code: 'CSRF_WILDCARD_ORIGIN_IGNORED',
+      variable: 'CARMEN_TRUSTED_ORIGINS',
+      message: 'Wildcard "*" pada CARMEN_TRUSTED_ORIGINS ditolak dan diabaikan demi perlindungan CSRF. Cantumkan origin eksplisit (https://domain.example).',
+    });
+  }
 
   // 6. Skills
   const builtinDir = env.CARMEN_BUILTIN_SKILLS_DIR?.trim()
