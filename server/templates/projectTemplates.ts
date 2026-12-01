@@ -363,7 +363,7 @@ export const PROJECT_TEMPLATES: ProjectTemplate[] = [
           name: 'carmen-todo-fullstack',
           version: '1.0.0',
           type: 'module',
-          scripts: { dev: 'vite', build: 'vite build', start: 'node server/routes.ts' },
+          scripts: { dev: 'vite', build: 'vite build' },
           dependencies: { react: '^19.0.0', 'react-dom': '^19.0.0', express: '^4.21.0' },
           devDependencies: { vite: '^8.3.0' },
         },

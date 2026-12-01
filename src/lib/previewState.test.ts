@@ -274,3 +274,122 @@ test('validatePreviewCaptureResultMessage accepts valid bounded captures and rej
   assert.equal(huge.ok, false);
   if (!huge.ok) assert.equal(huge.reason, 'oversized_payload');
 });
+
+test('P0 Preview API bridge rejects all literal/encoded path traversal, double-encoding, smuggling, and origin escape vectors', async () => {
+  const {
+    resolvePreviewBridgeCredentials,
+    validatePreviewBridgeApiPath,
+    validatePreviewBridgeAssetPath,
+  } = await import('./previewState');
+
+  // Bridge fetches MUST NEVER send parent app cookies
+  assert.equal(resolvePreviewBridgeCredentials(), 'omit');
+
+  const baseOrigins = [
+    { previewBasePath: '/preview/prj_demo123/', currentWindowOrigin: 'https://app.carmen.test' },
+    { previewBasePath: 'https://preview.carmen.test/preview/prj_demo123/', currentWindowOrigin: 'https://app.carmen.test' },
+  ];
+
+  const adversarialApiPayloads = [
+    'api/../../../api/auth/me',
+    'api/%2e%2e/%2e%2e/%2e%2e/api/auth/me',
+    'api/%2E%2E/%2E%2E/%2E%2E/api/providers/keys',
+    'api/%252e%252e/%252e%252e/%252e%252e/api/auth/me',
+    'api/%2e%2E/%2E%2e/api/projects',
+    'api/..%2f..%2fapi/auth/me',
+    'api/items/%2f..%2f..%2fapi/auth/me',
+    'api/items%2F..%2F..%2Fapi/auth/me',
+    'api/items/%5c..%5c..%5capi/auth/me',
+    'api/items%5C..%5Capi/auth/me',
+    'api/items\\..\\..\\api/auth/me',
+    'api//items',
+    'api/items//1',
+    '/api/auth/me',
+    '//evil.attacker.example/api/items',
+    'https://evil.attacker.example/api/items',
+    'http://app.carmen.test/api/auth/me',
+    'api/.',
+    'api/..',
+    'api/items/.',
+    'api/items/%2e',
+    'api/items/%2e.',
+    'api/items/.%2e',
+    'api/items%00/x',
+    'api/items?pt=leaked_token',
+    'api/items?a=1?b=2',
+    'api/items#fragment',
+    'api/items\r\nX-Injected: 1',
+    'api/user@evil.example/items',
+    'api/%ZZinvalid',
+    'api/',
+    '',
+  ];
+
+  for (const ctx of baseOrigins) {
+    for (const payload of adversarialApiPayloads) {
+      const res = validatePreviewBridgeApiPath({
+        rawApiPath: payload,
+        previewBasePath: ctx.previewBasePath,
+        currentWindowOrigin: ctx.currentWindowOrigin,
+      });
+      assert.equal(res.ok, false, `Expected adversarial apiPath "${payload}" to be rejected for base "${ctx.previewBasePath}"`);
+    }
+
+    // Legitimate preview API paths MUST still work cleanly
+    const valid1 = validatePreviewBridgeApiPath({
+      rawApiPath: 'api/tasks',
+      previewBasePath: ctx.previewBasePath,
+      currentWindowOrigin: ctx.currentWindowOrigin,
+    });
+    assert.equal(valid1.ok, true);
+    if (valid1.ok) {
+      assert.ok(valid1.targetUrl.endsWith('/preview/prj_demo123/api/tasks'));
+    }
+
+    const valid2 = validatePreviewBridgeApiPath({
+      rawApiPath: 'api/v1/tasks/42?status=open&q=hello%20world',
+      previewBasePath: ctx.previewBasePath,
+      currentWindowOrigin: ctx.currentWindowOrigin,
+    });
+    assert.equal(valid2.ok, true);
+    if (valid2.ok) {
+      assert.ok(valid2.targetUrl.endsWith('/preview/prj_demo123/api/v1/tasks/42?status=open&q=hello%20world'));
+    }
+  }
+
+  // Adversarial asset paths rejected
+  const adversarialAssetPayloads = [
+    '../api/auth/me',
+    '%2e%2e/secret.png',
+    '%252e%252e/secret.png',
+    'assets/%2e%2e/secret.png',
+    'assets\\..\\secret.png',
+    'api/tasks',
+    '//evil.example/logo.png',
+    'https://evil.example/logo.png',
+    'assets//logo.png',
+    'assets/./logo.png',
+    'assets/logo.png?pt=secret',
+    'assets/logo.png#hash',
+    'user@evil.example/logo.png',
+  ];
+  for (const payload of adversarialAssetPayloads) {
+    const res = validatePreviewBridgeAssetPath({
+      rawAssetPath: payload,
+      previewBasePath: '/preview/prj_demo123/',
+      currentWindowOrigin: 'https://app.carmen.test',
+    });
+    assert.equal(res.ok, false, `Expected adversarial assetPath "${payload}" to be rejected`);
+  }
+
+  const validAsset = validatePreviewBridgeAssetPath({
+    rawAssetPath: 'assets/images/logo-v2.png',
+    previewBasePath: '/preview/prj_demo123/',
+    currentWindowOrigin: 'https://app.carmen.test',
+  });
+  assert.equal(validAsset.ok, true);
+  if (validAsset.ok) {
+    assert.equal(validAsset.targetUrl, '/preview/prj_demo123/assets/images/logo-v2.png');
+  }
+});
+

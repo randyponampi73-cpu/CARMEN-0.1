@@ -1738,3 +1738,68 @@ export function verifyPreviewToken(
     return { valid: false };
   }
 }
+
+const RAW_PREVIEW_DANGEROUS_PERCENT_RE = /%(?:2e|2f|5c|00|25)/i;
+const RAW_PREVIEW_INVALID_PERCENT_RE = /%(?![0-9a-fA-F]{2})/;
+
+/**
+ * Backend defense-in-depth validator inspecting raw `req.originalUrl` BEFORE Express route matching.
+ * Rejects literal `..`, repeated slashes `//`, backslashes `\`, NUL/control characters,
+ * malformed percent-encoding, and encoded traversal (`%2e`, `%2f`, `%5c`, `%00`, `%25`)
+ * on any request targeting `/preview/` (or attempting to escape `/preview/`).
+ */
+export function validateRawPreviewRequestUrl(rawOriginalUrl: string): { ok: true } | { ok: false; reason: string } {
+  const raw = String(rawOriginalUrl || '');
+  const qIdx = raw.indexOf('?');
+  const rawPath = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+  const lowerPath = rawPath.toLowerCase();
+
+  // Only inspect requests that touch the /preview namespace
+  if (!lowerPath.startsWith('/preview/') && lowerPath !== '/preview' && !lowerPath.includes('/preview/')) {
+    return { ok: true };
+  }
+
+  for (let i = 0; i < rawPath.length; i++) {
+    const code = rawPath.charCodeAt(i);
+    if (code < 32 || code === 127 || code === 92 /* '\\' */) {
+      return { ok: false, reason: 'control_or_backslash' };
+    }
+  }
+  if (rawPath.includes('//') || rawPath.includes('..') || rawPath.includes('#')) {
+    return { ok: false, reason: 'literal_traversal_or_double_slash' };
+  }
+  if (RAW_PREVIEW_INVALID_PERCENT_RE.test(rawPath)) {
+    return { ok: false, reason: 'invalid_percent_encoding' };
+  }
+  if (RAW_PREVIEW_DANGEROUS_PERCENT_RE.test(rawPath)) {
+    return { ok: false, reason: 'encoded_traversal' };
+  }
+
+  let decoded = rawPath;
+  for (let pass = 0; pass < 3; pass++) {
+    let next: string;
+    try {
+      next = decodeURIComponent(decoded);
+    } catch {
+      return { ok: false, reason: 'decode_failed' };
+    }
+    if (next === decoded) break;
+    if (RAW_PREVIEW_DANGEROUS_PERCENT_RE.test(next) || RAW_PREVIEW_INVALID_PERCENT_RE.test(next)) {
+      return { ok: false, reason: 'multi_encoded_traversal' };
+    }
+    decoded = next;
+  }
+
+  if (decoded.includes('..') || decoded.includes('\\') || decoded.includes('//')) {
+    return { ok: false, reason: 'decoded_traversal' };
+  }
+  const segments = decoded.split('/');
+  if (segments.some((s) => s === '.' || s === '..')) {
+    return { ok: false, reason: 'dot_segment' };
+  }
+  if (!decoded.toLowerCase().startsWith('/preview/') && decoded.toLowerCase() !== '/preview') {
+    return { ok: false, reason: 'preview_prefix_escape' };
+  }
+  return { ok: true };
+}
+

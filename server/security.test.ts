@@ -697,4 +697,36 @@ test('S2/S5/S7/G8: async scrypt cost N=32768, vault key rotation, separate previ
   assert.deepEqual(dec, [{ id: 'loc_1', apiKey: 'sk-local-secret-42' }]);
 });
 
+test('validateRawPreviewRequestUrl rejects all raw/encoded traversal on /preview/* while allowing valid preview and /api/* URLs', async () => {
+  const { validateRawPreviewRequestUrl } = await import('./security');
+
+  const blocked = [
+    '/preview/prj_1/api/%2e%2e/%2e%2e/api/auth/me',
+    '/preview/prj_1/api/%2E%2E/api/projects',
+    '/preview/prj_1/api/%252e%252e/api/auth/me',
+    '/preview/prj_1/api/items%2f..%2fapi/auth/me',
+    '/preview/prj_1/api/items%5c..%5capi/auth/me',
+    '/preview/prj_1/api//tasks',
+    '/preview/prj_1/../api/auth/me',
+    '/preview/prj_1/api/tasks%00',
+    '/preview/prj_1/api/%ZZbad',
+  ];
+  for (const url of blocked) {
+    assert.equal(validateRawPreviewRequestUrl(url).ok, false, `Expected "${url}" to be rejected`);
+  }
+
+  const allowed = [
+    '/preview/prj_1/',
+    '/preview/prj_1/index.html?v=2',
+    '/preview/prj_1/api/tasks?status=open&q=hello%20world',
+    '/preview/prj_1/assets/logo.png',
+    '/api/projects',
+    '/api/health',
+  ];
+  for (const url of allowed) {
+    assert.equal(validateRawPreviewRequestUrl(url).ok, true, `Expected "${url}" to be allowed`);
+  }
+});
+
+
 

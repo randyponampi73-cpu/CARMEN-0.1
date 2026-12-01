@@ -2007,6 +2007,8 @@ export interface RunAgentTurnParams {
   adapterOverride?: ReturnType<typeof getProviderAdapter>;
   adapterResolver?: (provider: ProviderAdapterConfig['provider']) => ReturnType<typeof getProviderAdapter>;
   healthMonitor?: ProviderHealthMonitor;
+  signal?: AbortSignal;
+  roleContext?: RoleExecutionGuardContext;
   emit: (event: string, payload: unknown) => void;
 }
 
@@ -2131,6 +2133,8 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     adapterOverride,
     adapterResolver,
     healthMonitor = providerHealthMonitor,
+    signal: externalSignal,
+    roleContext,
     emit,
   } = params;
 
@@ -2161,6 +2165,16 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   stopAgentSession(projectId);
   const turnStartedAtMs = Date.now();
   const abortController = new AbortController();
+  const onExternalAbort = () => {
+    if (!abortController.signal.aborted) {
+      abortController.abort(externalSignal?.reason || new Error('Sesi agen dibatalkan.'));
+    }
+  };
+  if (externalSignal?.aborted) {
+    onExternalAbort();
+  } else if (externalSignal) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   activeSessions.set(projectId, {
     sessionId,
     controller: abortController,
@@ -2625,13 +2639,19 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       };
     }
     try {
+      const effectiveRoleContext: RoleExecutionGuardContext | undefined = roleContext
+        ? {
+            ...roleContext,
+            currentStateToolCalls: Math.max(0, toolCallCount - 1),
+          }
+        : undefined;
       execRes = await executeTool(
         projectId,
         tc.name,
         tc.arguments,
         secretList,
         abortController.signal,
-        undefined,
+        effectiveRoleContext,
         { budget: runWebBudget }
       );
     } catch (toolErr) {
@@ -3673,6 +3693,9 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     });
     return saved;
   } finally {
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
     // A4: Race-free session release ONLY after post-turn runtime sync, snapshot, and persistence finish
     if (activeSessions.get(projectId)?.sessionId === sessionId) {
       activeSessions.delete(projectId);

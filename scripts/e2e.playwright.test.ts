@@ -479,4 +479,136 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
       await context.close();
     }
   });
+
+  it('Scenario 6 (P0 Security): Preview iframe bridge blocks encoded traversal and never sends parent carmen_session cookie', async () => {
+    assert.ok(browser);
+    const { context, page, pageErrors, fatalConsoleErrors } = await openTrackedPage(browser);
+    try {
+      await registerAndSkipOnboarding(page, baseUrl, 'e2e-p0-bridge@example.com', 'E2E P0 Security Tester');
+      await page.getByRole('button', { name: /Buat Proyek Pertama|Create First Project/i }).first().click();
+      await page.locator('[role="tab"]', { hasText: /Kode|Code/i }).first().waitFor({ state: 'visible', timeout: 10_000 });
+
+      // Extract active projectId via authenticated /api/projects fetch in browser context
+      const projectId = await page.evaluate(async () => {
+        const res = await fetch('/api/projects', { credentials: 'include' });
+        const data = (await res.json()) as { projects?: Array<{ id: string }> };
+        return data.projects?.[0]?.id || '';
+      });
+      assert.ok(projectId, 'Expected created projectId');
+
+      // Seed a project table via schema.sql and a preview HTML page that tests both adversarial traversal & legitimate API bridge fetch
+      const seedStatus = await page.evaluate(async (pid) => {
+        const sqlRes = await fetch(`/api/projects/${pid}/files`, {
+          method: 'PUT',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            path: 'schema.sql',
+            content:
+              "CREATE TABLE IF NOT EXISTS e2e_items (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT);\nINSERT INTO e2e_items (title) VALUES ('bridge-verified');",
+          }),
+        });
+        if (!sqlRes.ok) return sqlRes.status;
+
+        const html = `<!doctype html><html><head><title>Bridge Security Probe</title></head><body>
+          <div id="probe-status">running</div>
+          <pre id="probe-results"></pre>
+          <script>
+            (async function () {
+              const results = {};
+              const attacks = [
+                '/api/%2e%2e/%2e%2e/%2e%2e/api/auth/me',
+                '/api/%2E%2E/%2E%2E/%2E%2E/api/projects',
+                '/api/%252e%252e/%252e%252e/api/auth/me',
+                '/api/items%2f..%2f..%2fapi/auth/me',
+                '/api/items%5c..%5capi/auth/me',
+                '/api//e2e_items',
+              ];
+              for (const url of attacks) {
+                try {
+                  const r = await fetch(url);
+                  results[url] = { blocked: false, status: r.status };
+                } catch (err) {
+                  results[url] = { blocked: true, error: String(err && err.message || err) };
+                }
+              }
+              try {
+                const okResp = await fetch('/api/e2e_items');
+                const okData = await okResp.json();
+                results.legit = { ok: okResp.ok, status: okResp.status, firstTitle: okData.rows && okData.rows[0] && okData.rows[0].title };
+              } catch (err) {
+                results.legit = { ok: false, error: String(err && err.message || err) };
+              }
+              document.getElementById('probe-results').textContent = JSON.stringify(results);
+              document.getElementById('probe-status').textContent = 'done';
+            })();
+          </script>
+        </body></html>`;
+
+        const fileRes = await fetch(`/api/projects/${pid}/files`, {
+          method: 'PUT',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: 'index.html', content: html }),
+        });
+        return fileRes.status;
+      }, projectId);
+      assert.equal(seedStatus, 200);
+
+      // Observe every outgoing network request from the browser page while preview runs
+      const bridgeRequests: Array<{ url: string; headers: Record<string, string> }> = [];
+      const suspiciousApiRequests: string[] = [];
+      page.on('request', (req) => {
+        const url = req.url();
+        const hdrs = req.headers();
+        if (hdrs['x-carmen-preview-bridge'] === '1') {
+          bridgeRequests.push({ url, headers: hdrs });
+          if (!url.includes(`/preview/${projectId}/api/`)) {
+            suspiciousApiRequests.push(url);
+          }
+        }
+        if (url.includes('%2e') || url.includes('%2E') || url.includes('%252e')) {
+          suspiciousApiRequests.push(url);
+        }
+      });
+
+      // Open Preview tab (trigger reload if already rendered)
+      await page.locator('[role="tab"]', { hasText: /Pratinjau|Preview/i }).first().click();
+      const refreshBtn = page.getByRole('button', { name: /Muat ulang|Refresh/i }).first();
+      if (await refreshBtn.isVisible().catch(() => false)) {
+        await refreshBtn.click();
+      }
+
+      const previewFrame = page.frameLocator('iframe').first();
+      await previewFrame.locator('#probe-status', { hasText: 'done' }).waitFor({ state: 'visible', timeout: 15_000 });
+      const rawResults = await previewFrame.locator('#probe-results').innerText();
+      const results = JSON.parse(rawResults) as Record<string, { blocked?: boolean; ok?: boolean; status?: number; firstTitle?: string }>;
+
+      // Every single encoded traversal attack MUST be blocked before leaving the bridge
+      for (const [key, val] of Object.entries(results)) {
+        if (key === 'legit') continue;
+        assert.equal(val.blocked, true, `Adversarial bridge request "${key}" must be blocked, got: ${JSON.stringify(val)}`);
+      }
+      assert.deepEqual(suspiciousApiRequests, [], `No traversal or escaped bridge requests may ever leave browser: ${suspiciousApiRequests.join(', ')}`);
+
+      // Legitimate preview API request MUST succeed via bridge with scoped token and ZERO carmen_session cookie
+      assert.equal(results.legit?.ok, true, `Legitimate preview API request failed: ${JSON.stringify(results.legit)}`);
+      assert.equal(results.legit?.firstTitle, 'bridge-verified');
+      const legitReq = bridgeRequests.find((r) => r.url.includes(`/preview/${projectId}/api/e2e_items`));
+      assert.ok(legitReq, 'Expected legitimate bridge request to /preview/<id>/api/e2e_items');
+      assert.ok(legitReq.headers['x-carmen-preview-token'], 'Bridge request must carry X-Carmen-Preview-Token');
+      assert.equal(legitReq.headers['x-carmen-preview-bridge'], '1');
+      assert.equal(
+        String(legitReq.headers['cookie'] || '').includes('carmen_session='),
+        false,
+        `Parent carmen_session cookie MUST NEVER be sent on preview bridge fetch (got Cookie: ${legitReq.headers['cookie']})`
+      );
+
+      assert.deepEqual(pageErrors, [], `Unexpected pageerror(s): ${pageErrors.join(' | ')}`);
+      assert.deepEqual(fatalConsoleErrors, [], `Unexpected console.error(s): ${fatalConsoleErrors.join(' | ')}`);
+    } finally {
+      await context.close();
+    }
+  });
 });
+

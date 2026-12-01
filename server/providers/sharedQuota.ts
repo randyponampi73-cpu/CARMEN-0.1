@@ -1,5 +1,5 @@
 import IORedis from 'ioredis';
-import { asyncDb, repositories } from '../db';
+import { ACTIVE_DB_DRIVER, asyncDb, repositories } from '../db';
 import { validateRedisConfiguration } from '../runtime/redisConfig';
 
 export interface SharedKeyQuotaConfig {
@@ -146,6 +146,15 @@ export async function checkAndReserveSharedKeyQuota(
   const limits = getSharedKeyQuotaConfig(env);
 
   const txResult = await asyncDb.transaction(async (tx) => {
+    // Serialize concurrent daily quota reservations under PostgreSQL READ COMMITTED (safe with PgBouncer transaction pooling)
+    if (ACTIVE_DB_DRIVER === 'postgres') {
+      try {
+        await tx.get(`SELECT pg_advisory_xact_lock(hashtext(?))`, `shared_quota:${usageDate}`);
+      } catch {
+        // Fallback for mock/restricted clients without pg_advisory_xact_lock
+      }
+    }
+
     const globalRow = await tx.get<{
       total_requests?: number | string | null;
       total_tokens?: number | string | null;
@@ -235,14 +244,40 @@ export async function checkAndReserveSharedKeyQuota(
       };
     }
 
+    // Ensure row exists without incrementing, then perform atomic conditional increment guarded by caps
     await tx.run(
       `INSERT INTO shared_key_usage (user_id, usage_date, request_count, tokens_used, estimated_cost_usd)
-       VALUES (?, ?, 1, 0, 0)
-       ON CONFLICT(user_id, usage_date) DO UPDATE
-       SET request_count = shared_key_usage.request_count + 1`,
+       VALUES (?, ?, 0, 0, 0)
+       ON CONFLICT(user_id, usage_date) DO NOTHING`,
       userId,
       usageDate
     );
+
+    const incRes = await tx.run(
+      `UPDATE shared_key_usage
+       SET request_count = request_count + 1
+       WHERE user_id = ?
+         AND usage_date = ?
+         AND request_count < ?
+         AND tokens_used < ?
+         AND estimated_cost_usd < ?
+         AND (SELECT COALESCE(SUM(request_count), 0) FROM shared_key_usage WHERE usage_date = ?) < ?`,
+      userId,
+      usageDate,
+      limits.maxRequestsPerDay,
+      limits.maxTokensPerDay,
+      limits.maxCostUsdPerDay,
+      usageDate,
+      limits.globalMaxRequestsPerDay
+    );
+
+    if (incRes.changes !== 1) {
+      return {
+        ok: false,
+        error: `Kuota harian key platform tercapai. Tambahkan API key Anda sendiri (BYOK) di Pengaturan untuk melanjutkan.`,
+        summary: baseSummary,
+      };
+    }
 
     return {
       ok: true,

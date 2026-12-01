@@ -8,8 +8,11 @@ import {
   logPreviewDiagnostic,
   PREVIEW_CAPTURE_MAX_BYTES,
   PREVIEW_CAPTURE_MAX_WIDTH,
+  resolvePreviewBridgeCredentials,
   resolvePreviewFetchCredentials,
   scrubClientPreviewMessage,
+  validatePreviewBridgeApiPath,
+  validatePreviewBridgeAssetPath,
   validatePreviewCaptureResultMessage,
   type PreviewLifecycleStage,
 } from '../../lib/previewState';
@@ -435,7 +438,7 @@ export function PreviewPane({
   }, [stage, iframeLoaded, projectId]);
 
   useEffect(() => {
-    const fetchCredentials = resolvePreviewFetchCredentials(normalizedOrigin, window.location.origin);
+    const bridgeCredentials = resolvePreviewBridgeCredentials();
     const bridgeAbort = new AbortController();
 
     function handleMessage(event: MessageEvent) {
@@ -475,26 +478,39 @@ export function PreviewPane({
       if (data.type === 'carmen-preview-asset' && typeof data.reqId === 'string' && typeof data.assetPath === 'string') {
         const reqId = data.reqId;
         if (!SAFE_REQ_ID_REGEX.test(reqId)) return;
-        const assetPath = data.assetPath.replace(/^\/+/, '').trim();
-        const safeAssetPath =
-          Boolean(assetPath) &&
-          !assetPath.includes('..') &&
-          !assetPath.includes('\\') &&
-          /^[a-zA-Z0-9._/@-]+$/.test(assetPath);
         const replyTarget = iframeRef.current?.contentWindow;
-        if (!safeAssetPath) {
+        const validatedAsset = validatePreviewBridgeAssetPath({
+          rawAssetPath: data.assetPath,
+          previewBasePath,
+          currentWindowOrigin: window.location.origin,
+        });
+        if (!validatedAsset.ok) {
           replyTarget?.postMessage({ ...replyBase, type: 'carmen-preview-asset-result', reqId, ok: false, status: 400 }, replyOrigin);
           return;
         }
-        const headers: Record<string, string> = {};
-        if (activeToken) headers['X-Carmen-Preview-Token'] = activeToken;
-        void fetch(`${previewBasePath}${assetPath}`, {
+        if (!activeToken) {
+          replyTarget?.postMessage({ ...replyBase, type: 'carmen-preview-asset-result', reqId, ok: false, status: 401 }, replyOrigin);
+          return;
+        }
+        const headers: Record<string, string> = {
+          'X-Carmen-Preview-Token': activeToken,
+          'X-Carmen-Preview-Bridge': '1',
+        };
+        void fetch(validatedAsset.targetUrl, {
           headers,
-          credentials: fetchCredentials,
+          credentials: bridgeCredentials,
+          redirect: 'manual',
           signal: bridgeAbort.signal,
         })
           .then(async (resp) => {
             if (bridgeAbort.signal.aborted || bridgeNonceRef.current !== activeNonce) return;
+            if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+              iframeRef.current?.contentWindow?.postMessage(
+                { ...replyBase, type: 'carmen-preview-asset-result', reqId, ok: false, status: 403 },
+                replyOrigin
+              );
+              return;
+            }
             const ct = resp.headers.get('content-type') || '';
             if (!resp.ok || !ct.startsWith('image/')) {
               iframeRef.current?.contentWindow?.postMessage(
@@ -549,27 +565,29 @@ export function PreviewPane({
       if (data.type === 'carmen-preview-fetch' && typeof data.reqId === 'string' && typeof data.apiPath === 'string') {
         const reqId = data.reqId;
         if (!SAFE_REQ_ID_REGEX.test(reqId)) return;
-        const apiPath = data.apiPath.trim();
         const method = String(data.method || 'GET').toUpperCase();
-        const hasUnsafeChars =
-          apiPath.includes('..') ||
-          Array.from(apiPath).some((ch) => {
-            const code = ch.charCodeAt(0);
-            return code < 32 || code === 127 || ch === '\\';
-          });
-        const safeApiPath =
-          !hasUnsafeChars &&
-          /^api\/[a-zA-Z0-9._~%-]+(?:\/[a-zA-Z0-9._~%-]+)*(?:\?[a-zA-Z0-9_.~%&=:+,/()[\]-]*)?$/.test(apiPath);
         const safeMethod = ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'HEAD'].includes(method);
+        const validatedApi = validatePreviewBridgeApiPath({
+          rawApiPath: data.apiPath,
+          previewBasePath,
+          currentWindowOrigin: window.location.origin,
+        });
         const replyTarget = iframeRef.current?.contentWindow;
-        if (!safeApiPath || !safeMethod) {
+        if (!validatedApi.ok || !safeMethod) {
           replyTarget?.postMessage(
             { ...replyBase, type: 'carmen-preview-fetch-result', reqId, error: 'Path atau metode API pratinjau tidak diizinkan.' },
             replyOrigin
           );
           return;
         }
-        const targetUrl = `${previewBasePath}${apiPath}`;
+        if (!activeToken) {
+          replyTarget?.postMessage(
+            { ...replyBase, type: 'carmen-preview-fetch-result', reqId, error: 'Token pratinjau tidak tersedia.' },
+            replyOrigin
+          );
+          return;
+        }
+        const targetUrl = validatedApi.targetUrl;
         const hasBody = typeof data.body === 'string' && method !== 'GET' && method !== 'HEAD';
         const headers: Record<string, string> = {};
         if (data.headers && typeof data.headers === 'object' && !Array.isArray(data.headers)) {
@@ -589,7 +607,8 @@ export function PreviewPane({
             if (cleanedVal) headers[lower] = cleanedVal;
           }
         }
-        if (activeToken) headers['X-Carmen-Preview-Token'] = activeToken;
+        headers['X-Carmen-Preview-Token'] = activeToken;
+        headers['X-Carmen-Preview-Bridge'] = '1';
         if (hasBody && !headers['content-type']) headers['content-type'] = 'application/json';
 
         const MAX_BINARY_BRIDGE_BYTES = 5 * 1024 * 1024;
@@ -600,13 +619,26 @@ export function PreviewPane({
 
         void fetch(targetUrl, {
           method,
-          credentials: fetchCredentials,
+          credentials: bridgeCredentials,
+          redirect: 'manual',
           headers,
           body: hasBody ? data.body : undefined,
           signal: bridgeAbort.signal,
         })
           .then(async (resp) => {
             if (bridgeAbort.signal.aborted || bridgeNonceRef.current !== activeNonce) return;
+            if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+              iframeRef.current?.contentWindow?.postMessage(
+                {
+                  ...replyBase,
+                  type: 'carmen-preview-fetch-result',
+                  reqId,
+                  error: 'Redirect pada bridge API pratinjau tidak diizinkan.',
+                },
+                replyOrigin
+              );
+              return;
+            }
             const contentType = resp.headers.get('content-type') || 'application/json';
             if (isTextLike(contentType)) {
               const text = await resp.text();

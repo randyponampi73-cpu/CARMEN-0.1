@@ -927,3 +927,351 @@ test('3.1 Legacy workflows without stateMachine remain backward-compatible and A
   const intact = await getEngineeringWorkflowAsync(projectId, isoWf.id);
   assert.equal(intact?.status, 'planned');
 });
+
+test('P1 Workflow Correctness: unified lease, real AbortSignal cancel on executeEngineeringWorkflowAsync, no-completed-after-cancel, rollback guard, and structured verification', async () => {
+  const {
+    executeEngineeringWorkflowAsync,
+    rollbackEngineeringWorkflowAsync,
+    evaluateTaskVerification,
+    hasActiveWorkflowExecution,
+    WorkflowConcurrencyError,
+  } = await import('./workflowEngine');
+
+  // 1) Create workflow via real HTTP POST /workflows (captures baseline checkpointVersionId)
+  const createRes = await fetch(`${baseUrl}/api/projects/${projectId}/workflows`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({ prompt: 'Build multi-file REST API with auth middleware, SQLite migrations, and automated tests' }),
+  });
+  assert.equal(createRes.status, 201);
+  const createdJson = (await createRes.json()) as { workflow: { id: string; checkpointVersionId: string | null } };
+  const wfId = createdJson.workflow.id;
+  assert.ok(wfId);
+  assert.ok(createdJson.workflow.checkpointVersionId);
+
+  let taskEntered!: () => void;
+  const enteredPromise = new Promise<void>((r) => {
+    taskEntered = r;
+  });
+  let observedAbortSignal = false;
+  let releaseLateTask!: () => void;
+  const lateGate = new Promise<void>((r) => {
+    releaseLateTask = r;
+  });
+
+  // Start active DAG execution with parallel tasks
+  const execPromise = executeEngineeringWorkflowAsync({
+    projectId,
+    workflowId: wfId,
+    maxParallel: 3,
+    taskExecutor: async ({ task, signal }) => {
+      taskEntered();
+      signal.addEventListener(
+        'abort',
+        () => {
+          observedAbortSignal = true;
+        },
+        { once: true }
+      );
+      await lateGate;
+      // Deliberately simulate a buggy/late worker returning ok:true AFTER cancellation!
+      return {
+        ok: true,
+        summary: `Late finish for ${task.title}`,
+      };
+    },
+  });
+
+  await enteredPromise;
+  assert.equal(hasActiveWorkflowExecution(projectId, wfId), true, 'executeEngineeringWorkflowAsync MUST register in activeWorkflowExecutions');
+
+  // 2) Concurrent duplicate execution on same workflow MUST fail with WorkflowConcurrencyError (409)
+  await assert.rejects(
+    () =>
+      executeEngineeringWorkflowAsync({
+        projectId,
+        workflowId: wfId,
+        taskExecutor: async () => ({ ok: true, summary: 'duplicate' }),
+      }),
+    WorkflowConcurrencyError
+  );
+
+  // 3) Rollback during active execution MUST fail with HTTP 409 WORKFLOW_ACTIVE_EXECUTION (both API and engine!)
+  const activeRollbackHttp = await fetch(`${baseUrl}/api/projects/${projectId}/workflows/${wfId}/rollback`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(activeRollbackHttp.status, 409);
+  const activeRollbackBody = (await activeRollbackHttp.json()) as { code?: string };
+  assert.equal(activeRollbackBody.code, 'WORKFLOW_ACTIVE_EXECUTION');
+
+  await assert.rejects(
+    () =>
+      rollbackEngineeringWorkflowAsync({
+        projectId,
+        workflowId: wfId,
+        hydrateSnapshot: async () => ({}),
+        restoreSnapshot: async () => {},
+      }),
+    WorkflowStateConflictError
+  );
+
+  // 4) Real HTTP POST /cancel MUST immediately abort active taskExecutor signal AND mark running+pending tasks cancelled!
+  const cancelRes = await fetch(`${baseUrl}/api/projects/${projectId}/workflows/${wfId}/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({ reason: 'User aborted DAG run' }),
+  });
+  assert.equal(cancelRes.status, 200);
+  assert.equal(observedAbortSignal, true, 'POST /cancel MUST immediately abort active executeEngineeringWorkflowAsync signal');
+
+  // Release the late worker AFTER cancellation and verify NO task is ever marked completed!
+  releaseLateTask();
+  const settled = await execPromise;
+  assert.equal(settled.status, 'cancelled', 'Settled workflow MUST remain cancelled');
+  assert.equal(hasActiveWorkflowExecution(projectId, wfId), false, 'Execution lease MUST be released on settle');
+  assert.equal(
+    settled.tasks.some((t) => t.status === 'completed'),
+    false,
+    'No cancelled/late task may EVER be marked completed after cancellation'
+  );
+  assert.equal(
+    settled.tasks.some((t) => t.status === 'pending' || t.status === 'running'),
+    false,
+    'All running and pending tasks MUST transition to cancelled'
+  );
+
+  // 5) Resuming a cancelled workflow MUST fail 409
+  const resumeAfterCancel = await fetch(`${baseUrl}/api/projects/${projectId}/workflows/${wfId}/resume`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(resumeAfterCancel.status, 409);
+
+  // 6) Rollback AFTER cancellation succeeds cleanly (200) and marks workflow rolled_back
+  const rollbackAfterCancel = await fetch(`${baseUrl}/api/projects/${projectId}/workflows/${wfId}/rollback`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(rollbackAfterCancel.status, 200);
+  const rbBody = (await rollbackAfterCancel.json()) as { ok: boolean; workflow: { status: string }; checkpointVersionId: string };
+  assert.equal(rbBody.ok, true);
+  assert.equal(rbBody.workflow.status, 'rolled_back');
+  assert.equal(rbBody.checkpointVersionId, createdJson.workflow.checkpointVersionId);
+
+  // 7) Structured task verification rejects silent no-op code tasks and accepts verified tasks
+  const wfVerify = await createEngineeringWorkflowAsync({
+    projectId,
+    prompt: 'Implement backend API endpoint and unit tests',
+  });
+  const codeTask = wfVerify.tasks.find((t) => t.stage === 'IMPLEMENTATION') || wfVerify.tasks[0];
+  assert.ok(codeTask);
+
+  const noopEval = evaluateTaskVerification(
+    codeTask,
+    {
+      ok: true,
+      summary: 'Claimed done without edits or checks',
+      verification: {
+        changedFiles: [],
+        build: { executed: false, passed: false },
+        tests: { executed: false, passed: false },
+        acceptanceCriteria: [],
+        verificationEvidence: [],
+        failureReasons: [],
+      },
+    },
+    true
+  );
+  assert.equal(noopEval.ok, false, 'Structured verification MUST reject code task with zero edits and zero verification');
+  assert.ok(noopEval.failureReasons.length > 0);
+
+  const unverifiedEditEval = evaluateTaskVerification(
+    codeTask,
+    {
+      ok: true,
+      summary: 'Edited file without verification',
+      verification: {
+        changedFiles: ['server/index.mjs'],
+        build: { executed: false, passed: false },
+        tests: { executed: false, passed: false },
+        acceptanceCriteria: [],
+        verificationEvidence: [],
+        failureReasons: [],
+      },
+    },
+    true
+  );
+  assert.equal(unverifiedEditEval.ok, false, 'Structured verification MUST reject mutated code task with zero verification evidence');
+
+  const verifiedEval = evaluateTaskVerification(
+    codeTask,
+    {
+      ok: true,
+      summary: 'Implemented and verified',
+      buildRan: true,
+      buildOk: true,
+      verification: {
+        changedFiles: ['server/index.mjs'],
+        build: { executed: true, passed: true },
+        tests: { executed: true, passed: true },
+        acceptanceCriteria: [{ criterion: 'API responds 200', met: true, evidence: 'run_tests:success' }],
+        verificationEvidence: ['build_project:success', 'run_tests:success'],
+        failureReasons: [],
+      },
+    },
+    true
+  );
+  assert.equal(verifiedEval.ok, true);
+
+  // Docs-only task does NOT force build execution
+  const docsTask = { ...codeTask, stage: 'IMPLEMENTATION' as const, ownedFiles: ['docs/GUIDE.md'] };
+  const docsEval = evaluateTaskVerification(
+    docsTask,
+    {
+      ok: true,
+      summary: 'Updated docs',
+      verification: {
+        changedFiles: ['docs/GUIDE.md'],
+        build: { executed: false, passed: false },
+        tests: { executed: false, passed: false },
+        acceptanceCriteria: [],
+        verificationEvidence: [],
+        failureReasons: [],
+      },
+    },
+    true
+  );
+  assert.equal(docsEval.ok, true, 'Docs-only task should not require build execution');
+});
+
+test('P1 Role Authorization & Cancellation End-to-End inside runAgentTurn', async () => {
+  const { runAgentTurn } = await import('./orchestrator');
+  const { asyncDb } = await import('../db');
+
+  // 1) Backend roleContext blocks unauthorized write_file inside runAgentTurn even when model emits write_file tool call!
+  let modelStep = 0;
+  const toolOutcomes: Array<{ tool?: string; status?: string; result?: string }> = [];
+  const roleBlockAdapter = {
+    id: 'openai' as const,
+    capabilities() {
+      return { toolCalling: 'yes' as const, vision: 'no' as const, maxContext: 128_000, maxOutput: 8192 };
+    },
+    async testConnection() {
+      return { ok: true, message: 'ok' };
+    },
+    async listModels() {
+      return [];
+    },
+    async *chatStream() {
+      modelStep += 1;
+      if (modelStep === 1) {
+        yield {
+          type: 'tool_call' as const,
+          id: 'tc_role_forbidden_1',
+          name: 'write_file',
+          arguments: { path: 'server/unauthorized.ts', content: 'export const hacked = true;' },
+        };
+      } else {
+        yield { type: 'text' as const, delta: 'Role policy blocked write_file as expected.' };
+      }
+      yield { type: 'done' as const, usage: { inputTokens: 10, outputTokens: 10 } };
+    },
+  };
+
+  await runAgentTurn({
+    projectId,
+    prompt: 'Review security of the project',
+    mode: 'build',
+    adapterConfig: {
+      providerKeyId: 'key_test_role',
+      provider: 'openai',
+      label: 'Test OpenAI Role',
+      tierDeclared: 'paid',
+      apiKey: 'sk-test-role-1234567890',
+    },
+    modelId: 'gpt-4o-mini',
+    maxSteps: 3,
+    forceEmptySkills: true,
+    roleContext: {
+      role: 'security_engineer',
+      state: 'SECURITY_REVIEW',
+      ownedFiles: [],
+      enforceOwnedFiles: false,
+    },
+    adapterOverride: roleBlockAdapter as unknown as Parameters<typeof runAgentTurn>[0]['adapterOverride'],
+    emit: (event, payload) => {
+      if (event === 'tool_event' && payload && typeof payload === 'object') {
+        toolOutcomes.push({ ...(payload as { tool?: string; status?: string; result?: string }) });
+      }
+    },
+  });
+
+  const forbiddenWriteRow = await asyncDb.get<{ path: string }>(
+    'SELECT path FROM project_files WHERE project_id = ? AND path = ?',
+    projectId,
+    'server/unauthorized.ts'
+  );
+  assert.equal(forbiddenWriteRow, undefined, 'security_engineer roleContext MUST block write_file in backend executeTool');
+  assert.ok(
+    toolOutcomes.some((e) => e.tool === 'write_file' && e.status === 'error'),
+    `Expected write_file tool_event to record error status when blocked by roleContext (got ${JSON.stringify(toolOutcomes)})`
+  );
+
+  // 2) External AbortSignal immediately aborts active model stream inside runAgentTurn
+  const turnAbort = new AbortController();
+  let streamSawAbort = false;
+  const slowStreamAdapter = {
+    id: 'openai' as const,
+    capabilities() {
+      return { toolCalling: 'yes' as const, vision: 'no' as const, maxContext: 128_000, maxOutput: 8192 };
+    },
+    async testConnection() {
+      return { ok: true, message: 'ok' };
+    },
+    async listModels() {
+      return [];
+    },
+    async *chatStream(req: { signal?: AbortSignal }) {
+      await new Promise<void>((_resolve, reject) => {
+        if (req.signal?.aborted) {
+          streamSawAbort = true;
+          reject(new Error('Aborted'));
+          return;
+        }
+        req.signal?.addEventListener(
+          'abort',
+          () => {
+            streamSawAbort = true;
+            reject(new Error('Aborted by workflow cancel'));
+          },
+          { once: true }
+        );
+        // Trigger abort after stream starts
+        setTimeout(() => turnAbort.abort(new Error('Workflow cancelled mid-stream')), 25);
+      });
+      yield { type: 'done' as const };
+    },
+  };
+
+  await runAgentTurn({
+    projectId,
+    prompt: 'Long running generation',
+    mode: 'build',
+    adapterConfig: {
+      providerKeyId: 'key_test_abort',
+      provider: 'openai',
+      label: 'Test OpenAI Abort',
+      tierDeclared: 'paid',
+      apiKey: 'sk-test-abort-1234567890',
+    },
+    modelId: 'gpt-4o-mini',
+    maxSteps: 3,
+    forceEmptySkills: true,
+    signal: turnAbort.signal,
+    adapterOverride: slowStreamAdapter as unknown as Parameters<typeof runAgentTurn>[0]['adapterOverride'],
+    emit: () => {},
+  });
+  assert.equal(streamSawAbort, true, 'External AbortSignal MUST propagate directly to active model stream inside runAgentTurn');
+});
+

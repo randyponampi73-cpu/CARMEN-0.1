@@ -45,9 +45,12 @@ import {
   createEngineeringWorkflowAsync,
   executeEngineeringWorkflowAsync,
   getEngineeringWorkflowAsync,
+  hasActiveWorkflowExecution,
   listEngineeringWorkflowsAsync,
   resumeEngineeringWorkflowAsync,
-  updateWorkflowStateAsync,
+  rollbackEngineeringWorkflowAsync,
+  WorkflowConcurrencyError,
+  WorkflowStateConflictError,
 } from './server/agent/workflowEngine';
 import {
   GitStorageQuotaError,
@@ -160,6 +163,7 @@ import {
   validateProviderChatPath,
   validateProviderExtraHeaders,
   validateProviderHeaderName,
+  validateRawPreviewRequestUrl,
   verifyDummyPasswordAsync,
   verifyPasswordAsync,
   verifyPreviewToken,
@@ -241,6 +245,18 @@ app.use((req, res, next) => {
   (req as Request & { requestId?: string }).requestId = requestId;
   res.setHeader('X-Request-Id', requestId);
   next();
+});
+
+// P0 Security Guard: Reject literal and percent-encoded path traversal on /preview/* BEFORE routing or normalization
+app.use((req, res, next) => {
+  const check = validateRawPreviewRequestUrl(req.originalUrl || req.url || '');
+  if (!check.ok) {
+    return res.status(400).json({
+      error: 'Path pratinjau tidak valid atau mengandung pola traversal yang dilarang.',
+      code: 'INVALID_PREVIEW_PATH',
+    });
+  }
+  return next();
 });
 
 // S3: Strict 1mb default JSON limit without global rawBody buffering.
@@ -594,6 +610,22 @@ const previewRateLimiter = createCategoryRateLimiter({
   errorMessage: 'Terlalu banyak permintaan ke endpoint pratinjau. Coba lagi dalam satu menit.',
 });
 
+// P0 Security Boundary: Preview bridge requests and scoped preview tokens must NEVER access platform /api/* endpoints
+app.use('/api', (req, res, next) => {
+  const hasPreviewBridge =
+    typeof req.headers['x-carmen-preview-bridge'] === 'string' &&
+    req.headers['x-carmen-preview-bridge'].trim().length > 0;
+  const hasPreviewToken =
+    typeof req.headers['x-carmen-preview-token'] === 'string' &&
+    req.headers['x-carmen-preview-token'].trim().length > 0;
+  if (hasPreviewBridge || hasPreviewToken) {
+    return res.status(403).json({
+      error: 'Permintaan bridge pratinjau tidak diizinkan mengakses endpoint API platform.',
+      code: 'PREVIEW_BRIDGE_FORBIDDEN',
+    });
+  }
+  return next();
+});
 app.use('/api', apiGlobalRateLimiter);
 
 const SESSION_COOKIE = 'carmen_session';
@@ -3944,8 +3976,11 @@ app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, require
   if (!wf) {
     return res.status(404).json({ error: 'Workflow proyek tidak ditemukan.' });
   }
-  if (wf.status === 'cancelled' || wf.status === 'rolled_back') {
-    return res.status(409).json({ error: `Workflow berstatus "${wf.status}" tidak dapat dijalankan.` });
+  if (wf.status === 'cancelled' || wf.status === 'rolled_back' || wf.status === 'completed') {
+    return res.status(409).json({
+      error: `Workflow berstatus "${wf.status}" tidak dapat dijalankan.`,
+      code: 'EXECUTE_TERMINAL_WORKFLOW',
+    });
   }
 
   const body = req.body && typeof req.body === 'object'
@@ -4017,10 +4052,11 @@ app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, require
       projectLockedPaths,
       maxParallel: 1,
       maxTasksPerRun,
+      requireStructuredVerification: true,
       activeSecrets: [adapterConfig.apiKey],
       onCheckpoint: async (label) =>
         await createVersionSnapshotAsync(req.params.id, null, label.slice(0, 120)),
-      taskExecutor: async ({ task, rolePromptContext }) => {
+      taskExecutor: async ({ task, rolePromptContext, roleContext, signal }) => {
         const promptText = [
           rolePromptContext,
           `Selesaikan tugas: ${task.title}`,
@@ -4037,6 +4073,9 @@ app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, require
         let buildOk = false;
         let testRan = false;
         let testOk = false;
+        const changedFiles = new Set<string>();
+        const verificationEvidence: string[] = [];
+        const failureReasons: string[] = [];
 
         const saved = await runAgentTurn({
           projectId: req.params.id,
@@ -4048,32 +4087,52 @@ app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, require
           sessionId: `wf_${wf.id}_${task.id}_${Date.now()}`,
           maxSteps: 18,
           autoVerifyAfterMutation: true,
+          signal,
+          roleContext,
           emit: (event, payload) => {
             if (event === 'error' && payload && typeof payload === 'object') {
               hadError = true;
               const p = payload as { message?: unknown; error?: unknown };
               const msg = typeof p.message === 'string' ? p.message : typeof p.error === 'string' ? p.error : '';
-              if (msg) lastErr = msg;
+              if (msg) {
+                lastErr = msg;
+                failureReasons.push(msg);
+              }
             }
             if (event === 'verification_gate' && payload && typeof payload === 'object') {
-              const p = payload as { status?: string; failedChecks?: string[] };
+              const p = payload as { status?: string; failedChecks?: string[]; checks?: string[] };
               if (p.status === 'verified_fail') {
                 verifyFailed = true;
-                if (!lastErr && Array.isArray(p.failedChecks) && p.failedChecks.length > 0) {
-                  lastErr = `Verifikasi gagal: ${p.failedChecks.join(', ')}`;
-                }
+                const reason =
+                  Array.isArray(p.failedChecks) && p.failedChecks.length > 0
+                    ? `Verifikasi gagal: ${p.failedChecks.join(', ')}`
+                    : 'Verification gate gagal.';
+                if (!lastErr) lastErr = reason;
+                failureReasons.push(reason);
+              } else if (p.status === 'verified_pass') {
+                verificationEvidence.push('verification_gate:verified_pass');
               }
             }
             if (event === 'tool_event' && payload && typeof payload === 'object') {
-              const p = payload as { tool?: string; status?: string };
+              const p = payload as { tool?: string; status?: string; target?: string };
               if (p.status === 'success' || p.status === 'error') {
+                if (
+                  p.status === 'success' &&
+                  (p.tool === 'write_file' || p.tool === 'edit_file' || p.tool === 'delete_file') &&
+                  typeof p.target === 'string' &&
+                  p.target.trim()
+                ) {
+                  changedFiles.add(p.target.trim());
+                }
                 if (p.tool === 'build_project' || p.tool === 'validate_project') {
                   buildRan = true;
                   buildOk = p.status === 'success';
+                  if (p.status === 'success') verificationEvidence.push(`${p.tool}:success`);
                 }
                 if (p.tool === 'run_tests') {
                   testRan = true;
                   testOk = p.status === 'success';
+                  if (p.status === 'success') verificationEvidence.push('run_tests:success');
                 }
               }
             }
@@ -4091,7 +4150,20 @@ app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, require
           ).catch(() => {});
         }
 
+        if (signal.aborted) {
+          return {
+            ok: false,
+            summary: '',
+            error: 'Workflow dibatalkan saat tugas sedang dijalankan.',
+            buildRan,
+            buildOk,
+            testRan,
+            testOk,
+          };
+        }
+
         const taskOk = !hadError && !verifyFailed;
+        const changedList = Array.from(changedFiles);
         return {
           ok: taskOk,
           summary: (saved.content || `Tugas "${task.title}" selesai dijalankan.`).slice(0, 800),
@@ -4100,11 +4172,29 @@ app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, require
           buildOk,
           testRan,
           testOk,
+          verification: {
+            changedFiles: changedList,
+            build: { executed: buildRan, passed: buildOk },
+            tests: { executed: testRan, passed: testOk },
+            acceptanceCriteria: task.acceptanceCriteria.map((criterion) => ({
+              criterion,
+              met: taskOk && (verificationEvidence.length > 0 || changedList.length > 0),
+              evidence: verificationEvidence[0] || (changedList[0] ? `file:${changedList[0]}` : undefined),
+            })),
+            verificationEvidence,
+            failureReasons,
+          },
         };
       },
     });
     return res.json({ workflow: updated });
   } catch (err) {
+    if (err instanceof WorkflowConcurrencyError || err instanceof WorkflowStateConflictError) {
+      return res.status(409).json({
+        error: scrubSecrets(err.message, [adapterConfig.apiKey]),
+        code: err.code,
+      });
+    }
     return res.status(500).json({
       error: scrubSecrets(err instanceof Error ? err.message : 'Gagal menjalankan workflow.', [adapterConfig.apiKey]),
     });
@@ -4140,34 +4230,49 @@ app.post('/api/projects/:id/workflows/:workflowId/cancel', requireAuth, requireP
 }));
 
 app.post('/api/projects/:id/workflows/:workflowId/rollback', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
-  const wf = await getEngineeringWorkflowAsync(req.params.id, req.params.workflowId);
-  if (!wf) {
-    return res.status(404).json({ error: 'Workflow proyek tidak ditemukan.' });
+  if (
+    hasActiveSession(req.params.id) ||
+    chatAdmittingProjects.has(req.params.id) ||
+    hasActiveWorkflowExecution(req.params.id, req.params.workflowId)
+  ) {
+    return res.status(409).json({
+      error: 'Rollback ditolak saat eksekusi agen/workflow sedang berjalan. Batalkan eksekusi aktif terlebih dahulu.',
+      code: 'WORKFLOW_ACTIVE_EXECUTION',
+    });
   }
-  if (!wf.checkpointVersionId) {
-    return res.status(400).json({ error: 'Workflow tidak memiliki checkpoint versi untuk rollback.' });
+
+  chatAdmittingProjects.add(req.params.id);
+  try {
+    const result = await rollbackEngineeringWorkflowAsync({
+      projectId: req.params.id,
+      workflowId: req.params.workflowId,
+      hydrateSnapshot: (snapshotJson) => hydrateVersionSnapshotAsync(req.params.id, snapshotJson),
+      restoreSnapshot: (snapshot) => restoreWorkspaceSnapshotMapAsync(req.params.id, snapshot),
+    });
+    if (!result) {
+      return res.status(404).json({ error: 'Workflow proyek tidak ditemukan.' });
+    }
+    return res.json({
+      ok: true,
+      restoredFiles: result.restoredFiles,
+      checkpointVersionId: result.checkpointVersionId,
+      rolledBackAt: result.rolledBackAt,
+      workflow: result.workflow,
+    });
+  } catch (err) {
+    if (err instanceof WorkflowStateConflictError) {
+      if (err.code === 'MISSING_CHECKPOINT') {
+        return res.status(400).json({ error: err.message, code: err.code });
+      }
+      if (err.code === 'CHECKPOINT_NOT_FOUND') {
+        return res.status(404).json({ error: err.message, code: err.code });
+      }
+      return res.status(409).json({ error: err.message, code: err.code });
+    }
+    throw err;
+  } finally {
+    chatAdmittingProjects.delete(req.params.id);
   }
-  const verRow = await asyncDb.get<{ snapshot_json: unknown }>(
-    'SELECT snapshot_json FROM project_versions WHERE id = ? AND project_id = ?',
-    wf.checkpointVersionId,
-    req.params.id
-  );
-  if (!verRow) {
-    return res.status(404).json({ error: 'Snapshot checkpoint versi tidak ditemukan.' });
-  }
-  const snapshot = await hydrateVersionSnapshotAsync(req.params.id, verRow.snapshot_json);
-  if (!snapshot) {
-    return res.status(500).json({ error: 'Gagal memulihkan isi snapshot checkpoint.' });
-  }
-  await restoreWorkspaceSnapshotMapAsync(req.params.id, snapshot);
-  await updateWorkflowStateAsync({
-    workflowId: wf.id,
-    projectId: req.params.id,
-    status: 'rolled_back',
-  });
-  await refreshProjectCodeIndexAsync(req.params.id).catch(() => {});
-  const updated = await getEngineeringWorkflowAsync(req.params.id, wf.id);
-  return res.json({ ok: true, restoredFiles: Object.keys(snapshot).length, workflow: updated });
 }));
 
 app.get('/api/projects/:id/engineering-memory', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
@@ -5024,7 +5129,7 @@ function setPreviewCorsHeaders(req: Request, res: Response, allowCredentials = f
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, X-Carmen-Preview-Token, X-Carmen-Preview-Bridge-Nonce, X-Carmen-Preview-Parent-Origin, X-Carmen-Preview-Request-Id'
+    'Content-Type, X-Carmen-Preview-Token, X-Carmen-Preview-Bridge, X-Carmen-Preview-Bridge-Nonce, X-Carmen-Preview-Parent-Origin, X-Carmen-Preview-Request-Id'
   );
   res.setHeader('Access-Control-Expose-Headers', 'X-Carmen-Preview-State, X-Carmen-Preview-Installing, X-Carmen-Preview-Request-Id');
 }
@@ -5056,6 +5161,10 @@ async function authorizePreviewRequest(
     };
   }
 
+  const isPreviewBridgeRequest =
+    typeof req.headers['x-carmen-preview-bridge'] === 'string' &&
+    req.headers['x-carmen-preview-bridge'].trim().length > 0;
+
   const headerToken =
     typeof req.headers['x-carmen-preview-token'] === 'string'
       ? req.headers['x-carmen-preview-token'].trim()
@@ -5064,7 +5173,7 @@ async function authorizePreviewRequest(
     typeof req.cookies?.[getPreviewCookieName(projectId)] === 'string'
       ? req.cookies[getPreviewCookieName(projectId)].trim()
       : '';
-  const candidateToken = headerToken || cookieToken;
+  const candidateToken = isPreviewBridgeRequest ? headerToken : (headerToken || cookieToken);
 
   if (candidateToken) {
     const verified = verifyPreviewToken(candidateToken, projectId);
@@ -5085,6 +5194,16 @@ async function authorizePreviewRequest(
       return { ok: false, status: 403, code: 'FORBIDDEN', error: 'Akses pratinjau proyek ditolak.' };
     }
     return { ok: true, status: 200, token: candidateToken, userId: verified.userId };
+  }
+
+  // Preview bridge requests from untrusted iframe code MUST authenticate via scoped X-Carmen-Preview-Token only
+  if (isPreviewBridgeRequest) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'PREVIEW_TOKEN_REQUIRED',
+      error: 'Bridge pratinjau wajib menyertakan X-Carmen-Preview-Token yang valid.',
+    };
   }
 
   // Fallback for direct owner browser session (main app HttpOnly cookie or Authorization header)
@@ -5511,6 +5630,10 @@ async function handlePreviewCustomBackendProxy(
   }
 
   const sub = ((req.params as Record<string, string>)['0'] || '').replace(/^\/+/, '');
+  const subCheck = validateRawPreviewRequestUrl(`/preview/${projectId}/api/${sub}`);
+  if (!subCheck.ok || sub.includes('..') || sub.includes('\\')) {
+    return res.status(400).json({ error: 'Path API backend pratinjau tidak valid.', code: 'INVALID_PREVIEW_PATH' });
+  }
   const apiPathname = sub ? `/api/${sub}` : '/api';
   const qsIdx = req.originalUrl.indexOf('?');
   const qs = qsIdx >= 0 ? req.originalUrl.slice(qsIdx) : '';

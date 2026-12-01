@@ -821,7 +821,7 @@ export async function cancelEngineeringWorkflowAsync(
     await tx.run(
       `UPDATE project_workflow_tasks
        SET status = 'cancelled', error_message = ?, updated_at = datetime('now')
-       WHERE workflow_id = ? AND project_id = ? AND status = 'running'`,
+       WHERE workflow_id = ? AND project_id = ? AND status IN ('running', 'pending')`,
       cleanReason,
       workflowId,
       projectId
@@ -874,6 +874,144 @@ export async function cancelEngineeringWorkflowAsync(
 
   if (!found) return null;
   return await getEngineeringWorkflowAsync(projectId, workflowId);
+}
+
+export interface WorkflowRollbackResult {
+  workflow: PersistedWorkflow;
+  checkpointVersionId: string;
+  restoredFiles: number;
+  rolledBackAt: string;
+}
+
+/**
+ * Safely rolls back a project's workspace to the workflow's verified baseline checkpoint:
+ * 1. Rejects rollback if the workflow is actively executing in-process (409 WORKFLOW_ACTIVE_EXECUTION).
+ * 2. Validates checkpoint ownership strictly against `(checkpointVersionId, projectId)`.
+ * 3. Acquires an exclusive in-process workflow lease during restoration so no concurrent run can interleave.
+ * 4. Restores files atomically, transitions workflow to `rolled_back` (cancelling pending/running tasks),
+ *    persists rollback metadata, and rebuilds the project code index.
+ */
+export async function rollbackEngineeringWorkflowAsync(params: {
+  projectId: string;
+  workflowId: string;
+  hydrateSnapshot: (snapshotJson: unknown) => Promise<Record<string, string> | null>;
+  restoreSnapshot: (snapshot: Record<string, string>) => Promise<void>;
+  activeSecrets?: string[];
+}): Promise<WorkflowRollbackResult | null> {
+  const { projectId, workflowId, hydrateSnapshot, restoreSnapshot, activeSecrets = [] } = params;
+  const execKey = workflowExecutionKey(projectId, workflowId);
+  if (activeWorkflowExecutions.has(execKey)) {
+    throw new WorkflowStateConflictError(
+      `Workflow "${workflowId}" sedang berjalan aktif. Batalkan workflow terlebih dahulu sebelum rollback.`,
+      'WORKFLOW_ACTIVE_EXECUTION'
+    );
+  }
+
+  const wf = await getEngineeringWorkflowAsync(projectId, workflowId);
+  if (!wf) return null;
+  if (!wf.checkpointVersionId) {
+    throw new WorkflowStateConflictError(
+      'Workflow tidak memiliki checkpoint versi untuk rollback.',
+      'MISSING_CHECKPOINT'
+    );
+  }
+
+  const verRow = await asyncDb.get<{ snapshot_json: unknown }>(
+    'SELECT snapshot_json FROM project_versions WHERE id = ? AND project_id = ?',
+    wf.checkpointVersionId,
+    projectId
+  );
+  if (!verRow) {
+    throw new WorkflowStateConflictError(
+      'Snapshot checkpoint versi tidak ditemukan atau bukan milik proyek ini.',
+      'CHECKPOINT_NOT_FOUND'
+    );
+  }
+
+  const rollbackController = new AbortController();
+  const leaseId = `rollback_${crypto.randomUUID().slice(0, 10)}`;
+  activeWorkflowExecutions.set(execKey, {
+    controller: rollbackController,
+    leaseId,
+    startedAt: Date.now(),
+  });
+
+  try {
+    const snapshot = await hydrateSnapshot(verRow.snapshot_json);
+    if (!snapshot) {
+      throw new Error('Gagal memulihkan isi snapshot checkpoint.');
+    }
+
+    await restoreSnapshot(snapshot);
+    const restoredFiles = Object.keys(snapshot).length;
+    const rolledBackAt = new Date().toISOString();
+
+    await asyncDb.transaction(async (tx) => {
+      await tx.run(
+        `UPDATE project_workflow_tasks
+         SET status = 'cancelled', error_message = ?, updated_at = datetime('now')
+         WHERE workflow_id = ? AND project_id = ? AND status IN ('running', 'pending')`,
+        'Dibatalkan karena rollback ke checkpoint.',
+        workflowId,
+        projectId
+      );
+
+      const row = await tx.get<Record<string, unknown>>(
+        'SELECT * FROM project_workflows WHERE id = ? AND project_id = ?',
+        workflowId,
+        projectId
+      );
+      if (!row) {
+        throw new Error(`Workflow "${workflowId}" tidak ditemukan saat menyimpan status rollback.`);
+      }
+      const rawMetrics = parseJsonColumn<StoredMetricsEnvelope & { __rollback?: unknown }>(row.metrics_json, {});
+      const { __stateMachine, __revision, ...metricFields } = rawMetrics;
+      const currentRevision =
+        typeof __revision === 'number' && Number.isInteger(__revision) && __revision >= 1
+          ? __revision
+          : 1;
+      const nextRevision = currentRevision + 1;
+      const nextMetrics: WorkflowMetrics = {
+        ...createInitialWorkflowMetrics(),
+        ...metricFields,
+      };
+      const payload = {
+        ...nextMetrics,
+        __revision: nextRevision,
+        ...(__stateMachine ? { __stateMachine: { ...__stateMachine, revision: nextRevision } } : {}),
+        __rollback: {
+          checkpointVersionId: wf.checkpointVersionId,
+          restoredFiles,
+          rolledBackAt,
+        },
+      };
+      await tx.run(
+        `UPDATE project_workflows
+         SET status = 'rolled_back', metrics_json = ?, updated_at = datetime('now')
+         WHERE id = ? AND project_id = ?`,
+        scrubSecrets(JSON.stringify(payload), activeSecrets),
+        workflowId,
+        projectId
+      );
+    });
+
+    await refreshProjectCodeIndexAsync(projectId, activeSecrets).catch(() => {});
+    const updated = await getEngineeringWorkflowAsync(projectId, workflowId);
+    if (!updated) {
+      throw new Error(`Workflow "${workflowId}" gagal dimuat ulang setelah rollback.`);
+    }
+    return {
+      workflow: updated,
+      checkpointVersionId: wf.checkpointVersionId,
+      restoredFiles,
+      rolledBackAt,
+    };
+  } finally {
+    const current = activeWorkflowExecutions.get(execKey);
+    if (current?.leaseId === leaseId) {
+      activeWorkflowExecutions.delete(execKey);
+    }
+  }
 }
 
 /**
@@ -1147,12 +1285,22 @@ export async function executePersistedStateMachineAsync(params: {
   }
 }
 
+export interface WorkflowTaskVerificationReport {
+  changedFiles: string[];
+  build: { executed: boolean; passed: boolean };
+  tests: { executed: boolean; passed: boolean };
+  acceptanceCriteria: Array<{ criterion: string; met: boolean; evidence?: string }>;
+  verificationEvidence: string[];
+  failureReasons: string[];
+}
+
 export interface WorkflowTaskExecutionInput {
   workflow: PersistedWorkflow;
   task: PersistedWorkflowTask;
   rolePromptContext: string;
   roleContext: RoleExecutionGuardContext;
   lockCoordinator: FileLockCoordinator;
+  signal: AbortSignal;
 }
 
 export interface WorkflowTaskExecutionOutput {
@@ -1164,15 +1312,130 @@ export interface WorkflowTaskExecutionOutput {
   testRan?: boolean;
   testOk?: boolean;
   checkpointVersionId?: string | null;
+  verification?: WorkflowTaskVerificationReport;
+}
+
+const DOCS_ONLY_FILE_RE = /\.(?:md|mdx|txt|rst|adoc|json)$/i;
+
+function classifyWorkflowTaskKind(task: PersistedWorkflowTask): 'docs_or_planning' | 'qa_or_test' | 'build_or_release' | 'code_implementation' {
+  if (
+    task.stage === 'REQUIREMENTS' ||
+    task.stage === 'ARCHITECTURE' ||
+    task.stage === 'TASK_DECOMPOSITION' ||
+    task.stage === 'REVIEW'
+  ) {
+    return 'docs_or_planning';
+  }
+  if (task.stage === 'TEST' || task.stage === 'REGRESSION_TEST' || task.assignedRole === 'qa_engineer') {
+    return 'qa_or_test';
+  }
+  if (task.stage === 'BUILD' || task.stage === 'RELEASE') {
+    return 'build_or_release';
+  }
+  if (
+    task.ownedFiles.length > 0 &&
+    task.ownedFiles.every((f) => DOCS_ONLY_FILE_RE.test(f) && !f.endsWith('package.json') && !f.endsWith('tsconfig.json'))
+  ) {
+    return 'docs_or_planning';
+  }
+  return 'code_implementation';
+}
+
+/**
+ * Evaluates structured verification evidence for a workflow task outcome so "no exception"
+ * is never equated with verified completion on code/test/build tasks.
+ */
+export function evaluateTaskVerification(
+  task: PersistedWorkflowTask,
+  outcome: WorkflowTaskExecutionOutput,
+  requireStructuredVerification = false
+): { ok: boolean; failureReasons: string[]; report?: WorkflowTaskVerificationReport } {
+  const report = outcome.verification;
+  if (!report && !requireStructuredVerification) {
+    return { ok: outcome.ok, failureReasons: outcome.ok ? [] : [outcome.error || 'Tugas gagal dijalankan.'] };
+  }
+
+  const normalizedReport: WorkflowTaskVerificationReport = report ?? {
+    changedFiles: [],
+    build: { executed: Boolean(outcome.buildRan), passed: Boolean(outcome.buildOk) },
+    tests: { executed: Boolean(outcome.testRan), passed: Boolean(outcome.testOk) },
+    acceptanceCriteria: task.acceptanceCriteria.map((criterion) => ({ criterion, met: false })),
+    verificationEvidence: [],
+    failureReasons: outcome.ok ? [] : [outcome.error || 'Tugas gagal dijalankan.'],
+  };
+
+  const failureReasons = [...normalizedReport.failureReasons];
+  if (!outcome.ok && outcome.error && !failureReasons.includes(outcome.error)) {
+    failureReasons.push(outcome.error);
+  }
+  if (normalizedReport.build.executed && !normalizedReport.build.passed) {
+    failureReasons.push('Verifikasi build gagal.');
+  }
+  if (normalizedReport.tests.executed && !normalizedReport.tests.passed) {
+    failureReasons.push('Verifikasi pengujian gagal.');
+  }
+
+  const kind = classifyWorkflowTaskKind(task);
+  if (requireStructuredVerification && outcome.ok) {
+    const hasVerificationPass =
+      (normalizedReport.build.executed && normalizedReport.build.passed) ||
+      (normalizedReport.tests.executed && normalizedReport.tests.passed) ||
+      normalizedReport.verificationEvidence.length > 0;
+
+    if (kind === 'qa_or_test') {
+      if (!(normalizedReport.tests.executed && normalizedReport.tests.passed) && normalizedReport.verificationEvidence.length === 0) {
+        failureReasons.push('Tugas pengujian/QA wajib menyertakan bukti eksekusi pengujian yang lolos.');
+      }
+    } else if (kind === 'build_or_release') {
+      if (!hasVerificationPass) {
+        failureReasons.push('Tugas build/rilis wajib menyertakan bukti build atau verifikasi proyek yang lolos.');
+      }
+    } else if (kind === 'code_implementation') {
+      if (normalizedReport.changedFiles.length === 0 && !hasVerificationPass) {
+        failureReasons.push('Tugas implementasi kode tidak mencatat perubahan file maupun bukti verifikasi.');
+      } else if (normalizedReport.changedFiles.length > 0 && !hasVerificationPass) {
+        failureReasons.push('Mutasi kode wajib diikuti verifikasi build, pengujian, atau validasi proyek.');
+      }
+    }
+  }
+
+  const finalReport: WorkflowTaskVerificationReport = {
+    ...normalizedReport,
+    failureReasons,
+  };
+  return {
+    ok: outcome.ok && failureReasons.length === 0,
+    failureReasons,
+    report: finalReport,
+  };
+}
+
+function resolveOptionalReadOnlyStateForTask(task: PersistedWorkflowTask): EngineeringWorkflowState | undefined {
+  if (task.ownedFiles.length > 0) return undefined;
+  switch (task.stage) {
+    case 'REQUIREMENTS':
+      return 'REQUIREMENTS_ANALYSIS';
+    case 'ARCHITECTURE':
+      return 'ENGINEERING_PLANNING';
+    case 'TASK_DECOMPOSITION':
+      return 'PLAN_VALIDATION';
+    case 'REVIEW':
+      return 'SECURITY_REVIEW';
+    case 'RELEASE':
+      return 'RESULT_REPORTING';
+    default:
+      return undefined;
+  }
 }
 
 /**
  * Executes a persisted engineering workflow with:
- * - Dependency-ordered DAG scheduling
- * - Safe parallel batches guarded by FileLockCoordinator
- * - Per-task state persistence and checkpointing
- * - Clean interruption/resume support (signal or maxTasksPerRun)
- * - Real telemetry metrics (never fabricated)
+ * - Unified exclusive in-process execution lease & registered AbortController (shared with cancel/rollback/state-machine)
+ * - Dependency-ordered DAG scheduling & safe parallel batches guarded by FileLockCoordinator
+ * - Real-time AbortSignal propagation into taskExecutor (model streams, tool calls, child processes)
+ * - Strict no-completed-after-cancel invariant + optimistic CAS revision tracking
+ * - Optional structured verification enforcement (`requireStructuredVerification`)
+ * - Clean interruption/resume support (`maxTasksPerRun` or external pause signal)
  */
 export async function executeEngineeringWorkflowAsync(params: {
   projectId: string;
@@ -1182,6 +1445,7 @@ export async function executeEngineeringWorkflowAsync(params: {
   projectLockedPaths?: string[];
   maxParallel?: number;
   maxTasksPerRun?: number;
+  requireStructuredVerification?: boolean;
   signal?: AbortSignal;
   activeSecrets?: string[];
 }): Promise<PersistedWorkflow> {
@@ -1193,224 +1457,412 @@ export async function executeEngineeringWorkflowAsync(params: {
     projectLockedPaths = [],
     maxParallel = 3,
     maxTasksPerRun = Number.POSITIVE_INFINITY,
+    requireStructuredVerification = false,
     signal,
     activeSecrets = [],
   } = params;
+
+  const execKey = workflowExecutionKey(projectId, workflowId);
+  if (activeWorkflowExecutions.has(execKey)) {
+    throw new WorkflowConcurrencyError(
+      `Workflow "${workflowId}" sudah sedang dieksekusi oleh worker lain.`
+    );
+  }
 
   const startedAt = Date.now();
   let wf = await getEngineeringWorkflowAsync(projectId, workflowId);
   if (!wf) {
     throw new Error(`Workflow "${workflowId}" tidak ditemukan.`);
   }
+  if (wf.status === 'cancelled' || wf.status === 'completed' || wf.status === 'rolled_back') {
+    throw new WorkflowStateConflictError(
+      `Workflow berstatus "${wf.status}" tidak dapat dieksekusi lagi.`,
+      'EXECUTE_TERMINAL_WORKFLOW'
+    );
+  }
 
-  const metrics: WorkflowMetrics = { ...wf.metrics };
-  const lockCoordinator = new FileLockCoordinator();
-  let tasksExecutedThisRun = 0;
+  const execController = new AbortController();
+  let abortedByExternalPauseSignal = false;
+  const onExternalAbort = () => {
+    abortedByExternalPauseSignal = true;
+    if (!execController.signal.aborted) {
+      execController.abort(signal?.reason || new Error('Workflow execution paused via external AbortSignal'));
+    }
+  };
+  if (signal?.aborted) {
+    onExternalAbort();
+  } else if (signal) {
+    signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
 
-  await updateWorkflowStateAsync({
-    workflowId,
-    projectId,
-    stage: 'IMPLEMENTATION',
-    status: 'running',
-    lastError: null,
-    metrics,
+  const leaseId = `lease_${crypto.randomUUID().slice(0, 10)}`;
+  activeWorkflowExecutions.set(execKey, {
+    controller: execController,
+    leaseId,
+    startedAt,
   });
 
-  while (tasksExecutedThisRun < maxTasksPerRun) {
-    if (signal?.aborted) {
-      metrics.durationMs += Date.now() - startedAt;
-      metrics.peakRssMb = Math.max(metrics.peakRssMb, Math.round(process.memoryUsage().rss / (1024 * 1024)));
-      await updateWorkflowStateAsync({ workflowId, projectId, status: 'paused', metrics });
+  const lockCoordinator = new FileLockCoordinator();
+  const metrics: WorkflowMetrics = { ...wf.metrics };
+  let tasksExecutedThisRun = 0;
+  let trackedRevision = wf.revision;
+
+  const isWorkflowCancelledInDbAsync = async (): Promise<boolean> => {
+    const latest = await getEngineeringWorkflowAsync(projectId, workflowId);
+    return latest?.status === 'cancelled';
+  };
+
+  const safeUpdateWorkflowAsync = async (patch: {
+    stage?: WorkflowStage;
+    status?: PersistedWorkflowStatus;
+    lastError?: string | null;
+    metrics?: WorkflowMetrics;
+  }): Promise<{ cancelled: boolean }> => {
+    try {
+      const res = await updateWorkflowStateAsync({
+        workflowId,
+        projectId,
+        stage: patch.stage,
+        status: patch.status,
+        lastError: patch.lastError,
+        metrics: patch.metrics ?? metrics,
+        expectedRevision: trackedRevision,
+        activeSecrets,
+      });
+      if (res) {
+        trackedRevision = res.revision;
+      }
+      return { cancelled: false };
+    } catch (err) {
+      if (await isWorkflowCancelledInDbAsync()) {
+        if (!execController.signal.aborted) {
+          execController.abort(new Error('Workflow cancelled'));
+        }
+        return { cancelled: true };
+      }
+      throw err;
+    }
+  };
+
+  try {
+    const initUpdate = await safeUpdateWorkflowAsync({
+      stage: 'IMPLEMENTATION',
+      status: 'running',
+      lastError: null,
+      metrics,
+    });
+    if (initUpdate.cancelled) {
       return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+    }
+
+    while (tasksExecutedThisRun < maxTasksPerRun) {
+      if (execController.signal.aborted) {
+        if (await isWorkflowCancelledInDbAsync()) {
+          return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+        }
+        metrics.durationMs += Date.now() - startedAt;
+        metrics.peakRssMb = Math.max(metrics.peakRssMb, Math.round(process.memoryUsage().rss / (1024 * 1024)));
+        const pauseRes = await safeUpdateWorkflowAsync({
+          status: abortedByExternalPauseSignal ? 'paused' : 'cancelled',
+          metrics,
+        });
+        if (pauseRes.cancelled) {
+          return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+        }
+        return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+      }
+
+      wf = (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+      if (wf.status === 'cancelled') {
+        if (!execController.signal.aborted) {
+          execController.abort(new Error(wf.lastError || 'Workflow cancelled'));
+        }
+        return wf;
+      }
+      trackedRevision = wf.revision;
+
+      const batch = selectReadyParallelBatch(wf.tasks, Math.min(maxParallel, Math.max(1, maxTasksPerRun - tasksExecutedThisRun)));
+      if (batch.length === 0) break;
+
+      const lockedBatch: PersistedWorkflowTask[] = [];
+      for (const task of batch) {
+        const lockRes = lockCoordinator.acquire(task.id, task.ownedFiles, projectLockedPaths);
+        if (lockRes.ok) {
+          lockedBatch.push(task);
+        } else {
+          const conflictDetail = lockRes.conflicts.map((c) => `${c.file} (${c.holder})`).join(', ');
+          await asyncDb.run(
+            `UPDATE project_workflow_tasks
+             SET status = 'failed', error_message = ?, updated_at = datetime('now')
+             WHERE id = ? AND project_id = ? AND status = 'pending'`,
+            `Konflik kepemilikan/penguncian file: ${conflictDetail}`,
+            task.id,
+            projectId
+          );
+        }
+      }
+
+      if (lockedBatch.length === 0) break;
+
+      if (lockedBatch.length > 1) {
+        metrics.parallelBatchesExecuted += 1;
+      }
+      metrics.maxConcurrentTasks = Math.max(metrics.maxConcurrentTasks, lockedBatch.length);
+
+      const activeStage = lockedBatch[0].stage;
+      const stageUpdate = await safeUpdateWorkflowAsync({
+        stage: activeStage,
+        status: 'running',
+        metrics,
+      });
+      if (stageUpdate.cancelled) {
+        for (const task of lockedBatch) lockCoordinator.release(task.id);
+        return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+      }
+
+      const memory = await getEngineeringMemoryAsync(projectId);
+      const completedSummaries = wf.tasks
+        .filter((t) => t.status === 'completed')
+        .map((t) => `${t.title}: ${t.resultSummary || 'selesai'}`);
+
+      const batchResults = await Promise.all(
+        lockedBatch.map(async (task) => {
+          try {
+            if (execController.signal.aborted) {
+              return {
+                task,
+                outcome: {
+                  ok: false,
+                  summary: '',
+                  error: 'Workflow dibatalkan sebelum tugas dimulai.',
+                } as WorkflowTaskExecutionOutput,
+                wasAborted: true,
+              };
+            }
+
+            const markRunning = await asyncDb.run(
+              `UPDATE project_workflow_tasks
+               SET status = 'running', started_at = datetime('now'), updated_at = datetime('now')
+               WHERE id = ? AND project_id = ? AND status = 'pending'`,
+              task.id,
+              projectId
+            );
+            if (markRunning.changes !== 1) {
+              return {
+                task,
+                outcome: {
+                  ok: false,
+                  summary: '',
+                  error: 'Tugas tidak lagi berstatus pending (kemungkinan dibatalkan).',
+                } as WorkflowTaskExecutionOutput,
+                wasAborted: true,
+              };
+            }
+
+            const retrieved = retrieveTaskContext(memory, {
+              query: `${task.title} ${task.description} ${task.ownedFiles.join(' ')}`,
+              targetFiles: task.ownedFiles,
+              maxChars: 2400,
+            });
+            const rolePromptContext = formatRoleContextForPrompt({
+              role: task.assignedRole,
+              workflowObjective: wf!.objective,
+              stage: task.stage,
+              taskTitle: task.title,
+              taskDescription: task.description,
+              ownedFiles: task.ownedFiles,
+              acceptanceCriteria: task.acceptanceCriteria,
+              completedTaskSummaries: completedSummaries,
+              relevantContextMarkdown: retrieved,
+            });
+
+            const roleContext: RoleExecutionGuardContext = {
+              role: task.assignedRole,
+              state: resolveOptionalReadOnlyStateForTask(task),
+              ownedFiles: task.ownedFiles,
+              enforceOwnedFiles: task.ownedFiles.length > 0,
+            };
+
+            const outcome = await taskExecutor({
+              workflow: wf!,
+              task,
+              rolePromptContext,
+              roleContext,
+              lockCoordinator,
+              signal: execController.signal,
+            });
+            return { task, outcome, wasAborted: execController.signal.aborted };
+          } catch (err) {
+            return {
+              task,
+              outcome: {
+                ok: false,
+                summary: '',
+                error: scrubSecrets(err instanceof Error ? err.message : String(err), activeSecrets),
+              } as WorkflowTaskExecutionOutput,
+              wasAborted: execController.signal.aborted,
+            };
+          } finally {
+            lockCoordinator.release(task.id);
+          }
+        })
+      );
+
+      // CRITICAL INVARIANT: If cancelled while batch was running, NEVER mark any task completed!
+      if (execController.signal.aborted || (await isWorkflowCancelledInDbAsync())) {
+        const cancelledInDb = await isWorkflowCancelledInDbAsync();
+        if (cancelledInDb) {
+          await asyncDb.run(
+            `UPDATE project_workflow_tasks
+             SET status = 'cancelled', error_message = COALESCE(error_message, ?), updated_at = datetime('now')
+             WHERE workflow_id = ? AND project_id = ? AND status IN ('running', 'pending')`,
+            'Dibatalkan saat eksekusi berlangsung.',
+            workflowId,
+            projectId
+          );
+          return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+        }
+        // External pause signal (not cancel): revert interrupted running tasks cleanly back to pending
+        await asyncDb.run(
+          `UPDATE project_workflow_tasks
+           SET status = 'pending', updated_at = datetime('now')
+           WHERE workflow_id = ? AND project_id = ? AND status = 'running'`,
+          workflowId,
+          projectId
+        );
+        metrics.durationMs += Date.now() - startedAt;
+        metrics.peakRssMb = Math.max(metrics.peakRssMb, Math.round(process.memoryUsage().rss / (1024 * 1024)));
+        await safeUpdateWorkflowAsync({ status: 'paused', metrics });
+        return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+      }
+
+      let batchHadFailure = false;
+      let firstError: string | null = null;
+
+      for (const { task, outcome, wasAborted } of batchResults) {
+        if (wasAborted || execController.signal.aborted || (await isWorkflowCancelledInDbAsync())) {
+          await asyncDb.run(
+            `UPDATE project_workflow_tasks
+             SET status = 'cancelled', error_message = COALESCE(error_message, ?), updated_at = datetime('now')
+             WHERE workflow_id = ? AND project_id = ? AND status IN ('running', 'pending')`,
+            'Dibatalkan saat eksekusi berlangsung.',
+            workflowId,
+            projectId
+          );
+          return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+        }
+
+        tasksExecutedThisRun += 1;
+        const buildExecuted = outcome.verification?.build.executed ?? Boolean(outcome.buildRan);
+        const buildPassed = outcome.verification?.build.passed ?? Boolean(outcome.buildOk);
+        const testExecuted = outcome.verification?.tests.executed ?? Boolean(outcome.testRan);
+        const testPassed = outcome.verification?.tests.passed ?? Boolean(outcome.testOk);
+
+        if (buildExecuted) {
+          metrics.buildAttempts += 1;
+          if (buildPassed) metrics.buildSuccesses += 1;
+        }
+        if (testExecuted) {
+          metrics.testAttempts += 1;
+          if (testPassed) metrics.testSuccesses += 1;
+        }
+
+        const evalRes = evaluateTaskVerification(task, outcome, requireStructuredVerification);
+
+        if (evalRes.ok) {
+          let taskCheckpoint = outcome.checkpointVersionId ?? null;
+          if (!taskCheckpoint && onCheckpoint) {
+            taskCheckpoint = await onCheckpoint(`Workflow task: ${task.title}`).catch(() => null);
+          }
+          // Re-check cancellation right before committing completed status
+          if (execController.signal.aborted || (await isWorkflowCancelledInDbAsync())) {
+            return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+          }
+          const verificationTag = evalRes.report
+            ? ` [verified: files=${evalRes.report.changedFiles.length}, build=${evalRes.report.build.executed ? (evalRes.report.build.passed ? 'pass' : 'fail') : 'skip'}, tests=${evalRes.report.tests.executed ? (evalRes.report.tests.passed ? 'pass' : 'fail') : 'skip'}]`
+            : '';
+          await asyncDb.run(
+            `UPDATE project_workflow_tasks
+             SET status = 'completed',
+                 result_summary = ?,
+                 error_message = NULL,
+                 checkpoint_version_id = ?,
+                 completed_at = datetime('now'),
+                 updated_at = datetime('now')
+             WHERE id = ? AND project_id = ? AND status = 'running'`,
+            scrubSecrets(`${outcome.summary || 'Selesai'}${verificationTag}`, activeSecrets).slice(0, 1000),
+            taskCheckpoint,
+            task.id,
+            projectId
+          );
+        } else {
+          batchHadFailure = true;
+          const errMsg = scrubSecrets(
+            evalRes.failureReasons[0] || outcome.error || 'Tugas gagal diverifikasi.',
+            activeSecrets
+          ).slice(0, 1000);
+          if (!firstError) firstError = errMsg;
+          await asyncDb.run(
+            `UPDATE project_workflow_tasks
+             SET status = 'failed',
+                 error_message = ?,
+                 updated_at = datetime('now')
+             WHERE id = ? AND project_id = ? AND status = 'running'`,
+            errMsg,
+            task.id,
+            projectId
+          );
+        }
+      }
+
+      await refreshProjectCodeIndexAsync(projectId, activeSecrets).catch(() => {});
+
+      metrics.peakRssMb = Math.max(metrics.peakRssMb, Math.round(process.memoryUsage().rss / (1024 * 1024)));
+      metrics.buildSuccessRate = metrics.buildAttempts > 0 ? Math.round((metrics.buildSuccesses / metrics.buildAttempts) * 100) / 100 : 0;
+      metrics.testSuccessRate = metrics.testAttempts > 0 ? Math.round((metrics.testSuccesses / metrics.testAttempts) * 100) / 100 : 0;
+
+      if (batchHadFailure) {
+        metrics.durationMs += Date.now() - startedAt;
+        const failRes = await safeUpdateWorkflowAsync({
+          stage: 'DEBUG',
+          status: 'failed',
+          lastError: firstError,
+          metrics,
+        });
+        if (failRes.cancelled) {
+          return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+        }
+        return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+      }
     }
 
     wf = (await getEngineeringWorkflowAsync(projectId, workflowId))!;
-    const batch = selectReadyParallelBatch(wf.tasks, Math.min(maxParallel, Math.max(1, maxTasksPerRun - tasksExecutedThisRun)));
-    if (batch.length === 0) break;
-
-    const lockedBatch: PersistedWorkflowTask[] = [];
-    for (const task of batch) {
-      const lockRes = lockCoordinator.acquire(task.id, task.ownedFiles, projectLockedPaths);
-      if (lockRes.ok) {
-        lockedBatch.push(task);
-      } else {
-        const conflictDetail = lockRes.conflicts.map((c) => `${c.file} (${c.holder})`).join(', ');
-        await asyncDb.run(
-          `UPDATE project_workflow_tasks
-           SET status = 'failed', error_message = ?, updated_at = datetime('now')
-           WHERE id = ? AND project_id = ?`,
-          `Konflik kepemilikan/penguncian file: ${conflictDetail}`,
-          task.id,
-          projectId
-        );
-      }
+    if (wf.status === 'cancelled') {
+      return wf;
     }
+    const allCompleted = wf.tasks.length > 0 && wf.tasks.every((t) => t.status === 'completed');
+    const anyFailed = wf.tasks.some((t) => t.status === 'failed');
+    const nextStatus: PersistedWorkflowStatus = anyFailed ? 'failed' : allCompleted ? 'completed' : 'paused';
+    const nextStage: WorkflowStage = allCompleted ? 'RELEASE' : anyFailed ? 'DEBUG' : wf.stage;
 
-    if (lockedBatch.length === 0) break;
+    metrics.durationMs += Date.now() - startedAt;
+    metrics.taskCompletionRate = wf.progress.completionRate;
+    metrics.peakRssMb = Math.max(metrics.peakRssMb, Math.round(process.memoryUsage().rss / (1024 * 1024)));
 
-    if (lockedBatch.length > 1) {
-      metrics.parallelBatchesExecuted += 1;
-    }
-    metrics.maxConcurrentTasks = Math.max(metrics.maxConcurrentTasks, lockedBatch.length);
-
-    const activeStage = lockedBatch[0].stage;
-    await updateWorkflowStateAsync({
-      workflowId,
-      projectId,
-      stage: activeStage,
-      status: 'running',
+    await safeUpdateWorkflowAsync({
+      stage: nextStage,
+      status: nextStatus,
       metrics,
     });
 
-    const memory = await getEngineeringMemoryAsync(projectId);
-    const completedSummaries = wf.tasks
-      .filter((t) => t.status === 'completed')
-      .map((t) => `${t.title}: ${t.resultSummary || 'selesai'}`);
-
-    const batchResults = await Promise.all(
-      lockedBatch.map(async (task) => {
-        await asyncDb.run(
-          `UPDATE project_workflow_tasks
-           SET status = 'running', started_at = datetime('now'), updated_at = datetime('now')
-           WHERE id = ? AND project_id = ?`,
-          task.id,
-          projectId
-        );
-
-        const retrieved = retrieveTaskContext(memory, {
-          query: `${task.title} ${task.description} ${task.ownedFiles.join(' ')}`,
-          targetFiles: task.ownedFiles,
-          maxChars: 2400,
-        });
-        const rolePromptContext = formatRoleContextForPrompt({
-          role: task.assignedRole,
-          workflowObjective: wf!.objective,
-          stage: task.stage,
-          taskTitle: task.title,
-          taskDescription: task.description,
-          ownedFiles: task.ownedFiles,
-          acceptanceCriteria: task.acceptanceCriteria,
-          completedTaskSummaries: completedSummaries,
-          relevantContextMarkdown: retrieved,
-        });
-
-        const roleContext: RoleExecutionGuardContext = {
-          role: task.assignedRole,
-          ownedFiles: task.ownedFiles,
-          enforceOwnedFiles: task.ownedFiles.length > 0,
-        };
-
-        try {
-          const outcome = await taskExecutor({
-            workflow: wf!,
-            task,
-            rolePromptContext,
-            roleContext,
-            lockCoordinator,
-          });
-          return { task, outcome };
-        } catch (err) {
-          return {
-            task,
-            outcome: {
-              ok: false,
-              summary: '',
-              error: scrubSecrets(err instanceof Error ? err.message : String(err), activeSecrets),
-            } as WorkflowTaskExecutionOutput,
-          };
-        } finally {
-          lockCoordinator.release(task.id);
-        }
-      })
-    );
-
-    let batchHadFailure = false;
-    let firstError: string | null = null;
-
-    for (const { task, outcome } of batchResults) {
-      tasksExecutedThisRun += 1;
-      if (outcome.buildRan) {
-        metrics.buildAttempts += 1;
-        if (outcome.buildOk) metrics.buildSuccesses += 1;
-      }
-      if (outcome.testRan) {
-        metrics.testAttempts += 1;
-        if (outcome.testOk) metrics.testSuccesses += 1;
-      }
-
-      if (outcome.ok) {
-        let taskCheckpoint = outcome.checkpointVersionId ?? null;
-        if (!taskCheckpoint && onCheckpoint) {
-          taskCheckpoint = await onCheckpoint(`Workflow task: ${task.title}`).catch(() => null);
-        }
-        await asyncDb.run(
-          `UPDATE project_workflow_tasks
-           SET status = 'completed',
-               result_summary = ?,
-               error_message = NULL,
-               checkpoint_version_id = ?,
-               completed_at = datetime('now'),
-               updated_at = datetime('now')
-           WHERE id = ? AND project_id = ?`,
-          scrubSecrets(outcome.summary || 'Selesai', activeSecrets).slice(0, 1000),
-          taskCheckpoint,
-          task.id,
-          projectId
-        );
-      } else {
-        batchHadFailure = true;
-        const errMsg = scrubSecrets(outcome.error || 'Tugas gagal dijalankan.', activeSecrets).slice(0, 1000);
-        if (!firstError) firstError = errMsg;
-        await asyncDb.run(
-          `UPDATE project_workflow_tasks
-           SET status = 'failed',
-               error_message = ?,
-               updated_at = datetime('now')
-           WHERE id = ? AND project_id = ?`,
-          errMsg,
-          task.id,
-          projectId
-        );
-      }
+    return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+  } finally {
+    if (signal) {
+      signal.removeEventListener('abort', onExternalAbort);
     }
-
-    await refreshProjectCodeIndexAsync(projectId, activeSecrets).catch(() => {});
-
-    metrics.peakRssMb = Math.max(metrics.peakRssMb, Math.round(process.memoryUsage().rss / (1024 * 1024)));
-    metrics.buildSuccessRate = metrics.buildAttempts > 0 ? Math.round((metrics.buildSuccesses / metrics.buildAttempts) * 100) / 100 : 0;
-    metrics.testSuccessRate = metrics.testAttempts > 0 ? Math.round((metrics.testSuccesses / metrics.testAttempts) * 100) / 100 : 0;
-
-    if (batchHadFailure) {
-      metrics.durationMs += Date.now() - startedAt;
-      await updateWorkflowStateAsync({
-        workflowId,
-        projectId,
-        stage: 'DEBUG',
-        status: 'failed',
-        lastError: firstError,
-        metrics,
-      });
-      return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+    const current = activeWorkflowExecutions.get(execKey);
+    if (current?.leaseId === leaseId) {
+      activeWorkflowExecutions.delete(execKey);
     }
   }
-
-  wf = (await getEngineeringWorkflowAsync(projectId, workflowId))!;
-  const allCompleted = wf.tasks.length > 0 && wf.tasks.every((t) => t.status === 'completed');
-  const anyFailed = wf.tasks.some((t) => t.status === 'failed');
-  const nextStatus: PersistedWorkflowStatus = anyFailed ? 'failed' : allCompleted ? 'completed' : 'paused';
-  const nextStage: WorkflowStage = allCompleted ? 'RELEASE' : anyFailed ? 'DEBUG' : wf.stage;
-
-  metrics.durationMs += Date.now() - startedAt;
-  metrics.taskCompletionRate = wf.progress.completionRate;
-  metrics.peakRssMb = Math.max(metrics.peakRssMb, Math.round(process.memoryUsage().rss / (1024 * 1024)));
-
-  await updateWorkflowStateAsync({
-    workflowId,
-    projectId,
-    stage: nextStage,
-    status: nextStatus,
-    metrics,
-  });
-
-  return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
 }

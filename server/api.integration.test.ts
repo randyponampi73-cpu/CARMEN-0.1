@@ -3244,6 +3244,162 @@ test('Phase 4 (A9/A11): per-user project/storage quotas return 403/413 and previ
   }
 });
 
+test('P0 Security: Backend rejects encoded /preview/* traversal, isolates /api/* from preview bridge headers, and enforces token-only bridge auth', async () => {
+  resetRateLimitsForTest();
+  const email = `p0-bridge-${Date.now()}@example.com`;
+  const reg = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: { email, password: 'Password123!', name: 'P0 Bridge Auditor' },
+  });
+  assert.equal(reg.status, 201);
+  assert.ok(reg.cookieToken);
+  const cookie = `carmen_session=${reg.cookieToken}`;
+
+  const created = await apiJson('/api/projects', {
+    method: 'POST',
+    cookie,
+    body: { name: 'P0 Preview Bridge Test', type: 'web', templateId: 'web-blank' },
+  });
+  assert.equal(created.status, 201);
+  const projectId = String((created.json.project as { id?: string } | undefined)?.id || '');
+  assert.ok(projectId);
+
+  const detail = await apiJson(`/api/projects/${projectId}/workspace`, { cookie });
+  assert.equal(detail.status, 200);
+  const previewToken = String(detail.json.previewToken || '');
+  assert.ok(previewToken);
+
+  // 1a. Raw HTTP requests (no client WHATWG URL collapse) with encoded traversal on /preview/* MUST be rejected 400 BEFORE routing
+  const httpMod = await import('node:http');
+  const parsedBase = new URL(baseUrl);
+  const rawHttpGet = (rawPath: string, headers: Record<string, string>) =>
+    new Promise<{ status: number; json: { code?: string } }>((resolve, reject) => {
+      const reqObj = httpMod.request(
+        {
+          hostname: parsedBase.hostname,
+          port: Number(parsedBase.port),
+          method: 'GET',
+          path: rawPath,
+          headers,
+        },
+        (resObj) => {
+          let raw = '';
+          resObj.setEncoding('utf8');
+          resObj.on('data', (chunk) => {
+            raw += chunk;
+          });
+          resObj.on('end', () => {
+            let parsed: { code?: string } = {};
+            try {
+              parsed = JSON.parse(raw) as { code?: string };
+            } catch {
+              // ignore
+            }
+            resolve({ status: resObj.statusCode || 0, json: parsed });
+          });
+        }
+      );
+      reqObj.on('error', reject);
+      reqObj.end();
+    });
+
+  const traversalUrls = [
+    `/preview/${projectId}/api/%2e%2e/%2e%2e/%2e%2e/api/auth/me`,
+    `/preview/${projectId}/api/%2E%2E/%2E%2E/%2E%2E/api/projects`,
+    `/preview/${projectId}/api/%252e%252e/%252e%252e/%252e%252e/api/auth/me`,
+    `/preview/${projectId}/api/items%2f..%2f..%2fapi/auth/me`,
+    `/preview/${projectId}/api/items%5c..%5capi/auth/me`,
+    `/preview/${projectId}/api//tasks`,
+    `/preview/${projectId}/api/tasks%00`,
+  ];
+  for (const urlPath of traversalUrls) {
+    const rawRes = await rawHttpGet(urlPath, {
+      Cookie: cookie,
+      'X-Carmen-Preview-Token': previewToken,
+      'X-Carmen-Preview-Bridge': '1',
+    });
+    assert.equal(rawRes.status, 400, `Expected raw HTTP 400 for traversal URL ${urlPath}, got ${rawRes.status}`);
+    assert.equal(rawRes.json.code, 'INVALID_PREVIEW_PATH');
+  }
+
+  // 1b. Even if a WHATWG fetch() client normalizes %2e%2e into /api/auth/me on the wire, /api/* bridge isolation MUST reject 403!
+  const collapsedFetch = await fetch(`${baseUrl}/preview/${projectId}/api/%2e%2e/%2e%2e/%2e%2e/api/auth/me`, {
+    headers: {
+      Cookie: cookie,
+      'X-Carmen-Preview-Token': previewToken,
+      'X-Carmen-Preview-Bridge': '1',
+    },
+  });
+  assert.equal(collapsedFetch.status, 403);
+  const collapsedJson = (await collapsedFetch.json()) as { code?: string };
+  assert.equal(collapsedJson.code, 'PREVIEW_BRIDGE_FORBIDDEN');
+
+  // 2. Platform /api/* endpoints MUST hard-reject requests carrying X-Carmen-Preview-Bridge or X-Carmen-Preview-Token (even WITH valid parent carmen_session cookie!)
+  const bridgeToPlatform = await fetch(`${baseUrl}/api/auth/me`, {
+    headers: {
+      Cookie: cookie,
+      'X-Carmen-Preview-Bridge': '1',
+    },
+  });
+  assert.equal(bridgeToPlatform.status, 403);
+  const bridgeToPlatformJson = (await bridgeToPlatform.json()) as { code?: string };
+  assert.equal(bridgeToPlatformJson.code, 'PREVIEW_BRIDGE_FORBIDDEN');
+
+  const tokenToPlatform = await fetch(`${baseUrl}/api/projects`, {
+    headers: {
+      Cookie: cookie,
+      'X-Carmen-Preview-Token': previewToken,
+    },
+  });
+  assert.equal(tokenToPlatform.status, 403);
+  const tokenToPlatformJson = (await tokenToPlatform.json()) as { code?: string };
+  assert.equal(tokenToPlatformJson.code, 'PREVIEW_BRIDGE_FORBIDDEN');
+
+  // 3. Preview bridge requests WITHOUT X-Carmen-Preview-Token MUST fail closed (401) even if parent carmen_session cookie is present
+  const bridgeNoToken = await fetch(`${baseUrl}/preview/${projectId}/api/items`, {
+    headers: {
+      Cookie: cookie,
+      'X-Carmen-Preview-Bridge': '1',
+    },
+  });
+  assert.equal(bridgeNoToken.status, 401);
+  const bridgeNoTokenJson = (await bridgeNoToken.json()) as { code?: string };
+  assert.equal(bridgeNoTokenJson.code, 'PREVIEW_TOKEN_REQUIRED');
+
+  // 4. Legitimate preview bridge request WITH X-Carmen-Preview-Token + X-Carmen-Preview-Bridge and ZERO cookies MUST succeed
+  const tableRes = await apiJson(`/api/projects/${projectId}/files`, {
+    method: 'PUT',
+    cookie,
+    body: {
+      path: 'schema.sql',
+      content: 'CREATE TABLE IF NOT EXISTS bridge_items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);',
+    },
+  });
+  assert.equal(tableRes.status, 200);
+
+  const validBridgePost = await fetch(`${baseUrl}/preview/${projectId}/api/bridge_items`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Carmen-Preview-Token': previewToken,
+      'X-Carmen-Preview-Bridge': '1',
+    },
+    body: JSON.stringify({ name: 'scoped-ok' }),
+  });
+  assert.equal(validBridgePost.status, 201);
+
+  const validBridgeGet = await fetch(`${baseUrl}/preview/${projectId}/api/bridge_items`, {
+    headers: {
+      'X-Carmen-Preview-Token': previewToken,
+      'X-Carmen-Preview-Bridge': '1',
+    },
+  });
+  assert.equal(validBridgeGet.status, 200);
+  const rowsJson = (await validBridgeGet.json()) as { rows?: Array<{ name: string }> };
+  assert.equal(rowsJson.rows?.[0]?.name, 'scoped-ok');
+});
+
+
 
 
 
