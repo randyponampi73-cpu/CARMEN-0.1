@@ -11,18 +11,22 @@ import { asyncDb, SANDBOX_DIR } from '../db';
 import { normalizeProjectPath, scrubSecrets, validateTenantWorkspacePath } from '../security';
 import {
   detectSandboxIsolation,
+  ensureContainerImageReadyAsync,
   getSandboxProcessLimit,
   getSandboxResourceLimits,
   spawnIsolatedProcess,
+  stripContainerPullProgressLines,
   type IsolatedSpawnHandle,
   type SandboxIsolationDriver,
 } from './isolation';
 import {
   buildSanitizedChildEnvAsync,
   ensureProjectDependenciesInstalled,
+  formatNpmInstallDiagnostics,
   getWorkspacePaths,
   projectRuntime,
   registerBackendLifecycleHooks,
+  type DependencyInstallResult,
 } from './sandbox';
 
 const BACKEND_ENTRY_CANDIDATES = [
@@ -47,6 +51,16 @@ const BACKEND_STARTUP_TIMEOUT_MS = 15_000;
 const BACKEND_HEALTH_PROBE_TIMEOUT_MS = 2_000;
 const BACKEND_PROXY_TIMEOUT_MS = 30_000;
 const MAX_BACKEND_LOGS = 200;
+export const MAX_BACKEND_DEP_INSTALL_ATTEMPTS = 2;
+export const BACKEND_DEP_INSTALL_BACKOFF_MS = 5_000;
+
+interface BackendDepInstallFailureState {
+  attempts: number;
+  lastAttemptAt: number;
+  nextRetryAt: number;
+  lastError: string;
+  packageHash: string | null;
+}
 
 export interface InternalBackendRecord {
   projectId: string;
@@ -74,6 +88,7 @@ export interface InternalBackendRecord {
 
 const activeBackends = new Map<string, InternalBackendRecord>();
 const inflightStarts = new Map<string, Promise<BackendRuntimeStatus>>();
+const backendDepFailureStates = new Map<string, BackendDepInstallFailureState>();
 
 function toPublicStatus(rec: InternalBackendRecord): BackendRuntimeStatus {
   return {
@@ -608,9 +623,16 @@ export class BackendRuntimeManager {
     this.stopBackend(projectId);
     activeBackends.delete(projectId);
     inflightStarts.delete(projectId);
+    backendDepFailureStates.delete(projectId);
   }
 
   async invalidateOnFilesChanged(projectId: string, changedPaths: string[]): Promise<void> {
+    const touchesDeps = changedPaths.some(
+      (p) => p === 'package.json' || p === 'package-lock.json' || p === 'bun.lock' || p === 'bun.lockb'
+    );
+    if (touchesDeps) {
+      backendDepFailureStates.delete(projectId);
+    }
     const rec = activeBackends.get(projectId);
     if (!rec || rec.status === 'stopped') return;
     const touchesBackend = changedPaths.some(
@@ -645,9 +667,16 @@ export class BackendRuntimeManager {
 
   async ensureRunning(
     projectId: string,
-    options: { requireRunnable?: boolean; forceRestart?: boolean } = {}
+    options: {
+      requireRunnable?: boolean;
+      forceRestart?: boolean;
+      depInstaller?: (id: string, opts?: { forceRetry?: boolean }) => Promise<DependencyInstallResult>;
+      backoffMs?: number;
+      maxDepAttempts?: number;
+    } = {}
   ): Promise<BackendRuntimeStatus> {
     if (options.forceRestart) {
+      backendDepFailureStates.delete(projectId);
       const priorInflight = inflightStarts.get(projectId);
       this.stopBackend(projectId);
       if (priorInflight) {
@@ -669,9 +698,19 @@ export class BackendRuntimeManager {
       return toPublicStatus(existing);
     }
 
+    // Deduplicate in-flight startup per project
     const inflight = inflightStarts.get(projectId);
     if (inflight) {
       return inflight;
+    }
+
+    // Prevent endless repeated backend dependency install retries & log spam on polling/proxy hits
+    if (!options.forceRestart && existing && existing.status === 'error') {
+      const failState = backendDepFailureStates.get(projectId);
+      const maxAttempts = options.maxDepAttempts ?? MAX_BACKEND_DEP_INSTALL_ATTEMPTS;
+      if (failState && (failState.attempts >= maxAttempts || Date.now() < failState.nextRetryAt)) {
+        return toPublicStatus(existing);
+      }
     }
 
     const promise = this.startBackendInternal(projectId, options).finally(() => {
@@ -685,7 +724,12 @@ export class BackendRuntimeManager {
 
   private async startBackendInternal(
     projectId: string,
-    options: { requireRunnable?: boolean } = {}
+    options: {
+      requireRunnable?: boolean;
+      depInstaller?: (id: string, opts?: { forceRetry?: boolean }) => Promise<DependencyInstallResult>;
+      backoffMs?: number;
+      maxDepAttempts?: number;
+    } = {}
   ): Promise<BackendRuntimeStatus> {
     const prevRec = activeBackends.get(projectId);
     const prevRestarts = prevRec?.restartCount ?? 0;
@@ -803,13 +847,47 @@ export class BackendRuntimeManager {
     const workspaceDir = await projectRuntime.syncWorkspaceToDiskAsync(projectId);
 
     // 2. Install isolated dependencies when package.json declares missing runtime packages
-    const depInstall = await ensureProjectDependenciesInstalled(projectId);
+    const pkgHash = pkgRow?.hash ?? null;
+    const prevFail = backendDepFailureStates.get(projectId);
+    const maxAttempts = options.maxDepAttempts ?? MAX_BACKEND_DEP_INSTALL_ATTEMPTS;
+    const baseBackoffMs = options.backoffMs ?? BACKEND_DEP_INSTALL_BACKOFF_MS;
+    const isRetryAfterBackoff = Boolean(prevFail && prevFail.packageHash === pkgHash && prevFail.attempts < maxAttempts);
+
+    const runDepInstall =
+      options.depInstaller ??
+      ((id: string, opts?: { forceRetry?: boolean }) => ensureProjectDependenciesInstalled(id, opts));
+    const depInstall = await runDepInstall(projectId, isRetryAfterBackoff ? { forceRetry: true } : undefined);
     if (!depInstall.ok) {
+      const nextAttempts =
+        prevFail && prevFail.packageHash === pkgHash ? prevFail.attempts + 1 : 1;
+      const now = Date.now();
+      const backoffMs = baseBackoffMs * Math.pow(2, Math.max(0, nextAttempts - 1));
+      const cleanCause =
+        formatNpmInstallDiagnostics(depInstall.error || '', '', undefined) ||
+        depInstall.error ||
+        'unknown error';
+      const exhaustedNote =
+        nextAttempts >= maxAttempts
+          ? ` (dihentikan setelah ${nextAttempts}/${maxAttempts} percobaan; ubah package.json atau klik Restart setelah kendala diperbaiki)`
+          : ` (percobaan ${nextAttempts}/${maxAttempts}; coba ulang otomatis tertunda ${Math.round(backoffMs / 1000)} dtk)`;
+      const formattedErr = `Instalasi dependensi backend gagal: ${cleanCause}${exhaustedNote}`;
+
+      backendDepFailureStates.set(projectId, {
+        attempts: nextAttempts,
+        lastAttemptAt: now,
+        nextRetryAt: nextAttempts >= maxAttempts ? Number.POSITIVE_INFINITY : now + backoffMs,
+        lastError: formattedErr,
+        packageHash: pkgHash,
+      });
+
       rec.status = 'error';
-      rec.lastError = `Instalasi dependensi backend gagal: ${depInstall.error || 'unknown error'}`;
-      appendBackendLog(rec, 'error', rec.lastError);
+      rec.lastError = formattedErr;
+      if (prevRec?.lastError !== formattedErr) {
+        appendBackendLog(rec, 'error', formattedErr);
+      }
       return toPublicStatus(rec);
     }
+    backendDepFailureStates.delete(projectId);
 
     // 3. Build backend (npm run build:server or confined TypeScript esbuild)
     const buildOut = await prepareExecutableEntry(projectId, workspaceDir, entryRel, pkgParsed);
@@ -830,6 +908,24 @@ export class BackendRuntimeManager {
     const caps = detectSandboxIsolation();
     const containerSockPath =
       caps.driver === 'docker' || caps.driver === 'podman' ? '/run/carmen/backend.sock' : hostSockPath;
+
+    if (caps.driver === 'docker' || caps.driver === 'podman') {
+      const imageReady = await ensureContainerImageReadyAsync({
+        driver: caps.driver,
+        onPulling: (img) => {
+          appendBackendLog(rec, 'info', `Menyiapkan sandbox (mengunduh image ${img})...`);
+        },
+      });
+      if (!imageReady.ready) {
+        cleanupBridgeDir(bridgeDir);
+        rec.status = 'error';
+        rec.lastError =
+          imageReady.error ||
+          `SANDBOX_IMAGE_PULL_FAILED: Image sandbox "${imageReady.image}" tidak siap (${caps.driver}).`;
+        appendBackendLog(rec, 'error', rec.lastError);
+        return toPublicStatus(rec);
+      }
+    }
 
     const { tmpDir, npmCacheDir } = getWorkspacePaths(projectId);
     let baseEnv: NodeJS.ProcessEnv;
@@ -910,10 +1006,12 @@ export class BackendRuntimeManager {
       appendBackendLog(rec, 'info', chunk.toString('utf8'));
     });
     handle.child.stderr?.on('data', (chunk: Buffer) => {
-      const txt = chunk.toString('utf8');
-      stderrBuffer += txt;
+      const rawTxt = chunk.toString('utf8');
+      const filtered = stripContainerPullProgressLines(rawTxt).cleaned;
+      if (!filtered) return;
+      stderrBuffer += `${filtered}\n`;
       if (stderrBuffer.length > 8192) stderrBuffer = stderrBuffer.slice(-8192);
-      appendBackendLog(rec, 'error', txt);
+      appendBackendLog(rec, 'error', filtered);
     });
 
     let exitedEarly: { code: number | null; signal: string | null } | null = null;

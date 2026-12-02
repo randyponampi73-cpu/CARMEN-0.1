@@ -98,6 +98,225 @@ export function getSandboxProcessLimit(env: NodeJS.ProcessEnv = process.env): nu
   return Number.isFinite(raw) && raw >= 16 && raw <= 4096 ? Math.floor(raw) : 128;
 }
 
+export function getDefaultSandboxImage(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = (env.CARMEN_SANDBOX_IMAGE || '').trim();
+  return configured || 'node:22-alpine';
+}
+
+/**
+ * Configurable `/tmp` tmpfs size for OCI sandbox containers.
+ * Package installs store npm cache under `/tmp/.npm` and easily exhaust 64 MB (ENOSPC),
+ * so install runs use a higher configurable limit (`CARMEN_SANDBOX_INSTALL_TMPFS_SIZE_MB`,
+ * default 384 MB) while keeping `--read-only`, `--cap-drop=ALL`, and `--no-new-privileges` intact.
+ */
+export function getSandboxTmpfsSizeMb(env: NodeJS.ProcessEnv = process.env, isInstall = false): number {
+  if (isInstall) {
+    const rawInstall = Number(env.CARMEN_SANDBOX_INSTALL_TMPFS_SIZE_MB || env.CARMEN_SANDBOX_TMPFS_SIZE_MB || 384);
+    return Number.isFinite(rawInstall) && rawInstall >= 128 && rawInstall <= 1024 ? Math.floor(rawInstall) : 384;
+  }
+  const raw = Number(env.CARMEN_SANDBOX_TMPFS_SIZE_MB || 128);
+  return Number.isFinite(raw) && raw >= 32 && raw <= 1024 ? Math.floor(raw) : 128;
+}
+
+/**
+ * Memory limit for OCI package-install containers (`CARMEN_SANDBOX_INSTALL_MEMORY_MB`, default 1024 MB).
+ * Because Linux cgroup v2 counts `/tmp` tmpfs usage against `memory.max`, install runs need headroom
+ * above the regular 512 MB runtime cap so npm cache + Node heap do not OOM-kill.
+ */
+export function getSandboxInstallMemoryLimitMb(env: NodeJS.ProcessEnv = process.env): number {
+  const baseMem = getSandboxResourceLimits(env).memoryLimitMb;
+  const raw = Number(env.CARMEN_SANDBOX_INSTALL_MEMORY_MB || Math.max(1024, baseMem));
+  if (Number.isFinite(raw) && raw >= baseMem && raw <= 8192) {
+    return Math.floor(raw);
+  }
+  return Math.max(1024, baseMem);
+}
+
+const CONTAINER_PULL_PROGRESS_LINE_PATTERNS: RegExp[] = [
+  /^Unable to find image ['"][^'"]+['"] locally$/i,
+  /^[^:\s]+:\s*Pulling from\s+\S+$/i,
+  /^[0-9a-f]{6,}:\s*(?:Pulling fs layer|Waiting|Downloading|Verifying Checksum|Download complete|Extracting|Pull complete|Already exists)\b/i,
+  /^Digest:\s*sha256:[0-9a-f]+$/i,
+  /^Status:\s*Downloaded newer image for\s+/i,
+  /^Status:\s*Image is up to date for\s+/i,
+  /^Trying to pull\s+/i,
+  /^Getting image source signatures$/i,
+  /^Copying (?:blob|config)\s+/i,
+  /^Writing manifest to image destination$/i,
+  /^Storing signatures$/i,
+];
+
+/**
+ * Strips Docker/Podman image-pull progress lines from stderr so automatic image pulls
+ * are never surfaced to users as project build/runtime errors.
+ */
+export function stripContainerPullProgressLines(rawStderr: string): { cleaned: string; hadPullNoise: boolean } {
+  const lines = String(rawStderr || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const kept: string[] = [];
+  let hadPullNoise = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed && CONTAINER_PULL_PROGRESS_LINE_PATTERNS.some((re) => re.test(trimmed))) {
+      hadPullNoise = true;
+      continue;
+    }
+    kept.push(line);
+  }
+  return {
+    cleaned: kept.join('\n').trim(),
+    hadPullNoise,
+  };
+}
+
+export interface ContainerCliResult {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+}
+
+export type ContainerCliRunner = (
+  driver: 'docker' | 'podman',
+  args: string[],
+  timeoutMs: number
+) => Promise<ContainerCliResult>;
+
+export interface EnsureContainerImageResult {
+  ready: boolean;
+  pulled: boolean;
+  image: string;
+  driver: SandboxIsolationDriver;
+  error?: string;
+}
+
+const readyContainerImages = new Set<string>();
+const inflightContainerImagePulls = new Map<string, Promise<EnsureContainerImageResult>>();
+
+export function resetContainerImageCacheForTest(): void {
+  readyContainerImages.clear();
+  inflightContainerImagePulls.clear();
+}
+
+function defaultContainerCliRunner(
+  driver: 'docker' | 'podman',
+  args: string[],
+  timeoutMs: number
+): Promise<ContainerCliResult> {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const child = spawn(driver, args, {
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore
+      }
+      resolve({
+        ok: false,
+        stdout: stdout.trim(),
+        stderr: `${stderr.trim()}\nTimeout setelah ${Math.round(timeoutMs / 1000)} detik`.trim(),
+        exitCode: 124,
+      });
+    }, timeoutMs);
+    timer.unref();
+
+    child.stdout?.on('data', (d: Buffer) => {
+      if (stdout.length < 32_768) stdout += d.toString('utf8');
+    });
+    child.stderr?.on('data', (d: Buffer) => {
+      if (stderr.length < 32_768) stderr += d.toString('utf8');
+    });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok: false, stdout: stdout.trim(), stderr: err.message, exitCode: 127 });
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const exitCode = typeof code === 'number' ? code : 1;
+      resolve({ ok: exitCode === 0, stdout: stdout.trim(), stderr: stderr.trim(), exitCode });
+    });
+  });
+}
+
+/**
+ * Ensures the OCI sandbox image exists locally before running containers:
+ * 1. Fast-paths when cached ready or when driver is not Docker/Podman.
+ * 2. Deduplicates concurrent requests via a single shared in-flight Promise per `(driver, image)`.
+ * 3. Runs `<driver> image inspect <image>`; if missing, pulls once with `<driver> pull -q <image>`.
+ */
+export async function ensureContainerImageReadyAsync(options?: {
+  driver?: SandboxIsolationDriver;
+  image?: string;
+  timeoutMs?: number;
+  onPulling?: (image: string) => void;
+  runCli?: ContainerCliRunner;
+}): Promise<EnsureContainerImageResult> {
+  const driver = options?.driver ?? detectSandboxIsolation().driver;
+  const image = (options?.image || getDefaultSandboxImage()).trim();
+  if (driver !== 'docker' && driver !== 'podman') {
+    return { ready: true, pulled: false, image, driver };
+  }
+
+  const cacheKey = `${driver}:${image}`;
+  if (readyContainerImages.has(cacheKey)) {
+    return { ready: true, pulled: false, image, driver };
+  }
+
+  const existingInflight = inflightContainerImagePulls.get(cacheKey);
+  if (existingInflight) {
+    options?.onPulling?.(image);
+    return existingInflight;
+  }
+
+  const runner = options?.runCli ?? defaultContainerCliRunner;
+  const pullTimeoutRaw = Number(process.env.CARMEN_SANDBOX_PULL_TIMEOUT_MS || 180_000);
+  const pullTimeoutMs =
+    options?.timeoutMs ??
+    (Number.isFinite(pullTimeoutRaw) && pullTimeoutRaw >= 15_000 ? Math.min(600_000, pullTimeoutRaw) : 180_000);
+
+  const work = (async (): Promise<EnsureContainerImageResult> => {
+    const inspect = await runner(driver, ['image', 'inspect', image], 10_000);
+    if (inspect.ok) {
+      readyContainerImages.add(cacheKey);
+      return { ready: true, pulled: false, image, driver };
+    }
+
+    options?.onPulling?.(image);
+    const pull = await runner(driver, ['pull', '-q', image], pullTimeoutMs);
+    if (pull.ok) {
+      readyContainerImages.add(cacheKey);
+      return { ready: true, pulled: true, image, driver };
+    }
+
+    const detail = stripContainerPullProgressLines(pull.stderr || pull.stdout).cleaned || pull.stderr || `exit ${pull.exitCode}`;
+    return {
+      ready: false,
+      pulled: false,
+      image,
+      driver,
+      error: `SANDBOX_IMAGE_PULL_FAILED: Gagal mengunduh image sandbox "${image}" (${driver}): ${detail}`,
+    };
+  })().finally(() => {
+    if (inflightContainerImagePulls.get(cacheKey) === work) {
+      inflightContainerImagePulls.delete(cacheKey);
+    }
+  });
+
+  inflightContainerImagePulls.set(cacheKey, work);
+  return work;
+}
+
 export interface ContainerRunArgsOptions {
   containerName: string;
   projectId: string;
@@ -143,7 +362,7 @@ export function buildContainerRunArgs(opts: ContainerRunArgsOptions): string[] {
   const cpuLimit = opts.cpuLimit ?? limits.cpuLimit;
   const memoryLimitMb = opts.memoryLimitMb ?? limits.memoryLimitMb;
   const maxProcs = opts.maxProcs ?? getSandboxProcessLimit();
-  const tmpfsSizeMb = opts.tmpfsSizeMb ?? 64;
+  const tmpfsSizeMb = opts.tmpfsSizeMb ?? getSandboxTmpfsSizeMb();
   const resolvedWorkspace = path.resolve(opts.workspaceDir);
   const { userSpec, uid, gid } = resolveNonRootContainerUser(opts.user);
   const tmpfsOpts =
@@ -611,6 +830,16 @@ class ProcessLifecycleRegistry {
 
 export const processRegistry = new ProcessLifecycleRegistry();
 
+const LOOPBACK_UP_COMMAND =
+  '( ip link set lo up || ifconfig lo up || ' +
+  "python3 -c \"import socket,fcntl,struct;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);" +
+  "f=struct.unpack('16xH',fcntl.ioctl(s,0x8913,struct.pack('16sH22x',b'lo',0))[:18])[0];" +
+  "fcntl.ioctl(s,0x8914,struct.pack('16sH22x',b'lo',f|1))\" ) >/dev/null 2>&1 || true";
+
+function loopbackUpCommands(allowNetwork: boolean | undefined): string {
+  return allowNetwork ? '' : LOOPBACK_UP_COMMAND;
+}
+
 /**
  * Terminates a detached process group (including all child and grandchild processes)
  * using SIGTERM followed by SIGKILL escalation, and removes any OCI container if applicable.
@@ -806,7 +1035,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
 
   if (caps.driver === 'docker' || caps.driver === 'podman') {
     containerName = `carmen-sbx-${safeProject}-${runId}`;
-    const image = opts.containerImage || process.env.CARMEN_SANDBOX_IMAGE || 'node:22-alpine';
+    const image = opts.containerImage || getDefaultSandboxImage();
     const { userSpec, uid, gid } = resolveNonRootContainerUser();
     sandboxUid = uid;
     if (opts.hostBridgeDir) {
@@ -836,7 +1065,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
       cpuLimit: limits.cpuLimit,
       memoryLimitMb,
       maxProcs,
-      tmpfsSizeMb: opts.tmpfsSizeMb ?? 64,
+      tmpfsSizeMb: opts.tmpfsSizeMb ?? getSandboxTmpfsSizeMb(),
       stdinPipe: opts.stdinPipe,
       user: userSpec,
     });
@@ -970,6 +1199,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         `mount --bind ${sq(resolvedWorkspace)} ${sq(jailDir)}`,
         maskCommands,
         canaryVerifyCommands,
+        loopbackUpCommands(opts.allowNetwork),
         `cd ${sq(jailDir)}`,
         `prlimit --pid=$$ --nproc=${maxProcs} --cpu=${cpuSeconds} --fsize=${maxFileSizeBytes} --nofile=${maxOpenFiles}`,
         `exec setpriv --reuid=${sandboxUid} --regid=${sandboxUid} --clear-groups --no-new-privs -- "$@"`,
@@ -998,6 +1228,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         `mount --bind ${sq(resolvedWorkspace)} ${sq(jailDir)}`,
         maskCommands,
         canaryVerifyCommands,
+        loopbackUpCommands(opts.allowNetwork),
         `cd ${sq(jailDir)}`,
         execLine,
       ]

@@ -2136,6 +2136,193 @@ test('FIND-008: failover from unrestricted local Ollama to cloud fallback dynami
   );
 });
 
+test('Fase 1 Poin 5: infrastructure errors are classified distinctly and NEVER dispatched to AI auto-fix (0 LLM calls, 0 file mutations)', async () => {
+  const { classifyInfrastructureError } = await import('../../shared/infraErrors');
+  const { classifyFailureCategory } = await import('./selfHealing');
+
+  // 1. Infrastructure errors -> isInfrastructure = true & category = 'infrastructure'
+  for (const sample of [
+    "Unable to find image 'node:22-alpine' locally\n22-alpine: Pulling from library/node\n4abcf2066143: Pulling fs layer",
+    'SANDBOX_ISOLATION_UNAVAILABLE: Isolasi OS sandbox tidak tersedia.',
+    'npm error code ENOSPC\nnpm error no space left on device',
+    'npm error code ETIMEDOUT\nnetwork timeout at: https://registry.npmjs.org/vite',
+    '[Timeout: proses dihentikan setelah 60 detik]',
+  ]) {
+    const cls = classifyInfrastructureError(sample);
+    assert.equal(cls.isInfrastructure, true, `Must classify as infrastructure: ${sample}`);
+    assert.equal(classifyFailureCategory(sample), 'infrastructure');
+  }
+
+  // 2. Real application code errors -> isInfrastructure = false
+  for (const codeErr of [
+    'SyntaxError: Unexpected token } at src/App.tsx:12',
+    "src/App.tsx(8,5): error TS2322: Type 'string' is not assignable to type 'number'.",
+    'ReferenceError: renderHeader is not defined',
+    'npm error code ERESOLVE\nnpm error Could not resolve dependency: peer react@"^18.0.0"',
+  ]) {
+    const cls = classifyInfrastructureError(codeErr);
+    assert.equal(cls.isInfrastructure, false, `Must NOT misclassify code error as infrastructure: ${codeErr}`);
+    assert.notEqual(classifyFailureCategory(codeErr), 'infrastructure');
+  }
+
+  // 3. runAgentTurn with Fix-with-AI prompt containing Docker pull error makes 0 LLM calls
+  const { projectId } = seedTestProject('Infra Guard Project');
+  let llmCalls = 0;
+  const neverCalledAdapter: ProviderAdapter = {
+    id: 'openai',
+    capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 64_000, maxOutput: 4096 }),
+    async testConnection() {
+      return { ok: true, message: 'ok' };
+    },
+    async listModels() {
+      return [];
+    },
+    async *chatStream(): AsyncIterable<StreamEvent> {
+      llmCalls += 1;
+      yield { type: 'text_delta', text: 'SHOULD_NEVER_RUN' };
+      yield { type: 'done' };
+    },
+  };
+
+  const reply = await runAgentTurn({
+    projectId,
+    prompt:
+      "Perbaiki error berikut pada proyek:\nUnable to find image 'node:22-alpine' locally\n22-alpine: Pulling from library/node",
+    mode: 'build',
+    adapterConfig: mockAdapterConfig,
+    modelId: 'gpt-4o-mini',
+    adapterOverride: neverCalledAdapter,
+    emit: () => {},
+  });
+  assert.equal(llmCalls, 0, 'Infrastructure error prompt must NOT invoke LLM');
+  assert.equal(reply.tokensIn, 0);
+  assert.equal(reply.tokensOut, 0);
+  assert.match(reply.content, /ERROR INFRASTRUKTUR.*docker_image_pull/i);
+
+  // 4. Imported untouched project with uninstalled packages must NOT run AI auto-fix on `vite: not found`
+  const { projectRuntime } = await import('../runtime/sandbox');
+  const importedProj = seedTestProject('Imported Anak Bangsa');
+  db.prepare(`UPDATE projects SET stack = 'Imported GitHub Repository' WHERE id = ?`).run(importedProj.projectId);
+  await executeTool(
+    importedProj.projectId,
+    'write_file',
+    { path: 'package.json', content: JSON.stringify({ name: 'anak-bangsa', devDependencies: { vite: '^6.0.0' } }) },
+    []
+  );
+  await projectRuntime.syncWorkspaceToDiskAsync(importedProj.projectId);
+
+  const importReply = await runAgentTurn({
+    projectId: importedProj.projectId,
+    prompt: 'Perbaiki error berikut pada proyek:\nsh: vite: not found (exit 127)',
+    mode: 'build',
+    adapterConfig: mockAdapterConfig,
+    modelId: 'gpt-4o-mini',
+    adapterOverride: neverCalledAdapter,
+    emit: () => {},
+  });
+  assert.equal(llmCalls, 0, 'Untouched imported project with missing node_modules must NOT invoke AI auto-fix');
+  assert.match(importReply.content, /hasil impor.*dependensinya belum terpasang/i);
+});
+
+test('Fase 1 Poin 8: proactive modular/edit_file prompt rules and soft write_file overwrite guard (>300 lines)', async () => {
+  const { CANONICAL_AGENT_TOOLS } = await import('./toolRegistry');
+  const { buildAgentSystemPrompt } = await import('./parser');
+  const { ENGINEERING_ROLES } = await import('./roles');
+  const { projectRuntime } = await import('../runtime/sandbox');
+  const { evaluateWriteFileOverwriteGuard, userPromptRequestsFullRewrite } = await import('./orchestrator');
+
+  // 1. Tool registry, main system prompt, and builder roles proactively direct edit_file & modular splitting
+  const writeTool = CANONICAL_AGENT_TOOLS.find((t) => t.name === 'write_file');
+  assert.ok(writeTool?.description.includes('BARU'));
+  assert.ok(writeTool?.description.includes('edit_file'));
+  assert.ok(writeTool?.description.includes('250'));
+
+  const sysPrompt = buildAgentSystemPrompt({
+    projectName: 'Test App',
+    projectType: 'web',
+    stack: 'React + Vite',
+    rules: '',
+    filePaths: ['src/App.tsx'],
+    lastError: null,
+    mode: 'build',
+    useStructuredFallback: false,
+  });
+  assert.match(sysPrompt, /WAJIB gunakan `edit_file`/i);
+  assert.match(sysPrompt, /250 baris/i);
+  assert.match(ENGINEERING_ROLES.backend_engineer.promptDirective, /edit_file/i);
+  assert.match(ENGINEERING_ROLES.frontend_engineer.promptDirective, /edit_file/i);
+
+  // 2. Guard unit evaluation + executeTool integration
+  assert.equal(userPromptRequestsFullRewrite('Perbaiki tombol submit di form'), false);
+  assert.equal(userPromptRequestsFullRewrite('Tolong tulis ulang total file src/App.tsx'), true);
+  assert.equal(userPromptRequestsFullRewrite('Please rewrite the entire file from scratch'), true);
+
+  const bigContent = Array.from({ length: 340 }, (_, i) => `export const line_${i + 1} = ${i + 1};`).join('\n');
+  const smallExisting = 'export const a = 1;\n';
+
+  // New file >300 lines is allowed (new file creation)
+  assert.equal(
+    evaluateWriteFileOverwriteGuard({ path: 'src/newBig.ts', existingContent: null, nextContent: bigContent }).action,
+    'allow'
+  );
+  // Overwriting existing file with >300 lines is rejected by default
+  assert.equal(
+    evaluateWriteFileOverwriteGuard({ path: 'src/App.tsx', existingContent: smallExisting, nextContent: bigContent }).action,
+    'reject'
+  );
+  // Warn mode logs & allows
+  assert.equal(
+    evaluateWriteFileOverwriteGuard({
+      path: 'src/App.tsx',
+      existingContent: smallExisting,
+      nextContent: bigContent,
+      mode: 'warn',
+    }).action,
+    'warn'
+  );
+  // Explicit allowFullRewrite bypasses guard
+  assert.equal(
+    evaluateWriteFileOverwriteGuard({
+      path: 'src/App.tsx',
+      existingContent: bigContent,
+      nextContent: bigContent,
+      allowFullRewrite: true,
+    }).action,
+    'allow'
+  );
+
+  // executeTool integration: creating new 340-line file succeeds, then overwriting it via write_file is rejected
+  const { projectId } = seedTestProject('Write Guard Project');
+  const createRes = await executeTool(projectId, 'write_file', { path: 'src/large.ts', content: bigContent }, []);
+  assert.equal(createRes.ok, true, 'Creating a new file must remain allowed');
+
+  const overwriteBlocked = await executeTool(
+    projectId,
+    'write_file',
+    { path: 'src/large.ts', content: `${bigContent}\nexport const extra = 1;` },
+    []
+  );
+  assert.equal(overwriteBlocked.ok, false, 'Overwriting existing >300-line file via write_file must be rejected');
+  assert.equal(overwriteBlocked.mutated, false);
+  assert.match(overwriteBlocked.result, /WRITE_FILE_OVERWRITE_GUARD.*edit_file/i);
+  assert.ok(
+    projectRuntime.getLogs(projectId).some((l) => l.message.includes('[write_file_guard]')),
+    'Guard must record a warning log before rejecting'
+  );
+
+  // Explicit allowFullRewrite succeeds
+  const overwriteAllowed = await executeTool(
+    projectId,
+    'write_file',
+    { path: 'src/large.ts', content: `${bigContent}\nexport const extra = 2;` },
+    [],
+    undefined,
+    undefined,
+    { allowFullRewrite: true }
+  );
+  assert.equal(overwriteAllowed.ok, true, 'Explicit full-rewrite permission must allow overwrite');
+});
+
 
 
 

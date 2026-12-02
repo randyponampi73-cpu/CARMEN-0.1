@@ -1,7 +1,9 @@
 import { recordErrorFixAsync, refreshProjectCodeIndexAsync } from './codeMemory';
 import { scrubSecrets } from '../security';
+import { classifyInfrastructureError } from '../../shared/infraErrors';
 
 export type FailureCategory =
+  | 'infrastructure'
   | 'syntax'
   | 'type'
   | 'runtime'
@@ -68,6 +70,7 @@ export function compareVerificationDelta(beforeOutput: string, afterOutput: stri
 
 export function classifyFailureCategory(errorOutput: string): FailureCategory {
   const text = String(errorOutput || '');
+  if (classifyInfrastructureError(text).isInfrastructure) return 'infrastructure';
   if (/\bSyntaxError\b|Unexpected token|Unterminated string/i.test(text)) return 'syntax';
   if (/\berror\s+TS\d+:|Type ['"].*is not assignable/i.test(text)) return 'type';
   if (/\bmigration\b.*(?:failed|error|conflict)|duplicate column name|already exists.*migration/i.test(text)) {
@@ -113,6 +116,7 @@ export function diagnoseFailure(
   projectFiles: Record<string, string>
 ): FailureDiagnosis {
   const cleanText = scrubSecrets(String(rawErrorOutput || '').trim());
+  const infraInfo = classifyInfrastructureError(cleanText);
   const category = classifyFailureCategory(cleanText);
   const fileKeys = Object.keys(projectFiles).sort((a, b) => b.length - a.length);
 
@@ -166,6 +170,9 @@ export function diagnoseFailure(
   }
 
   const hintByCategory: Record<FailureCategory, string> = {
+    infrastructure:
+      infraInfo.userMessageId ||
+      'Error berasal dari infrastruktur sandbox/Docker/jaringan/disk, bukan bug kode proyek. Jangan memodifikasi kode proyek untuk error infrastruktur.',
     syntax: 'Periksa tanda kurung, titik koma, string literal, atau sintaks ESM pada file dan baris yang dilaporkan.',
     type: 'Periksa ketidakcocokan tipe TypeScript/kontrak antarmuka antara caller dan callee.',
     schema: 'Periksa definisi tabel/kolom pada schema.sql dan kesesuaian nama kolom pada query SQL.',

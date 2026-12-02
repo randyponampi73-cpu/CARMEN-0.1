@@ -123,6 +123,7 @@ import {
   recordSharedKeyCompletionUsage,
 } from './server/providers/sharedQuota';
 import { backendRuntimeManager } from './server/runtime/backendRuntime';
+import { ensureContainerImageReadyAsync } from './server/runtime/isolation';
 import {
   detectProjectArchitectureAsync,
   getPreviewIdleTimeoutMs,
@@ -6001,6 +6002,26 @@ export function removeStyle(id) {
           `build_project, run_tests, install_dependencies, and run_command will fail closed with SANDBOX_ISOLATION_UNAVAILABLE. ` +
           `In Docker, attach ./docker/seccomp-unshare.json (see docker-compose.yml) or configure CARMEN_SANDBOX_DRIVER=docker|podman.`
       );
+    } else if (
+      process.env.NODE_ENV !== 'test' &&
+      (startupSandboxCaps.driver === 'docker' || startupSandboxCaps.driver === 'podman')
+    ) {
+      void ensureContainerImageReadyAsync({
+        driver: startupSandboxCaps.driver,
+        onPulling: (img) => {
+          console.log(`[CARMEN] Menyiapkan sandbox (mengunduh image ${img} via ${startupSandboxCaps.driver})...`);
+        },
+      })
+        .then((res) => {
+          if (!res.ready) {
+            console.warn(`[CARMEN][SANDBOX WARNING] ${res.error || `Gagal menyiapkan image ${res.image}`}`);
+          } else if (res.pulled) {
+            console.log(`[CARMEN] Image sandbox ${res.image} siap digunakan.`);
+          }
+        })
+        .catch(() => {
+          // Best-effort startup prewarm; runtime guard will handle on demand
+        });
     }
     previewLifecycleManager.startReaper();
   });

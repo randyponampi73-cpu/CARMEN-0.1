@@ -148,7 +148,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'Verify schema compatibility with node:sqlite and multi-tenant isolation keys',
     ],
     promptDirective:
-      'ROLE: Database Engineer. Rancang skema relasional yang bersih dengan foreign key, indeks, isolasi tenant_id bila multi-tenant, dan migrasi aditif aman tanpa DROP destruktif. Verifikasi via check_migrations dan validate_project.',
+      'ROLE: Database Engineer. Rancang skema relasional yang bersih dengan foreign key, indeks, isolasi tenant_id bila multi-tenant, dan migrasi aditif aman tanpa DROP destruktif. Gunakan write_file hanya untuk file baru (pecah modul >~250 baris) dan WAJIB gunakan edit_file dengan patch minimal untuk file yang sudah ada. Verifikasi via check_migrations dan validate_project.',
     preferredTools: ['read_file', 'write_file', 'edit_file', 'query_code_index', 'check_migrations', 'run_command', 'validate_project'],
     allowedTools: [
       'list_files',
@@ -186,11 +186,11 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     responsibilities: [
       'Implement modular Node/TypeScript REST APIs, domain services, and business logic',
       'Enforce server-side input validation, structured error codes, and transactional integrity',
-      'Expose /api/health and keep files focused (~300 lines per module)',
+      'Use write_file for new modular files (~250 lines max) and edit_file for minimal surgical patches on existing files',
     ],
     promptDirective:
-      'ROLE: Backend Engineer. Implementasikan layanan bisnis dan endpoint REST modular di server/* memakai node:sqlite dan validasi input ketat. Hindari native C++ addon. Pastikan /api/health aktif.',
-    preferredTools: ['list_files', 'read_file', 'write_file', 'edit_file', 'query_code_index', 'inspect_runtime', 'run_tests', 'build_project'],
+      'ROLE: Backend Engineer. Implementasikan layanan bisnis dan endpoint REST modular di server/* memakai node:sqlite dan validasi input ketat. Gunakan write_file hanya untuk file baru (pecah modul bila >~250 baris) dan WAJIB gunakan edit_file dengan patch minimal untuk mengubah file yang sudah ada. Hindari native C++ addon. Pastikan /api/health aktif.',
+    preferredTools: ['list_files', 'read_file', 'edit_file', 'write_file', 'query_code_index', 'inspect_runtime', 'run_tests', 'build_project'],
     allowedTools: [
       'list_files',
       'read_file',
@@ -226,13 +226,13 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     role: 'frontend_engineer',
     title: 'Frontend Engineer',
     responsibilities: [
-      'Build modular responsive React/HTML/CSS UI modules connected to real backend APIs',
-      'Handle loading, error, empty states, form validation, and role-based UI views',
-      'Ensure accessible controls and zero dead buttons',
+      'Build modular responsive React/HTML/CSS UI modules (~250 lines max per file) connected to real backend APIs',
+      'Use edit_file for targeted surgical updates on existing components and write_file only for new files',
+      'Handle loading, error, empty states, form validation, and accessible controls with zero dead buttons',
     ],
     promptDirective:
-      'ROLE: Frontend Engineer. Bangun antarmuka modular dan responsif yang terhubung ke endpoint ./api/* aktual, lengkap dengan state loading/error/empty dan validasi klien.',
-    preferredTools: ['list_files', 'read_file', 'write_file', 'edit_file', 'query_code_index', 'build_project', 'validate_project', 'inspect_runtime'],
+      'ROLE: Frontend Engineer. Bangun antarmuka modular dan responsif yang terhubung ke endpoint ./api/* aktual, lengkap dengan state loading/error/empty dan validasi klien. Gunakan write_file hanya untuk file baru (pecah komponen bila >~250 baris) dan WAJIB gunakan edit_file dengan patch minimal untuk file yang sudah ada.',
+    preferredTools: ['list_files', 'read_file', 'edit_file', 'write_file', 'query_code_index', 'build_project', 'validate_project', 'inspect_runtime'],
     allowedTools: [
       'list_files',
       'read_file',

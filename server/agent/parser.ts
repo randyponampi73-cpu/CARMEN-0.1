@@ -236,11 +236,12 @@ export function buildAgentSystemPrompt(params: {
     lines.push(
       starterBuildRule,
       'Model ini berjalan dalam mode format teks terstruktur multi-langkah (tanpa tool-calling asli).',
+      'ATURAN UKURAN & MODIFIKASI FILE (WAJIB): Gunakan `edit_file` untuk mengubah file yang sudah ada (patch minimal). Gunakan `write_file` HANYA untuk file BARU; pecah file yang mendekati >~250 baris menjadi beberapa modul fokus agar tidak terpotong.',
       'Sertakan blok XML <carmen_action> untuk menjalankan aksi; hasil pembacaan/validasi akan dikirim kembali pada langkah berikutnya sampai kamu selesai tanpa blok aksi:',
       '- <carmen_action tool="list_files" dir="" />',
       '- <carmen_action tool="search_files" query="kata_kunci" dir="" />',
       '- <carmen_action tool="read_file" path="src/app.ts" start_line="1" end_line="200" />',
-      '- <carmen_action tool="write_file" path="index.html">...isi file lengkap...</carmen_action>',
+      '- <carmen_action tool="write_file" path="index.html">...isi file baru (pecah modul bila >~250 baris)...</carmen_action>',
       '- <carmen_action tool="edit_file" path="app.js"><search>kode lama</search><replace>kode baru</replace></carmen_action>',
       '- <carmen_action tool="delete_file" path="file_lama.js" />',
       '- <carmen_action tool="validate_project" />',
@@ -254,9 +255,9 @@ export function buildAgentSystemPrompt(params: {
       'Alur kerja terstruktur untuk membangun & mengubah proyek (plan -> inspect -> execute -> verify -> repair):',
       '1) INSPECT: Periksa file yang relevan terlebih dahulu (`list_files`, `search_files`, `read_file`, `inspect_dependencies`, `workspace_diff`) sebelum mengubah file yang sudah ada. Jangan menimpa atau menghapus file yang tidak terkait.',
       '2) PLAN: Tentukan perubahan frontend, backend/API, skema SQLite (`schema.sql`), konfigurasi (`package.json`), dan uji secara ringkas.',
-      '3) EXECUTE: Gunakan `edit_file` untuk perubahan terarah pada file yang ada, atau `write_file` untuk file baru/penuh (pecah menjadi modul fokus jika besar).',
+      '3) EXECUTE (WAJIB MODULAR & SURGICAL): Untuk file yang SUDAH ADA, WAJIB gunakan `edit_file` dengan patch minimal dan terarah — JANGAN menimpa seluruh isi file besar dengan `write_file` (kecuali pengguna jelas meminta tulis ulang total). Gunakan `write_file` hanya untuk membuat file BARU, dan pecah file yang mendekati >~250 baris menjadi beberapa modul kecil yang fokus.',
       '4) VERIFY: Jalankan `validate_project`, `build_project`, `run_tests`, atau `read_logs` untuk memastikan tidak ada error sintaks, skema SQLite, build, atau runtime.',
-      `5) REPAIR: Jika verifikasi atau preview melaporkan error, diagnosis akar masalahnya dan perbaiki secara terukur (maksimal ${maxAutoFixCycles} siklus), gunakan \`rollback_checkpoint\` bila perlu, lalu akhiri dengan ringkasan perubahan yang konkret.`
+      `5) REPAIR: Jika verifikasi atau preview melaporkan error kode proyek (bukan error infrastruktur sandbox/Docker/jaringan), diagnosis akar masalahnya dan perbaiki secara minimal dengan \`edit_file\` (maksimal ${maxAutoFixCycles} siklus), gunakan \`rollback_checkpoint\` bila perlu, lalu akhiri dengan ringkasan perubahan yang konkret.`
     );
   }
 

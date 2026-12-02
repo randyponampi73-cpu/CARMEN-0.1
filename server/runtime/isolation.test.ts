@@ -594,6 +594,18 @@ test('terminateProcessTree kills detached grandchildren in separate sessions/PGI
     try {
       process.kill(gcPid, 0);
       alive = true;
+      try {
+        const statText = fs.readFileSync(`/proc/${gcPid}/stat`, 'utf8');
+        const lastParen = statText.lastIndexOf(')');
+        if (lastParen !== -1) {
+          const procState = statText.slice(lastParen + 1).trim().charAt(0);
+          if (procState === 'Z' || procState === 'X') {
+            alive = false;
+          }
+        }
+      } catch {
+        // /proc may not exist on non-Linux hosts or process exited between checks; keep kill(0) result
+      }
     } catch {
       alive = false;
     }
@@ -763,6 +775,315 @@ test('FIND-005: Container bridge sandbox adds host-gateway only when allowNetwor
     assert.ok(authReply.startsWith('HTTP/1.1 403'), `Expected 403 for private IP after valid auth, got: ${authReply}`);
   } finally {
     await proxy.close();
+  }
+});
+
+test('Fase 1 Poin 1: linux-namespace network isolation brings lo interface UP so 127.0.0.1 loopback works while external network stays isolated', async (t) => {
+  const prevDriver = process.env.CARMEN_SANDBOX_DRIVER;
+  process.env.CARMEN_SANDBOX_DRIVER = 'linux-namespace';
+  try {
+    const caps = detectSandboxIsolation(true);
+    if (caps.driver !== 'linux-namespace' || !caps.osLevelIsolation) {
+      t.skip(`BLOCKED: linux-namespace unavailable (driver=${caps.driver})`);
+      return;
+    }
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-lo-reg-ws-'));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-lo-reg-tmp-'));
+    try {
+      const res = await runIsolated({
+        projectId: 'prj_lo_reg',
+        bin: process.execPath,
+        args: [
+          '-e',
+          'const http=require("http"); const s=http.createServer((q,r)=>r.end("LOOPBACK_OK")); s.listen(0,"127.0.0.1",()=>{ const p=s.address().port; http.get("http://127.0.0.1:"+p, r=>{ let b=""; r.on("data",c=>b+=c); r.on("end",()=>{ console.log(b); s.close(); }); }).on("error", e=>{ console.error(e.code, e.message); s.close(); process.exitCode=1; }); });',
+        ],
+        workspaceDir: workDir,
+        tmpDir,
+        env: { PATH: process.env.PATH || '/usr/bin:/bin' },
+        allowNetwork: false,
+        timeoutMs: 8000,
+      });
+      assert.equal(res.exitCode, 0, `Expected loopback to succeed in isolated netns, stderr=${res.stderr}`);
+      assert.equal(res.stdout.trim(), 'LOOPBACK_OK');
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevDriver === undefined) delete process.env.CARMEN_SANDBOX_DRIVER;
+    else process.env.CARMEN_SANDBOX_DRIVER = prevDriver;
+    detectSandboxIsolation(true);
+  }
+});
+
+test('Fase 1 Poin 3: vite.config.ts server.watch ignores runtime data/sandbox/artifact/dist/db directories', async () => {
+  const prevDisableHmr = process.env.DISABLE_HMR;
+  delete process.env.DISABLE_HMR;
+  try {
+    const mod = await import('../../vite.config');
+    const factory = mod.default as unknown as (env: { mode: string; command: string }) => {
+      server?: { watch?: { ignored?: string[] } | null };
+    };
+    const cfg = factory({ mode: 'development', command: 'serve' });
+    const ignored = cfg.server?.watch?.ignored ?? [];
+    for (const pattern of [
+      '**/data/**',
+      '**/artifacts/**',
+      '**/sandbox/**',
+      '**/sandboxes/**',
+      '**/workspaces/**',
+      '**/dist/**',
+      '**/*.db',
+      '**/*.db-wal',
+      '**/*.db-shm',
+    ]) {
+      assert.ok(ignored.includes(pattern), `vite.config.ts watch.ignored must include ${pattern}`);
+    }
+  } finally {
+    if (prevDisableHmr === undefined) delete process.env.DISABLE_HMR;
+    else process.env.DISABLE_HMR = prevDisableHmr;
+  }
+});
+
+test('Fase 1 Poin 4: ensureContainerImageReadyAsync deduplicates concurrent pulls and stripContainerPullProgressLines removes pull progress noise', async () => {
+  const {
+    ensureContainerImageReadyAsync,
+    resetContainerImageCacheForTest,
+    stripContainerPullProgressLines,
+  } = await import('./isolation');
+
+  resetContainerImageCacheForTest();
+  let inspectCalls = 0;
+  let pullCalls = 0;
+  let pullingCallbacks = 0;
+
+  const mockRunner = async (_driver: 'docker' | 'podman', args: string[]) => {
+    if (args[0] === 'image' && args[1] === 'inspect') {
+      inspectCalls += 1;
+      return { ok: false, stdout: '', stderr: 'No such image', exitCode: 1 };
+    }
+    if (args[0] === 'pull') {
+      pullCalls += 1;
+      await new Promise((r) => setTimeout(r, 30));
+      return { ok: true, stdout: 'node:22-alpine', stderr: '', exitCode: 0 };
+    }
+    return { ok: false, stdout: '', stderr: 'unexpected', exitCode: 1 };
+  };
+
+  // 4 concurrent callers must share ONE inspect + ONE pull -q
+  const results = await Promise.all(
+    [1, 2, 3, 4].map(() =>
+      ensureContainerImageReadyAsync({
+        driver: 'docker',
+        image: 'node:22-alpine',
+        onPulling: () => {
+          pullingCallbacks += 1;
+        },
+        runCli: mockRunner,
+      })
+    )
+  );
+  assert.equal(inspectCalls, 1, 'image inspect must run once across concurrent callers');
+  assert.equal(pullCalls, 1, 'docker pull -q must run strictly once across concurrent callers');
+  assert.ok(pullingCallbacks >= 1, 'onPulling status callback must fire');
+  assert.ok(results.every((r) => r.ready && r.pulled));
+
+  // Subsequent call hits ready cache without calling inspect or pull
+  const cached = await ensureContainerImageReadyAsync({
+    driver: 'docker',
+    image: 'node:22-alpine',
+    runCli: mockRunner,
+  });
+  assert.equal(cached.ready, true);
+  assert.equal(cached.pulled, false);
+  assert.equal(inspectCalls, 1);
+  assert.equal(pullCalls, 1);
+
+  // Pull failure returns SANDBOX_IMAGE_PULL_FAILED and does NOT cache ready
+  resetContainerImageCacheForTest();
+  const failed = await ensureContainerImageReadyAsync({
+    driver: 'docker',
+    image: 'node:nonexistent-tag',
+    runCli: async (_d, args) =>
+      args[0] === 'image'
+        ? { ok: false, stdout: '', stderr: 'not found', exitCode: 1 }
+        : { ok: false, stdout: '', stderr: 'Error response from daemon: manifest unknown', exitCode: 1 },
+  });
+  assert.equal(failed.ready, false);
+  assert.match(failed.error || '', /SANDBOX_IMAGE_PULL_FAILED.*manifest unknown/i);
+
+  // Pull progress lines stripped while real stderr errors are preserved
+  const rawPullStderr = [
+    "Unable to find image 'node:22-alpine' locally",
+    '22-alpine: Pulling from library/node',
+    '4abcf2066143: Pulling fs layer',
+    '4abcf2066143: Downloading [===>] 1.2MB/5MB',
+    '4abcf2066143: Pull complete',
+    'Digest: sha256:0123456789abcdef',
+    'Status: Downloaded newer image for node:22-alpine',
+    'Error: Real application failure',
+  ].join('\n');
+  const stripped = stripContainerPullProgressLines(rawPullStderr);
+  assert.equal(stripped.hadPullNoise, true);
+  assert.equal(stripped.cleaned, 'Error: Real application failure');
+  resetContainerImageCacheForTest();
+});
+
+test('Fase 1 Poin 6: configurable tmpfs/install memory limits preserve container hardening and formatNpmInstallDiagnostics surfaces real npm error causes', async () => {
+  const { getSandboxTmpfsSizeMb, getSandboxInstallMemoryLimitMb } = await import('./isolation');
+  const { formatNpmInstallDiagnostics } = await import('./sandbox');
+
+  // Defaults & env overrides
+  assert.equal(getSandboxTmpfsSizeMb({}, false), 128);
+  assert.equal(getSandboxTmpfsSizeMb({}, true), 384);
+  assert.equal(getSandboxTmpfsSizeMb({ CARMEN_SANDBOX_TMPFS_SIZE_MB: '256' }, false), 256);
+  assert.equal(getSandboxTmpfsSizeMb({ CARMEN_SANDBOX_INSTALL_TMPFS_SIZE_MB: '512' }, true), 512);
+  assert.equal(getSandboxInstallMemoryLimitMb({}), 1024);
+  assert.equal(getSandboxInstallMemoryLimitMb({ CARMEN_SANDBOX_INSTALL_MEMORY_MB: '2048' }), 2048);
+
+  // Hardening flags remain intact with elevated tmpfs
+  const args = buildContainerRunArgs({
+    containerName: 'carmen-sbx-install-test',
+    projectId: 'prj_install_test',
+    workspaceDir: '/tmp/ws',
+    image: 'node:22-alpine',
+    bin: 'npm',
+    args: ['install', '--ignore-scripts'],
+    env: {},
+    allowNetwork: true,
+    tmpfsSizeMb: getSandboxTmpfsSizeMb({}, true),
+    memoryLimitMb: getSandboxInstallMemoryLimitMb({}),
+  });
+  assert.ok(args.includes('--read-only'));
+  assert.ok(args.includes('--cap-drop=ALL'));
+  assert.ok(args.includes('--security-opt=no-new-privileges:true'));
+  assert.ok(args.some((a) => a.includes('size=384m')));
+  assert.ok(args.includes('--memory=1024m'));
+
+  // Diagnostic extractor drops ephemeral container log path and surfaces ENOSPC / ERESOLVE causes
+  const rawNpmErr = [
+    'npm error code ENOSPC',
+    'npm error syscall write',
+    'npm error nospc Invalid response body while trying to fetch https://registry.npmjs.org/eslint: ENOSPC: no space left on device, write',
+    'npm notice',
+    'npm notice New major version of npm available! 10.9.9 -> 12.2.3',
+    'npm error A complete log of this run can be found in: /tmp/.npm/_logs/2026-12-02T20_54_39_127Z-debug-0.log',
+  ].join('\n');
+  const diag = formatNpmInstallDiagnostics(rawNpmErr, '', 1);
+  assert.match(diag, /ENOSPC/);
+  assert.match(diag, /no space left on device/);
+  assert.equal(diag.includes('A complete log of this run'), false);
+  assert.equal(diag.includes('New major version of npm'), false);
+});
+
+test('Fase 1 Poin 7: backendRuntimeManager deduplicates in-flight dep installs, applies backoff/retry cap, prevents log spam, and resets on package.json change', async () => {
+  const crypto = await import('node:crypto');
+  const { db, initDatabase } = await import('../db');
+  const { sha256 } = await import('../security');
+  const { backendRuntimeManager } = await import('./backendRuntime');
+
+  initDatabase();
+  const suffix = crypto.randomBytes(5).toString('hex');
+  const userId = `usr_br_p7_${suffix}`;
+  const projectId = `prj_br_p7_${suffix}`;
+  const now = new Date().toISOString();
+  const pkgContent = JSON.stringify({ name: 'p7-backend', dependencies: { express: '^4.19.0' } });
+  const srvContent = "import http from 'node:http'; http.createServer((q,r)=>r.end('ok')).listen(process.env.PORT || 3001);";
+
+  db.prepare(
+    `INSERT INTO users (id, email, email_canonical, password_hash, name, locale, theme, created_at)
+     VALUES (?, ?, ?, 'hash', 'P7 Tester', 'id', 'dark', ?)`
+  ).run(userId, `${userId}@example.com`, `${userId}@example.com`, now);
+  db.prepare(
+    `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json, created_at, updated_at)
+     VALUES (?, ?, 'P7 Backend', 'web', 'Node', '', '{}', ?, ?)`
+  ).run(projectId, userId, now, now);
+  db.prepare(
+    `INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, 'package.json', ?, ?, ?)`
+  ).run(crypto.randomUUID(), projectId, pkgContent, sha256(pkgContent), now);
+  db.prepare(
+    `INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, 'server/index.ts', ?, ?, ?)`
+  ).run(crypto.randomUUID(), projectId, srvContent, sha256(srvContent), now);
+
+  let installCalls = 0;
+  const failingInstaller = async () => {
+    installCalls += 1;
+    await new Promise((r) => setTimeout(r, 25));
+    return {
+      ok: false,
+      installed: false,
+      packageManager: 'npm' as const,
+      missingPackages: ['express'],
+      error: 'npm error code ENOSPC\nnpm error no space left on device\nnpm error A complete log of this run can be found in: /tmp/.npm/_logs/x.log',
+    };
+  };
+
+  try {
+    // 1. 5 concurrent calls -> strictly 1 install execution & 1 error log
+    const burst = await Promise.all(
+      [1, 2, 3, 4, 5].map(() =>
+        backendRuntimeManager.ensureRunning(projectId, {
+          requireRunnable: false,
+          depInstaller: failingInstaller,
+          backoffMs: 60,
+          maxDepAttempts: 2,
+        })
+      )
+    );
+    assert.equal(installCalls, 1, 'Concurrent calls must share one in-flight install');
+    assert.ok(burst.every((s) => s.status === 'error'));
+    assert.match(burst[0].lastError || '', /ENOSPC/);
+    assert.equal((burst[0].lastError || '').includes('A complete log of this run'), false);
+
+    // 2. Immediate polling calls during backoff -> 0 extra installs and 0 log spam
+    const logsAfterAttempt1 = backendRuntimeManager.getLogs(projectId).length;
+    for (let i = 0; i < 6; i += 1) {
+      await backendRuntimeManager.ensureRunning(projectId, {
+        requireRunnable: false,
+        depInstaller: failingInstaller,
+        backoffMs: 60,
+        maxDepAttempts: 2,
+      });
+    }
+    assert.equal(installCalls, 1, 'Polling during backoff must not re-run dep install');
+    assert.equal(backendRuntimeManager.getLogs(projectId).length, logsAfterAttempt1, 'Polling during backoff must not spam logs');
+
+    // 3. After backoff expires, attempt 2 runs and exhausts maxDepAttempts=2; further calls stop permanently
+    await new Promise((r) => setTimeout(r, 80));
+    await backendRuntimeManager.ensureRunning(projectId, {
+      requireRunnable: false,
+      depInstaller: failingInstaller,
+      backoffMs: 60,
+      maxDepAttempts: 2,
+    });
+    assert.equal(installCalls, 2);
+    const logsAfterAttempt2 = backendRuntimeManager.getLogs(projectId).length;
+
+    await new Promise((r) => setTimeout(r, 80));
+    for (let i = 0; i < 5; i += 1) {
+      await backendRuntimeManager.ensureRunning(projectId, {
+        requireRunnable: false,
+        depInstaller: failingInstaller,
+        backoffMs: 60,
+        maxDepAttempts: 2,
+      });
+    }
+    assert.equal(installCalls, 2, 'Exhausted attempts must stop retrying until package.json changes or forceRestart');
+    assert.equal(backendRuntimeManager.getLogs(projectId).length, logsAfterAttempt2);
+
+    // 4. Changing package.json resets failure state so retry is allowed again
+    await backendRuntimeManager.invalidateOnFilesChanged(projectId, ['package.json']);
+    await backendRuntimeManager.ensureRunning(projectId, {
+      requireRunnable: false,
+      depInstaller: failingInstaller,
+      backoffMs: 60,
+      maxDepAttempts: 2,
+    });
+    assert.equal(installCalls, 3, 'invalidateOnFilesChanged(package.json) must reset failure cap');
+  } finally {
+    backendRuntimeManager.removeProject(projectId);
+    db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
+    db.prepare('DELETE FROM users WHERE id = ?').run(userId);
   }
 });
 

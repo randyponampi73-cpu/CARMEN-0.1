@@ -17,6 +17,7 @@ import {
   type PreviewLifecycleStage,
 } from '../../lib/previewState';
 import type { BrowserVerificationReport, Locale, VisualSelectedElement } from '../../types';
+import { classifyInfrastructureError } from '../../../shared/infraErrors';
 
 interface PreviewPaneProps {
   projectId: string;
@@ -977,6 +978,8 @@ export function PreviewPane({
     !effectiveInstalling &&
     (stage === 'loading_html' || (stage === 'mounting_iframe' && !iframeLoaded));
   const activeError = iframeError || runtimeError;
+  const activeErrorInfra = activeError ? classifyInfrastructureError(activeError) : null;
+  const isInfraError = Boolean(activeErrorInfra?.isInfrastructure);
   const showFullErrorStage = Boolean(
     activeError && !effectiveInstalling && !isEmptyApp && stage !== 'ready' && !isLoadingOverlayVisible
   );
@@ -1346,16 +1349,33 @@ export function PreviewPane({
         >
           <div className="flex items-center gap-2 text-[var(--error-text)] min-w-0">
             <AlertCircle className="w-4 h-4 shrink-0" strokeWidth={1.5} />
-            <span className="font-mono truncate">{activeError}</span>
+            <span className="font-mono truncate">
+              {isInfraError && activeErrorInfra
+                ? locale === 'id'
+                  ? activeErrorInfra.userMessageId
+                  : activeErrorInfra.userMessageEn
+                : activeError}
+            </span>
           </div>
-          <button
-            type="button"
-            onClick={() => onFixWithAi(activeError)}
-            className="h-7 px-2.5 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium flex items-center gap-1.5 shrink-0 cursor-pointer"
-          >
-            <Wrench className="w-3.5 h-3.5" strokeWidth={1.5} />
-            <span>{t.fixWithAi}</span>
-          </button>
+          {isInfraError ? (
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="h-7 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:bg-[var(--bg)] text-[12px] text-[var(--text)] flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
+              <span>{t.previewRetryButton}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onFixWithAi(activeError)}
+              className="h-7 px-2.5 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <Wrench className="w-3.5 h-3.5" strokeWidth={1.5} />
+              <span>{t.fixWithAi}</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -1432,7 +1452,13 @@ export function PreviewPane({
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-[14px] font-semibold text-[var(--error-text)]">
                         <AlertCircle className="w-4 h-4 shrink-0" strokeWidth={1.6} />
-                        <span>{t.previewErrorTitle}</span>
+                        <span>
+                          {isInfraError
+                            ? locale === 'id'
+                              ? 'Kendala Infrastruktur Sandbox'
+                              : 'Sandbox Infrastructure Issue'
+                            : t.previewErrorTitle}
+                        </span>
                       </div>
                       {errorStatusCode !== null && (
                         <span className="px-2 py-0.5 rounded-[4px] border border-[var(--border-strong)] bg-[var(--surface-2)] font-mono text-[11px] text-[var(--text-muted)]">
@@ -1440,6 +1466,11 @@ export function PreviewPane({
                         </span>
                       )}
                     </div>
+                    {isInfraError && activeErrorInfra && (
+                      <p className="text-[12px] text-[var(--text)] leading-relaxed">
+                        {locale === 'id' ? activeErrorInfra.userMessageId : activeErrorInfra.userMessageEn}
+                      </p>
+                    )}
                     <pre className="p-3 rounded-[6px] border border-[var(--border)] bg-[var(--bg)] text-[12px] font-mono text-[var(--text)] whitespace-pre-wrap break-words max-h-48 overflow-auto">
                       {activeError}
                     </pre>
@@ -1452,14 +1483,16 @@ export function PreviewPane({
                         <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
                         <span>{t.previewRetryButton}</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onFixWithAi(activeError || '')}
-                        className="h-8 px-3 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Wrench className="w-3.5 h-3.5" strokeWidth={1.5} />
-                        <span>{t.fixWithAi}</span>
-                      </button>
+                      {!isInfraError && (
+                        <button
+                          type="button"
+                          onClick={() => onFixWithAi(activeError || '')}
+                          className="h-8 px-3 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Wrench className="w-3.5 h-3.5" strokeWidth={1.5} />
+                          <span>{t.fixWithAi}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>

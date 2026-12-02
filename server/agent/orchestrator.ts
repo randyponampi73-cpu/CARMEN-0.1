@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { ChatMessage, ProjectType, ProviderErrorCode, ProviderType, ToolActionEvent } from '../../src/types';
 import { asyncDb, db, runInTransaction } from '../db';
 import { parseJsonColumn } from '../db/dialect';
@@ -13,8 +15,13 @@ import {
 import { backendRuntimeManager } from '../runtime/backendRuntime';
 import { formatBrowserVerificationReportForAgent, verifyProjectInBrowserAsync } from '../runtime/browserVerifier';
 import { inspectPreviewEntryHealth } from '../runtime/preview';
-import { projectRuntime } from '../runtime/sandbox';
+import { getWorkspacePaths, inspectMissingDependencies, projectRuntime } from '../runtime/sandbox';
 import { normalizeProjectPath, scrubSecrets, sha256, validateSqlSchemaSafe } from '../security';
+import {
+  classifyInfrastructureError,
+  isFixWithAiPrompt,
+  stripFixWithAiPrefix,
+} from '../../shared/infraErrors';
 import {
   extractSqlTablesFromContent,
   getEngineeringMemoryAsync,
@@ -383,11 +390,73 @@ export async function restoreWorkspaceSnapshotMapAsync(projectId: string, snapsh
   await projectRuntime.ensureReadyAsync(projectId);
 }
 
+export const DEFAULT_WRITE_FILE_OVERWRITE_LINE_LIMIT = 300;
+
+export function getWriteFileOverwriteLineLimit(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number(env.CARMEN_WRITE_FILE_OVERWRITE_LINE_LIMIT || DEFAULT_WRITE_FILE_OVERWRITE_LINE_LIMIT);
+  return Number.isFinite(raw) && raw >= 50 && raw <= 2000 ? Math.floor(raw) : DEFAULT_WRITE_FILE_OVERWRITE_LINE_LIMIT;
+}
+
+export function userPromptRequestsFullRewrite(prompt: string): boolean {
+  const text = String(prompt || '');
+  return /\b(?:tulis\s+ulang\s+(?:total|semua|seluruh|penuh|dari\s+awal)|rewrite\s+(?:the\s+)?(?:entire|whole|full)\s+file|replace\s+(?:the\s+)?(?:entire|whole)\s+file|from\s+scratch|bangun\s+ulang\s+penuh)\b/i.test(
+    text
+  );
+}
+
+export interface WriteFileGuardEvaluation {
+  action: 'allow' | 'warn' | 'reject';
+  existingLines: number;
+  nextLines: number;
+  lineLimit: number;
+  message?: string;
+}
+
+/**
+ * Evaluates whether a `write_file` call is attempting to blindly overwrite an existing large
+ * file (>~300 lines) instead of applying surgical patches via `edit_file`.
+ * Supports progressive rollout via `CARMEN_WRITE_FILE_GUARD_MODE=warn|enforce` (default `enforce`),
+ * always logging a warning before rejecting and bypassing when `allowFullRewrite` is true.
+ */
+export function evaluateWriteFileOverwriteGuard(params: {
+  path: string;
+  existingContent: string | null;
+  nextContent: string;
+  allowFullRewrite?: boolean;
+  lineLimit?: number;
+  mode?: 'warn' | 'enforce';
+}): WriteFileGuardEvaluation {
+  const lineLimit = params.lineLimit ?? getWriteFileOverwriteLineLimit();
+  const nextLines = params.nextContent ? params.nextContent.split(/\r?\n/).length : 0;
+  if (params.existingContent === null) {
+    return { action: 'allow', existingLines: 0, nextLines, lineLimit };
+  }
+  const existingLines = params.existingContent ? params.existingContent.split(/\r?\n/).length : 0;
+  if (params.allowFullRewrite || Math.max(existingLines, nextLines) <= lineLimit) {
+    return { action: 'allow', existingLines, nextLines, lineLimit };
+  }
+  const envMode = (process.env.CARMEN_WRITE_FILE_GUARD_MODE || '').trim().toLowerCase();
+  const effectiveMode: 'warn' | 'enforce' =
+    params.mode ?? (envMode === 'warn' ? 'warn' : 'enforce');
+  const message =
+    `WRITE_FILE_OVERWRITE_GUARD: File "${params.path}" sudah ada (${existingLines} baris) dan penulisan ulang penuh (${nextLines} baris) melebihi batas ~${lineLimit} baris. ` +
+    `Gunakan \`edit_file\` untuk patch minimal yang terarah, atau pecah kode baru menjadi modul terpisah (<= ~250 baris) kecuali pengguna jelas meminta tulis ulang total.`;
+  return {
+    action: effectiveMode === 'warn' ? 'warn' : 'reject',
+    existingLines,
+    nextLines,
+    lineLimit,
+    message,
+  };
+}
+
 export interface WebToolExecutionOptions {
   budget?: WebCallBudget;
   provider?: SearchProvider;
   network?: Pick<WebNetworkOptions, 'lookupFn' | 'transportFn' | 'timeoutMs' | 'maxRedirects'>;
   mcpDeps?: McpExecutionDeps;
+  allowFullRewrite?: boolean;
+  writeGuardMode?: 'warn' | 'enforce';
 }
 
 export async function executeTool(
@@ -624,11 +693,35 @@ export async function executeTool(
     }
     const content = scrubSecrets(rawContent, activeSecrets);
     const wasRedacted = content !== rawContent;
-    const existing = await asyncDb.get<{ id: string }>(
-      'SELECT id FROM project_files WHERE project_id = ? AND path = ?',
+    const existing = await asyncDb.get<{ id: string; content: string }>(
+      'SELECT id, content FROM project_files WHERE project_id = ? AND path = ?',
       projectId,
       norm
     );
+    const guard = evaluateWriteFileOverwriteGuard({
+      path: norm,
+      existingContent: existing ? existing.content : null,
+      nextContent: content,
+      allowFullRewrite: webOptions?.allowFullRewrite,
+      mode: webOptions?.writeGuardMode,
+    });
+    if (guard.action === 'warn' || guard.action === 'reject') {
+      projectRuntime.appendLog(
+        projectId,
+        'dev',
+        'warn',
+        `[write_file_guard] ${guard.message || `Overwrite file besar "${norm}" terdeteksi.`}`
+      );
+      if (guard.action === 'reject') {
+        return {
+          ok: false,
+          target: norm,
+          result: guard.message || `Gunakan edit_file untuk mengubah file "${norm}".`,
+          mutated: false,
+          errorClass: 'validation',
+        };
+      }
+    }
     if (existing) {
       await asyncDb.run(
         `UPDATE project_files SET content = ?, hash = ?, updated_at = datetime('now') WHERE id = ?`,
@@ -663,10 +756,11 @@ export async function executeTool(
     const redactionNote = wasRedacted
       ? ' Peringatan: pola rahasia/API key terdeteksi dan otomatis disamarkan menjadi [REDACTED_KEY].'
       : '';
+    const guardWarnNote = guard.action === 'warn' && guard.message ? ` ${guard.message}` : '';
     return {
       ok: true,
       target: norm,
-      result: `File ${norm} berhasil ditulis (${content.length} karakter).${redactionNote}`,
+      result: `File ${norm} berhasil ditulis (${content.length} karakter).${redactionNote}${guardWarnNote}`,
       mutated: true,
     };
   }
@@ -2266,6 +2360,92 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     mode
   );
 
+  // Fase 1 Poin 5: Never spend AI tokens or mutate project code for sandbox/Docker/network/disk infrastructure errors
+  // or for an imported project whose dependencies have not yet been installed.
+  if (isFixWithAiPrompt(prompt)) {
+    const errorPayload = stripFixWithAiPrefix(prompt);
+    const infraClass = classifyInfrastructureError(errorPayload);
+    let blockReason: string | null = null;
+    if (infraClass.isInfrastructure) {
+      blockReason =
+        `[ERROR INFRASTRUKTUR: ${infraClass.code}] ${infraClass.userMessageId}\n\n` +
+        `Kode proyek tidak diubah karena kegagalan berasal dari infrastruktur sandbox, bukan bug pada source code.`;
+    } else {
+      const isImportedProject =
+        project.stack === 'Imported ZIP Project' ||
+        project.stack === 'Imported GitHub Repository' ||
+        Boolean(
+          await asyncDb.get<{ project_id: string }>(
+            'SELECT project_id FROM project_git_remotes WHERE project_id = ?',
+            projectId
+          )
+        );
+      if (isImportedProject) {
+        const priorAssistantCount = await asyncDb.get<{ c: number | string }>(
+          `SELECT COUNT(*) as c FROM messages WHERE project_id = ? AND role = 'assistant'`,
+          projectId
+        );
+        const isUntouchedImport = Number(priorAssistantCount?.c ?? 0) === 0;
+        const looksLikeMissingInstall =
+          /\b(?:vite|tsc|tsx|next|nuxt|esbuild):\s*not found\b|exit\s+127|DEP_INSTALL_FAILED|Paket belum terpasang|Instalasi dependensi/i.test(
+            errorPayload
+          );
+        if (isUntouchedImport && looksLikeMissingInstall) {
+          const wsDir = getWorkspacePaths(projectId).workspaceDir;
+          const depCheck = inspectMissingDependencies(wsDir);
+          const missingAny =
+            depCheck.missingPackages.length > 0
+              ? depCheck.missingPackages
+              : depCheck.allPackages.length > 0 && !fs.existsSync(path.join(wsDir, 'node_modules'))
+                ? depCheck.allPackages
+                : [];
+          if (depCheck.hasPackageJson && missingAny.length > 0) {
+            blockReason =
+              `Proyek ini merupakan hasil impor yang dependensinya belum terpasang (${missingAny.slice(0, 6).join(', ')}` +
+              `${missingAny.length > 6 ? `, +${missingAny.length - 6} lainnya` : ''}).\n\n` +
+              `Auto-fix AI tidak dijalankan sebelum \`npm install\` + \`npm run build\` selesai tanpa kendala infrastruktur. ` +
+              `Jalankan instalasi paket di tab Terminal lalu coba build kembali.`;
+          }
+        }
+      }
+    }
+
+    if (blockReason) {
+      const assistantMessageId = `msg_${crypto.randomUUID().slice(0, 10)}`;
+      const createdAt = new Date().toISOString();
+      await asyncDb.run(
+        `INSERT INTO messages (id, project_id, role, content, mode, provider, model, tokens_in, tokens_out, estimated_cost_usd)
+         VALUES (?, ?, 'assistant', ?, ?, ?, ?, 0, 0, 0)`,
+        assistantMessageId,
+        projectId,
+        blockReason,
+        mode,
+        adapterConfig.provider,
+        modelId
+      );
+      emit('status', { warning: blockReason.split('\n')[0] });
+      emit('text_delta', { text: blockReason });
+      const msg: ChatMessage = {
+        id: assistantMessageId,
+        projectId,
+        role: 'assistant',
+        content: blockReason,
+        mode,
+        plan: null,
+        toolEvents: [],
+        provider: adapterConfig.provider,
+        model: modelId,
+        tokensIn: 0,
+        tokensOut: 0,
+        estimatedCostUsd: 0,
+        versionId: null,
+        createdAt,
+      };
+      emit('done', { message: msg });
+      return msg;
+    }
+  }
+
   // Race-free session registration: abort any previous session and bind a unique sessionId
   stopAgentSession(projectId);
   const turnStartedAtMs = Date.now();
@@ -2775,7 +2955,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         secretList,
         abortController.signal,
         effectiveRoleContext,
-        { budget: runWebBudget }
+        { budget: runWebBudget, allowFullRewrite: userPromptRequestsFullRewrite(prompt) }
       );
     } catch (toolErr) {
       execRes = {
@@ -2942,6 +3122,16 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
     const verifyPolicy = getActivePolicy();
     if (failedReports.length > 0) {
+      // Fase 1 Poin 5: Do NOT dispatch infrastructure errors (Docker pull, sandbox unavailable, OOM/timeout, ENOSPC)
+      // to the AI as code-repair cycles.
+      const allInfraFailures = failedReports.every((rep) => classifyInfrastructureError(rep).isInfrastructure);
+      if (allInfraFailures) {
+        const infraSummary = classifyInfrastructureError(failedReports.join('\n\n'));
+        loopBrokenReason = `[ERROR INFRASTRUKTUR: ${infraSummary.code}] ${infraSummary.userMessageId}`;
+        emit('status', { warning: loopBrokenReason });
+        return 'done';
+      }
+
       // One repair cycle per verification pass, regardless of how many checks failed in it
       failedVerificationCycles += 1;
       setTaskState('repairing', 'verification');

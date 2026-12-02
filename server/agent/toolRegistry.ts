@@ -20,19 +20,21 @@ export interface RegisteredToolSpec {
 export const CANONICAL_AGENT_TOOLS: AdapterToolDefinition[] = [
   {
     name: 'write_file',
-    description: 'Membuat file baru atau menimpa seluruh isi file di dalam proyek.',
+    description:
+      'Membuat file BARU di dalam proyek (pecah menjadi modul fokus jika mendekati >250 baris). Untuk mengubah file yang sudah ada, WAJIB gunakan edit_file dengan patch minimal — jangan menimpa seluruh isi file besar.',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Path file relatif terhadap root proyek, mis. index.html atau schema.sql' },
-        content: { type: 'string', description: 'Isi lengkap file.' },
+        content: { type: 'string', description: 'Isi lengkap file baru (jaga agar modular <= ~250 baris).' },
       },
       required: ['path', 'content'],
     },
   },
   {
     name: 'edit_file',
-    description: 'Mengubah bagian tertentu dari file dengan search-and-replace.',
+    description:
+      'Tool UTAMA untuk mengubah file yang sudah ada dengan search-and-replace terarah (patch minimal tanpa menimpa seluruh file).',
     parameters: {
       type: 'object',
       properties: {

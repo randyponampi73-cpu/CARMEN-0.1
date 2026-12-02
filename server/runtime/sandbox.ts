@@ -17,9 +17,13 @@ import {
 } from '../security';
 import {
   detectSandboxIsolation,
+  ensureContainerImageReadyAsync,
+  getSandboxInstallMemoryLimitMb,
+  getSandboxTmpfsSizeMb,
   processRegistry,
   spawnIsolatedProcess,
   stopProjectContainers,
+  stripContainerPullProgressLines,
   type SandboxIsolationCapabilities,
   type SandboxIsolationDriver,
   type TrackedProcessInfo,
@@ -348,6 +352,44 @@ export function isNpmCacheCorruption(output: string): boolean {
   if (!output) return false;
   if (/zlib: unexpected end of file|EINTEGRITY|ECOMPROMISED|TAR_BAD_ARCHIVE|Z_BUF_ERROR/i.test(output)) return true;
   return /EEXIST/.test(output) && /_cacache|npm-cache/.test(output);
+}
+
+/**
+ * Extracts meaningful npm/bun install error lines (e.g. ENOSPC, ERESOLVE, ETIMEDOUT,
+ * E403/E404, EAI_AGAIN, npm error/ERR! diagnostics) and strips ephemeral container
+ * debug-log pointers (`/tmp/.npm/_logs/...-debug-0.log`) and version update notices
+ * so the real root cause is always visible in Terminal logs and error banners.
+ */
+export function formatNpmInstallDiagnostics(
+  stderr: string,
+  stdout = '',
+  exitCode?: number
+): string {
+  const combined = `${String(stderr || '')}\n${String(stdout || '')}`
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+  const lines = combined
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => {
+      if (!l) return false;
+      if (/^(?:npm\s+(?:error|ERR!)\s+)?A complete log of this run can be found in:/i.test(l)) return false;
+      if (/^npm notice\s*(?:$|New (?:major|minor|patch) version of npm|Changelog:|To update run:)/i.test(l)) return false;
+      return true;
+    });
+
+  const errorLines = lines.filter((l) =>
+    /^(?:npm\s+(?:error|ERR!)|error:|ERR_)|(?:\bENOSPC\b|\bERESOLVE\b|\bETIMEDOUT\b|\bE403\b|\bE404\b|\bEAI_AGAIN\b|\bENOTFOUND\b|\bECONNREFUSED\b|\bECONNRESET\b|\bEACCES\b|\bEEXIST\b|no space left on device|peer dep|Could not resolve dependency|SANDBOX_|Kuota |Timeout:)/i.test(
+      l
+    )
+  );
+
+  const selected = errorLines.length > 0 ? errorLines : lines.slice(-12);
+  const summary = selected.slice(0, 20).join('\n').trim();
+  if (summary) return summary;
+  return typeof exitCode === 'number'
+    ? `Instalasi paket gagal (exit ${exitCode}) tanpa pesan error tambahan di stderr.`
+    : 'Instalasi paket gagal tanpa pesan error tambahan di stderr.';
 }
 
 function getSafeProjectId(projectId: string): string {
@@ -1508,6 +1550,38 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     const timeoutMs =
       options.timeoutMs ?? (processName === 'install' ? INSTALL_CMD_TIMEOUT_MS : DEFAULT_CMD_TIMEOUT_MS);
 
+    const activeIsolation = detectSandboxIsolation();
+    if (activeIsolation.driver === 'docker' || activeIsolation.driver === 'podman') {
+      const imageReady = await ensureContainerImageReadyAsync({
+        driver: activeIsolation.driver,
+        onPulling: (img) => {
+          this.appendLog(projectId, processName, 'info', `Menyiapkan sandbox (mengunduh image ${img})...`);
+        },
+      });
+      if (!imageReady.ready) {
+        activeProjectCommands.delete(projectId);
+        if (egressProxy) {
+          const proxyToClose = egressProxy;
+          egressProxy = null;
+          void proxyToClose.close().catch(() => {});
+        }
+        const reason =
+          imageReady.error ||
+          `SANDBOX_IMAGE_PULL_FAILED: Image sandbox "${imageReady.image}" tidak siap (${activeIsolation.driver}).`;
+        lastRuntimeErrors.set(projectId, reason.slice(0, 800));
+        this.appendLog(projectId, processName, 'error', reason);
+        return {
+          ok: false,
+          output: reason,
+          stdout: '',
+          stderr: reason,
+          exitCode: 125,
+          durationMs: Date.now() - start,
+          isolationDriver: activeIsolation.driver,
+        };
+      }
+    }
+
     return await new Promise<CommandExecutionResult>((resolve) => {
       let stdout = '';
       let stderr = '';
@@ -1536,12 +1610,14 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
           env: effectiveEnv,
           timeoutMs,
           allowNetwork,
+          tmpfsSizeMb: getSandboxTmpfsSizeMb(process.env, isPkgInstall),
+          ...(isPkgInstall ? { memoryLimitMb: getSandboxInstallMemoryLimitMb() } : {}),
           label: trimmed,
         });
       } catch (err) {
         releaseResources();
         const reason = err instanceof Error ? err.message : 'Isolasi OS sandbox tidak tersedia.';
-        lastRuntimeErrors.set(projectId, reason.slice(0, 600));
+        lastRuntimeErrors.set(projectId, reason.slice(0, 800));
         this.appendLog(projectId, processName, 'error', reason);
         resolve({
           ok: false,
@@ -1573,14 +1649,24 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
         options.signal?.addEventListener('abort', onAbort, { once: true });
       }
 
+      const MAX_STDOUT_BYTES = Math.floor(MAX_OUTPUT_BYTES * 0.75);
+      const MAX_STDERR_BYTES = Math.floor(MAX_OUTPUT_BYTES * 0.5);
       const appendChunk = (target: 'stdout' | 'stderr', chunk: Buffer) => {
-        if (stdout.length + stderr.length >= MAX_OUTPUT_BYTES) {
-          outputTruncated = true;
+        const text = chunk.toString('utf8');
+        if (target === 'stdout') {
+          if (stdout.length >= MAX_STDOUT_BYTES) {
+            outputTruncated = true;
+            return;
+          }
+          stdout += text.slice(0, MAX_STDOUT_BYTES - stdout.length);
           return;
         }
-        const text = chunk.toString('utf8');
-        if (target === 'stdout') stdout += text;
-        else stderr += text;
+        // Keep the tail of stderr so final `npm error ...` / stack traces are never dropped
+        stderr += text;
+        if (stderr.length > MAX_STDERR_BYTES) {
+          outputTruncated = true;
+          stderr = stderr.slice(stderr.length - MAX_STDERR_BYTES);
+        }
       };
 
       child.stdout?.on('data', (d: Buffer) => appendChunk('stdout', d));
@@ -1595,7 +1681,8 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
         releaseResources();
 
         const cleanOut = scrubSecrets(stdout.trim(), secretValues);
-        const cleanErr = scrubSecrets(stderr.trim(), secretValues);
+        const strippedStderr = stripContainerPullProgressLines(stderr).cleaned;
+        const cleanErr = scrubSecrets(strippedStderr, secretValues);
         const quotaReason = handle.getQuotaExceededReason();
         const parts: string[] = [];
         if (cleanOut) parts.push(cleanOut);
@@ -1636,15 +1723,22 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
             `${combined}\n[exit ${exitCode} · ${durationMs}ms · ${handle.driver}]`
           );
         } else {
+          const failureDetail = isPkgInstall
+            ? formatNpmInstallDiagnostics(cleanErr, cleanOut, exitCode)
+            : cleanErr || combined;
           lastRuntimeErrors.set(
             projectId,
-            `Command "${trimmed}" failed (exit ${exitCode}): ${cleanErr || combined}`.slice(0, 600)
+            `Command "${trimmed}" failed (exit ${exitCode}): ${failureDetail}`.slice(0, 1200)
           );
+          const logBody =
+            isPkgInstall && failureDetail && !combined.includes(failureDetail)
+              ? `${failureDetail}\n${combined}`
+              : combined;
           this.appendLog(
             projectId,
             processName,
             'error',
-            `${combined}\n[exit ${exitCode} · ${durationMs}ms · ${handle.driver}]`
+            `${logBody}\n[exit ${exitCode} · ${durationMs}ms · ${handle.driver}]`
           );
         }
 
@@ -2193,7 +2287,10 @@ export async function ensureProjectDependenciesInstalled(
               missingPackages: postInspection.missingPackages,
             };
           }
-          const errMsg = scrubSecrets(res.stderr || res.output || `${installCmd} gagal (exit ${res.exitCode})`);
+          const errMsg = scrubSecrets(
+            formatNpmInstallDiagnostics(res.stderr, res.stdout || res.output, res.exitCode) ||
+              `${installCmd} gagal (exit ${res.exitCode})`
+          );
           failedInstallPackageHashes.set(projectId, { hash: inspection.packageJsonHash, error: errMsg });
           dependencyInstallStates.set(projectId, {
             status: 'error',

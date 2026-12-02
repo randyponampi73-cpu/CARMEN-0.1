@@ -26,6 +26,7 @@ import { useViewportBreakpoints } from '../hooks/useMediaQuery';
 import { COPY, formatDateTime } from '../i18n';
 import { api, getAuthHeaders, loadLocalOnlyKeys, notifyUnauthorized, type WorkspacePayload } from '../lib/api';
 import { streamBrowserLocalChat } from '../lib/browserLocalOllama';
+import { classifyInfrastructureError } from '../../shared/infraErrors';
 import type {
   AgentPlanSummary,
   AgentTaskState,
@@ -1466,6 +1467,12 @@ export function WorkspaceView({
         openChatDrawer();
       }}
       onFixWithAi={(err) => {
+        const infra = classifyInfrastructureError(err);
+        if (infra.isInfrastructure) {
+          setStreamError(locale === 'id' ? infra.userMessageId : infra.userMessageEn);
+          openChatDrawer();
+          return;
+        }
         openChatDrawer();
         void handleSendPrompt(`${t.fixWithAiPromptPrefix}${err}`);
       }}
