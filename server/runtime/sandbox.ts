@@ -26,6 +26,7 @@ import {
 } from './isolation';
 import {
   getAllowedNpmRegistryHosts,
+  resolveContainerEgressBindHost,
   startRegistryEgressProxy,
   type RegistryEgressProxyHandle,
 } from './egressProxy';
@@ -1389,8 +1390,18 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
         }
       }
       if (allowNetwork) {
+        const isolationDriver = detectSandboxIsolation().driver;
+        const isContainerSandbox = isolationDriver === 'docker' || isolationDriver === 'podman';
         try {
-          egressProxy = await startRegistryEgressProxy();
+          egressProxy = await startRegistryEgressProxy(
+            isContainerSandbox
+              ? {
+                  bindHost: resolveContainerEgressBindHost(),
+                  advertisedHost: 'host.docker.internal',
+                  requireProxyAuth: true,
+                }
+              : undefined
+          );
         } catch (proxyErr) {
           activeProjectCommands.delete(projectId);
           throw proxyErr;

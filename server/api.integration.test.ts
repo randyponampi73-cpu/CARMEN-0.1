@@ -3681,6 +3681,73 @@ test('CSRF Origin Validation & Reverse Proxy Compatibility (all 12 required depl
   }
 });
 
+test('FIND-007: server-saved Ollama provider keys persist, return, update, and clear ollamaOptions cleanly', async () => {
+  const prevAllowlist = process.env.CARMEN_LOCAL_PROVIDER_ALLOWLIST;
+  process.env.CARMEN_LOCAL_PROVIDER_ALLOWLIST = 'localhost:11434';
+  try {
+    const email = `ollama-opts-${Date.now()}-${Math.random().toString(36).slice(2, 6)}@example.com`;
+    const reg = await apiJson('/api/auth/register', {
+      method: 'POST',
+      body: { email, password: 'SecurePass123!', name: 'Ollama Tester' },
+    });
+    assert.equal(reg.status, 201);
+
+    const createRes = await apiJson('/api/providers/keys', {
+      method: 'POST',
+      token: reg.cookieToken,
+      body: {
+        provider: 'ollama',
+        label: 'Local Ollama Server Key',
+        baseUrl: 'http://localhost:11434',
+        tierDeclared: 'free',
+        ollamaOptions: {
+          num_ctx: 32768,
+          temperature: 0.3,
+          think: true,
+          format: 'json',
+        },
+      },
+    });
+    assert.equal(createRes.status, 201);
+    const createdKey = createRes.json.key as { id: string; ollamaOptions?: Record<string, unknown> };
+    assert.equal(createdKey.ollamaOptions?.num_ctx, 32768);
+    assert.equal(createdKey.ollamaOptions?.temperature, 0.3);
+    assert.equal(createdKey.ollamaOptions?.think, true);
+    assert.equal(createdKey.ollamaOptions?.format, 'json');
+
+    // GET returns persisted ollamaOptions
+    const listRes = await apiJson('/api/providers/keys', { token: reg.cookieToken });
+    assert.equal(listRes.status, 200);
+    const keys = listRes.json.keys as Array<{ id: string; ollamaOptions?: Record<string, unknown> }>;
+    const found = keys.find((k) => k.id === createdKey.id);
+    assert.equal(found?.ollamaOptions?.num_ctx, 32768);
+
+    // PATCH updates ollamaOptions
+    const patchRes = await apiJson(`/api/providers/keys/${createdKey.id}`, {
+      method: 'PATCH',
+      token: reg.cookieToken,
+      body: { ollamaOptions: { num_ctx: 65536, top_k: 40 } },
+    });
+    assert.equal(patchRes.status, 200);
+    const patchedKey = patchRes.json.key as { ollamaOptions?: Record<string, unknown> };
+    assert.equal(patchedKey.ollamaOptions?.num_ctx, 65536);
+    assert.equal(patchedKey.ollamaOptions?.top_k, 40);
+
+    // PATCH with null clears ollamaOptions
+    const clearRes = await apiJson(`/api/providers/keys/${createdKey.id}`, {
+      method: 'PATCH',
+      token: reg.cookieToken,
+      body: { ollamaOptions: null },
+    });
+    assert.equal(clearRes.status, 200);
+    const clearedKey = clearRes.json.key as { ollamaOptions?: Record<string, unknown> };
+    assert.equal(clearedKey.ollamaOptions, undefined);
+  } finally {
+    if (prevAllowlist === undefined) delete process.env.CARMEN_LOCAL_PROVIDER_ALLOWLIST;
+    else process.env.CARMEN_LOCAL_PROVIDER_ALLOWLIST = prevAllowlist;
+  }
+});
+
 
 
 

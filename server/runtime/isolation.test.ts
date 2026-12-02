@@ -690,3 +690,79 @@ test('Phase 6 (G7): resource budget enforces cgroup v2/v1 CPU & memory caps, pro
   assert.equal(getMaxConcurrentPreviewsPerUser({ PREVIEW_MAX_CONCURRENT_PER_USER: '999' }), 3);
 });
 
+test('FIND-005: Container bridge sandbox adds host-gateway only when allowNetwork=true and egress proxy enforces Proxy-Authorization', async () => {
+  const { startRegistryEgressProxy } = await import('./egressProxy');
+  const net = await import('node:net');
+
+  const offlineArgs = buildContainerRunArgs({
+    projectId: 'p_net_off',
+    containerName: 'carmen-test-off',
+    image: 'node:22-alpine',
+    workspaceDir: '/tmp',
+    bin: 'node',
+    args: ['-v'],
+    env: {},
+    allowNetwork: false,
+  });
+  assert.equal(offlineArgs.includes('--add-host'), false, 'Offline containers must not get host-gateway mapping');
+
+  const onlineArgs = buildContainerRunArgs({
+    projectId: 'p_net_on',
+    containerName: 'carmen-test-on',
+    image: 'node:22-alpine',
+    workspaceDir: '/tmp',
+    bin: 'npm',
+    args: ['install'],
+    env: {},
+    allowNetwork: true,
+  });
+  const addHostIdx = onlineArgs.indexOf('--add-host');
+  assert.ok(addHostIdx !== -1 && onlineArgs[addHostIdx + 1] === 'host.docker.internal:host-gateway');
+
+  // Verify Proxy-Authorization is enforced when requireProxyAuth is enabled
+  const proxy = await startRegistryEgressProxy({
+    bindHost: '127.0.0.1',
+    advertisedHost: '127.0.0.1',
+    requireProxyAuth: true,
+    lookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
+  });
+  try {
+    const parsedUrl = new URL(proxy.url);
+    assert.equal(parsedUrl.username, 'carmen');
+    assert.ok(parsedUrl.password.length >= 32, 'Proxy password must be cryptographically random');
+
+    // Unauthenticated CONNECT must return 407 Proxy Authentication Required
+    const unauthReply = await new Promise<string>((resolve, reject) => {
+      const sock = net.connect({ host: '127.0.0.1', port: proxy.port }, () => {
+        sock.write('CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n');
+      });
+      let data = '';
+      sock.on('data', (chunk) => {
+        data += chunk.toString('utf8');
+      });
+      sock.on('end', () => resolve(data));
+      sock.on('error', reject);
+    });
+    assert.ok(unauthReply.startsWith('HTTP/1.1 407'), `Expected 407 without auth, got: ${unauthReply}`);
+
+    // Authenticated CONNECT to private/loopback IP still gets blocked with 403 (SSRF protection intact!)
+    const basic = Buffer.from(`${parsedUrl.username}:${parsedUrl.password}`, 'utf8').toString('base64');
+    const authReply = await new Promise<string>((resolve, reject) => {
+      const sock = net.connect({ host: '127.0.0.1', port: proxy.port }, () => {
+        sock.write(
+          `CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\nProxy-Authorization: Basic ${basic}\r\n\r\n`
+        );
+      });
+      let data = '';
+      sock.on('data', (chunk) => {
+        data += chunk.toString('utf8');
+      });
+      sock.on('end', () => resolve(data));
+      sock.on('error', reject);
+    });
+    assert.ok(authReply.startsWith('HTTP/1.1 403'), `Expected 403 for private IP after valid auth, got: ${authReply}`);
+  } finally {
+    await proxy.close();
+  }
+});
+

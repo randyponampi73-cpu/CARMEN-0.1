@@ -823,6 +823,43 @@ test('CSRF origin & reverse-proxy normalization helpers enforce exact origins, r
   assert.equal(schemeDowngrade.allowed, false);
 });
 
+test('FIND-010: vault decryption supports both ENCRYPTION_SECRET_PREVIOUS and CARMEN_MASTER_KEY_PREVIOUS simultaneously', async () => {
+  const { encryptSecret, decryptSecret } = await import('./security');
+  const prevEnc = process.env.ENCRYPTION_SECRET;
+  const prevMaster = process.env.CARMEN_MASTER_KEY;
+  const prevEncOld = process.env.ENCRYPTION_SECRET_PREVIOUS;
+  const prevMasterOld = process.env.CARMEN_MASTER_KEY_PREVIOUS;
+
+  const keyOldA = 'old-key-alpha-rotation-test-secret-32-chars-minimum-a';
+  const keyOldB = 'old-key-beta-rotation-test-secret-32-chars-minimum-bb';
+  const keyCurrent = 'current-key-gamma-rotation-test-secret-32-chars-min-c';
+
+  try {
+    process.env.ENCRYPTION_SECRET = keyOldA;
+    delete process.env.CARMEN_MASTER_KEY;
+    const cipherA = encryptSecret('secret-from-old-enc');
+
+    process.env.ENCRYPTION_SECRET = keyOldB;
+    const cipherB = encryptSecret('secret-from-old-master');
+
+    process.env.ENCRYPTION_SECRET = keyCurrent;
+    process.env.ENCRYPTION_SECRET_PREVIOUS = keyOldA;
+    process.env.CARMEN_MASTER_KEY_PREVIOUS = keyOldB;
+
+    assert.equal(decryptSecret(cipherA), 'secret-from-old-enc');
+    assert.equal(decryptSecret(cipherB), 'secret-from-old-master');
+  } finally {
+    if (prevEnc === undefined) delete process.env.ENCRYPTION_SECRET;
+    else process.env.ENCRYPTION_SECRET = prevEnc;
+    if (prevMaster === undefined) delete process.env.CARMEN_MASTER_KEY;
+    else process.env.CARMEN_MASTER_KEY = prevMaster;
+    if (prevEncOld === undefined) delete process.env.ENCRYPTION_SECRET_PREVIOUS;
+    else process.env.ENCRYPTION_SECRET_PREVIOUS = prevEncOld;
+    if (prevMasterOld === undefined) delete process.env.CARMEN_MASTER_KEY_PREVIOUS;
+    else process.env.CARMEN_MASTER_KEY_PREVIOUS = prevMasterOld;
+  }
+});
+
 
 
 

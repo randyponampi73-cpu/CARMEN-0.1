@@ -61,7 +61,18 @@ function matchDollarTag(sql: string, pos: number): string | null {
   return null;
 }
 
-export function tokenizeSqlForValidation(rawSql: string): SqlLexResult {
+export interface SqlLexerOptions {
+  /**
+   * SQL dialect controlling bracket (`[...]`) handling:
+   * - `'sqlite'` (default): treats `[...]` as a SQLite bracket-quoted identifier.
+   * - `'postgres'`: treats `[` and `]` as symbol tokens so PostgreSQL array constructors/subscripts
+   *   like `ARRAY[(SELECT ...)]` are fully tokenized and inspected.
+   */
+  dialect?: 'sqlite' | 'postgres';
+}
+
+export function tokenizeSqlForValidation(rawSql: string, options?: SqlLexerOptions): SqlLexResult {
+  const dialect = options?.dialect ?? 'sqlite';
   const sql = String(rawSql ?? '');
   if (sql.includes('\0')) {
     return { ok: false, error: 'Null byte (\\0) dalam query SQL ditolak demi keamanan.' };
@@ -236,8 +247,9 @@ export function tokenizeSqlForValidation(rawSql: string): SqlLexResult {
       continue;
     }
 
-    // 8b. SQLite bracket-quoted identifier ([...])
-    if (ch === '[') {
+    // 8b. SQLite bracket-quoted identifier ([...]) — disabled in PostgreSQL mode
+    // where `[` and `]` are array literal/subscript operators (`ARRAY[(SELECT ...)]`).
+    if (ch === '[' && dialect !== 'postgres') {
       const start = i;
       i += 1;
       let value = '';

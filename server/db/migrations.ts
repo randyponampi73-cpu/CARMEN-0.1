@@ -415,6 +415,22 @@ export const SQLITE_MIGRATIONS: DbMigration[] = [
       DROP TABLE IF EXISTS project_mcp_servers;
     `,
   },
+  {
+    version: '013_provider_key_ollama_options',
+    name: 'Add provider_keys.ollama_options_json column to persist Ollama model parameters for server-saved keys',
+    upSql: '',
+    upFn: (database) => {
+      if (sqliteTableExists(database, 'provider_keys') && !sqliteColumnExists(database, 'provider_keys', 'ollama_options_json')) {
+        database.exec(`ALTER TABLE provider_keys ADD COLUMN ollama_options_json TEXT`);
+      }
+    },
+    downSql: '',
+    downFn: (database) => {
+      if (sqliteTableExists(database, 'provider_keys') && sqliteColumnExists(database, 'provider_keys', 'ollama_options_json')) {
+        database.exec(`ALTER TABLE provider_keys DROP COLUMN ollama_options_json`);
+      }
+    },
+  },
 ];
 
 export interface MigrationRunResult {
@@ -483,13 +499,13 @@ export function rollbackLastSqliteMigration(
   if (!latest) return { rolledBack: null };
 
   const mig = migrations.find((m) => m.version === latest.version);
-  if (!mig || !mig.downSql) {
-    throw new Error(`Migrasi ${latest.version} tidak memiliki definisi rollback (downSql).`);
+  if (!mig || (!mig.downSql && !mig.downFn)) {
+    throw new Error(`Migrasi ${latest.version} tidak memiliki definisi rollback (downSql/downFn).`);
   }
 
   database.exec('BEGIN IMMEDIATE');
   try {
-    if (mig.downSql.trim()) database.exec(mig.downSql);
+    if (mig.downSql && mig.downSql.trim()) database.exec(mig.downSql);
     if (mig.downFn) mig.downFn(database);
     database.prepare('DELETE FROM schema_migrations WHERE version = ?').run(mig.version);
     database.exec('COMMIT');

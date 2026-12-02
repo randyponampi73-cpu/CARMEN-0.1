@@ -136,6 +136,15 @@ const BLOCKED_TENANT_COMMANDS = new Set([
   'IMPORT',
   'CHECKPOINT',
   'LOCK',
+  // Transaction control must be blocked so multi-statement tenant SQL cannot end
+  // the enclosing transaction and revert `SET LOCAL search_path` / `SET LOCAL ROLE`.
+  'COMMIT',
+  'ROLLBACK',
+  'BEGIN',
+  'START',
+  'ABORT',
+  'SAVEPOINT',
+  'RELEASE',
 ]);
 
 const BLOCKED_STATEMENT_START_COMMANDS = new Set([
@@ -144,6 +153,9 @@ const BLOCKED_STATEMENT_START_COMMANDS = new Set([
   'EXECUTE',
   'CALL',
   'SHOW',
+  // Standalone `END;` / `END WORK;` / `END TRANSACTION;` commits a PG transaction;
+  // blocking only at statement start preserves `CASE ... END` expressions.
+  'END',
 ]);
 
 const BLOCKED_CREATE_OBJECTS = new Set([
@@ -232,6 +244,13 @@ const BLOCKED_SYSTEM_FUNCTIONS = new Set([
   'pg_try_advisory_xact_lock',
 ]);
 
+/**
+ * Blocks the entire class of PostgreSQL internal catalog/admin, large-object, and
+ * external-link functions (e.g. `pg_stat_get_activity`, `pg_relation_filepath`,
+ * `lo_create`, `lo_from_bytea`, `dblink_*`) in tenant SQL.
+ */
+const BLOCKED_SYSTEM_FUNCTION_PREFIX_RE = /^(?:pg_|lo_|dblink|brin_|gin_|gist_)/;
+
 const RESERVED_CROSS_SCHEMAS = new Set([
   'public',
   'pg_catalog',
@@ -251,6 +270,7 @@ const TABLE_TARGET_KEYWORDS = new Set([
   'USING',
   'LIKE',
   'INHERITS',
+  'ANALYZE',
 ]);
 
 function isIdentToken(tok: SqlToken | undefined): tok is SqlToken {
@@ -276,7 +296,7 @@ export function validateTenantQuerySql(
   projectId: string
 ): { safe: boolean; tenantSchema: string; reason?: string } {
   const tenantSchema = getTenantSchemaName(projectId);
-  const lex = tokenizeSqlForValidation(sql);
+  const lex = tokenizeSqlForValidation(sql, { dialect: 'postgres' });
   if (!lex.ok) {
     return {
       safe: false,
@@ -288,6 +308,38 @@ export function validateTenantQuerySql(
   const { tokens } = lex;
   let atStatementStart = true;
 
+  const checkTargetAt = (pos: number): { safe: false; tenantSchema: string; reason: string } | null => {
+    const first = tokens[pos];
+    if (!isIdentToken(first)) return null;
+    if (tokens[pos + 1]?.type === 'symbol' && tokens[pos + 1]?.value === '.') {
+      const schemaName = first.lower;
+      if (schemaName !== tenantSchema) {
+        return {
+          safe: false,
+          tenantSchema,
+          reason: `Akses lintas skema "${schemaName}" ditolak; proyek dibatasi pada skema "${tenantSchema}".`,
+        };
+      }
+      const tableTok = tokens[pos + 2];
+      if (isIdentToken(tableTok) && (CORE_PLATFORM_TABLE_SET.has(tableTok.lower) || tableTok.lower.startsWith('pg_'))) {
+        return {
+          safe: false,
+          tenantSchema,
+          reason: `Akses ke tabel inti/katalog "${tableTok.lower}" ditolak demi isolasi multi-tenant.`,
+        };
+      }
+      return null;
+    }
+    if (CORE_PLATFORM_TABLE_SET.has(first.lower) || first.lower.startsWith('pg_')) {
+      return {
+        safe: false,
+        tenantSchema,
+        reason: `Akses ke tabel inti/katalog "${first.lower}" ditolak demi isolasi multi-tenant.`,
+      };
+    }
+    return null;
+  };
+
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
 
@@ -296,7 +348,7 @@ export function validateTenantQuerySql(
       continue;
     }
 
-    // 1. Statement-start session/role/execution commands (SET, RESET, EXECUTE, CALL, SHOW)
+    // 1. Statement-start session/role/execution commands (SET, RESET, EXECUTE, CALL, SHOW, END)
     if (atStatementStart && tok.type === 'word' && BLOCKED_STATEMENT_START_COMMANDS.has(tok.upper)) {
       return {
         safe: false,
@@ -305,7 +357,7 @@ export function validateTenantQuerySql(
       };
     }
 
-    // 2. Globally blocked procedural/privilege/system SQL commands
+    // 2. Globally blocked procedural/privilege/transaction/system SQL commands
     if (tok.type === 'word' && BLOCKED_TENANT_COMMANDS.has(tok.upper)) {
       return {
         safe: false,
@@ -342,7 +394,7 @@ export function validateTenantQuerySql(
       if (tokens[j]?.type === 'word' && tokens[j].upper === 'OR' && tokens[j + 1]?.type === 'word' && tokens[j + 1].upper === 'REPLACE') {
         j += 2;
       }
-      if (tokens[j]?.type === 'word' && (tokens[j].upper === 'TEMP' || tokens[j].upper === 'TEMPORARY' || tokens[j].upper === 'UNLOGGED')) {
+      if (tokens[j]?.type === 'word' && (tokens[j].upper === 'TEMP' || tokens[j].upper === 'TEMPORARY' || tokens[j].upper === 'UNLOGGED' || tokens[j].upper === 'UNIQUE')) {
         j += 1;
       }
       const obj = tokens[j];
@@ -356,6 +408,21 @@ export function validateTenantQuerySql(
           tenantSchema,
           reason: `Perintah CREATE ${obj.upper} diblokir demi isolasi tenant.`,
         };
+      }
+      // Inspect `CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] <name> ON [ONLY] <table>`
+      if (obj?.type === 'word' && obj.upper === 'INDEX') {
+        for (let k = j + 1; k < tokens.length; k += 1) {
+          if (tokens[k].type === 'symbol' && tokens[k].value === ';') break;
+          if (tokens[k].type === 'word' && tokens[k].upper === 'ON') {
+            let targetPos = k + 1;
+            if (tokens[targetPos]?.type === 'word' && tokens[targetPos].upper === 'ONLY') {
+              targetPos += 1;
+            }
+            const idxErr = checkTargetAt(targetPos);
+            if (idxErr) return idxErr;
+            break;
+          }
+        }
       }
     }
 
@@ -378,10 +445,10 @@ export function validateTenantQuerySql(
       };
     }
 
-    // 5. Block dangerous system / file / network catalog functions
+    // 5. Block dangerous system / file / catalog / network functions
     if (
       isIdentToken(tok) &&
-      BLOCKED_SYSTEM_FUNCTIONS.has(tok.lower) &&
+      (BLOCKED_SYSTEM_FUNCTIONS.has(tok.lower) || BLOCKED_SYSTEM_FUNCTION_PREFIX_RE.test(tok.lower)) &&
       tokens[i + 1]?.type === 'symbol' &&
       tokens[i + 1]?.value === '('
     ) {
@@ -403,10 +470,10 @@ export function validateTenantQuerySql(
       }
     }
 
-    // 7. Inspect table targets after FROM / JOIN / INTO / UPDATE / TABLE / TRUNCATE / REFERENCES (and comma-joins after FROM)
+    // 7. Inspect table targets after FROM / JOIN / INTO / UPDATE / TABLE / TRUNCATE / REFERENCES / ANALYZE (and comma-joins after FROM)
     if (tok.type === 'word' && TABLE_TARGET_KEYWORDS.has(tok.upper)) {
       let idx = i + 1;
-      if (tokens[idx]?.type === 'word' && tokens[idx].upper === 'ONLY') {
+      while (tokens[idx]?.type === 'word' && (tokens[idx].upper === 'ONLY' || tokens[idx].upper === 'LATERAL' || (tok.upper === 'ANALYZE' && tokens[idx].upper === 'VERBOSE'))) {
         idx += 1;
       }
       // Allow CREATE TABLE IF NOT EXISTS <target> / DROP TABLE IF EXISTS <target>
@@ -419,38 +486,6 @@ export function validateTenantQuerySql(
         if (tokens[idx]?.type === 'word' && tokens[idx].upper === 'NOT') idx += 1;
         if (tokens[idx]?.type === 'word' && tokens[idx].upper === 'EXISTS') idx += 1;
       }
-
-      const checkTargetAt = (pos: number): { safe: false; tenantSchema: string; reason: string } | null => {
-        const first = tokens[pos];
-        if (!isIdentToken(first)) return null;
-        if (tokens[pos + 1]?.type === 'symbol' && tokens[pos + 1]?.value === '.') {
-          const schemaName = first.lower;
-          if (schemaName !== tenantSchema) {
-            return {
-              safe: false,
-              tenantSchema,
-              reason: `Akses lintas skema "${schemaName}" ditolak; proyek dibatasi pada skema "${tenantSchema}".`,
-            };
-          }
-          const tableTok = tokens[pos + 2];
-          if (isIdentToken(tableTok) && (CORE_PLATFORM_TABLE_SET.has(tableTok.lower) || tableTok.lower.startsWith('pg_'))) {
-            return {
-              safe: false,
-              tenantSchema,
-              reason: `Akses ke tabel inti/katalog "${tableTok.lower}" ditolak demi isolasi multi-tenant.`,
-            };
-          }
-          return null;
-        }
-        if (CORE_PLATFORM_TABLE_SET.has(first.lower) || first.lower.startsWith('pg_')) {
-          return {
-            safe: false,
-            tenantSchema,
-            reason: `Akses ke tabel inti/katalog "${first.lower}" ditolak demi isolasi multi-tenant.`,
-          };
-        }
-        return null;
-      };
 
       // Handle `INHERITS (tbl1, tbl2)` or `(LIKE tbl)` paren-wrapped table targets
       if (tok.upper === 'INHERITS' && tokens[idx]?.type === 'symbol' && tokens[idx].value === '(') {
@@ -495,7 +530,7 @@ export function validateTenantQuerySql(
             break;
           } else if (depth === 0 && st.type === 'symbol' && st.value === ',') {
             let nextTargetPos = scan + 1;
-            if (tokens[nextTargetPos]?.type === 'word' && tokens[nextTargetPos].upper === 'ONLY') {
+            while (tokens[nextTargetPos]?.type === 'word' && (tokens[nextTargetPos].upper === 'ONLY' || tokens[nextTargetPos].upper === 'LATERAL')) {
               nextTargetPos += 1;
             }
             const commaErr = checkTargetAt(nextTargetPos);

@@ -162,6 +162,7 @@ export function initDatabase(): void {
       chat_path TEXT,
       custom_models_json TEXT,
       extra_headers_enc TEXT,
+      ollama_options_json TEXT,
       supports_tools TEXT NOT NULL DEFAULT 'unknown',
       supports_vision TEXT NOT NULL DEFAULT 'unknown',
       is_server_env INTEGER NOT NULL DEFAULT 0,

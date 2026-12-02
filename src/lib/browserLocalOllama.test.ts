@@ -204,3 +204,32 @@ test('chatBrowserLocal and streamBrowserLocalChat forward Ollama options, format
     /ollama pull missing:7b/i
   );
 });
+
+test('FIND-007: testBrowserLocalConnection distinguishes timeout/abort and provides explicit origin + Windows 11 PowerShell CORS guidance', async () => {
+  const { testBrowserLocalConnection } = await import('./browserLocalOllama');
+
+  // Timeout / AbortError yields specific timeout diagnostic rather than generic CORS hint
+  const ac = new AbortController();
+  ac.abort();
+  const abortRes = await testBrowserLocalConnection(
+    'http://localhost:11434',
+    async () => {
+      const err = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      throw err;
+    },
+    ac.signal
+  );
+  assert.equal(abortRes.ok, false);
+  assert.match(abortRes.message.en, /timed out|aborted/i);
+  assert.match(abortRes.message.id, /batas waktu|dibatalkan/i);
+
+  // Network/CORS failure provides Windows 11 PowerShell explicit origin command and wildcard warning
+  const corsRes = await testBrowserLocalConnection('http://localhost:11434', async () => {
+    throw new TypeError('Failed to fetch');
+  });
+  assert.equal(corsRes.ok, false);
+  assert.match(corsRes.message.en, /\$env:OLLAMA_ORIGINS=/);
+  assert.match(corsRes.message.en, /127\.0\.0\.1:11434/);
+  assert.match(corsRes.message.en, /Avoid wildcard/i);
+});

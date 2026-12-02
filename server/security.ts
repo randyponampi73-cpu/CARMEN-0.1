@@ -49,12 +49,21 @@ function readEncryptionSecretRaw(): string | undefined {
 }
 
 function readPreviousEncryptionSecretsRaw(): string[] {
-  const raw = (process.env.ENCRYPTION_SECRET_PREVIOUS || process.env.CARMEN_MASTER_KEY_PREVIOUS || '').trim();
-  if (!raw) return [];
-  return raw
-    .split(',')
-    .map((s) => s.trim())
-    .filter((s) => s.length >= MIN_MASTER_KEY_LENGTH);
+  const combined = [
+    process.env.ENCRYPTION_SECRET_PREVIOUS || '',
+    process.env.CARMEN_MASTER_KEY_PREVIOUS || '',
+  ]
+    .filter(Boolean)
+    .join(',');
+  if (!combined.trim()) return [];
+  return Array.from(
+    new Set(
+      combined
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length >= MIN_MASTER_KEY_LENGTH)
+    )
+  );
 }
 
 export function getMasterKeyConfigurationError(): string | null {

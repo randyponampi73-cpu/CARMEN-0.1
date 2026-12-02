@@ -65,10 +65,23 @@ export interface BrowserLocalChatResult {
   doneReason?: string;
 }
 
-const CORS_HINT: BrowserLocalMessageText = {
-  id: 'Tidak dapat terhubung ke server lokal dari browser. Pastikan Ollama/LM Studio berjalan dan izinkan origin ini, mis. jalankan Ollama dengan OLLAMA_ORIGINS="*" (atau origin aplikasi ini), lalu restart. LM Studio: aktifkan "Enable CORS".',
-  en: 'Could not reach the local server from the browser. Make sure Ollama/LM Studio is running and allows this origin, e.g. start Ollama with OLLAMA_ORIGINS="*" (or this app origin) and restart it. LM Studio: enable "Enable CORS".',
-};
+function getActiveBrowserOrigin(): string {
+  try {
+    if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+      return window.location.origin;
+    }
+  } catch {
+    // Ignore non-browser environments
+  }
+  return 'http://localhost:3000';
+}
+
+function buildCorsHint(origin = getActiveBrowserOrigin()): BrowserLocalMessageText {
+  return {
+    id: `Tidak dapat terhubung ke server lokal dari browser. Pastikan Ollama/LM Studio berjalan dan izinkan origin ini (${origin}). Di Windows 11 PowerShell: $env:OLLAMA_ORIGINS="${origin}"; ollama serve (atau setx OLLAMA_ORIGINS "${origin}" lalu restart Ollama). Hindari wildcard OLLAMA_ORIGINS="*" kecuali untuk pengujian lokal sementara. Jika localhost gagal di Windows, coba http://127.0.0.1:11434. LM Studio: aktifkan "Enable CORS".`,
+    en: `Could not reach the local server from the browser. Make sure Ollama/LM Studio is running and allows this origin (${origin}). On Windows 11 PowerShell: $env:OLLAMA_ORIGINS="${origin}"; ollama serve (or setx OLLAMA_ORIGINS "${origin}" and restart Ollama). Avoid wildcard OLLAMA_ORIGINS="*" except for temporary local testing. If localhost fails on Windows, try http://127.0.0.1:11434. LM Studio: enable "Enable CORS".`,
+  };
+}
 
 function bad(id: string, en: string): BrowserLocalUrlResult {
   return { ok: false, error: { id, en } };
@@ -322,14 +335,27 @@ export async function testBrowserLocalConnection(
       },
     };
   } catch (err) {
+    const isAbort =
+      (err instanceof Error && err.name === 'AbortError') ||
+      Boolean(signal?.aborted);
+    if (isAbort) {
+      return {
+        ok: false,
+        message: {
+          id: 'Koneksi ke server lokal melebihi batas waktu atau dibatalkan. Pastikan Ollama/LM Studio berjalan dan tidak sedang macet.',
+          en: 'Connection to the local server timed out or was aborted. Ensure Ollama/LM Studio is running and responsive.',
+        },
+      };
+    }
+    const hint = buildCorsHint();
     const detail = err instanceof Error ? err.message : String(err);
     if (/^HTTP \d+/.test(detail)) {
       return {
         ok: false,
-        message: { id: `Server lokal menjawab ${detail}. ${CORS_HINT.id}`, en: `Local server replied ${detail}. ${CORS_HINT.en}` },
+        message: { id: `Server lokal menjawab ${detail}. ${hint.id}`, en: `Local server replied ${detail}. ${hint.en}` },
       };
     }
-    return { ok: false, message: CORS_HINT };
+    return { ok: false, message: hint };
   }
 }
 

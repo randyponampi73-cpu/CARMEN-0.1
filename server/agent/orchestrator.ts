@@ -2242,12 +2242,6 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     ...(explicitMaxTurnDurationMs !== undefined ? { maxTurnDurationMs: explicitMaxTurnDurationMs } : {}),
     ...(explicitRequestTimeoutMs !== undefined ? { requestTimeoutMs: explicitRequestTimeoutMs } : {}),
   };
-  const providerPolicy = resolveProviderAgentPolicy(adapterConfig.provider, explicitPolicyOverrides);
-  const maxSteps = providerPolicy.maxSteps;
-  const maxTurnTokens = providerPolicy.maxTurnTokens;
-  const maxTurnDurationMs = providerPolicy.maxTurnDurationMs;
-  const maxAutoFixCycles = providerPolicy.maxAutoFixCycles;
-  const maxTruncationContinuations = providerPolicy.maxTruncationContinuations;
 
   const project = await asyncDb.get<{ id: string; user_id: string; name: string; type: ProjectType; stack: string; rules: string }>(
     'SELECT id, user_id, name, type, stack, rules FROM projects WHERE id = ?',
@@ -2490,6 +2484,8 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   });
 
   let activeRoute: RouteCandidate = orderedChain[0] ?? primaryCandidate;
+  const getActivePolicy = () =>
+    resolveProviderAgentPolicy(activeRoute.adapterConfig.provider, explicitPolicyOverrides);
   const attemptedRoutes = new Set<string>([`${activeRoute.adapterConfig.providerKeyId}::${activeRoute.modelId}`]);
   const activeSecrets = new Set<string>([
     ...getSecretsToScrub(adapterConfig),
@@ -2514,6 +2510,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     maxContext: number | 'unknown';
   }> => {
     const adp = resolveAdapter(route.adapterConfig.provider);
+    const routePolicy = resolveProviderAgentPolicy(route.adapterConfig.provider, explicitPolicyOverrides);
     const caps = adp.capabilities(route.modelId, route.adapterConfig);
     const routeKey = `${route.adapterConfig.providerKeyId}::${route.modelId}`;
     const useStructuredFallback =
@@ -2541,7 +2538,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       projectMemory: await getProjectMemoryAsync(projectId),
       projectHandoff: await getProjectHandoffAsync(projectId),
       skillInstructions: skillPreflight.promptInstructions,
-      maxAutoFixCycles: Number.isFinite(maxAutoFixCycles) ? maxAutoFixCycles : undefined,
+      maxAutoFixCycles: Number.isFinite(routePolicy.maxAutoFixCycles) ? routePolicy.maxAutoFixCycles : undefined,
     });
     const memoryIsFresh = cachedEngMemory !== null && cachedEngMemoryMutationIdx === lastMutationEventIdx;
     const contextResult = await buildOrchestratorContextAppendixAsync({
@@ -2551,7 +2548,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       errorOutput: currentLastError,
       fileCountHint: currentFilePaths.length,
       activeSecrets: Array.from(activeSecrets),
-      maxChars: providerPolicy.contextAppendixMaxChars,
+      maxChars: routePolicy.contextAppendixMaxChars,
       signal: abortController.signal,
       cachedMemory: memoryIsFresh ? cachedEngMemory : null,
     });
@@ -2572,11 +2569,12 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   };
 
   // Load LATEST messages in chronological order without duplicating the new user message
+  const initialPolicy = getActivePolicy();
   let loopMessages: AdapterMessage[] = await getRecentHistoryForPromptAsync(
     projectId,
     userMessageId,
-    providerPolicy.historyLimit,
-    providerPolicy.historyMaxCharsPerMessage
+    initialPolicy.historyLimit,
+    initialPolicy.historyMaxCharsPerMessage
   );
   loopMessages.push({
     role: 'user',
@@ -2852,8 +2850,9 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       if (execRes.isVerificationCmd && !options?.skipCycleCount) {
         failedVerificationCycles += 1;
         setTaskState('repairing', tc.name);
-        if (Number.isFinite(maxAutoFixCycles) && failedVerificationCycles > maxAutoFixCycles) {
-          loopBrokenReason = `Batas maksimal perbaikan otomatis (${maxAutoFixCycles} siklus build/test) tercapai. Periksa log error di tab Terminal.`;
+        const curMaxAutoFix = getActivePolicy().maxAutoFixCycles;
+        if (Number.isFinite(curMaxAutoFix) && failedVerificationCycles > curMaxAutoFix) {
+          loopBrokenReason = `Batas maksimal perbaikan otomatis (${curMaxAutoFix} siklus build/test) tercapai. Periksa log error di tab Terminal.`;
           emit('status', { warning: loopBrokenReason });
           return false;
         }
@@ -2941,12 +2940,13 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       }
     }
 
+    const verifyPolicy = getActivePolicy();
     if (failedReports.length > 0) {
       // One repair cycle per verification pass, regardless of how many checks failed in it
       failedVerificationCycles += 1;
       setTaskState('repairing', 'verification');
-      if (Number.isFinite(maxAutoFixCycles) && failedVerificationCycles > maxAutoFixCycles) {
-        loopBrokenReason = `Batas maksimal perbaikan otomatis (${maxAutoFixCycles} siklus build/test) tercapai. Periksa log error di tab Terminal.`;
+      if (Number.isFinite(verifyPolicy.maxAutoFixCycles) && failedVerificationCycles > verifyPolicy.maxAutoFixCycles) {
+        loopBrokenReason = `Batas maksimal perbaikan otomatis (${verifyPolicy.maxAutoFixCycles} siklus build/test) tercapai. Periksa log error di tab Terminal.`;
         emit('status', { warning: loopBrokenReason });
         return 'done';
       }
@@ -2978,11 +2978,13 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       preRepairSnapshot = await captureWorkspaceSnapshotMapAsync(projectId);
     }
 
-    if (failedReports.length > 0 && stepCount < maxSteps && !abortController.signal.aborted) {
+    if (failedReports.length > 0 && stepCount < verifyPolicy.maxSteps && !abortController.signal.aborted) {
       const currentSnapshot = preRepairSnapshot ?? (await captureWorkspaceSnapshotMapAsync(projectId));
       const diagnosis = diagnoseFailure(failedReports.join('\n\n'), currentSnapshot);
       const formattedDiag = formatDiagnosisForPrompt(diagnosis);
-      const cycleBudgetLabel = Number.isFinite(maxAutoFixCycles) ? `${failedVerificationCycles}/${maxAutoFixCycles}` : `${failedVerificationCycles}`;
+      const cycleBudgetLabel = Number.isFinite(verifyPolicy.maxAutoFixCycles)
+        ? `${failedVerificationCycles}/${verifyPolicy.maxAutoFixCycles}`
+        : `${failedVerificationCycles}`;
       emit('status', {
         stage: 'repairing',
         warning: `Verifikasi otomatis pasca-perubahan mendeteksi kegagalan (${failedReports.length}, kategori=${diagnosis.category}); meminta model memperbaiki (siklus ${cycleBudgetLabel}).`,
@@ -3002,15 +3004,16 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     return 'done';
   };
 
-  while (stepCount < maxSteps && !abortController.signal.aborted) {
-    // A5: Enforce per-turn token & wall-clock duration budgets (disabled for unrestricted local Ollama)
-    if (Number.isFinite(maxTurnTokens) && tokensIn + tokensOut >= maxTurnTokens) {
-      loopBrokenReason = `Batas anggaran token per giliran (${maxTurnTokens.toLocaleString('en-US')} token) tercapai. Kirim "lanjutkan" untuk meneruskan dari checkpoint ini.`;
+  while (stepCount < getActivePolicy().maxSteps && !abortController.signal.aborted) {
+    const stepPolicy = getActivePolicy();
+    // A5: Enforce per-turn token & wall-clock duration budgets dynamically per active provider
+    if (Number.isFinite(stepPolicy.maxTurnTokens) && tokensIn + tokensOut >= stepPolicy.maxTurnTokens) {
+      loopBrokenReason = `Batas anggaran token per giliran (${stepPolicy.maxTurnTokens.toLocaleString('en-US')} token) tercapai. Kirim "lanjutkan" untuk meneruskan dari checkpoint ini.`;
       emit('status', { warning: loopBrokenReason });
       break;
     }
-    if (Number.isFinite(maxTurnDurationMs) && Date.now() - turnStartedAtMs >= maxTurnDurationMs) {
-      const secs = Math.max(1, Math.round(maxTurnDurationMs / 1000));
+    if (Number.isFinite(stepPolicy.maxTurnDurationMs) && Date.now() - turnStartedAtMs >= stepPolicy.maxTurnDurationMs) {
+      const secs = Math.max(1, Math.round(stepPolicy.maxTurnDurationMs / 1000));
       loopBrokenReason = `Batas durasi maksimal per giliran (${secs} detik) tercapai. Kirim "lanjutkan" untuk meneruskan dari checkpoint ini.`;
       emit('status', { warning: loopBrokenReason });
       break;
@@ -3019,7 +3022,6 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     stepCount += 1;
     lastStepHadToolCalls = false;
     const routeKey = `${activeRoute.adapterConfig.providerKeyId}::${activeRoute.modelId}`;
-    const stepPolicy = resolveProviderAgentPolicy(activeRoute.adapterConfig.provider, explicitPolicyOverrides);
     const currentAdapter = resolveAdapter(activeRoute.adapterConfig.provider);
     const { systemPrompt, useStructuredFallback, toolCallingCapability, maxContext } = await getActiveSystemPrompt(activeRoute);
 
@@ -3080,8 +3082,8 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     };
     let hardCeilingHandle: ReturnType<typeof setTimeout> | null = null;
     if (hasStepTimeout) {
-      const remainingTurnMs = Number.isFinite(maxTurnDurationMs)
-        ? Math.max(1_000, maxTurnDurationMs - (Date.now() - turnStartedAtMs))
+      const remainingTurnMs = Number.isFinite(stepPolicy.maxTurnDurationMs)
+        ? Math.max(1_000, stepPolicy.maxTurnDurationMs - (Date.now() - turnStartedAtMs))
         : Math.max(effectiveStepTimeoutMs * 4, 600_000);
       const hardCeilingMs = Math.min(Math.max(effectiveStepTimeoutMs * 4, 600_000), remainingTurnMs + 5_000);
       hardCeilingHandle = setTimeout(() => {
@@ -3357,7 +3359,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         continue;
       }
 
-      if (stepTruncated && truncationContinuations < maxTruncationContinuations && stepCount < maxSteps) {
+      if (stepTruncated && truncationContinuations < stepPolicy.maxTruncationContinuations && stepCount < stepPolicy.maxSteps) {
         if (!parsed.cleanText.trim()) {
           consecutiveStagnantTruncations += 1;
           if (consecutiveStagnantTruncations >= 2) {
@@ -3406,7 +3408,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     }
 
     if (stepToolCalls.length === 0) {
-      if (stepTruncated && truncationContinuations < maxTruncationContinuations && stepCount < maxSteps) {
+      if (stepTruncated && truncationContinuations < stepPolicy.maxTruncationContinuations && stepCount < stepPolicy.maxSteps) {
         if (!stepText.trim()) {
           consecutiveStagnantTruncations += 1;
           if (consecutiveStagnantTruncations >= 2) {
@@ -3495,9 +3497,10 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
   // The loop ended only because the per-turn step budget ran out while the model was still calling tools:
   // tell the user the work may be unfinished instead of reporting a false "done".
-  const hitStepLimit = !loopBrokenReason && !abortController.signal.aborted && stepCount >= maxSteps && lastStepHadToolCalls;
+  const finalMaxSteps = getActivePolicy().maxSteps;
+  const hitStepLimit = !loopBrokenReason && !abortController.signal.aborted && stepCount >= finalMaxSteps && lastStepHadToolCalls;
   if (hitStepLimit) {
-    loopBrokenReason = `Batas ${maxSteps} langkah per giliran tercapai, jadi pekerjaan mungkin belum selesai. Kirim "lanjutkan" untuk meneruskan dari titik ini.`;
+    loopBrokenReason = `Batas ${finalMaxSteps} langkah per giliran tercapai, jadi pekerjaan mungkin belum selesai. Kirim "lanjutkan" untuk meneruskan dari titik ini.`;
     emit('status', { warning: loopBrokenReason });
   }
 

@@ -160,13 +160,19 @@ test('Workspace Git lifecycle: init, .env exclusion, commit, diff, branch DB syn
   seedFile(projectId, 'src/app.ts', 'export const version = 1;\n');
 
   const workspaceDir = await ensureProjectGitRepoAsync(projectId);
-  // Create a sensitive .env file on disk to verify commit excludes it automatically
+  // Create sensitive .env, private key, and sqlite files on disk to verify commit excludes them automatically
   fs.writeFileSync(path.join(workspaceDir, '.env'), 'DATABASE_URL=postgres://secret\nAPI_KEY=sk-secret\n', 'utf8');
+  fs.writeFileSync(path.join(workspaceDir, 'server.pem'), '-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n', 'utf8');
+  fs.writeFileSync(path.join(workspaceDir, 'tls.key'), 'PRIVATE-KEY-MATERIAL', 'utf8');
+  fs.writeFileSync(path.join(workspaceDir, 'local.sqlite3'), 'SQLite format 3', 'utf8');
 
   const statusInitial = await getProjectGitStatusAsync(projectId);
   assert.equal(statusInitial.initialized, true);
   assert.equal(statusInitial.branch, 'main');
   assert.equal(statusInitial.untracked.includes('.env'), false, '.env must never appear in git status');
+  assert.equal(statusInitial.untracked.includes('server.pem'), false, '.pem must never appear in git status');
+  assert.equal(statusInitial.untracked.includes('tls.key'), false, '.key must never appear in git status');
+  assert.equal(statusInitial.untracked.includes('local.sqlite3'), false, '.sqlite3 must never appear in git status');
   assert.equal(statusInitial.untracked.includes('index.html'), true);
 
   // First commit (only index.html + src/app.ts)
@@ -179,9 +185,12 @@ test('Workspace Git lifecycle: init, .env exclusion, commit, diff, branch DB syn
   assert.equal(c1.committed, true);
   assert.ok(c1.commitHash);
 
-  // Verify .env was NOT committed to git tree
+  // Verify .env, .pem, .key, and .sqlite3 were NOT committed to git tree
   const treeFiles = await execFileAsync('git', ['ls-tree', '-r', '--name-only', 'HEAD'], { cwd: workspaceDir });
   assert.equal(treeFiles.stdout.includes('.env\n') || treeFiles.stdout.trim() === '.env', false, '.env must not be committed');
+  assert.equal(treeFiles.stdout.includes('server.pem'), false, '.pem must not be committed');
+  assert.equal(treeFiles.stdout.includes('tls.key'), false, '.key must not be committed');
+  assert.equal(treeFiles.stdout.includes('local.sqlite3'), false, '.sqlite3 must not be committed');
   assert.equal(treeFiles.stdout.includes('src/app.ts'), true);
 
   // Create feature branch and commit v2 + a new file src/added-in-v2.ts

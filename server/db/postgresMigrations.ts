@@ -378,6 +378,16 @@ export const POSTGRES_MIGRATIONS: DbMigration[] = [
       DROP TABLE IF EXISTS project_mcp_servers;
     `,
   },
+  {
+    version: '013_provider_key_ollama_options',
+    name: 'Add provider_keys.ollama_options_json column to persist Ollama model parameters for server-saved keys',
+    upSql: `
+      ALTER TABLE provider_keys ADD COLUMN IF NOT EXISTS ollama_options_json TEXT;
+    `,
+    downSql: `
+      ALTER TABLE provider_keys DROP COLUMN IF EXISTS ollama_options_json;
+    `,
+  },
 ];
 
 export async function runPostgresMigrations(

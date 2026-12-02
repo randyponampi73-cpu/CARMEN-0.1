@@ -164,6 +164,7 @@ export function buildContainerRunArgs(opts: ContainerRunArgsOptions): string[] {
     userSpec,
     '--network',
     opts.allowNetwork ? 'bridge' : 'none',
+    ...(opts.allowNetwork ? ['--add-host', 'host.docker.internal:host-gateway'] : []),
     '--read-only',
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges:true',

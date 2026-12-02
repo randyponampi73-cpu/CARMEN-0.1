@@ -90,6 +90,47 @@ export function translateSqliteToPostgres(sql: string): string {
       continue;
     }
 
+    // 1b) PostgreSQL E'...' backslash-escaped string literal
+    if ((ch === 'e' || ch === 'E') && input[i + 1] === "'") {
+      out += ch + "'";
+      i += 2;
+      while (i < input.length) {
+        if (input[i] === '\\' && i + 1 < input.length) {
+          out += input[i] + input[i + 1];
+          i += 2;
+          continue;
+        }
+        if (input[i] === "'" && input[i + 1] === "'") {
+          out += "''";
+          i += 2;
+          continue;
+        }
+        out += input[i];
+        if (input[i] === "'") {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // 1c) PostgreSQL dollar-quoted string ($tag$...$tag$)
+    if (ch === '$') {
+      const tag = matchDollarQuoteTag(input, i);
+      if (tag) {
+        const closeIdx = input.indexOf(tag, i + tag.length);
+        if (closeIdx === -1) {
+          out += input.slice(i);
+          i = input.length;
+        } else {
+          out += input.slice(i, closeIdx + tag.length);
+          i = closeIdx + tag.length;
+        }
+        continue;
+      }
+    }
+
     // 3) Line comment (-- ...)
     if (ch === '-' && input[i + 1] === '-') {
       const nl = input.indexOf('\n', i + 2);
@@ -103,16 +144,11 @@ export function translateSqliteToPostgres(sql: string): string {
       continue;
     }
 
-    // 4) Block comment (/* ... */)
+    // 4) Block comment (/* ... */ with PostgreSQL nesting support)
     if (ch === '/' && input[i + 1] === '*') {
-      const close = input.indexOf('*/', i + 2);
-      if (close === -1) {
-        out += input.slice(i);
-        i = input.length;
-      } else {
-        out += input.slice(i, close + 2);
-        i = close + 2;
-      }
+      const end = scanNestedBlockComment(input, i);
+      out += input.slice(i, end);
+      i = end;
       continue;
     }
 
@@ -186,6 +222,33 @@ export function dbBool(dialect: 'sqlite' | 'postgres', value: unknown): boolean 
   return dialect === 'postgres' ? b : b ? 1 : 0;
 }
 
+function matchDollarQuoteTag(sql: string, pos: number): string | null {
+  if (sql[pos] !== '$') return null;
+  let j = pos + 1;
+  if (j < sql.length && sql[j] === '$') return '$$';
+  if (j >= sql.length || !/[A-Za-z_]/.test(sql[j])) return null;
+  j += 1;
+  while (j < sql.length && /[A-Za-z0-9_]/.test(sql[j])) j += 1;
+  return j < sql.length && sql[j] === '$' ? sql.slice(pos, j + 1) : null;
+}
+
+function scanNestedBlockComment(sql: string, start: number): number {
+  let depth = 1;
+  let i = start + 2;
+  while (i < sql.length && depth > 0) {
+    if (sql[i] === '/' && sql[i + 1] === '*') {
+      depth += 1;
+      i += 2;
+    } else if (sql[i] === '*' && sql[i + 1] === '/') {
+      depth -= 1;
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+  return i;
+}
+
 function rewriteOutsideLiterals(sql: string, transform: (chunk: string) => string): string {
   let result = '';
   let i = 0;
@@ -193,6 +256,30 @@ function rewriteOutsideLiterals(sql: string, transform: (chunk: string) => strin
 
   while (i < sql.length) {
     const ch = sql[i];
+    // PostgreSQL E'...' backslash-escaped string literal
+    if ((ch === 'e' || ch === 'E') && sql[i + 1] === "'") {
+      if (i > plainStart) result += transform(sql.slice(plainStart, i));
+      let end = i + 2;
+      while (end < sql.length) {
+        if (sql[end] === '\\' && end + 1 < sql.length) {
+          end += 2;
+          continue;
+        }
+        if (sql[end] === "'" && sql[end + 1] === "'") {
+          end += 2;
+          continue;
+        }
+        if (sql[end] === "'") {
+          end += 1;
+          break;
+        }
+        end += 1;
+      }
+      result += sql.slice(i, end);
+      i = end;
+      plainStart = end;
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       if (i > plainStart) {
         result += transform(sql.slice(plainStart, i));
@@ -215,6 +302,18 @@ function rewriteOutsideLiterals(sql: string, transform: (chunk: string) => strin
       plainStart = end;
       continue;
     }
+    if (ch === '$') {
+      const tag = matchDollarQuoteTag(sql, i);
+      if (tag) {
+        if (i > plainStart) result += transform(sql.slice(plainStart, i));
+        const closeIdx = sql.indexOf(tag, i + tag.length);
+        const end = closeIdx === -1 ? sql.length : closeIdx + tag.length;
+        result += sql.slice(i, end);
+        i = end;
+        plainStart = end;
+        continue;
+      }
+    }
     if (ch === '-' && sql[i + 1] === '-') {
       if (i > plainStart) result += transform(sql.slice(plainStart, i));
       const nl = sql.indexOf('\n', i + 2);
@@ -226,8 +325,7 @@ function rewriteOutsideLiterals(sql: string, transform: (chunk: string) => strin
     }
     if (ch === '/' && sql[i + 1] === '*') {
       if (i > plainStart) result += transform(sql.slice(plainStart, i));
-      const close = sql.indexOf('*/', i + 2);
-      const end = close === -1 ? sql.length : close + 2;
+      const end = scanNestedBlockComment(sql, i);
       result += sql.slice(i, end);
       i = end;
       plainStart = end;

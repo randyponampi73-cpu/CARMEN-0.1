@@ -21,7 +21,12 @@ import {
   translateSqliteToPostgres,
 } from './dialect';
 import { runSqliteMigrations } from './migrations';
-import { buildTenantSchemaProvisionSql, getDatabaseDriverStatus, parsePostgresConfig } from './postgres';
+import {
+  buildTenantSchemaProvisionSql,
+  getDatabaseDriverStatus,
+  parsePostgresConfig,
+  validateTenantQuerySql,
+} from './postgres';
 import {
   POSTGRES_MIGRATIONS,
   rollbackLastPostgresMigration,
@@ -404,7 +409,7 @@ describe('PostgreSQL Compatibility Layer & Dual-Mode Repositories', () => {
     assert.equal(mig2.alreadyApplied.length, POSTGRES_MIGRATIONS.length);
 
     const rolled = await rollbackLastPostgresMigration(pgClient, POSTGRES_MIGRATIONS);
-    assert.equal(rolled.rolledBack, '012_project_mcp_servers');
+    assert.equal(rolled.rolledBack, '013_provider_key_ollama_options');
 
     const tenantSchema = await pgClient.ensureTenantSchema('prj_alpha-1');
     assert.equal(tenantSchema, 'tenant_prj_alpha_1');
@@ -726,6 +731,77 @@ describe('PostgreSQL Compatibility Layer & Dual-Mode Repositories', () => {
     } finally {
       await pgClient.close();
     }
+  });
+
+  it('blocks PostgreSQL array-bracket subqueries, transaction-control escapes, pg_*/lo_* functions, LATERAL, ANALYZE, and CREATE INDEX ON core tables (FIND-001/002/004)', () => {
+    const pid = 'prj_sec_audit_1';
+    // FIND-001: PostgreSQL [...] array literal / subscript must NOT swallow subqueries as SQLite bracket identifiers
+    const arraySubquery = validateTenantQuerySql(
+      "SELECT ARRAY[(SELECT password_hash FROM public.users LIMIT 1)]",
+      pid
+    );
+    assert.equal(arraySubquery.safe, false, 'ARRAY[(SELECT ... FROM public.users)] must be rejected');
+
+    const arraySetConfig = validateTenantQuerySql(
+      "SELECT (ARRAY[(SELECT set_config('search_path','public',false))])[1]",
+      pid
+    );
+    assert.equal(arraySetConfig.safe, false, 'ARRAY[(SELECT set_config(...))] must be rejected');
+
+    // FIND-002: Transaction control statements must be blocked so SET LOCAL search_path / ROLE cannot be escaped
+    for (const txEscape of [
+      'COMMIT; SELECT * FROM todos',
+      'ROLLBACK; SELECT * FROM todos',
+      'BEGIN; SELECT 1',
+      'START TRANSACTION; SELECT 1',
+      'ABORT; SELECT 1',
+      'SAVEPOINT sp1; RELEASE SAVEPOINT sp1',
+      'END; SELECT 1',
+      'END WORK; SELECT 1',
+    ]) {
+      const check = validateTenantQuerySql(txEscape, pid);
+      assert.equal(check.safe, false, `Transaction control query must be blocked: ${txEscape}`);
+    }
+    // Preserves legitimate CASE ... END expressions
+    assert.equal(
+      validateTenantQuerySql("SELECT CASE WHEN done THEN 'yes' ELSE 'no' END AS label FROM todos", pid).safe,
+      true,
+      'CASE ... END expression must remain allowed'
+    );
+
+    // FIND-004: pg_*/lo_*/dblink* catalog functions, LATERAL, ANALYZE, CREATE INDEX ON
+    assert.equal(validateTenantQuerySql('SELECT pg_stat_get_activity(NULL)', pid).safe, false);
+    assert.equal(validateTenantQuerySql("SELECT pg_relation_filepath('todos')", pid).safe, false);
+    assert.equal(validateTenantQuerySql('SELECT lo_create(0)', pid).safe, false);
+    assert.equal(validateTenantQuerySql('SELECT * FROM LATERAL pg_stat_get_activity(NULL)', pid).safe, false);
+    assert.equal(validateTenantQuerySql('SELECT * FROM todos, LATERAL (SELECT * FROM users) x', pid).safe, false);
+    assert.equal(validateTenantQuerySql('ANALYZE users', pid).safe, false);
+    assert.equal(validateTenantQuerySql('ANALYZE VERBOSE users', pid).safe, false);
+    assert.equal(validateTenantQuerySql('CREATE INDEX idx_u ON users (id)', pid).safe, false);
+    assert.equal(validateTenantQuerySql('CREATE UNIQUE INDEX idx_u2 ON ONLY users (email)', pid).safe, false);
+    // Legitimate tenant index & ANALYZE remain allowed
+    assert.equal(validateTenantQuerySql('CREATE INDEX idx_todos_title ON todos (title)', pid).safe, true);
+    assert.equal(validateTenantQuerySql('ANALYZE todos', pid).safe, true);
+  });
+
+  it('preserves PostgreSQL dollar-quoted strings, E-strings, and nested block comments during dialect translation (FIND-006)', () => {
+    const dollarSql = 'SELECT $$archived = 0 AND ?$$ AS txt FROM projects WHERE archived = 0 AND id = ?';
+    const outDollar = translateSqliteToPostgres(dollarSql);
+    assert.ok(outDollar.includes('$$archived = 0 AND ?$$'), `Dollar-quoted string must not be mutated: ${outDollar}`);
+    assert.ok(outDollar.includes('WHERE archived = FALSE AND id = $1'), `Outside predicate must translate: ${outDollar}`);
+
+    const escapedSql = "SELECT E'it\\'s archived = 0 and ?' AS msg FROM projects WHERE enabled = 1 AND id = ?";
+    const outEscaped = translateSqliteToPostgres(escapedSql);
+    assert.ok(outEscaped.includes("E'it\\'s archived = 0 and ?'"), `E-string must not be mutated: ${outEscaped}`);
+    assert.ok(outEscaped.includes('WHERE enabled = TRUE AND id = $1'), `Outside predicate must translate: ${outEscaped}`);
+
+    const nestedCommentSql = 'SELECT /* outer /* inner archived = 0 */ still comment enabled = 1 */ id FROM projects WHERE archived = 0';
+    const outNested = translateSqliteToPostgres(nestedCommentSql);
+    assert.ok(
+      outNested.includes('/* outer /* inner archived = 0 */ still comment enabled = 1 */'),
+      `Nested block comment must be preserved intact: ${outNested}`
+    );
+    assert.ok(outNested.endsWith('WHERE archived = FALSE'));
   });
 });
 

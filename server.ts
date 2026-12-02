@@ -1017,6 +1017,15 @@ function safeParseStringArrayJson(raw: unknown): string[] {
   return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
 }
 
+function parseStoredOllamaOptions(raw: unknown): ReturnType<typeof sanitizeOllamaModelOptions> {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  try {
+    return sanitizeOllamaModelOptions(JSON.parse(raw));
+  } catch {
+    return undefined;
+  }
+}
+
 function mapProviderKeyRow(row: Record<string, unknown>): ProviderKeyRecord {
   let extraHeaderKeys: string[] = [];
   if (row.extra_headers_enc) {
@@ -1027,9 +1036,11 @@ function mapProviderKeyRow(row: Record<string, unknown>): ProviderKeyRecord {
       extraHeaderKeys = [];
     }
   }
+  const provider = String(row.provider) as ProviderType;
+  const ollamaOptions = provider === 'ollama' ? parseStoredOllamaOptions(row.ollama_options_json) : undefined;
   return {
     id: String(row.id),
-    provider: String(row.provider) as ProviderType,
+    provider,
     label: String(row.label),
     keyLast4: String(row.key_last4),
     tierDeclared: String(row.tier_declared || 'unknown') as ModelTier,
@@ -1040,6 +1051,7 @@ function mapProviderKeyRow(row: Record<string, unknown>): ProviderKeyRecord {
     supportsTools: String(row.supports_tools || 'unknown') as TriState,
     supportsVision: String(row.supports_vision || 'unknown') as TriState,
     extraHeaderKeys,
+    ...(ollamaOptions ? { ollamaOptions } : {}),
     isServerEnv: toBooleanFlag(row.is_server_env),
     lastTestStatus: (row.last_test_status as 'ok' | 'error' | null) ?? null,
     lastTestMessage: (row.last_test_message as string | null) ?? null,
@@ -1061,6 +1073,7 @@ function resolveAdapterConfigFromRow(row: Record<string, unknown>): ProviderAdap
       extraHeaders = undefined;
     }
   }
+  const ollamaOptions = provider === 'ollama' ? parseStoredOllamaOptions(row.ollama_options_json) : undefined;
   return {
     providerKeyId: String(row.id),
     provider,
@@ -1074,6 +1087,7 @@ function resolveAdapterConfigFromRow(row: Record<string, unknown>): ProviderAdap
     extraHeaders,
     supportsTools: String(row.supports_tools || 'unknown') as TriState,
     supportsVision: String(row.supports_vision || 'unknown') as TriState,
+    ...(ollamaOptions ? { ollamaOptions } : {}),
   };
 }
 
@@ -1550,6 +1564,7 @@ app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequ
     extraHeaders,
     supportsTools = 'unknown',
     supportsVision = 'unknown',
+    ollamaOptions,
   } = req.body as {
     provider?: ProviderType;
     label?: string;
@@ -1562,6 +1577,7 @@ app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequ
     extraHeaders?: Record<string, string>;
     supportsTools?: TriState;
     supportsVision?: TriState;
+    ollamaOptions?: unknown;
   };
 
   if (
@@ -1656,13 +1672,15 @@ app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequ
   const safeCustomModels = Array.isArray(customModels)
     ? customModels.filter((m): m is string => typeof m === 'string').map((m) => m.trim()).filter(Boolean)
     : [];
+  const sanitizedOllamaOptions = provider === 'ollama' ? sanitizeOllamaModelOptions(ollamaOptions) : undefined;
+  const ollamaOptionsJson = sanitizedOllamaOptions ? JSON.stringify(sanitizedOllamaOptions) : null;
 
   await asyncDb.run(
     `INSERT INTO provider_keys (
       id, user_id, provider, label, encrypted_key, key_last4, tier_declared,
       base_url, auth_header, chat_path, custom_models_json, extra_headers_enc,
-      supports_tools, supports_vision
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ollama_options_json, supports_tools, supports_vision
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     keyId,
     req.user!.id,
     provider,
@@ -1675,6 +1693,7 @@ app.post('/api/providers/keys', requireAuth, asyncHandler(async (req: AuthedRequ
     chatPathCheck.normalized || '/chat/completions',
     JSON.stringify(safeCustomModels),
     extraHeadersEnc,
+    ollamaOptionsJson,
     supportsTools,
     supportsVision
   );
@@ -1702,6 +1721,7 @@ app.patch('/api/providers/keys/:id', requireAuth, asyncHandler(async (req: Authe
     extraHeaders,
     supportsTools,
     supportsVision,
+    ollamaOptions,
   } = req.body as {
     label?: string;
     apiKey?: string;
@@ -1713,6 +1733,7 @@ app.patch('/api/providers/keys/:id', requireAuth, asyncHandler(async (req: Authe
     extraHeaders?: Record<string, string> | null;
     supportsTools?: TriState;
     supportsVision?: TriState;
+    ollamaOptions?: unknown;
   };
 
   if (tierDeclared !== undefined && !['free', 'paid', 'unknown'].includes(tierDeclared)) {
@@ -1786,6 +1807,16 @@ app.patch('/api/providers/keys/:id', requireAuth, asyncHandler(async (req: Authe
     }
   }
 
+  let nextOllamaOptionsJson = (row.ollama_options_json as string | null) ?? null;
+  if (row.provider === 'ollama' && ollamaOptions !== undefined) {
+    if (ollamaOptions === null) {
+      nextOllamaOptionsJson = null;
+    } else {
+      const sanitized = sanitizeOllamaModelOptions(ollamaOptions);
+      nextOllamaOptionsJson = sanitized ? JSON.stringify(sanitized) : null;
+    }
+  }
+
   const trimmedApiKey = typeof apiKey === 'string' ? apiKey.trim() : '';
   if (trimmedApiKey.length >= 4) {
     const keyConfigErr = getMasterKeyConfigurationError();
@@ -1801,7 +1832,7 @@ app.patch('/api/providers/keys/:id', requireAuth, asyncHandler(async (req: Authe
     `UPDATE provider_keys SET
       label = ?, encrypted_key = ?, key_last4 = ?, tier_declared = ?,
       base_url = ?, auth_header = ?, chat_path = ?, custom_models_json = ?,
-      extra_headers_enc = ?, supports_tools = ?, supports_vision = ?
+      extra_headers_enc = ?, ollama_options_json = ?, supports_tools = ?, supports_vision = ?
      WHERE id = ? AND user_id = ?`,
     (typeof label === 'string' ? label.trim().slice(0, 80) : '') || String(row.label),
     nextEncKey,
@@ -1814,6 +1845,7 @@ app.patch('/api/providers/keys/:id', requireAuth, asyncHandler(async (req: Authe
       ? JSON.stringify(customModels.filter((m): m is string => typeof m === 'string').map((m) => m.trim()).filter(Boolean))
       : (row.custom_models_json as string | null),
     nextExtraHeadersEnc,
+    nextOllamaOptionsJson,
     supportsTools || String(row.supports_tools),
     supportsVision || String(row.supports_vision),
     req.params.id,
@@ -3419,7 +3451,10 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
     if (adapterConfig.provider === 'ollama') {
       const sanitizedOllama = sanitizeOllamaModelOptions(rawTopLevelOllamaOptions);
       if (sanitizedOllama) {
-        adapterConfig = { ...adapterConfig, ollamaOptions: sanitizedOllama };
+        adapterConfig = {
+          ...adapterConfig,
+          ollamaOptions: { ...(adapterConfig.ollamaOptions || {}), ...sanitizedOllama },
+        };
       }
     }
   }

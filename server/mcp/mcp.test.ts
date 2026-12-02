@@ -353,3 +353,15 @@ test('MCP stdio client runs strictly through isolated sandbox spawnFn with allow
   assert.equal(callRes.result.includes(UNTRUSTED_MCP_BANNER), true);
   clearDynamicMcpTools();
 });
+
+test('FIND-010: MCP stdio validation rejects Node 22 --env-file, --env-file-if-exists, --inspect-wait, and --call flags', async () => {
+  for (const badArg of ['--env-file=.env', '--env-file-if-exists=.env', '--inspect-wait', '--call=id']) {
+    const res = await upsertProjectMcpServerAsync(projectId, {
+      name: `bad_flag_${Math.random().toString(36).slice(2, 6)}`,
+      transport: 'stdio',
+      command: 'node',
+      args: [badArg, 'server.js'],
+    });
+    assert.equal(res.ok, false, `MCP stdio arg "${badArg}" must be rejected`);
+  }
+});

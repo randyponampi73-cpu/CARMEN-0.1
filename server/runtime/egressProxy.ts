@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import type { Duplex } from 'node:stream';
 import { isPrivateOrReservedIp } from '../security';
 
@@ -66,21 +68,48 @@ export async function validateAndPinEgressTarget(
 
 export interface RegistryEgressProxyHandle {
   url: string;
+  bindHost: string;
   port: number;
   close: () => Promise<void>;
 }
 
 /**
- * Ephemeral local HTTP CONNECT proxy bound to 127.0.0.1:0 used during sandboxed `npm install`.
+ * Resolves a container-reachable bind host (preferring a local docker0/podman0 bridge IPv4
+ * when present, otherwise `0.0.0.0` paired with a mandatory per-run Proxy-Authorization secret).
+ */
+export function resolveContainerEgressBindHost(): string {
+  const interfaces = os.networkInterfaces();
+  for (const name of ['docker0', 'podman0', 'cni-podman0']) {
+    const entries = interfaces[name];
+    const ipv4 = entries?.find((e) => e.family === 'IPv4' && !e.internal);
+    if (ipv4?.address) return ipv4.address;
+  }
+  return '0.0.0.0';
+}
+
+/**
+ * Ephemeral HTTP CONNECT proxy used during sandboxed `npm install`.
+ * Binds to `127.0.0.1:0` by default (host/namespace sandboxes) or a container-bridge host
+ * with a per-run random `Proxy-Authorization` secret for Docker/Podman bridge sandboxes.
  * Enforces strict hostname allowlist (npm registry only), HTTPS port 443 only, and DNS-pinned
  * non-private IP checks blocking loopback, RFC1918, link-local, CGNAT, and cloud metadata IPs.
  */
 export async function startRegistryEgressProxy(options?: {
   allowedHosts?: Set<string>;
   lookupFn?: (host: string) => Promise<Array<{ address: string; family: number }>>;
+  bindHost?: string;
+  advertisedHost?: string;
+  requireProxyAuth?: boolean;
 }): Promise<RegistryEgressProxyHandle> {
   const allowedHosts = options?.allowedHosts ?? getAllowedNpmRegistryHosts();
   const lookupFn = options?.lookupFn;
+  const bindHost = (options?.bindHost || '127.0.0.1').trim() || '127.0.0.1';
+  const advertisedHost = (options?.advertisedHost || (bindHost === '0.0.0.0' ? 'host.docker.internal' : bindHost)).trim();
+  const requireAuth = options?.requireProxyAuth ?? bindHost !== '127.0.0.1';
+  const authPassword = requireAuth ? crypto.randomBytes(24).toString('hex') : null;
+  const expectedAuthHeader = authPassword
+    ? `Basic ${Buffer.from(`carmen:${authPassword}`, 'utf8').toString('base64')}`
+    : null;
   const openSockets = new Set<Duplex>();
 
   const server = http.createServer((_req, res) => {
@@ -95,6 +124,26 @@ export async function startRegistryEgressProxy(options?: {
     clientSocket.on('error', () => {
       if (!clientSocket.destroyed) clientSocket.destroy();
     });
+
+    if (expectedAuthHeader) {
+      const provided = String(req.headers['proxy-authorization'] || '').trim();
+      const expectedBuf = Buffer.from(expectedAuthHeader, 'utf8');
+      const providedBuf = Buffer.from(provided, 'utf8');
+      const authOk =
+        providedBuf.length === expectedBuf.length &&
+        crypto.timingSafeEqual(providedBuf, expectedBuf);
+      if (!authOk) {
+        try {
+          clientSocket.write(
+            'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="carmen-egress"\r\nConnection: close\r\n\r\n'
+          );
+        } catch {
+          // ignore
+        }
+        clientSocket.destroy();
+        return;
+      }
+    }
 
     const authority = String(req.url || '').trim();
     const lastColon = authority.lastIndexOf(':');
@@ -161,7 +210,7 @@ export async function startRegistryEgressProxy(options?: {
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
+    server.listen(0, bindHost, () => {
       server.off('error', reject);
       resolve();
     });
@@ -169,10 +218,12 @@ export async function startRegistryEgressProxy(options?: {
 
   const addr = server.address();
   const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const authPrefix = authPassword ? `carmen:${authPassword}@` : '';
 
   return {
+    bindHost,
     port,
-    url: `http://127.0.0.1:${port}`,
+    url: `http://${authPrefix}${advertisedHost}:${port}`,
     close: () =>
       new Promise<void>((resolve) => {
         for (const s of openSockets) {

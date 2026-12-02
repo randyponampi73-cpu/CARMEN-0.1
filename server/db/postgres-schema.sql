@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS provider_keys (
   chat_path TEXT,
   custom_models_json TEXT,
   extra_headers_enc TEXT,
+  ollama_options_json TEXT,
   supports_tools TEXT NOT NULL DEFAULT 'unknown',
   supports_vision TEXT NOT NULL DEFAULT 'unknown',
   is_server_env BOOLEAN NOT NULL DEFAULT FALSE,
@@ -382,7 +383,8 @@ VALUES
   ('009_auth_email_canonical_and_indexes', 'Add indexed email_canonical column on users, missing provider_keys/sessions indexes, and version blob deduplication table'),
   ('010_engineering_workflows_and_memory', 'Add persisted engineering workflows, DAG workflow tasks, and structured project architecture/code/error memory tables'),
   ('011_git_and_locked_paths', 'Add projects.locked_paths_json for AI file locking plus user_github_tokens and project_git_remotes tables'),
-  ('012_project_mcp_servers', 'Add project_mcp_servers table and project index for persistent MCP server configs')
+  ('012_project_mcp_servers', 'Add project_mcp_servers table and project index for persistent MCP server configs'),
+  ('013_provider_key_ollama_options', 'Add provider_keys.ollama_options_json column to persist Ollama model parameters for server-saved keys')
 ON CONFLICT (version) DO NOTHING;
 
 -- Core platform tables remain strictly in the platform schema (`users`, `sessions`, `projects`, `provider_keys`).

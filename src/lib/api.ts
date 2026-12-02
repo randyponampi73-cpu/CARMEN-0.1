@@ -262,6 +262,7 @@ export const api = {
     extraHeaders?: Record<string, string>;
     supportsTools?: TriState;
     supportsVision?: TriState;
+    ollamaOptions?: import('../types').OllamaModelOptions | null;
   }) => request<{ key: ProviderKeyRecord }>('/api/providers/keys', { method: 'POST', body: JSON.stringify(body) }),
   updateKey: (
     id: string,
@@ -276,6 +277,7 @@ export const api = {
       extraHeaders: Record<string, string> | null;
       supportsTools: TriState;
       supportsVision: TriState;
+      ollamaOptions: import('../types').OllamaModelOptions | null;
     }>
   ) => request<{ key: ProviderKeyRecord }>(`/api/providers/keys/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteKey: (id: string) => request<{ ok: boolean }>(`/api/providers/keys/${id}`, { method: 'DELETE' }),

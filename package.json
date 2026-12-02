@@ -11,7 +11,7 @@
     "start": "tsx server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "node -e \"const fs=require('node:fs');for(const p of ['dist','server.js'])fs.rmSync(p,{recursive:true,force:true})\"",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test:unit": "tsx --test src/lib/previewState.test.ts src/lib/browserLocalOllama.test.ts src/lib/localKeyVault.test.ts server/config/envConfig.test.ts server/security.test.ts server/runtime/isolation.test.ts server/runtime/browserVerifier.test.ts server/providers/providers.test.ts server/providers/ollama.integration.test.ts server/providers/modelIdentity.test.ts server/agent/parser.test.ts server/agent/orchestrator.test.ts server/agent/codeMemory.test.ts server/agent/projectIntelligenceAst.test.ts server/agent/workflowStateMachine.test.ts server/agent/roles.test.ts server/agent/router.test.ts server/agent/webTools.test.ts server/templates/projectTemplates.test.ts server/mcp/mcp.test.ts server/deploy/deploy.test.ts server/db/postgres.test.ts server/masterAudit.regression.test.ts",
@@ -27,6 +27,7 @@
     "test:acceptance": "tsx --test server/agent/enterpriseWorkflow.acceptance.test.ts",
     "test:e2e": "tsx --test scripts/e2e.playwright.test.ts",
     "test": "npm run test:unit && npm run test:skills && npm run test:security && npm run test:git && npm run test:benchmark && npm run test:competitive && npm run test:reliability && npm run test:concurrency && npm run test:integration && npm run test:acceptance",
+    "test:all": "npm test && npm run test:postgres && npm run test:e2e",
     "export:zip": "tsx scripts/export-release-zip.ts"
   },
   "dependencies": {

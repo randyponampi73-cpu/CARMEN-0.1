@@ -2069,6 +2069,73 @@ test('Phase 4 (A1/A2/A5/A6/A9/A10/A12): auto post-mutation verification, repair 
   }
 });
 
+test('FIND-008: failover from unrestricted local Ollama to cloud fallback dynamically enforces cloud turn token budget', async () => {
+  const { projectId } = seedTestProject('Failover Dynamic Policy Project');
+  const warnings: string[] = [];
+  let cloudCalls = 0;
+
+  const failoverAdapter: ProviderAdapter = {
+    id: 'ollama',
+    capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 128_000, maxOutput: 4096 }),
+    async testConnection() {
+      return { ok: true, message: 'ok' };
+    },
+    async listModels() {
+      return [];
+    },
+    async *chatStream(req): AsyncIterable<StreamEvent> {
+      if (req.config.provider === 'ollama') {
+        // Trigger immediate failover from primary Ollama to cloud fallback
+        yield { type: 'error', code: 'PROVIDER_DOWN', message: 'Local Ollama offline' };
+        return;
+      }
+      cloudCalls += 1;
+      // Report > 1,000,000 tokens (default cloud MAX_TURN_TOKENS) on step 1 of cloud fallback
+      yield { type: 'usage', tokensIn: 600_000, tokensOut: 600_000 };
+      yield {
+        type: 'tool_call',
+        id: `tc_cloud_${cloudCalls}`,
+        name: 'write_file',
+        arguments: { path: `cloud_step_${cloudCalls}.txt`, content: `step ${cloudCalls}` },
+      };
+      yield { type: 'done' };
+    },
+  };
+
+  await runAgentTurn({
+    projectId,
+    prompt: 'Buat file bertahap setelah failover',
+    mode: 'build',
+    adapterConfig: {
+      ...mockAdapterConfig,
+      provider: 'ollama',
+      providerKeyId: 'k_ollama_primary',
+      baseUrl: 'http://localhost:11434',
+    },
+    modelId: 'qwen2.5-coder:14b',
+    fallbackCandidates: [
+      {
+        adapterConfig: { ...mockAdapterConfig, provider: 'openai', providerKeyId: 'k_openai_fallback' },
+        modelId: 'gpt-4o-mini',
+      },
+    ],
+    autoVerifyAfterMutation: false,
+    adapterOverride: failoverAdapter,
+    emit(event, payload) {
+      if (event === 'status' && payload && typeof payload === 'object') {
+        const w = (payload as { warning?: string }).warning;
+        if (w) warnings.push(w);
+      }
+    },
+  });
+
+  assert.equal(cloudCalls, 1, 'Cloud fallback must stop after exceeding cloud token budget instead of inheriting Ollama Infinity');
+  assert.ok(
+    warnings.some((w) => /batas anggaran token per giliran/i.test(w)),
+    `Expected cloud token budget warning after failover, got: ${JSON.stringify(warnings)}`
+  );
+});
+
 
 
 

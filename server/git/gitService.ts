@@ -248,14 +248,32 @@ async function execConfinedGit(
   }
 }
 
+const SENSITIVE_SECRET_EXTS = new Set([
+  '.pem',
+  '.key',
+  '.p12',
+  '.pfx',
+  '.jks',
+  '.keystore',
+  '.sqlite',
+  '.sqlite3',
+  '.db',
+  '.db-wal',
+  '.db-shm',
+]);
+
 function isSensitiveEnvFilename(relPath: string): boolean {
   const base = path.posix.basename(relPath).toLowerCase();
-  return (
+  if (
     (base === '.env' || base.startsWith('.env.')) &&
     base !== '.env.example' &&
     base !== '.env.sample' &&
     base !== '.env.template'
-  );
+  ) {
+    return true;
+  }
+  const ext = path.posix.extname(base);
+  return SENSITIVE_SECRET_EXTS.has(ext);
 }
 
 function isTextFilePath(relPath: string): boolean {
@@ -283,6 +301,14 @@ function ensureSafeGitignore(workspaceDir: string): void {
     '*.db',
     '*.db-wal',
     '*.db-shm',
+    '*.sqlite',
+    '*.sqlite3',
+    '*.pem',
+    '*.key',
+    '*.p12',
+    '*.pfx',
+    '*.jks',
+    '*.keystore',
   ];
   let current = '';
   try {

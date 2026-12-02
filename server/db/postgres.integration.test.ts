@@ -212,5 +212,41 @@ describe('Live PostgreSQL Integration Verification (Requires Real PostgreSQL Ser
       }
     }
   });
+
+  it('FIND-001/002/004/007 live PG16: blocks array-bracket & COMMIT escapes and verifies provider_keys.ollama_options_json', { skip: skipReason }, async () => {
+    const client = probe.client!;
+    const pid = `prj_live_audit_${Date.now()}`;
+    const schema = await client.ensureTenantSchema(pid);
+    try {
+      await assert.rejects(
+        () => client.queryTenant(pid, 'SELECT ARRAY[(SELECT password_hash FROM public.users LIMIT 1)]'),
+        /lintas skema|isolasi/i
+      );
+      await assert.rejects(
+        () => client.queryTenant(pid, 'COMMIT; SELECT current_schema()'),
+        /diblokir demi isolasi tenant/i
+      );
+      await assert.rejects(
+        () => client.queryTenant(pid, 'SELECT pg_stat_get_activity(NULL)'),
+        /diblokir demi isolasi tenant/i
+      );
+      // Verify legitimate CASE ... END works on live PG16
+      await client.queryTenant(pid, 'CREATE TABLE IF NOT EXISTS items (id SERIAL PRIMARY KEY, active BOOLEAN DEFAULT TRUE)');
+      await client.queryTenant(pid, 'INSERT INTO items (active) VALUES ($1)', [true]);
+      const res = await client.queryTenant<{ status: string }>(
+        pid,
+        "SELECT CASE WHEN active THEN 'ok' ELSE 'no' END AS status FROM items LIMIT 1"
+      );
+      assert.equal(res.rows[0]?.status, 'ok');
+
+      // Verify migration 013 column exists in live PG16 provider_keys table
+      const col = await client.get<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'provider_keys' AND column_name = 'ollama_options_json'`
+      );
+      assert.equal(col?.column_name, 'ollama_options_json');
+    } finally {
+      await client.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+    }
+  });
 });
 

@@ -444,6 +444,7 @@ export function SettingsView({
             ...(extraHeaders ? { extraHeaders } : {}),
             supportsTools: formTools,
             supportsVision: formVision,
+            ...(formProvider === 'ollama' ? { ollamaOptions: ollamaOptions ?? null } : {}),
           });
         }
       } else if (formLocalOnly) {
@@ -480,6 +481,7 @@ export function SettingsView({
           extraHeaders,
           supportsTools: formTools,
           supportsVision: formVision,
+          ...(formProvider === 'ollama' && ollamaOptions ? { ollamaOptions } : {}),
         });
       }
       await onRefreshKeysAndModels(true);

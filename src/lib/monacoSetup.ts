@@ -19,12 +19,19 @@ import 'monaco-editor/editor/contrib/bracketMatching/browser/bracketMatching';
 import 'monaco-editor/editor/contrib/caretOperations/browser/caretOperations';
 import 'monaco-editor/editor/contrib/clipboard/browser/clipboard';
 import 'monaco-editor/editor/contrib/codeAction/browser/codeActionContributions';
+// Must be registered eagerly before monaco.editor.create() freezes StandaloneServices:
+// language worker loaders (tsMode/cssMode/htmlMode/jsonMode) import internal/common/workers.js
+// lazily, which registers these contributions & their singletons (ICodeLensCache,
+// IOutlineModelService, ITreeViewsDnDService) too late if omitted here.
+import 'monaco-editor/editor/contrib/codelens/browser/codelensController';
 import 'monaco-editor/editor/contrib/colorPicker/browser/colorPickerContribution';
 import 'monaco-editor/editor/contrib/comment/browser/comment';
 import 'monaco-editor/editor/contrib/contextmenu/browser/contextmenu';
 import 'monaco-editor/editor/contrib/cursorUndo/browser/cursorUndo';
 import 'monaco-editor/editor/contrib/dnd/browser/dnd';
+import 'monaco-editor/editor/contrib/documentSymbols/browser/documentSymbols';
 import 'monaco-editor/editor/contrib/dropOrPasteInto/browser/copyPasteContribution';
+import 'monaco-editor/editor/contrib/dropOrPasteInto/browser/dropIntoEditorContribution';
 import 'monaco-editor/editor/contrib/find/browser/findController';
 import 'monaco-editor/editor/contrib/folding/browser/folding';
 import 'monaco-editor/editor/contrib/fontZoom/browser/fontZoom';
