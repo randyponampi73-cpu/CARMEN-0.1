@@ -547,7 +547,11 @@ const cleanupTimer = setInterval(() => {
   for (const [k, v] of loginFailureBuckets.entries()) {
     if (now > v.resetAt) loginFailureBuckets.delete(k);
   }
-  void import('./server/db').then((m) => m.cleanupExpiredSessionsAsync()).catch(() => {});
+  void import('./server/db')
+    .then((m) => m.cleanupExpiredSessionsAsync())
+    .catch((err) => {
+      console.warn('[CARMEN][CLEANUP] cleanupExpiredSessionsAsync failed:', err instanceof Error ? err.message : String(err));
+    });
 }, 5 * 60_000);
 cleanupTimer.unref();
 
@@ -1472,7 +1476,9 @@ app.delete('/api/auth/account', authRateLimiter, requireAuth, asyncHandler(async
     cleanupProjectArtifactsBestEffort(p.id);
   }
   await asyncDb.run('DELETE FROM users WHERE id = ?', u.id);
-  await pruneOrphanedVersionBlobsAsync().catch(() => {});
+  await pruneOrphanedVersionBlobsAsync().catch((err) => {
+    console.warn('[CARMEN][CLEANUP] pruneOrphanedVersionBlobsAsync failed:', err instanceof Error ? err.message : String(err));
+  });
   const opts = getSessionCookieOptions(req);
   res.clearCookie(SESSION_COOKIE, {
     path: '/',
@@ -3127,7 +3133,9 @@ app.delete('/api/projects/:id', requireAuth, requireProjectOwner, asyncHandler(a
   projectRuntime.cleanupProjectSandbox(req.params.id);
   cleanupProjectArtifactsBestEffort(req.params.id);
   await asyncDb.run('DELETE FROM projects WHERE id = ? AND user_id = ?', req.params.id, req.user!.id);
-  await pruneOrphanedVersionBlobsAsync().catch(() => {});
+  await pruneOrphanedVersionBlobsAsync().catch((err) => {
+    console.warn('[CARMEN][CLEANUP] pruneOrphanedVersionBlobsAsync failed:', err instanceof Error ? err.message : String(err));
+  });
   return res.json({ ok: true });
 }));
 
@@ -4554,7 +4562,9 @@ app.post('/api/projects/import-github', requireAuth, importRateLimiter, asyncHan
       return res.status(lockedImport.errorStatus).json(lockedImport.errorBody);
     }
     const imported = lockedImport.imported;
-    await refreshProjectCodeIndexAsync(imported.projectId).catch(() => {});
+    await refreshProjectCodeIndexAsync(imported.projectId).catch((err) => {
+      console.warn(`[CARMEN][INDEX] refreshProjectCodeIndexAsync failed (${imported.projectId}):`, err instanceof Error ? err.message : String(err));
+    });
     const proj = await asyncDb.get<Record<string, unknown>>(
       'SELECT * FROM projects WHERE id = ?',
       imported.projectId
@@ -4676,7 +4686,9 @@ app.post('/api/projects/:id/git/branch', requireAuth, requireProjectOwner, async
       createNew: body.createNew === true,
     });
     invalidatePreviewCache(req.params.id);
-    await refreshProjectCodeIndexAsync(req.params.id).catch(() => {});
+    await refreshProjectCodeIndexAsync(req.params.id).catch((err) => {
+      console.warn(`[CARMEN][INDEX] refreshProjectCodeIndexAsync failed (${req.params.id}):`, err instanceof Error ? err.message : String(err));
+    });
     const status = await getProjectGitStatusAsync(req.params.id);
     return res.json({ ...result, status });
   } catch (err) {
@@ -4702,7 +4714,9 @@ app.post('/api/projects/:id/git/rollback', requireAuth, requireProjectOwner, asy
       commitHash: body.commitHash.trim(),
     });
     invalidatePreviewCache(req.params.id);
-    await refreshProjectCodeIndexAsync(req.params.id).catch(() => {});
+    await refreshProjectCodeIndexAsync(req.params.id).catch((err) => {
+      console.warn(`[CARMEN][INDEX] refreshProjectCodeIndexAsync failed (${req.params.id}):`, err instanceof Error ? err.message : String(err));
+    });
     const status = await getProjectGitStatusAsync(req.params.id);
     return res.json({ ok: true, ...result, status });
   } catch (err) {
@@ -4749,7 +4763,9 @@ app.post('/api/projects/:id/git/pull', requireAuth, requireProjectOwner, gitNetw
       return res.status(409).json({ ...result, status });
     }
     invalidatePreviewCache(req.params.id);
-    await refreshProjectCodeIndexAsync(req.params.id).catch(() => {});
+    await refreshProjectCodeIndexAsync(req.params.id).catch((err) => {
+      console.warn(`[CARMEN][INDEX] refreshProjectCodeIndexAsync failed (${req.params.id}):`, err instanceof Error ? err.message : String(err));
+    });
     const status = await getProjectGitStatusAsync(req.params.id);
     return res.json({ ...result, status });
   } catch (err) {

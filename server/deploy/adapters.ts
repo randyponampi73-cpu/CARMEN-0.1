@@ -509,7 +509,10 @@ export async function executeDeployment(
     if (options?.buildProjectFn) {
       buildResult = await options.buildProjectFn(req.projectId);
     } else {
-      await ensureProjectDependenciesInstalled(req.projectId).catch(() => {});
+      await ensureProjectDependenciesInstalled(req.projectId).catch((depErr) => {
+        const msg = scrubSecrets(depErr instanceof Error ? depErr.message : String(depErr), secretList);
+        logs.push(makeLog('warn', `Peringatan pra-build instalasi dependensi: ${msg}`));
+      });
       const cmdRes = await projectRuntime.runCommandAsync(req.projectId, 'npm run build');
       buildResult = { ok: cmdRes.ok, output: cmdRes.output };
     }

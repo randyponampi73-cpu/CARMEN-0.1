@@ -1235,7 +1235,9 @@ export async function rollbackEngineeringWorkflowAsync(params: {
   } finally {
     if (stopHeartbeat) stopHeartbeat();
     if (dbLeaseAcquired) {
-      await releaseWorkflowExecutionLeaseAsync({ workflowId, leaseId }).catch(() => {});
+      await releaseWorkflowExecutionLeaseAsync({ workflowId, leaseId }).catch((err) => {
+        console.warn(`[CARMEN][WORKFLOW] releaseWorkflowExecutionLeaseAsync failed (${workflowId}):`, err instanceof Error ? err.message : String(err));
+      });
     }
     const current = activeWorkflowExecutions.get(execKey);
     if (current?.leaseId === leaseId) {
@@ -1525,7 +1527,9 @@ export async function executePersistedStateMachineAsync(params: {
   } finally {
     if (stopHeartbeat) stopHeartbeat();
     if (dbLeaseAcquired) {
-      await releaseWorkflowExecutionLeaseAsync({ workflowId: params.workflowId, leaseId }).catch(() => {});
+      await releaseWorkflowExecutionLeaseAsync({ workflowId: params.workflowId, leaseId }).catch((err) => {
+        console.warn(`[CARMEN][WORKFLOW] releaseWorkflowExecutionLeaseAsync failed (${params.workflowId}):`, err instanceof Error ? err.message : String(err));
+      });
     }
     if (params.signal) {
       params.signal.removeEventListener('abort', onExternalAbort);
@@ -1889,7 +1893,9 @@ export async function executeEngineeringWorkflowAsync(params: {
   } catch (preErr) {
     if (stopHeartbeat) stopHeartbeat();
     if (dbLeaseAcquired) {
-      await releaseWorkflowExecutionLeaseAsync({ workflowId, leaseId }).catch(() => {});
+      await releaseWorkflowExecutionLeaseAsync({ workflowId, leaseId }).catch((err) => {
+        console.warn(`[CARMEN][WORKFLOW] releaseWorkflowExecutionLeaseAsync failed (${workflowId}):`, err instanceof Error ? err.message : String(err));
+      });
     }
     if (signal) {
       signal.removeEventListener('abort', onExternalAbort);
@@ -2258,7 +2264,9 @@ export async function executeEngineeringWorkflowAsync(params: {
   } finally {
     if (stopHeartbeat) stopHeartbeat();
     if (dbLeaseAcquired) {
-      await releaseWorkflowExecutionLeaseAsync({ workflowId, leaseId }).catch(() => {});
+      await releaseWorkflowExecutionLeaseAsync({ workflowId, leaseId }).catch((err) => {
+        console.warn(`[CARMEN][WORKFLOW] releaseWorkflowExecutionLeaseAsync failed (${workflowId}):`, err instanceof Error ? err.message : String(err));
+      });
     }
     if (signal) {
       signal.removeEventListener('abort', onExternalAbort);
