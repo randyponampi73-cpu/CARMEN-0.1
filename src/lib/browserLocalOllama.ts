@@ -439,6 +439,10 @@ export async function* streamBrowserLocalChat(
     } catch {
       return null;
     }
+    if (j?.error) {
+      const errMsg = typeof j.error === 'string' ? j.error : j.error?.message || JSON.stringify(j.error);
+      throw new Error(String(errMsg));
+    }
     if (style === 'openai') {
       const delta = j?.choices?.[0]?.delta;
       const text: string = delta?.content ?? '';
@@ -465,13 +469,12 @@ export async function* streamBrowserLocalChat(
         text,
         ...(thinking ? { thinking } : {}),
         ...(toolCalls ? { toolCalls } : {}),
-        done: fin,
+        done: false,
         doneReason: j?.choices?.[0]?.finish_reason || undefined,
         tokensIn: j?.usage?.prompt_tokens,
         tokensOut: j?.usage?.completion_tokens,
       };
     }
-    if (j?.error) throw new Error(String(j.error));
     const toolCalls = parseOllamaToolCalls(j?.message?.tool_calls);
     const thinking: string | undefined = typeof j?.message?.thinking === 'string' && j.message.thinking ? j.message.thinking : undefined;
     return {
@@ -494,10 +497,14 @@ export async function* streamBrowserLocalChat(
       const lines = buf.split('\n');
       buf = lines.pop() ?? '';
       for (const l of lines) {
+        if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
         const c = parseLine(l);
         if (c) {
           yield c;
-          if (c.done) finished = true;
+          if (c.done) {
+            finished = true;
+            break;
+          }
         }
       }
     }

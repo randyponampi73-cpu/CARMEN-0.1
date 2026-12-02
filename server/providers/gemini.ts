@@ -45,6 +45,15 @@ export function buildGeminiContents(messages: ChatStreamRequest['messages']): Ar
   const contents: Array<Record<string, unknown>> = [];
   const filtered = messages.filter((m) => m.role !== 'system');
 
+  const pushTurn = (role: 'user' | 'model', parts: Array<Record<string, unknown>>) => {
+    const prev = contents[contents.length - 1] as { role?: string; parts?: Array<Record<string, unknown>> } | undefined;
+    if (prev && prev.role === role && Array.isArray(prev.parts)) {
+      prev.parts.push(...parts);
+    } else {
+      contents.push({ role, parts });
+    }
+  };
+
   for (let i = 0; i < filtered.length; i += 1) {
     const m = filtered[i];
 
@@ -65,7 +74,7 @@ export function buildGeminiContents(messages: ChatStreamRequest['messages']): Ar
         j += 1;
       }
       i = j - 1;
-      contents.push({ role: 'user', parts: toolParts });
+      pushTurn('user', toolParts);
       continue;
     }
 
@@ -86,7 +95,7 @@ export function buildGeminiContents(messages: ChatStreamRequest['messages']): Ar
         }
         parts.push(part);
       }
-      contents.push({ role: 'model', parts });
+      pushTurn('model', parts);
       continue;
     }
 
@@ -95,10 +104,7 @@ export function buildGeminiContents(messages: ChatStreamRequest['messages']): Ar
       parts.push({ inlineData: { mimeType: m.imageMimeType, data: m.imageBase64 } });
     }
     parts.push({ text: m.content });
-    contents.push({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts,
-    });
+    pushTurn(m.role === 'assistant' ? 'model' : 'user', parts);
   }
 
   return contents;

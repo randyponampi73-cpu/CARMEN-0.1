@@ -207,8 +207,13 @@ export async function upsertProjectMcpServerAsync(
       return { ok: true as const };
     }
 
+    const transportChanged = existing.transport !== cfg.transport;
     const nextEncryptedSecrets =
-      hasSecrets || hasExplicitHeaders || hasExplicitEnv ? encryptedSecrets : existing.encrypted_secrets;
+      hasSecrets || hasExplicitHeaders || hasExplicitEnv
+        ? encryptedSecrets
+        : transportChanged
+          ? null
+          : existing.encrypted_secrets;
 
     await tx.run(
       `UPDATE project_mcp_servers

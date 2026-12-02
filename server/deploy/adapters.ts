@@ -332,7 +332,10 @@ function collectBuiltOutputFiles(
         if (files.length >= 2000 || totalBytes + stat.size > 64 * 1024 * 1024) continue;
         const buf = fs.readFileSync(entryAbs);
         totalBytes += buf.byteLength;
-        const isBinary = buf.includes(0);
+        const isBinary =
+          /\.(?:png|jpe?g|gif|webp|avif|ico|bmp|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|ogg|pdf|zip|gz|br|wasm|exe|dll|so|dylib)$/i.test(
+            base
+          ) || buf.includes(0);
         if (isBinary) {
           files.push({ path: entryRel, buffer: buf, isBinary: true });
         } else {

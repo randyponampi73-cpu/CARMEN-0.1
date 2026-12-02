@@ -523,8 +523,8 @@ export class CoarenaAdapter implements ProviderAdapter {
         const retryAfterMs = parseRetryAfterMs(res.headers);
         const waitMs = retryAfterMs !== null ? retryAfterMs : 600;
         if (waitMs <= MAX_TRANSIENT_RETRY_WAIT_MS) {
-          // Drain body before retrying
-          await res.text().catch(() => {});
+          // Cancel unread body stream before retrying without unbounded memory buffering
+          await res.body?.cancel().catch(() => {});
           try {
             await sleepWithAbort(waitMs, signal);
             continue;

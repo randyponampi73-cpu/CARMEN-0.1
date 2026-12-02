@@ -204,11 +204,20 @@ const BLOCKED_SYSTEM_FUNCTIONS = new Set([
   'dblink_connect_u',
   'dblink_send_query',
   'query_to_xml',
+  'query_to_xmlschema',
   'query_to_xml_and_xmlschema',
   'table_to_xml',
+  'table_to_xmlschema',
+  'table_to_xml_and_xmlschema',
   'schema_to_xml',
+  'schema_to_xmlschema',
+  'schema_to_xml_and_xmlschema',
   'database_to_xml',
+  'database_to_xmlschema',
+  'database_to_xml_and_xmlschema',
   'cursor_to_xml',
+  'cursor_to_xmlschema',
+  'cursor_to_xml_and_xmlschema',
   'set_config',
   'current_setting',
   'load_extension',
@@ -239,6 +248,9 @@ const TABLE_TARGET_KEYWORDS = new Set([
   'TABLE',
   'TRUNCATE',
   'REFERENCES',
+  'USING',
+  'LIKE',
+  'INHERITS',
 ]);
 
 function isIdentToken(tok: SqlToken | undefined): tok is SqlToken {
@@ -421,32 +433,43 @@ export function validateTenantQuerySql(
             };
           }
           const tableTok = tokens[pos + 2];
-          if (isIdentToken(tableTok) && CORE_PLATFORM_TABLE_SET.has(tableTok.lower)) {
+          if (isIdentToken(tableTok) && (CORE_PLATFORM_TABLE_SET.has(tableTok.lower) || tableTok.lower.startsWith('pg_'))) {
             return {
               safe: false,
               tenantSchema,
-              reason: `Akses ke tabel inti platform "${tableTok.lower}" ditolak demi isolasi multi-tenant.`,
+              reason: `Akses ke tabel inti/katalog "${tableTok.lower}" ditolak demi isolasi multi-tenant.`,
             };
           }
           return null;
         }
-        if (CORE_PLATFORM_TABLE_SET.has(first.lower)) {
+        if (CORE_PLATFORM_TABLE_SET.has(first.lower) || first.lower.startsWith('pg_')) {
           return {
             safe: false,
             tenantSchema,
-            reason: `Akses ke tabel inti platform "${first.lower}" ditolak demi isolasi multi-tenant.`,
+            reason: `Akses ke tabel inti/katalog "${first.lower}" ditolak demi isolasi multi-tenant.`,
           };
         }
         return null;
       };
 
-      const targetErr = checkTargetAt(idx);
-      if (targetErr) return targetErr;
+      // Handle `INHERITS (tbl1, tbl2)` or `(LIKE tbl)` paren-wrapped table targets
+      if (tok.upper === 'INHERITS' && tokens[idx]?.type === 'symbol' && tokens[idx].value === '(') {
+        let p = idx + 1;
+        while (p < tokens.length && !(tokens[p].type === 'symbol' && tokens[p].value === ')')) {
+          const inhErr = checkTargetAt(p);
+          if (inhErr) return inhErr;
+          p += 1;
+        }
+      } else {
+        const targetErr = checkTargetAt(idx);
+        if (targetErr) return targetErr;
+      }
 
-      // Also inspect comma-separated tables in FROM clause (e.g., `FROM items a, users b`) at paren depth 0
-      if (tok.upper === 'FROM') {
+      // Also inspect comma-separated tables in FROM/USING clause (e.g., `FROM (SELECT 1) a, users b`) at paren depth 0
+      if (tok.upper === 'FROM' || tok.upper === 'USING') {
         let depth = 0;
-        let scan = idx + 1;
+        // Start scanning AT `idx` (not `idx + 1`) so an opening `(` on a subquery increments depth properly!
+        let scan = idx;
         while (scan < tokens.length) {
           const st = tokens[scan];
           if (st.type === 'symbol' && st.value === '(') depth += 1;

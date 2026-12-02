@@ -99,8 +99,17 @@ export function AuthView({
         const res = await api.register(cleanEmail, password, name.trim());
         saveRememberedEmail(res.user.email || cleanEmail);
         await onAuthenticated(res.user, res.isNewUser);
-      } else if (magicAwaitingCode && magicToken.trim()) {
-        const res = await api.verifyMagicLink(magicToken.trim());
+      } else if (magicAwaitingCode) {
+        const cleanToken = magicToken.trim();
+        if (!cleanToken) {
+          setError(
+            locale === 'id'
+              ? 'Masukkan token tautan masuk yang dikirim ke email Anda.'
+              : 'Enter the sign-in token sent to your email.'
+          );
+          return;
+        }
+        const res = await api.verifyMagicLink(cleanToken);
         saveRememberedEmail(res.user.email || cleanEmail);
         await onAuthenticated(res.user, res.isNewUser);
       } else {

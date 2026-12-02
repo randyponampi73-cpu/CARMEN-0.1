@@ -701,7 +701,7 @@ export async function executeComposedSkillWorkflow(params: {
     while (attempts <= retries) {
       attempts += 1;
       try {
-        lastOut = await executeToolFn(step.tool, step.args);
+        lastOut = await executeToolFn(step.tool, argValidation.normalizedArgs ?? step.args);
         if (lastOut.ok) break;
       } catch (err) {
         lastOut = { ok: false, result: err instanceof Error ? err.message : String(err) };

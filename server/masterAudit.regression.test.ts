@@ -1247,5 +1247,279 @@ test('F-005: CoarenaAdapter isolates discovered model capabilities across differ
   assert.equal(unknownEndpointCaps.vision, 'unknown');
 });
 
+test('M-001: hashSessionToken produces full 256-bit SHA-256 hex distinct from legacy 64-bit hash and sessions repo supports dual-lookup', async () => {
+  const { hashSessionToken, legacySessionTokenHash } = await import('./security');
+  const { createRepositories } = await import('./db/repositories');
+  const repos = createRepositories(asyncDb);
+
+  const rawToken = `tok_${crypto.randomBytes(24).toString('hex')}`;
+  const fullHash = hashSessionToken(rawToken);
+  const legacyHash = legacySessionTokenHash(rawToken);
+  assert.equal(fullHash.length, 64);
+  assert.equal(legacyHash.length, 16);
+  assert.ok(fullHash.startsWith(legacyHash));
+
+  const userId = `usr_sess_${crypto.randomUUID().slice(0, 8)}`;
+  await asyncDb.run(
+    `INSERT INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, ?, ?, 'en', 'dark')`,
+    userId,
+    `${userId}@example.com`,
+    'Session Test',
+    'hash'
+  );
+
+  // New session stored with full 256-bit hash
+  const issuedToken = await repos.sessions.createHashed(userId, 1);
+  const storedRow = await asyncDb.get<{ token: string }>('SELECT token FROM sessions WHERE user_id = ?', userId);
+  assert.equal(storedRow?.token, hashSessionToken(issuedToken));
+  assert.equal(storedRow?.token.length, 64);
+  const found = await repos.sessions.findUserByRawToken(issuedToken);
+  assert.equal(found?.id, userId);
+
+  // Legacy 16-hex session remains seamlessly valid via dual-lookup and deletable
+  const legacyRaw = `tok_leg_${crypto.randomBytes(24).toString('hex')}`;
+  await asyncDb.run(
+    `INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)`,
+    legacySessionTokenHash(legacyRaw),
+    userId,
+    new Date(Date.now() + 3600_000).toISOString()
+  );
+  const foundLegacy = await repos.sessions.findUserByRawToken(legacyRaw);
+  assert.equal(foundLegacy?.id, userId);
+  await repos.sessions.deleteByRawToken(legacyRaw);
+  assert.equal(await repos.sessions.findUserByRawToken(legacyRaw), null);
+});
+
+test('M-002: safeOutboundFetch preserves multipart/form-data Content-Type boundary on FormData payloads', async () => {
+  const { safeOutboundFetch } = await import('./security');
+
+  let receivedContentType = '';
+  let receivedBody = '';
+
+  const form = new FormData();
+  form.append('manifest', JSON.stringify({ '/index.html': 'abc123' }));
+  form.append('branch', 'production');
+
+  const resp = await safeOutboundFetch(
+    'https://api.cloudflare.com/client/v4/accounts/acc1/pages/projects/p1/deployments',
+    { method: 'POST', body: form },
+    {
+      timeoutMs: 5000,
+      lookupFn: async () => [{ address: '104.19.192.29', family: 4 }],
+      transportFn: async (req) => {
+        receivedContentType = req.headers['content-type'] || req.headers['Content-Type'] || '';
+        receivedBody = req.body ? req.body.toString('utf8') : '';
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    }
+  );
+  assert.equal(resp.status, 200);
+  assert.match(receivedContentType, /^multipart\/form-data;\s*boundary=/i);
+  assert.ok(receivedBody.includes('name="manifest"'));
+  assert.ok(receivedBody.includes('production'));
+});
+
+test('M-003: SQL lexer and tenant validator block SQLite bracket identifiers, subquery comma-joins, USING/LIKE/INHERITS, XML schema leaks, and pg_* catalogs', async () => {
+  const { validateSqlSchemaSafe } = await import('./security');
+  const { validateTenantQuerySql } = await import('./db/postgres');
+
+  // SQLite bracket-quoted identifier bypass
+  const bracketCheck = validateSqlSchemaSafe(`SELECT [load_extension]('/tmp/evil.so');`);
+  assert.equal(bracketCheck.safe, false);
+
+  // PostgreSQL tenant query guard bypass vectors
+  const forbiddenQueries = [
+    `SELECT * FROM (SELECT 1) a, users;`,
+    `DELETE FROM items USING users WHERE items.id = users.id;`,
+    `CREATE TABLE shadow_copy (LIKE users);`,
+    `CREATE TABLE shadow_child () INHERITS (users);`,
+    `SELECT table_to_xml_and_xmlschema('public.users', true, false, '');`,
+    `SELECT query_to_xmlschema('SELECT 1', true, false, '');`,
+    `SELECT * FROM pg_shadow;`,
+    `SELECT * FROM pg_roles;`,
+  ];
+  for (const sql of forbiddenQueries) {
+    const res = validateTenantQuerySql(sql, 'proj_test_1');
+    assert.equal(res.safe, false, `Expected tenant SQL guard to block: ${sql}`);
+  }
+
+  // Legitimate tenant queries remain permitted
+  const okRes = validateTenantQuerySql(`SELECT t.id, t.title FROM (SELECT id, title FROM tasks) t WHERE t.id = $1;`, 'proj_test_1');
+  assert.equal(okRes.safe, true, `Legitimate tenant query should pass: ${okRes.reason ?? ''}`);
+});
+
+test('M-004: buildPgPoolConfig strips sslmode query params from connectionString so validated SSL options cannot be downgraded', async () => {
+  const { buildPgPoolConfig } = await import('./db/client');
+  const { parsePostgresConfig } = await import('./db/postgres');
+  const parsed = parsePostgresConfig({
+    DATABASE_URL: 'postgres://user:pass@db.example.com:5432/app?sslmode=disable&application_name=carmen',
+    PGSSLMODE: 'verify-full',
+  });
+  assert.ok(parsed);
+  const poolCfg = buildPgPoolConfig(parsed);
+  assert.ok(typeof poolCfg.connectionString === 'string');
+  assert.equal(poolCfg.connectionString.includes('sslmode='), false, 'sslmode must be stripped from connectionString');
+  assert.equal(poolCfg.connectionString.includes('application_name=carmen'), true, 'non-SSL query params must be preserved');
+  assert.deepEqual(poolCfg.ssl, { rejectUnauthorized: true });
+});
+
+test('M-005: translateSqliteToPostgres handles E-escape strings, dollar-quoted strings, RETURNING + INSERT OR IGNORE, and CTE-prefixed INSERT OR IGNORE', () => {
+  const eSql = translateSqliteToPostgres(`SELECT E'it\\'s a ? literal', ? AS param_one`);
+  assert.equal(eSql, `SELECT E'it\\'s a ? literal', $1 AS param_one`);
+
+  const dollarSql = translateSqliteToPostgres(`SELECT $tag$what?$tag$, ? AS param_one`);
+  assert.equal(dollarSql, `SELECT $tag$what?$tag$, $1 AS param_one`);
+
+  const retSql = translateSqliteToPostgres(`INSERT OR IGNORE INTO items (id, name) VALUES (?, ?) RETURNING id`);
+  assert.equal(retSql, `INSERT INTO items (id, name) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING id`);
+
+  const cteSql = translateSqliteToPostgres(`WITH src AS (SELECT ? AS id) INSERT OR IGNORE INTO items (id) SELECT id FROM src`);
+  assert.equal(cteSql, `WITH src AS (SELECT $1 AS id) INSERT INTO items (id) SELECT id FROM src ON CONFLICT DO NOTHING`);
+});
+
+test('M-006: GeminiAdapter merges consecutive tool (user) and user turns to prevent Gemini API HTTP 400 alternation errors', async () => {
+  const { GeminiAdapter } = await import('./providers/gemini');
+  let capturedContents: Array<{ role: string; parts: unknown[] }> = [];
+
+  const adapter = new GeminiAdapter({
+    clientFactory: () =>
+      ({
+        models: {
+          generateContentStream: async (params: { contents: Array<{ role: string; parts: unknown[] }> }) => {
+            capturedContents = params.contents;
+            return (async function* () {
+              yield { text: 'Merged ok', usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } };
+            })();
+          },
+        },
+      }) as never,
+  });
+
+  const chunks: string[] = [];
+  for await (const chunk of adapter.chatStream({
+    config: {
+      providerKeyId: 'k_gem_merge',
+      provider: 'gemini',
+      label: 'Gemini',
+      apiKey: 'AIza-test-key',
+      tierDeclared: 'free',
+    },
+    modelId: 'gemini-2.5-flash',
+    systemPrompt: 'You are CARMEN.',
+    messages: [
+      { role: 'user', content: 'Build app' },
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: 'tc1', name: 'read_file', arguments: { path: 'index.html' } }],
+      },
+      { role: 'tool', toolCallId: 'tc1', toolName: 'read_file', content: '<html></html>' },
+      { role: 'user', content: 'Verification gate reminder: also check CSS.' },
+    ],
+  })) {
+    if (chunk.type === 'text_delta') chunks.push(chunk.text);
+  }
+
+  assert.equal(chunks.join(''), 'Merged ok');
+  assert.equal(capturedContents.length, 3, 'Adjacent tool (user) and user messages must merge into one user turn');
+  assert.deepEqual(
+    capturedContents.map((c) => c.role),
+    ['user', 'model', 'user']
+  );
+  assert.equal(capturedContents[2].parts.length, 2, 'Merged user turn must contain both functionResponse and text parts');
+});
+
+test('M-007: workflowEngine resume resets failed tasks to pending and rollback updates stateMachine.status to rolled_back', async () => {
+  const {
+    createEngineeringWorkflowAsync,
+    resumeEngineeringWorkflowAsync,
+    rollbackEngineeringWorkflowAsync,
+  } = await import('./agent/workflowEngine');
+
+  const userId = `usr_wf_${crypto.randomUUID().slice(0, 8)}`;
+  const projId = `prj_wf_${crypto.randomUUID().slice(0, 8)}`;
+  const verId = `ver_wf_${crypto.randomUUID().slice(0, 8)}`;
+  await asyncDb.run(
+    `INSERT INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, ?, ?, 'en', 'dark')`,
+    userId,
+    `${userId}@example.com`,
+    'WF Test',
+    'hash'
+  );
+  await asyncDb.run(
+    `INSERT INTO projects (id, user_id, name, type, stack, apk_config_json) VALUES (?, ?, 'WF Project', 'web', 'vite-react', '{}')`,
+    projId,
+    userId
+  );
+  await asyncDb.run(
+    `INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, 'index.html', '<h1>v1</h1>', 'h1')`,
+    crypto.randomUUID(),
+    projId
+  );
+  await asyncDb.run(
+    `INSERT INTO project_versions (id, project_id, label, snapshot_json) VALUES (?, ?, 'checkpoint', ?)`,
+    verId,
+    projId,
+    JSON.stringify({ 'index.html': '<h1>v1</h1>' })
+  );
+
+  const created = await createEngineeringWorkflowAsync({
+    projectId: projId,
+    prompt: 'Build a small dashboard widget with responsive table layout',
+    checkpointVersionId: verId,
+  });
+  assert.ok(created.tasks.length > 0);
+
+  await asyncDb.run(`UPDATE project_workflows SET status = 'failed' WHERE id = ?`, created.id);
+  await asyncDb.run(
+    `UPDATE project_workflow_tasks SET status = 'failed', error_message = 'transient error' WHERE id = ?`,
+    created.tasks[0].id
+  );
+
+  const resumed = await resumeEngineeringWorkflowAsync(projId, created.id);
+  assert.ok(resumed);
+  assert.equal(resumed.status, 'running');
+  const task0AfterResume = resumed.tasks.find((t) => t.id === created.tasks[0].id);
+  assert.equal(task0AfterResume?.status, 'pending', 'Failed task must be reset to pending on resume');
+
+  const rb = await rollbackEngineeringWorkflowAsync({
+    projectId: projId,
+    workflowId: created.id,
+    hydrateSnapshot: async () => ({ 'index.html': '<h1>v1</h1>' }),
+    restoreSnapshot: async () => {},
+  });
+  assert.ok(rb);
+  assert.equal(rb.workflow.status, 'rolled_back');
+  assert.equal(rb.workflow.stateMachine?.status, 'rolled_back');
+});
+
+test('M-008: formatDateTime normalizes SQLite UTC timestamps without shifting by local timezone', async () => {
+  const { formatDateTime } = await import('../src/i18n');
+  const nowUtc = new Date(Date.now() - 120_000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const sqliteUtc = `${nowUtc.getUTCFullYear()}-${pad(nowUtc.getUTCMonth() + 1)}-${pad(nowUtc.getUTCDate())} ${pad(nowUtc.getUTCHours())}:${pad(nowUtc.getUTCMinutes())}:${pad(nowUtc.getUTCSeconds())}`;
+  const formattedEn = formatDateTime(sqliteUtc, 'en');
+  assert.match(formattedEn, /minute|Just now/i, `Expected relative minute formatting for recent SQLite UTC string, got: ${formattedEn}`);
+});
+
+test('M-009: MCP HTTP/SSE response parser handles multi-line SSE data frames and skips trailing notifications', async () => {
+  const { parseRpcFromHttpBody } = await import('./mcp/client');
+  const sseBody = [
+    'event: message',
+    'data: {"jsonrpc":"2.0",',
+    'data: "id":42,"result":{"tools":[]}}',
+    '',
+    'event: message',
+    'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}',
+    '',
+  ].join('\n');
+  const parsed = parseRpcFromHttpBody(sseBody, 'text/event-stream', 42);
+  assert.equal(parsed.id, 42);
+  assert.deepEqual(parsed.result, { tools: [] });
+});
+
 
 

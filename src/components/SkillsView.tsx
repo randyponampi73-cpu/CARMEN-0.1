@@ -1120,13 +1120,24 @@ export function SkillsView({ locale }: SkillsViewProps) {
                 )}
                 <button
                   type="button"
+                  disabled={savingMd || inspectLoading}
                   onClick={() => setInspectOpen(false)}
-                  className="h-7 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] text-[12px] text-[var(--text)] cursor-pointer"
+                  className="h-7 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] text-[12px] text-[var(--text)] disabled:opacity-50 cursor-pointer"
                 >
                   {t.close}
                 </button>
               </div>
             </div>
+
+            {error && (
+              <div
+                role="alert"
+                className="rounded-[6px] border border-[var(--error)] bg-[var(--surface-2)] px-3 py-2 text-[12px] text-[var(--error-text)] flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.6} />
+                <span>{error}</span>
+              </div>
+            )}
 
             {/* Deterministic Quality, Provenance, Frameworks & Relations */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[12px] rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)]/60 p-3">
@@ -1304,6 +1315,16 @@ export function SkillsView({ locale }: SkillsViewProps) {
               </h2>
               <p className="text-[13px] text-[var(--text-muted)]">{t.skillsPermissionModalBody}</p>
             </div>
+
+            {error && (
+              <div
+                role="alert"
+                className="rounded-[6px] border border-[var(--error)] bg-[var(--surface-2)] px-3 py-2 text-[12px] text-[var(--error-text)] flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.6} />
+                <span>{error}</span>
+              </div>
+            )}
 
             <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 font-mono text-[12px] text-[var(--text)]">
               /{permModalSkill.slug} ({permModalSkill.trustLevel})

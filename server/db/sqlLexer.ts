@@ -236,6 +236,34 @@ export function tokenizeSqlForValidation(rawSql: string): SqlLexResult {
       continue;
     }
 
+    // 8b. SQLite bracket-quoted identifier ([...])
+    if (ch === '[') {
+      const start = i;
+      i += 1;
+      let value = '';
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === ']') {
+          i += 1;
+          closed = true;
+          break;
+        }
+        value += sql[i];
+        i += 1;
+      }
+      if (!closed) {
+        return { ok: false, error: 'Bracket identifier SQL ([...]) tidak ditutup.' };
+      }
+      tokens.push({
+        type: 'quoted_ident',
+        value,
+        upper: value.toUpperCase(),
+        lower: value.toLowerCase(),
+        position: start,
+      });
+      continue;
+    }
+
     // 9. Dollar-quoted string ($tag$...$tag$)
     if (ch === '$') {
       const tag = matchDollarTag(sql, i);

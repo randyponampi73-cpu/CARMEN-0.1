@@ -53,12 +53,13 @@ export function DatabasePane({ projectId, locale, reloadKey }: DatabasePaneProps
   }, [loadTables, reloadKey]);
 
   const active = tables.find((tbl) => tbl.name === selectedTable) ?? tables[0] ?? null;
+  const dbEngineLabel = isolation?.engine === 'postgres-tenant-schema' ? 'PostgreSQL' : 'SQLite';
 
   return (
     <div className="h-full flex flex-col sm:flex-row bg-[var(--bg)] min-w-0">
       <aside className="w-full sm:w-[190px] max-h-36 sm:max-h-none border-b sm:border-b-0 sm:border-r border-[var(--border)] bg-[var(--surface)] flex flex-col shrink-0">
         <div className="h-9 px-3 border-b border-[var(--border)] flex items-center justify-between">
-          <span className="text-[12px] font-medium text-[var(--text-muted)]">SQLite</span>
+          <span className="text-[12px] font-medium text-[var(--text-muted)]">{dbEngineLabel}</span>
           <button
             type="button"
             onClick={() => void loadTables()}
@@ -102,7 +103,7 @@ export function DatabasePane({ projectId, locale, reloadKey }: DatabasePaneProps
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         <div className="h-9 px-3 border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-2 text-[12px] shrink-0">
           <span className="font-mono text-[var(--text)] truncate">
-            {active ? `${active.name} (${active.rowCount} ${t.dbRows})` : 'SQLite Inspector'}
+            {active ? `${active.name} (${active.rowCount} ${t.dbRows})` : `${dbEngineLabel} Inspector`}
           </span>
           <div className="flex items-center gap-2 shrink-0">
             {isolation?.tenantSchema && (

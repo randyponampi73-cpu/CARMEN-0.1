@@ -507,10 +507,48 @@ export async function executeTool(
     };
   }
 
+  const checkProjectPathLockedAsync = async (targetPath: string): Promise<string | null> => {
+    const row = await asyncDb.get<{ locked_paths_json?: unknown }>(
+      'SELECT locked_paths_json FROM projects WHERE id = ?',
+      projectId
+    );
+    const raw = row?.locked_paths_json;
+    let locked: string[] = [];
+    if (Array.isArray(raw)) {
+      locked = raw.filter((v): v is string => typeof v === 'string');
+    } else if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          locked = parsed.filter((v): v is string => typeof v === 'string');
+        }
+      } catch {
+        locked = [];
+      }
+    }
+    for (const lp of locked) {
+      const clean = lp.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
+      if (!clean) continue;
+      if (targetPath === clean || targetPath.startsWith(`${clean}/`)) {
+        return clean;
+      }
+    }
+    return null;
+  };
+
   if (name === 'create_directory') {
     const norm = normalizeProjectPath(String(safeArgs.path || '').replace(/\/+$/, ''));
     if (!norm) {
       return { ok: false, target: String(safeArgs.path || ''), result: 'Path direktori tidak valid.', mutated: false };
+    }
+    const matchedLock = await checkProjectPathLockedAsync(norm);
+    if (matchedLock) {
+      return {
+        ok: false,
+        target: norm,
+        result: `FILE_LOCKED: Path "${norm}" dilindungi oleh kunci pengguna ("${matchedLock}") dan tidak boleh dimodifikasi oleh AI.`,
+        mutated: false,
+      };
     }
     const keepPath = `${norm}/.gitkeep`;
     const existing = await asyncDb.get<{ id: string }>(
@@ -559,35 +597,6 @@ export async function executeTool(
       mutated: false,
     };
   }
-
-  const checkProjectPathLockedAsync = async (targetPath: string): Promise<string | null> => {
-    const row = await asyncDb.get<{ locked_paths_json?: unknown }>(
-      'SELECT locked_paths_json FROM projects WHERE id = ?',
-      projectId
-    );
-    const raw = row?.locked_paths_json;
-    let locked: string[] = [];
-    if (Array.isArray(raw)) {
-      locked = raw.filter((v): v is string => typeof v === 'string');
-    } else if (typeof raw === 'string' && raw.trim()) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          locked = parsed.filter((v): v is string => typeof v === 'string');
-        }
-      } catch {
-        locked = [];
-      }
-    }
-    for (const lp of locked) {
-      const clean = lp.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
-      if (!clean) continue;
-      if (targetPath === clean || targetPath.startsWith(`${clean}/`)) {
-        return clean;
-      }
-    }
-    return null;
-  };
 
   if (name === 'write_file') {
     const norm = normalizeProjectPath(String(safeArgs.path || ''));
@@ -1080,6 +1089,7 @@ export async function executeTool(
       routePath,
       captureScreenshot,
       activeSecrets,
+      signal,
     });
     const formatted = formatBrowserVerificationReportForAgent(report);
     return {
@@ -1974,8 +1984,8 @@ export function compactLoopMessages(messages: AdapterMessage[], maxContentChars 
     if (removeCount < 1) break;
     cloned.splice(1, removeCount);
     droppedCount += removeCount;
-    // Never leave an orphan tool result at the head
-    while (cloned.length > 3 && cloned[1].role === 'tool') {
+    // Never leave an orphan tool result at index 1 even when cloned.length hits 3
+    while (cloned.length > 2 && cloned[1]?.role === 'tool') {
       cloned.splice(1, 1);
       droppedCount += 1;
     }

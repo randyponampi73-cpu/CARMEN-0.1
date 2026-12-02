@@ -92,6 +92,9 @@ export async function startRegistryEgressProxy(options?: {
   server.on('connect', (req, clientSocket, head) => {
     openSockets.add(clientSocket);
     clientSocket.once('close', () => openSockets.delete(clientSocket));
+    clientSocket.on('error', () => {
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    });
 
     const authority = String(req.url || '').trim();
     const lastColon = authority.lastIndexOf(':');

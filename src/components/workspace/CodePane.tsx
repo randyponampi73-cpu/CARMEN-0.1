@@ -401,7 +401,7 @@ export function CodePane({
   }, [files, drafts, searchQuery]);
 
   async function handleGlobalReplace() {
-    const q = searchQuery;
+    const q = searchQuery.trim();
     if (!q || replacingAll) return;
     setReplacingAll(true);
     setActionError(null);
@@ -424,6 +424,8 @@ export function CodePane({
           await onSaveFile(file.path, replaced);
           setDrafts((prev) => {
             if (!(file.path in prev)) return prev;
+            // Preserve newer edits typed while save was in flight
+            if (prev[file.path] !== current && prev[file.path] !== replaced) return prev;
             const next = { ...prev };
             delete next[file.path];
             return next;
@@ -492,15 +494,18 @@ export function CodePane({
 
   const handleSave = useCallback(async () => {
     if (!currentFile || saving) return;
-    const contentToSave = drafts[currentFile.path];
+    const savedPath = currentFile.path;
+    const contentToSave = drafts[savedPath];
     if (contentToSave === undefined || contentToSave === currentFile.content) return;
     setActionError(null);
     setSaving(true);
     try {
-      await onSaveFile(currentFile.path, contentToSave);
+      await onSaveFile(savedPath, contentToSave);
       setDrafts((prev) => {
+        // Only clear draft if no newer keystrokes arrived while save was in flight
+        if (!(savedPath in prev) || prev[savedPath] !== contentToSave) return prev;
         const next = { ...prev };
-        delete next[currentFile.path];
+        delete next[savedPath];
         return next;
       });
     } catch (err) {
@@ -555,11 +560,15 @@ export function CodePane({
         await onDeleteFile(sourcePath);
       }
       setOpenTabs((prev) => prev.map((p) => (p === sourcePath ? target : p)));
-      if (activePath === sourcePath) setActivePath(target);
+      if (effectiveActivePath === sourcePath) setActivePath(target);
       setDrafts((prev) => {
         if (!(sourcePath in prev)) return prev;
         const next = { ...prev };
+        const latestDraft = prev[sourcePath];
         delete next[sourcePath];
+        if (latestDraft !== content) {
+          next[target] = latestDraft;
+        }
         return next;
       });
     } catch (err) {
@@ -588,9 +597,39 @@ export function CodePane({
         const nestedFiles = files.filter(
           (f) => f.path.startsWith(`${deleteTarget.path}/`) && f.path !== 'index.html'
         );
+        const deletedPaths = new Set<string>();
         for (const nf of nestedFiles) {
           await onDeleteFile(nf.path);
-          closeTab(nf.path, { force: true });
+          deletedPaths.add(nf.path);
+        }
+        if (deletedPaths.size > 0) {
+          const remainingTabs = effectiveOpenTabs.filter((p) => !deletedPaths.has(p));
+          setOpenTabs(remainingTabs);
+          setAllTabsClosed(remainingTabs.length === 0);
+          if (deletedPaths.has(effectiveActivePath)) {
+            setActivePath(remainingTabs[0] || '');
+          }
+          setDrafts((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const p of deletedPaths) {
+              if (p in next) {
+                delete next[p];
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+          for (const p of deletedPaths) {
+            try {
+              const model = monaco.editor.getModel(monaco.Uri.parse(p));
+              if (model && !model.isDisposed()) {
+                model.dispose();
+              }
+            } catch {
+              // Ignore URI/model disposal edge cases
+            }
+          }
         }
       }
       setDeleteTarget(null);
@@ -686,7 +725,12 @@ export function CodePane({
               }
               onContextMenu={(e) => {
                 e.preventDefault();
-                setContextMenu({ x: e.clientX, y: e.clientY, path: node.path, type: 'folder' });
+                setContextMenu({
+                  x: Math.max(8, Math.min(e.clientX, window.innerWidth - 188)),
+                  y: Math.max(8, Math.min(e.clientY, window.innerHeight - 220)),
+                  path: node.path,
+                  type: 'folder',
+                });
               }}
               style={{ paddingLeft: `${paddingLeft}px` }}
               className="w-full h-7 pr-2 flex items-center gap-1.5 text-[13px] text-left select-none cursor-pointer text-[var(--text)] hover:bg-[var(--surface-2)]"
@@ -708,7 +752,7 @@ export function CodePane({
         );
       }
 
-      const active = activePath === node.path;
+      const active = effectiveActivePath === node.path;
       const dirty = isDirty(node.path);
 
       if (renamingPath === node.path) {
@@ -753,7 +797,12 @@ export function CodePane({
           key={`file:${node.path}`}
           onContextMenu={(e) => {
             e.preventDefault();
-            setContextMenu({ x: e.clientX, y: e.clientY, path: node.path, type: 'file' });
+            setContextMenu({
+              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 188)),
+              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 220)),
+              path: node.path,
+              type: 'file',
+            });
           }}
           style={{ paddingLeft: `${paddingLeft + 16}px` }}
           className={`group w-full min-h-[36px] sm:min-h-0 sm:h-7 pr-1.5 flex items-center justify-between gap-1 text-[13px] select-none ${

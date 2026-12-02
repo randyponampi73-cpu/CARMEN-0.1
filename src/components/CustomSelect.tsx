@@ -117,6 +117,7 @@ export function CustomSelect({
     function onDocKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();
       }
@@ -178,6 +179,7 @@ export function CustomSelect({
       if (target) selectOption(target);
     } else if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       setOpen(false);
       triggerRef.current?.focus();
     }
@@ -194,7 +196,7 @@ export function CustomSelect({
     : undefined;
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className="relative" data-custom-select-open={open ? 'true' : undefined}>
       <button
         ref={triggerRef}
         id={id}

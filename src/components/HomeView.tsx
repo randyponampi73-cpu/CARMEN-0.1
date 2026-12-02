@@ -322,7 +322,7 @@ export function HomeView({
                   className="w-full resize-none bg-transparent px-3.5 sm:px-4 pt-3.5 pb-2 text-[16px] sm:text-[14px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-60"
                 />
 
-                {attachedImage && (
+                {canAttachImage && attachedImage && (
                   <div className="px-3.5 sm:px-4 pb-2 flex items-center gap-2.5 text-[12px] text-[var(--text-muted)]">
                     <img
                       src={attachedImage.previewUrl}

@@ -122,6 +122,8 @@ export function PreviewPane({
   const pendingCaptureReqIdRef = useRef<string | null>(null);
   const captureTimeoutRef = useRef<number | null>(null);
   const runCounterRef = useRef<number>(0);
+  const verifySeqRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
   const loadStartMsRef = useRef<number>(0);
   const readyNotifiedRef = useRef<boolean>(false);
 
@@ -151,7 +153,9 @@ export function PreviewPane({
   }, [onCaptureScreenshot]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       if (captureTimeoutRef.current !== null) {
         window.clearTimeout(captureTimeoutRef.current);
         captureTimeoutRef.current = null;
@@ -176,6 +180,13 @@ export function PreviewPane({
     const controller = new AbortController();
     const isStale = () => cancelled || runCounterRef.current !== runId;
 
+    // Clear stale screenshot capture / inspector / verify state on reload or project switch
+    pendingCaptureReqIdRef.current = null;
+    if (captureTimeoutRef.current !== null) {
+      window.clearTimeout(captureTimeoutRef.current);
+      captureTimeoutRef.current = null;
+    }
+
     if (isEmptyApp) {
       queueMicrotask(() => {
         if (isStale()) return;
@@ -185,6 +196,9 @@ export function PreviewPane({
         setErrorStatusCode(null);
         setIframeLoaded(false);
         setLocalInstallMeta(null);
+        setCapturingScreenshot(false);
+        setSelectedElement(null);
+        setInspectMode(false);
         readyNotifiedRef.current = false;
       });
       return () => {
@@ -201,6 +215,9 @@ export function PreviewPane({
         setIframeError(null);
         setErrorStatusCode(null);
         setIframeLoaded(false);
+        setCapturingScreenshot(false);
+        setSelectedElement(null);
+        setInspectMode(false);
         readyNotifiedRef.current = false;
       });
       return () => {
@@ -225,6 +242,9 @@ export function PreviewPane({
       setErrorStatusCode(null);
       setIframeLoaded(false);
       setLocalInstallMeta(null);
+      setCapturingScreenshot(false);
+      setSelectedElement(null);
+      setInspectMode(false);
     });
 
     const fetchCredentials = resolvePreviewFetchCredentials(normalizedOrigin, window.location.origin);
@@ -424,6 +444,8 @@ export function PreviewPane({
 
     const timer = window.setTimeout(() => {
       setStage('error');
+      setSrcDocHtml(null);
+      setIframeLoaded(false);
       setIframeError((prev) => prev || timeoutMessage);
       logPreviewDiagnostic({
         projectId,
@@ -905,14 +927,31 @@ export function PreviewPane({
     );
   }
 
+  useEffect(() => {
+    const seq = ++verifySeqRef.current;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || verifySeqRef.current !== seq) return;
+      setVerifyReport(null);
+      setVerifyError(null);
+      setVerifyingBrowser(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId]);
+
   async function handleVerifyBrowser() {
     if (verifyingBrowser || isEmptyApp) return;
+    const seq = ++verifySeqRef.current;
     setVerifyingBrowser(true);
     setVerifyError(null);
     try {
       const res = await api.verifyProjectBrowser(projectId, { routePath: '/' });
+      if (!isMountedRef.current || verifySeqRef.current !== seq) return;
       setVerifyReport(res.report);
     } catch (err) {
+      if (!isMountedRef.current || verifySeqRef.current !== seq) return;
       setVerifyError(
         err instanceof Error
           ? err.message
@@ -921,7 +960,9 @@ export function PreviewPane({
             : 'Browser verification failed.'
       );
     } finally {
-      setVerifyingBrowser(false);
+      if (isMountedRef.current && verifySeqRef.current === seq) {
+        setVerifyingBrowser(false);
+      }
     }
   }
 
@@ -980,6 +1021,7 @@ export function PreviewPane({
             <button
               type="button"
               disabled={verifyingBrowser}
+              aria-label={locale === 'id' ? 'Uji Browser' : 'Verify App'}
               onClick={() => void handleVerifyBrowser()}
               title={
                 locale === 'id'
@@ -1264,6 +1306,7 @@ export function PreviewPane({
           <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
             <input
               type="text"
+              aria-label={locale === 'id' ? 'Teks elemen' : 'Element text'}
               value={editTextDraft}
               onChange={(e) => setEditTextDraft(e.target.value)}
               placeholder={locale === 'id' ? 'Teks elemen...' : 'Element text...'}
@@ -1271,6 +1314,7 @@ export function PreviewPane({
             />
             <input
               type="text"
+              aria-label={locale === 'id' ? 'Kelas CSS / Tailwind' : 'CSS / Tailwind classes'}
               value={editClassDraft}
               onChange={(e) => setEditClassDraft(e.target.value)}
               placeholder="className / Tailwind classes..."

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { BuildLogEntry, DeploymentRecord, DeploymentTarget, ProjectType, UserProfile } from '../../src/types';
-import { sha256 } from '../security';
+import { hashSessionToken, legacySessionTokenHash, sha256 } from '../security';
 import type { AsyncDbClient } from './client';
 import { isUniqueConstraintError, parseJsonColumn, toBooleanFlag, toIsoTimestamp } from './dialect';
 
@@ -114,7 +114,7 @@ export function createRepositories(client: AsyncDbClient) {
     sessions: {
       async createHashed(userId: string, ttlDays = 30): Promise<string> {
         const rawToken = crypto.randomBytes(32).toString('hex');
-        const tokenHash = sha256(rawToken);
+        const tokenHash = hashSessionToken(rawToken);
         const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000).toISOString();
         await client.run(
           'INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)',
@@ -126,11 +126,16 @@ export function createRepositories(client: AsyncDbClient) {
       },
 
       async findUserByRawToken(rawToken: string): Promise<UserProfile | null> {
-        const tokenHash = sha256(rawToken);
-        const sess = await client.get<{ user_id: string; expires_at: unknown }>(
+        let sess = await client.get<{ user_id: string; expires_at: unknown }>(
           'SELECT user_id, expires_at FROM sessions WHERE token = ?',
-          tokenHash
+          hashSessionToken(rawToken)
         );
+        if (!sess) {
+          sess = await client.get<{ user_id: string; expires_at: unknown }>(
+            'SELECT user_id, expires_at FROM sessions WHERE token = ?',
+            legacySessionTokenHash(rawToken)
+          );
+        }
         if (!sess) return null;
         if (new Date(toIsoTimestamp(sess.expires_at)).getTime() < Date.now()) return null;
         const userRow = await client.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', sess.user_id);
@@ -138,8 +143,10 @@ export function createRepositories(client: AsyncDbClient) {
       },
 
       async deleteByRawToken(rawToken: string): Promise<number> {
-        const res = await client.run('DELETE FROM sessions WHERE token = ?', sha256(rawToken));
-        return res.changes;
+        const res = await client.run('DELETE FROM sessions WHERE token = ?', hashSessionToken(rawToken));
+        if (res.changes > 0) return res.changes;
+        const legacyRes = await client.run('DELETE FROM sessions WHERE token = ?', legacySessionTokenHash(rawToken));
+        return legacyRes.changes;
       },
 
       async cleanupExpired(): Promise<number> {

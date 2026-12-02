@@ -756,6 +756,7 @@ export interface LocalOnlyKey {
   authHeader?: string;
   chatPath?: string;
   customModels?: string[];
+  extraHeaders?: Record<string, string>;
   supportsTools?: TriState;
   supportsVision?: TriState;
   ollamaOptions?: import('../types').OllamaModelOptions;
@@ -788,16 +789,23 @@ function sanitizeLocalOnlyKeyList(raw: unknown): LocalOnlyKey[] {
   );
 }
 
-function readAndPurgeLegacyLocalStorageKeys(): LocalOnlyKey[] {
+function readLegacyLocalStorageKeys(): LocalOnlyKey[] {
   try {
     if (typeof localStorage === 'undefined') return [];
     const raw = localStorage.getItem(LEGACY_LOCAL_KEYS_STORAGE);
     if (!raw) return [];
-    const parsed = sanitizeLocalOnlyKeyList(JSON.parse(raw));
-    localStorage.removeItem(LEGACY_LOCAL_KEYS_STORAGE);
-    return parsed;
+    return sanitizeLocalOnlyKeyList(JSON.parse(raw));
   } catch {
     return [];
+  }
+}
+
+function purgeLegacyLocalStorageKeys(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(LEGACY_LOCAL_KEYS_STORAGE);
+  } catch {
+    // Non-fatal storage cleanup failure
   }
 }
 
@@ -849,9 +857,10 @@ export async function hydrateLocalOnlyKeys(scopeOverride?: string | null): Promi
   if (localKeysHydrationPromise) return localKeysHydrationPromise;
 
   const targetScope = activeLocalVaultScopeId;
-  localKeysHydrationPromise = (async () => {
+  let hydrationTask: Promise<LocalOnlyKey[]> | null = null;
+  hydrationTask = (async () => {
     try {
-      const legacyItems = readAndPurgeLegacyLocalStorageKeys();
+      const legacyItems = readLegacyLocalStorageKeys();
       const { items, supported } = await readEncryptedVaultItems<LocalOnlyKey>(targetScope);
       if (targetScope !== activeLocalVaultScopeId) {
         return localKeysMemoryCache.slice();
@@ -874,20 +883,33 @@ export async function hydrateLocalOnlyKeys(scopeOverride?: string | null): Promi
       localKeysMemoryCache = merged;
       localKeysHydrated = true;
 
-      if (supported && legacyItems.length > 0) {
-        await writeEncryptedVaultItems(merged, targetScope);
+      if (legacyItems.length > 0) {
+        if (supported) {
+          const { persisted } = await writeEncryptedVaultItems(merged, targetScope);
+          if (persisted && targetScope === activeLocalVaultScopeId) {
+            purgeLegacyLocalStorageKeys();
+          }
+        } else {
+          // Always purge plaintext legacy keys if browser vault is unavailable
+          purgeLegacyLocalStorageKeys();
+        }
       }
-      return merged.slice();
+      return targetScope === activeLocalVaultScopeId ? merged.slice() : localKeysMemoryCache.slice();
     } catch {
-      localKeysVaultPersistent = false;
-      localKeysHydrated = true;
+      if (targetScope === activeLocalVaultScopeId) {
+        localKeysVaultPersistent = false;
+        localKeysHydrated = true;
+      }
       return localKeysMemoryCache.slice();
     } finally {
-      localKeysHydrationPromise = null;
+      if (localKeysHydrationPromise === hydrationTask) {
+        localKeysHydrationPromise = null;
+      }
     }
   })();
 
-  return localKeysHydrationPromise;
+  localKeysHydrationPromise = hydrationTask;
+  return hydrationTask;
 }
 
 export function loadLocalOnlyKeys(): LocalOnlyKey[] {
@@ -900,10 +922,16 @@ function enqueueLocalKeyMutation(
   const run = async (): Promise<LocalOnlyPersistResult> => {
     const targetScope = activeLocalVaultScopeId;
     await hydrateLocalOnlyKeys();
+    if (targetScope !== activeLocalVaultScopeId) {
+      return { persisted: false, ephemeralOnly: true };
+    }
     const previous = localKeysMemoryCache.slice();
     const next = computeNext(previous);
 
     if (!isEncryptedIndexedDbVaultSupported()) {
+      if (targetScope !== activeLocalVaultScopeId) {
+        return { persisted: false, ephemeralOnly: true };
+      }
       localKeysMemoryCache = next.slice();
       localKeysHydrated = true;
       localKeysVaultPersistent = false;
@@ -912,6 +940,9 @@ function enqueueLocalKeyMutation(
 
     try {
       const { persisted } = await writeEncryptedVaultItems(next, targetScope);
+      if (targetScope !== activeLocalVaultScopeId) {
+        return { persisted, ephemeralOnly: !persisted };
+      }
       if (!persisted) {
         localKeysMemoryCache = next.slice();
         localKeysHydrated = true;
@@ -923,8 +954,10 @@ function enqueueLocalKeyMutation(
       localKeysVaultPersistent = true;
       return { persisted: true, ephemeralOnly: false };
     } catch (err) {
-      localKeysMemoryCache = previous;
-      localKeysVaultPersistent = false;
+      if (targetScope === activeLocalVaultScopeId) {
+        localKeysMemoryCache = previous;
+        localKeysVaultPersistent = false;
+      }
       const reason = err instanceof Error ? err.message : String(err);
       throw new Error(`Failed to store API key in encrypted IndexedDB vault: ${reason}`, { cause: err });
     }

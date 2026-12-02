@@ -292,7 +292,7 @@ export class AnthropicAdapter implements ProviderAdapter {
         const retryMs = parseRetryAfterMs(res.headers);
         const waitMs = retryMs !== null ? retryMs : Math.min(3_000, 400 * Math.pow(2, attempt - 1));
         if (waitMs <= 3_000) {
-          await res.text().catch(() => {});
+          await res.body?.cancel().catch(() => {});
           try {
             await sleepAbortable(waitMs, signal);
             continue;

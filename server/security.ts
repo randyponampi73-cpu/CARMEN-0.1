@@ -981,16 +981,25 @@ function normalizeHeadersToRecord(input?: HeadersInit): Record<string, string> {
   return out;
 }
 
-async function normalizeBodyToBuffer(body?: BodyInit | null): Promise<Buffer | null> {
-  if (body === undefined || body === null) return null;
-  if (typeof body === 'string') return Buffer.from(body, 'utf8');
-  if (Buffer.isBuffer(body)) return body;
-  if (body instanceof Uint8Array) return Buffer.from(body);
-  if (body instanceof ArrayBuffer) return Buffer.from(body);
-  if (body instanceof URLSearchParams) return Buffer.from(body.toString(), 'utf8');
-  // Fallback for Blob / ReadableStream
-  const ab = await new Response(body).arrayBuffer();
-  return Buffer.from(ab);
+async function normalizeBodyToBuffer(
+  body?: BodyInit | null
+): Promise<{ buffer: Buffer | null; inferredContentType?: string }> {
+  if (body === undefined || body === null) return { buffer: null };
+  if (typeof body === 'string') return { buffer: Buffer.from(body, 'utf8') };
+  if (Buffer.isBuffer(body)) return { buffer: body };
+  if (body instanceof Uint8Array) return { buffer: Buffer.from(body) };
+  if (body instanceof ArrayBuffer) return { buffer: Buffer.from(body) };
+  if (body instanceof URLSearchParams) {
+    return {
+      buffer: Buffer.from(body.toString(), 'utf8'),
+      inferredContentType: 'application/x-www-form-urlencoded;charset=UTF-8',
+    };
+  }
+  // Fallback for FormData / Blob / ReadableStream — preserve auto-generated multipart boundary Content-Type
+  const resp = new Response(body);
+  const inferredContentType = resp.headers.get('content-type') || undefined;
+  const ab = await resp.arrayBuffer();
+  return { buffer: Buffer.from(ab), inferredContentType };
 }
 
 /**
@@ -1223,7 +1232,14 @@ export async function safeOutboundFetch(
   let currentUrl = url;
   let currentMethod = (init.method || 'GET').toUpperCase();
   let currentHeaders = normalizeHeadersToRecord(init.headers);
-  let currentBody = await normalizeBodyToBuffer(init.body);
+  const normalizedBody = await normalizeBodyToBuffer(init.body);
+  let currentBody = normalizedBody.buffer;
+  if (
+    normalizedBody.inferredContentType &&
+    !Object.keys(currentHeaders).some((k) => k.toLowerCase() === 'content-type')
+  ) {
+    currentHeaders['content-type'] = normalizedBody.inferredContentType;
+  }
 
   const hasConnectTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
   const hasStreamIdleTimeout =
@@ -1675,6 +1691,21 @@ export function validateTenantWorkspacePath(
 
 export function sha256(content: string): string {
   return crypto.createHash('sha256').update(content, 'utf8').digest('hex').slice(0, 16);
+}
+
+/**
+ * Full 256-bit SHA-256 digest (64 hex chars) for session token storage.
+ */
+export function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+/**
+ * Legacy 64-bit truncated session token hash (16 hex chars) kept strictly for
+ * backwards-compatible read/logout transition of pre-existing sessions.
+ */
+export function legacySessionTokenHash(token: string): string {
+  return sha256(token);
 }
 
 /**

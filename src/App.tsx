@@ -229,10 +229,17 @@ export default function App() {
     []
   );
 
+  const keysReqSeqRef = useRef(0);
+  const projectsReqSeqRef = useRef(0);
+  const activityReqSeqRef = useRef(0);
+
   const loadKeysAndModels = useCallback(
     async (forceRefresh = false, profileOverride?: UserProfile) => {
+      const seq = ++keysReqSeqRef.current;
       const activeUserId = profileOverride?.id ?? userRef.current?.id ?? null;
       const localKeys = activeUserId ? await hydrateLocalOnlyKeys(activeUserId) : [];
+      if (keysReqSeqRef.current !== seq) return;
+      if (activeUserId && userRef.current && userRef.current.id !== activeUserId) return;
       const [keysRes, modelsRes, ephemeralResults] = await Promise.all([
         api.listKeys(),
         api.listModels(forceRefresh),
@@ -256,6 +263,8 @@ export default function App() {
             )
           : Promise.resolve([]),
       ]);
+      if (keysReqSeqRef.current !== seq) return;
+      if (activeUserId && userRef.current?.id !== activeUserId) return;
 
       const localKeyRecords: ProviderKeyRecord[] = localKeys.map((lk) => ({
         id: lk.id,
@@ -302,6 +311,8 @@ export default function App() {
               (lk.provider === 'ollama' ? 'http://localhost:11434' : 'http://localhost:1234');
             try {
               const directNames = await listBrowserLocalModels(localBase);
+              if (keysReqSeqRef.current !== seq) return;
+              if (activeUserId && userRef.current?.id !== activeUserId) return;
               if (directNames.length > 0) {
                 const today = new Date().toISOString().slice(0, 10);
                 const metaMap = new Map<string, Awaited<ReturnType<typeof showBrowserLocalModel>>>();
@@ -310,6 +321,8 @@ export default function App() {
                   const inspected = await Promise.all(
                     inspectIds.map((id) => showBrowserLocalModel(localBase, id))
                   );
+                  if (keysReqSeqRef.current !== seq) return;
+                  if (activeUserId && userRef.current?.id !== activeUserId) return;
                   inspectIds.forEach((id, mIdx) => {
                     if (inspected[mIdx]) metaMap.set(id, inspected[mIdx]);
                   });
@@ -364,6 +377,9 @@ export default function App() {
         }
       }
 
+      if (keysReqSeqRef.current !== seq) return;
+      if (activeUserId && userRef.current?.id !== activeUserId) return;
+
       setKeys([...localKeyRecords, ...keysRes.keys]);
       if (typeof keysRes.masterKeyConfigured === 'boolean') {
         setMasterKeyConfigured(keysRes.masterKeyConfigured);
@@ -389,25 +405,37 @@ export default function App() {
   );
 
   const loadProjects = useCallback(async () => {
+    const seq = ++projectsReqSeqRef.current;
+    const activeUserId = userRef.current?.id ?? null;
     setProjectsLoading(true);
     try {
       const res = await api.listProjects();
+      if (projectsReqSeqRef.current !== seq) return;
+      if (activeUserId && userRef.current?.id !== activeUserId) return;
       setProjects(res.projects);
     } finally {
-      setProjectsLoading(false);
+      if (projectsReqSeqRef.current === seq) {
+        setProjectsLoading(false);
+      }
     }
   }, []);
 
   const loadActivity = useCallback(async () => {
+    const seq = ++activityReqSeqRef.current;
+    const activeUserId = userRef.current?.id ?? null;
     setActivityLoading(true);
     try {
       const res = await api.getActivity();
+      if (activityReqSeqRef.current !== seq) return;
+      if (activeUserId && userRef.current?.id !== activeUserId) return;
       setRecentActivity(res.recentActivity || []);
       setActivityLog(res.activityLog || []);
     } catch {
       // Non-fatal dashboard feed refresh failure
     } finally {
-      setActivityLoading(false);
+      if (activityReqSeqRef.current === seq) {
+        setActivityLoading(false);
+      }
     }
   }, []);
 

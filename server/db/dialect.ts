@@ -16,7 +16,30 @@ export function translateSqliteToPostgres(sql: string): string {
   while (i < input.length) {
     const ch = input[i];
 
-    // 1) Single-quoted string literal ('...' with '' escapes)
+    // 1a) PostgreSQL C-style escape string literal (E'...' / e'...')
+    if ((ch === 'e' || ch === 'E') && input[i + 1] === "'" && (i === 0 || !/[A-Za-z0-9_$]/.test(input[i - 1]))) {
+      let end = i + 2;
+      while (end < input.length) {
+        if (input[end] === '\\' && end + 1 < input.length) {
+          end += 2;
+          continue;
+        }
+        if (input[end] === "'" && input[end + 1] === "'") {
+          end += 2;
+          continue;
+        }
+        if (input[end] === "'") {
+          end += 1;
+          break;
+        }
+        end += 1;
+      }
+      out += input.slice(i, end);
+      i = end;
+      continue;
+    }
+
+    // 1b) Single-quoted string literal ('...' with '' escapes)
     if (ch === "'") {
       let end = i + 1;
       while (end < input.length) {
@@ -33,6 +56,19 @@ export function translateSqliteToPostgres(sql: string): string {
       out += input.slice(i, end);
       i = end;
       continue;
+    }
+
+    // 1c) PostgreSQL dollar-quoted string ($tag$...$tag$)
+    if (ch === '$') {
+      const m = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(input.slice(i));
+      if (m) {
+        const tag = m[0];
+        const close = input.indexOf(tag, i + tag.length);
+        const end = close === -1 ? input.length : close + tag.length;
+        out += input.slice(i, end);
+        i = end;
+        continue;
+      }
     }
 
     // 2) Double-quoted identifier ("..." with "" escapes)
@@ -118,19 +154,28 @@ export function translateSqliteToPostgres(sql: string): string {
     i += 1;
   }
 
+  let hadInsertOrIgnore = false;
   // Normalize known SQLite idioms and integer-boolean comparisons outside quotes
   out = rewriteOutsideLiterals(out, (segment) =>
     segment
-      .replace(/\bINSERT\s+OR\s+IGNORE\s+INTO\b/gi, 'INSERT INTO')
+      .replace(/\bINSERT\s+OR\s+IGNORE\s+INTO\b/gi, () => {
+        hadInsertOrIgnore = true;
+        return 'INSERT INTO';
+      })
       .replace(/\b(archived|is_server_env|enabled|approved|fallback_used)\s*=\s*0\b/gi, '$1 = FALSE')
       .replace(/\b(archived|is_server_env|enabled|approved|fallback_used)\s*=\s*1\b/gi, '$1 = TRUE')
       .replace(/,\s*(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?rowid\s+(?:ASC|DESC)\b/gi, '')
       .replace(/\bORDER\s+BY\s+([a-zA-Z_][a-zA-Z0-9_]*\.)?rowid\s+(ASC|DESC)\b/gi, 'ORDER BY $1created_at $2')
   );
 
-  if (/^\s*INSERT\s+OR\s+IGNORE\s+INTO\b/i.test(input) && !/\bON\s+CONFLICT\b/i.test(out)) {
-    const trailingSemi = out.trimEnd().endsWith(';');
-    out = out.trimEnd().replace(/;$/, '') + ' ON CONFLICT DO NOTHING' + (trailingSemi ? ';' : '');
+  if (hadInsertOrIgnore && !/\bON\s+CONFLICT\b/i.test(out)) {
+    const returningMatch = /\bRETURNING\b/i.exec(out);
+    if (returningMatch && typeof returningMatch.index === 'number') {
+      out = `${out.slice(0, returningMatch.index).trimEnd()} ON CONFLICT DO NOTHING ${out.slice(returningMatch.index)}`;
+    } else {
+      const trailingSemi = out.trimEnd().endsWith(';');
+      out = out.trimEnd().replace(/;$/, '') + ' ON CONFLICT DO NOTHING' + (trailingSemi ? ';' : '');
+    }
   }
 
   return out;

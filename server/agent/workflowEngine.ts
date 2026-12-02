@@ -714,7 +714,7 @@ export async function resumeEngineeringWorkflowAsync(
     await tx.run(
       `UPDATE project_workflow_tasks
        SET status = 'pending', error_message = NULL, updated_at = datetime('now')
-       WHERE workflow_id = ? AND project_id = ? AND status = 'running'`,
+       WHERE workflow_id = ? AND project_id = ? AND status IN ('running', 'failed')`,
       workflowId,
       projectId
     );
@@ -907,27 +907,7 @@ export async function rollbackEngineeringWorkflowAsync(params: {
     );
   }
 
-  const wf = await getEngineeringWorkflowAsync(projectId, workflowId);
-  if (!wf) return null;
-  if (!wf.checkpointVersionId) {
-    throw new WorkflowStateConflictError(
-      'Workflow tidak memiliki checkpoint versi untuk rollback.',
-      'MISSING_CHECKPOINT'
-    );
-  }
-
-  const verRow = await asyncDb.get<{ snapshot_json: unknown }>(
-    'SELECT snapshot_json FROM project_versions WHERE id = ? AND project_id = ?',
-    wf.checkpointVersionId,
-    projectId
-  );
-  if (!verRow) {
-    throw new WorkflowStateConflictError(
-      'Snapshot checkpoint versi tidak ditemukan atau bukan milik proyek ini.',
-      'CHECKPOINT_NOT_FOUND'
-    );
-  }
-
+  // Reserve exclusive rollback lease synchronously BEFORE any await to eliminate TOCTOU races
   const rollbackController = new AbortController();
   const leaseId = `rollback_${crypto.randomUUID().slice(0, 10)}`;
   activeWorkflowExecutions.set(execKey, {
@@ -937,6 +917,27 @@ export async function rollbackEngineeringWorkflowAsync(params: {
   });
 
   try {
+    const wf = await getEngineeringWorkflowAsync(projectId, workflowId);
+    if (!wf) return null;
+    if (!wf.checkpointVersionId) {
+      throw new WorkflowStateConflictError(
+        'Workflow tidak memiliki checkpoint versi untuk rollback.',
+        'MISSING_CHECKPOINT'
+      );
+    }
+
+    const verRow = await asyncDb.get<{ snapshot_json: unknown }>(
+      'SELECT snapshot_json FROM project_versions WHERE id = ? AND project_id = ?',
+      wf.checkpointVersionId,
+      projectId
+    );
+    if (!verRow) {
+      throw new WorkflowStateConflictError(
+        'Snapshot checkpoint versi tidak ditemukan atau bukan milik proyek ini.',
+        'CHECKPOINT_NOT_FOUND'
+      );
+    }
+
     const snapshot = await hydrateSnapshot(verRow.snapshot_json);
     if (!snapshot) {
       throw new Error('Gagal memulihkan isi snapshot checkpoint.');
@@ -978,7 +979,9 @@ export async function rollbackEngineeringWorkflowAsync(params: {
       const payload = {
         ...nextMetrics,
         __revision: nextRevision,
-        ...(__stateMachine ? { __stateMachine: { ...__stateMachine, revision: nextRevision } } : {}),
+        ...(__stateMachine
+          ? { __stateMachine: { ...__stateMachine, status: 'rolled_back' as const, revision: nextRevision } }
+          : {}),
         __rollback: {
           checkpointVersionId: wf.checkpointVersionId,
           restoredFiles,
@@ -1151,17 +1154,6 @@ export async function executePersistedStateMachineAsync(params: {
     );
   }
 
-  const wf = await getEngineeringWorkflowAsync(params.projectId, params.workflowId);
-  if (!wf) {
-    throw new Error(`Workflow "${params.workflowId}" tidak ditemukan.`);
-  }
-  if (wf.status === 'cancelled' || wf.status === 'completed' || wf.status === 'rolled_back') {
-    throw new WorkflowStateConflictError(
-      `Workflow berstatus "${wf.status}" tidak dapat dieksekusi lagi.`,
-      'EXECUTE_TERMINAL_WORKFLOW'
-    );
-  }
-
   const execController = new AbortController();
   const onExternalAbort = () => {
     execController.abort(params.signal?.reason || new Error('Workflow execution cancelled via AbortSignal'));
@@ -1172,6 +1164,7 @@ export async function executePersistedStateMachineAsync(params: {
     params.signal.addEventListener('abort', onExternalAbort, { once: true });
   }
 
+  // Reserve execution lease synchronously BEFORE any await to eliminate TOCTOU dual-worker races
   const leaseId = `lease_${crypto.randomUUID().slice(0, 10)}`;
   activeWorkflowExecutions.set(execKey, {
     controller: execController,
@@ -1180,6 +1173,17 @@ export async function executePersistedStateMachineAsync(params: {
   });
 
   try {
+    const wf = await getEngineeringWorkflowAsync(params.projectId, params.workflowId);
+    if (!wf) {
+      throw new Error(`Workflow "${params.workflowId}" tidak ditemukan.`);
+    }
+    if (wf.status === 'cancelled' || wf.status === 'completed' || wf.status === 'rolled_back') {
+      throw new WorkflowStateConflictError(
+        `Workflow berstatus "${wf.status}" tidak dapat dieksekusi lagi.`,
+        'EXECUTE_TERMINAL_WORKFLOW'
+      );
+    }
+
     let snapshot: PersistedStateMachineSnapshot;
     if (wf.stateMachine) {
       snapshot = {
@@ -1583,17 +1587,6 @@ export async function executeEngineeringWorkflowAsync(params: {
   }
 
   const startedAt = Date.now();
-  let wf = await getEngineeringWorkflowAsync(projectId, workflowId);
-  if (!wf) {
-    throw new Error(`Workflow "${workflowId}" tidak ditemukan.`);
-  }
-  if (wf.status === 'cancelled' || wf.status === 'completed' || wf.status === 'rolled_back') {
-    throw new WorkflowStateConflictError(
-      `Workflow berstatus "${wf.status}" tidak dapat dieksekusi lagi.`,
-      'EXECUTE_TERMINAL_WORKFLOW'
-    );
-  }
-
   const execController = new AbortController();
   let abortedByExternalPauseSignal = false;
   const onExternalAbort = () => {
@@ -1608,12 +1601,36 @@ export async function executeEngineeringWorkflowAsync(params: {
     signal.addEventListener('abort', onExternalAbort, { once: true });
   }
 
+  // Reserve execution lease synchronously BEFORE any await to eliminate TOCTOU dual-worker races
   const leaseId = `lease_${crypto.randomUUID().slice(0, 10)}`;
   activeWorkflowExecutions.set(execKey, {
     controller: execController,
     leaseId,
     startedAt,
   });
+
+  let wf: PersistedWorkflow | null;
+  try {
+    wf = await getEngineeringWorkflowAsync(projectId, workflowId);
+    if (!wf) {
+      throw new Error(`Workflow "${workflowId}" tidak ditemukan.`);
+    }
+    if (wf.status === 'cancelled' || wf.status === 'completed' || wf.status === 'rolled_back') {
+      throw new WorkflowStateConflictError(
+        `Workflow berstatus "${wf.status}" tidak dapat dieksekusi lagi.`,
+        'EXECUTE_TERMINAL_WORKFLOW'
+      );
+    }
+  } catch (preErr) {
+    if (signal) {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
+    const currentLease = activeWorkflowExecutions.get(execKey);
+    if (currentLease?.leaseId === leaseId) {
+      activeWorkflowExecutions.delete(execKey);
+    }
+    throw preErr;
+  }
 
   const lockCoordinator = new FileLockCoordinator();
   const metrics: WorkflowMetrics = { ...wf.metrics };

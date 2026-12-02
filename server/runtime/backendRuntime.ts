@@ -628,12 +628,32 @@ export class BackendRuntimeManager {
     }
   }
 
+  getRunningSocketPath(projectId: string): string | null {
+    const rec = activeBackends.get(projectId);
+    if (
+      rec &&
+      rec.status === 'running' &&
+      rec.socketPath &&
+      rec.handle &&
+      rec.handle.child.exitCode === null &&
+      rec.handle.child.signalCode === null
+    ) {
+      return rec.socketPath;
+    }
+    return null;
+  }
+
   async ensureRunning(
     projectId: string,
     options: { requireRunnable?: boolean; forceRestart?: boolean } = {}
   ): Promise<BackendRuntimeStatus> {
     if (options.forceRestart) {
+      const priorInflight = inflightStarts.get(projectId);
       this.stopBackend(projectId);
+      if (priorInflight) {
+        await priorInflight.catch(() => {});
+        this.stopBackend(projectId);
+      }
     }
 
     const existing = activeBackends.get(projectId);
@@ -655,7 +675,9 @@ export class BackendRuntimeManager {
     }
 
     const promise = this.startBackendInternal(projectId, options).finally(() => {
-      inflightStarts.delete(projectId);
+      if (inflightStarts.get(projectId) === promise) {
+        inflightStarts.delete(projectId);
+      }
     });
     inflightStarts.set(projectId, promise);
     return promise;
@@ -810,12 +832,16 @@ export class BackendRuntimeManager {
       caps.driver === 'docker' || caps.driver === 'podman' ? '/run/carmen/backend.sock' : hostSockPath;
 
     const { tmpDir, npmCacheDir } = getWorkspacePaths(projectId);
-    const { env: baseEnv, secretValues } = await buildSanitizedChildEnvAsync(
-      projectId,
-      workspaceDir,
-      tmpDir,
-      npmCacheDir
-    );
+    let baseEnv: NodeJS.ProcessEnv;
+    let secretValues: string[];
+    try {
+      const built = await buildSanitizedChildEnvAsync(projectId, workspaceDir, tmpDir, npmCacheDir);
+      baseEnv = built.env;
+      secretValues = built.secretValues;
+    } catch (envErr) {
+      cleanupBridgeDir(bridgeDir);
+      throw envErr;
+    }
     rec.secretValues = secretValues;
 
     const childEnv: NodeJS.ProcessEnv = {

@@ -318,7 +318,11 @@ export function ChatPanel({
 
   const lastMessage = messages[messages.length - 1];
   const showContinue =
-    !streaming && !!lastMessage && lastMessage.role === 'assistant' && STEP_LIMIT_NOTICE_PATTERN.test(lastMessage.content);
+    !streaming &&
+    !agentActive &&
+    !!lastMessage &&
+    lastMessage.role === 'assistant' &&
+    STEP_LIMIT_NOTICE_PATTERN.test(lastMessage.content);
 
   function submit() {
     if (!inputValue.trim() || streaming || agentActive) return;
@@ -352,9 +356,8 @@ export function ChatPanel({
   }, [slashQuery, availableSkills, skillModeOption]);
 
   function applySlashSuggestion(slug: string) {
-    const next = inputValue.replace(/(?:^|\s)\/[a-z0-9-]*$/i, (full) => {
-      const leadingSpace = full.startsWith(' ') ? ' ' : '';
-      return `${leadingSpace}/${slug} `;
+    const next = inputValue.replace(/(^|\s)\/[a-z0-9-]*$/i, (_full, leadingWs: string) => {
+      return `${leadingWs}/${slug} `;
     });
     onInputChange(next);
     textareaRef.current?.focus();
@@ -512,7 +515,7 @@ export function ChatPanel({
           <div className="flex justify-start">
             <button
               type="button"
-              onClick={() => onSend('lanjutkan')}
+              onClick={() => onSend(locale === 'id' ? 'lanjutkan' : 'continue')}
               className="h-7 px-3 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[12px] font-medium text-white cursor-pointer"
             >
               {t.continueWork}
@@ -694,7 +697,7 @@ export function ChatPanel({
                   <div className="pt-1.5 border-t border-[var(--border)] space-y-1">
                     {streamingPlan.architecturalRisks.slice(0, 3).map((risk, idx) => (
                       <div key={idx} className="text-[11px] text-[var(--warning-text)] flex items-start gap-1.5">
-                        <span className="font-mono uppercase px-1 py-0.2 rounded border border-[var(--warning)] shrink-0">
+                        <span className="font-mono uppercase px-1 py-0.5 rounded border border-[var(--warning)] shrink-0">
                           {risk.area}
                         </span>
                         <span>{risk.detail}</span>

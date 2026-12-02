@@ -271,7 +271,19 @@ function isTextFilePath(relPath: string): boolean {
 
 function ensureSafeGitignore(workspaceDir: string): void {
   const gitignorePath = path.join(workspaceDir, '.gitignore');
-  const requiredEntries = ['node_modules/', 'dist/', '.env', '.env.local', '.env.*.local', '.carmen-*', '*.db', '*.db-wal', '*.db-shm'];
+  const requiredEntries = [
+    'node_modules/',
+    'dist/',
+    '.env',
+    '.env.*',
+    '!.env.example',
+    '.env.local',
+    '.env.*.local',
+    '.carmen-*',
+    '*.db',
+    '*.db-wal',
+    '*.db-shm',
+  ];
   let current = '';
   try {
     const st = fs.lstatSync(gitignorePath);
@@ -943,14 +955,14 @@ export async function commitProjectChangesAsync(params: {
     await execConfinedGit(workspaceDir, ['config', '--', 'user.email', safeAuthorEmail]);
   }
 
-  // Stage workspace files while explicitly unstaging any .env secret files
+  // Stage workspace files while explicitly unstaging any .env secret files (works on both unborn HEAD and existing HEAD)
   await execConfinedGit(workspaceDir, ['add', '-A']);
   try {
     const staged = await execConfinedGit(workspaceDir, ['diff', '--cached', '--name-only']);
     for (const file of staged.stdout.split(/\r?\n/)) {
       const f = file.trim();
       if (f && isSensitiveEnvFilename(f)) {
-        await execConfinedGit(workspaceDir, ['reset', 'HEAD', '--', f]).catch(() => {});
+        await execConfinedGit(workspaceDir, ['rm', '--cached', '--ignore-unmatch', '--', f]).catch(() => {});
       }
     }
   } catch {

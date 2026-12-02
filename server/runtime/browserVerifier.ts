@@ -6,7 +6,11 @@ import type { Browser, BrowserType } from 'playwright-core';
 import { scrubSecrets } from '../security';
 import { backendRuntimeManager } from './backendRuntime';
 import { servePreviewStaticAsset } from './preview';
+import { AsyncSemaphore } from './resourceBudget';
 import { projectRuntime } from './sandbox';
+
+const browserVerifySemaphore = new AsyncSemaphore(() => 2);
+const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
 
 let cachedChromiumLoader: Promise<BrowserType | null> | null = null;
 
@@ -61,6 +65,7 @@ export interface VerifyProjectBrowserOptions {
   captureScreenshot?: boolean;
   activeSecrets?: string[];
   chromiumExecutablePath?: string | null;
+  signal?: AbortSignal;
 }
 
 const DEFAULT_VERIFY_TIMEOUT_MS = 18_000;
@@ -148,34 +153,76 @@ async function startEphemeralPreviewServer(
       if (subPath === 'api' || subPath.startsWith('api/')) {
         const apiRest = subPath.slice(4);
         const backendStatus = backendRuntimeManager.getStatus(projectId);
-        if (backendStatus.status === 'running' && backendStatus.port) {
+        const backendSocket = backendRuntimeManager.getRunningSocketPath(projectId);
+        if (backendStatus.status === 'running' && (backendSocket || backendStatus.port)) {
           try {
-            const targetUrl = `http://127.0.0.1:${backendStatus.port}/api/${apiRest}${parsed.search}`;
             const method = (req.method || 'GET').toUpperCase();
             const chunks: Buffer[] = [];
+            let reqBytes = 0;
             if (method !== 'GET' && method !== 'HEAD') {
               for await (const chunk of req) {
-                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-                if (chunks.reduce((acc, b) => acc + b.byteLength, 0) > 512 * 1024) break;
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                reqBytes += buf.byteLength;
+                if (reqBytes > 512 * 1024) break;
+                chunks.push(buf);
               }
             }
-            const upstream = await fetch(targetUrl, {
-              method,
-              headers: {
-                Accept: String(req.headers.accept || '*/*'),
-                ...(req.headers['content-type']
-                  ? { 'Content-Type': String(req.headers['content-type']) }
-                  : {}),
-              },
-              ...(chunks.length > 0 ? { body: Buffer.concat(chunks) } : {}),
-              signal: AbortSignal.timeout(5_000),
+            const reqBody = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
+            const upstream = await new Promise<{ status: number; contentType: string; body: Buffer }>((resolve, reject) => {
+              const reqOpts: http.RequestOptions = backendSocket
+                ? {
+                    socketPath: backendSocket,
+                    path: `/api/${apiRest}${parsed.search}`,
+                    method,
+                    headers: {
+                      host: `127.0.0.1:${backendStatus.port || 3000}`,
+                      accept: String(req.headers.accept || '*/*'),
+                      ...(req.headers['content-type'] ? { 'content-type': String(req.headers['content-type']) } : {}),
+                      ...(reqBody ? { 'content-length': String(reqBody.byteLength) } : {}),
+                    },
+                    timeout: 5_000,
+                  }
+                : {
+                    hostname: '127.0.0.1',
+                    port: backendStatus.port!,
+                    path: `/api/${apiRest}${parsed.search}`,
+                    method,
+                    headers: {
+                      accept: String(req.headers.accept || '*/*'),
+                      ...(req.headers['content-type'] ? { 'content-type': String(req.headers['content-type']) } : {}),
+                      ...(reqBody ? { 'content-length': String(reqBody.byteLength) } : {}),
+                    },
+                    timeout: 5_000,
+                  };
+              const proxyReq = http.request(reqOpts, (up) => {
+                const bodyChunks: Buffer[] = [];
+                let total = 0;
+                up.on('data', (d: Buffer | string) => {
+                  const b = Buffer.isBuffer(d) ? d : Buffer.from(d);
+                  if (total + b.byteLength <= MAX_PROXY_BODY_BYTES) {
+                    bodyChunks.push(b);
+                    total += b.byteLength;
+                  }
+                });
+                up.on('end', () => {
+                  resolve({
+                    status: up.statusCode || 502,
+                    contentType: String(up.headers['content-type'] || 'application/json; charset=utf-8'),
+                    body: Buffer.concat(bodyChunks),
+                  });
+                });
+                up.on('error', reject);
+              });
+              proxyReq.on('timeout', () => proxyReq.destroy(new Error('Backend API proxy timeout')));
+              proxyReq.on('error', reject);
+              if (reqBody) proxyReq.write(reqBody);
+              proxyReq.end();
             });
-            const bodyBuf = Buffer.from(await upstream.arrayBuffer());
             res.writeHead(upstream.status, {
-              'Content-Type': upstream.headers.get('content-type') || 'application/json; charset=utf-8',
+              'Content-Type': upstream.contentType,
               'Cache-Control': 'no-store',
             });
-            res.end(bodyBuf);
+            res.end(upstream.body);
             return;
           } catch {
             res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -336,10 +383,69 @@ export async function verifyProjectInBrowserAsync(
     };
   }
 
-  await projectRuntime.ensureReadyAsync(projectId);
+  if (options.signal?.aborted) {
+    return {
+      status: 'BLOCKED',
+      projectId,
+      checkedAt,
+      durationMs: Date.now() - startedAt,
+      httpStatus: 0,
+      title: '',
+      routePath,
+      blockedReason: 'Verifikasi browser dibatalkan sebelum dimulai.',
+      consoleErrors: [],
+      pageErrors: [],
+      failedRequests: [],
+      blockedExternalRequests: [],
+      brokenImages: [],
+      blankRoot: false,
+      desktopOverflowPx: 0,
+      mobileOverflowPx: 0,
+      interactiveCounts: { buttons: 0, links: 0, inputs: 0, forms: 0 },
+      checks: [{ name: 'browser_runtime', status: 'FAIL', detail: 'BLOCKED: Verifikasi dibatalkan.' }],
+      summary: 'BLOCKED: Verifikasi browser dibatalkan.',
+    };
+  }
 
-  const { server, origin, previewBasePath } = await startEphemeralPreviewServer(projectId, activeSecrets);
+  let releaseVerifySlot: () => void;
+  try {
+    releaseVerifySlot = await browserVerifySemaphore.acquire({
+      timeoutMs: Math.min(20_000, timeoutMs),
+      signal: options.signal,
+    });
+  } catch (semErr) {
+    return {
+      status: 'BLOCKED',
+      projectId,
+      checkedAt,
+      durationMs: Date.now() - startedAt,
+      httpStatus: 0,
+      title: '',
+      routePath,
+      blockedReason: scrubSecrets(
+        semErr instanceof Error ? semErr.message : 'Antrean verifikasi browser penuh.',
+        activeSecrets
+      ),
+      consoleErrors: [],
+      pageErrors: [],
+      failedRequests: [],
+      blockedExternalRequests: [],
+      brokenImages: [],
+      blankRoot: false,
+      desktopOverflowPx: 0,
+      mobileOverflowPx: 0,
+      interactiveCounts: { buttons: 0, links: 0, inputs: 0, forms: 0 },
+      checks: [{ name: 'browser_runtime', status: 'FAIL', detail: 'BLOCKED: Kapasitas verifikasi browser penuh.' }],
+      summary: 'BLOCKED: Kapasitas verifikasi browser penuh atau dibatalkan.',
+    };
+  }
+
+  let server: http.Server | null = null;
   let browser: Browser | null = null;
+  const onAbort = () => {
+    void browser?.close().catch(() => {});
+  };
+  options.signal?.addEventListener('abort', onAbort, { once: true });
 
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
@@ -347,6 +453,11 @@ export async function verifyProjectInBrowserAsync(
   const blockedExternalRequests: string[] = [];
 
   try {
+    await projectRuntime.ensureReadyAsync(projectId);
+    const ephemeral = await startEphemeralPreviewServer(projectId, activeSecrets);
+    server = ephemeral.server;
+    const { origin, previewBasePath } = ephemeral;
+
     try {
       browser = await playwrightChromium.launch({
         executablePath,
@@ -610,11 +721,51 @@ export async function verifyProjectInBrowserAsync(
       summary,
       ...(screenshotDataUrl ? { screenshotDataUrl } : {}),
     };
+  } catch (navErr) {
+    const errText = scrubSecrets(
+      navErr instanceof Error ? navErr.message : String(navErr),
+      activeSecrets
+    ).slice(0, 280);
+    const wasAborted = Boolean(options.signal?.aborted);
+    return {
+      status: wasAborted ? 'BLOCKED' : 'FAIL',
+      projectId,
+      checkedAt,
+      durationMs: Date.now() - startedAt,
+      httpStatus: 0,
+      title: '',
+      routePath,
+      ...(wasAborted ? { blockedReason: 'Verifikasi browser dibatalkan saat berjalan.' } : {}),
+      consoleErrors,
+      pageErrors: wasAborted ? pageErrors : [...pageErrors, errText].slice(0, MAX_COLLECTED_ITEMS),
+      failedRequests,
+      blockedExternalRequests,
+      brokenImages: [],
+      blankRoot: false,
+      desktopOverflowPx: 0,
+      mobileOverflowPx: 0,
+      interactiveCounts: { buttons: 0, links: 0, inputs: 0, forms: 0 },
+      checks: [
+        {
+          name: 'browser_navigation',
+          status: 'FAIL',
+          detail: wasAborted ? 'BLOCKED: Dibatalkan.' : `Navigasi/evaluasi browser gagal: ${errText}`,
+        },
+      ],
+      summary: wasAborted
+        ? 'BLOCKED: Verifikasi browser dibatalkan.'
+        : `FAIL: Navigasi/evaluasi Headless Chromium gagal — ${errText}`,
+    };
   } finally {
+    options.signal?.removeEventListener('abort', onAbort);
     await browser?.close().catch(() => {});
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-    });
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => {
+        server!.close(() => resolve());
+      });
+    }
+    releaseVerifySlot?.();
   }
 }
 

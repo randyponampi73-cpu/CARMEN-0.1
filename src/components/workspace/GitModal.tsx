@@ -520,7 +520,7 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
                   <div className="min-w-0">
                     <div className="text-[13px] font-medium text-[var(--text)] truncate">{c.message}</div>
                     <div className="text-[11px] font-mono text-[var(--text-muted)]">
-                      {c.shortHash} · {c.author} · {c.date ? new Date(c.date).toLocaleString() : ''}
+                      {c.shortHash} · {c.author} · {c.date ? new Date(c.date).toLocaleString(locale === 'id' ? 'id-ID' : 'en-US') : ''}
                     </div>
                   </div>
                   <button
@@ -691,7 +691,7 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
                       onClick={() => void handlePush()}
                       className={`h-8 px-3 rounded-[6px] text-[12px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
                         confirmPushArmed
-                          ? 'bg-[var(--error)] text-white'
+                          ? 'bg-[var(--error-fill)] text-white'
                           : 'bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white'
                       }`}
                     >

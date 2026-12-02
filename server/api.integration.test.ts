@@ -15,7 +15,7 @@ delete process.env.SMTP_HOST;
 const { app, resetRateLimitsForTest } = await import('../server');
 const { db } = await import('./db');
 const { projectRuntime } = await import('./runtime/sandbox');
-const { sha256 } = await import('./security');
+const { hashSessionToken } = await import('./security');
 const { hydrateVersionSnapshotAsync } = await import('./agent/orchestrator');
 
 let server: http.Server;
@@ -141,10 +141,12 @@ test('Auth security: register, login, logout invalidation, magic-link no-takeove
   // Session token is stored as SHA-256 hash (never plaintext) and legacy plaintext rows are rejected
   const rawCount = db.prepare('SELECT COUNT(*) AS c FROM sessions WHERE token = ?').get(tokenA) as { c: number };
   assert.equal(rawCount.c, 0, 'sessions table must never store plaintext token');
-  const hashedCount = db.prepare('SELECT COUNT(*) AS c FROM sessions WHERE token = ?').get(sha256(tokenA)) as {
+  const expectedDigest = hashSessionToken(tokenA);
+  assert.equal(expectedDigest.length, 64, 'session token digest must be full 256-bit (64 hex chars)');
+  const hashedCount = db.prepare('SELECT COUNT(*) AS c FROM sessions WHERE token = ?').get(expectedDigest) as {
     c: number;
   };
-  assert.equal(hashedCount.c, 1, 'sessions table must store SHA-256 digest of session token');
+  assert.equal(hashedCount.c, 1, 'sessions table must store full 256-bit SHA-256 digest of session token');
 
   const userIdA = String((regA.json.user as { id: string }).id);
   const legacyPlaintextToken = 'legacy_plaintext_session_token_999';

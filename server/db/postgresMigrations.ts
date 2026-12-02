@@ -461,9 +461,11 @@ export async function bootstrapPostgresDatabase(
   // with transaction-scoped pg_advisory_xact_lock (auto-released on COMMIT/ROLLBACK and safe under PgBouncer).
   return await client.transaction(async (tx) => {
     try {
-      await tx.get('SELECT pg_advisory_xact_lock($1)', POSTGRES_BOOTSTRAP_LOCK_KEY);
+      await client.transaction(async (spTx) => {
+        await spTx.get('SELECT pg_advisory_xact_lock($1)', POSTGRES_BOOTSTRAP_LOCK_KEY);
+      });
     } catch {
-      // Graceful fallback for lightweight mock clients without pg_advisory_xact_lock
+      // Graceful fallback for lightweight mock clients without pg_advisory_xact_lock (rolled back to SAVEPOINT cleanly)
     }
 
     // Only apply fresh baseline postgres-schema.sql when neither `users` nor `schema_migrations` exists yet.
@@ -471,10 +473,12 @@ export async function bootstrapPostgresDatabase(
     // and prematurely stamp schema_migrations, skipping ALTER TABLE upgrade migrations!
     let hasExistingSchema: boolean;
     try {
-      const probe = await tx.get<{ has_users?: unknown; has_migs?: unknown }>(
-        `SELECT to_regclass('public.users') AS has_users, to_regclass('public.schema_migrations') AS has_migs`
-      );
-      hasExistingSchema = Boolean(probe?.has_users || probe?.has_migs);
+      hasExistingSchema = await client.transaction(async (spTx) => {
+        const probe = await spTx.get<{ has_users?: unknown; has_migs?: unknown }>(
+          `SELECT to_regclass('public.users') AS has_users, to_regclass('public.schema_migrations') AS has_migs`
+        );
+        return Boolean(probe?.has_users || probe?.has_migs);
+      });
     } catch {
       hasExistingSchema = false;
     }

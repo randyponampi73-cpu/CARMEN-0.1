@@ -50,7 +50,7 @@ export function TerminalPane({
     logsEndRef.current?.scrollIntoView({ behavior: 'auto' });
   }, [visible.length]);
 
-  async function execute(commandText: string) {
+  async function execute(commandText: string, clearInput = false) {
     const clean = commandText.trim();
     if (!clean || running) return;
     setErrorMsg(null);
@@ -64,7 +64,9 @@ export function TerminalPane({
       } else if (res && typeof res.ok === 'boolean') {
         setLastExitCode(res.ok ? 0 : 1);
       }
-      setCmd('');
+      if (clearInput) {
+        setCmd('');
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : t.terminalCmdFail);
     } finally {
@@ -74,7 +76,7 @@ export function TerminalPane({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    await execute(cmd);
+    await execute(cmd, true);
   }
 
   async function handleStop() {
@@ -103,7 +105,7 @@ export function TerminalPane({
   }
 
   function handleInputKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
-    if (cmdHistory.length === 0) return;
+    if (running || cmdHistory.length === 0) return;
     if (e.key === 'ArrowUp') {
       e.preventDefault();
       const next = Math.min(cmdHistory.length - 1, historyIdx + 1);

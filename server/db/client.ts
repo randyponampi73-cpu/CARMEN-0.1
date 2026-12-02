@@ -243,8 +243,18 @@ export function buildPgPoolConfig(
   cfg: PostgresPoolConfig,
   options?: { useDirectUrl?: boolean }
 ): PoolConfig {
-  const connectionString =
+  const rawConnectionString =
     options?.useDirectUrl && cfg.directConnectionString ? cfg.directConnectionString : cfg.connectionString;
+  let connectionString = rawConnectionString;
+  try {
+    const u = new URL(rawConnectionString);
+    for (const key of ['sslmode', 'sslrootcert', 'sslcert', 'sslkey', 'uselibpqcompat']) {
+      u.searchParams.delete(key);
+    }
+    connectionString = u.toString();
+  } catch {
+    // Keep original connectionString if URL parsing fails
+  }
 
   let ssl: PoolConfig['ssl'];
   if (cfg.sslMode === 'disable') {

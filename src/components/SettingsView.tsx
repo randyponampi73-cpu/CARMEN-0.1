@@ -192,25 +192,28 @@ export function SettingsView({
   useEffect(() => {
     if (!localHealthKey) return;
     let cancelled = false;
-    void api
-      .getLocalProviderHealth(formProvider as 'ollama' | 'lmstudio', formBaseUrl.trim() || undefined)
-      .then((res) => {
-        if (cancelled) return;
-        const first = res.providers?.[0];
-        setLocalHealth({
-          key: localHealthKey,
-          enabled: Boolean(res.enabled),
-          status: res.enabled ? (first?.status || 'unknown') : 'server_disabled',
-          message: res.message || first?.error,
+    const timer = window.setTimeout(() => {
+      void api
+        .getLocalProviderHealth(formProvider as 'ollama' | 'lmstudio', formBaseUrl.trim() || undefined)
+        .then((res) => {
+          if (cancelled) return;
+          const first = res.providers?.[0];
+          setLocalHealth({
+            key: localHealthKey,
+            enabled: Boolean(res.enabled),
+            status: res.enabled ? (first?.status || 'unknown') : 'server_disabled',
+            message: res.message || first?.error,
+          });
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setLocalHealth({ key: localHealthKey, enabled: false, status: 'offline' });
+          }
         });
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setLocalHealth({ key: localHealthKey, enabled: false, status: 'offline' });
-        }
-      });
+    }, 300);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [localHealthKey, formProvider, formBaseUrl]);
 
@@ -413,15 +416,17 @@ export function SettingsView({
 
       let savedEphemeralOnly = false;
       if (modalMode === 'rotate' && editingKey) {
+        const rotatedApiKey = formApiKey.trim();
         if (editingKey.localOnly) {
           const persistRes = await updateLocalOnlyKey(editingKey.id, {
             label: formLabel.trim() || editingKey.label,
-            apiKey: effectiveApiKey(),
+            ...(rotatedApiKey ? { apiKey: rotatedApiKey } : {}),
             tierDeclared: formTier,
             baseUrl: formProvider === 'custom' || formProvider === 'coarena' || isLocalProvider ? formBaseUrl.trim() || undefined : undefined,
             authHeader: formProvider === 'custom' ? formAuthHeader.trim() : undefined,
             chatPath: formProvider === 'custom' ? formChatPath.trim() : undefined,
             customModels: parsedCustomModels,
+            ...(extraHeaders ? { extraHeaders } : {}),
             supportsTools: formTools,
             supportsVision: formVision,
             ollamaOptions,
@@ -430,7 +435,7 @@ export function SettingsView({
         } else {
           await api.updateKey(editingKey.id, {
             label: formLabel.trim() || editingKey.label,
-            apiKey: effectiveApiKey(),
+            ...(rotatedApiKey ? { apiKey: rotatedApiKey } : {}),
             tierDeclared: formTier,
             baseUrl: formProvider === 'custom' || formProvider === 'coarena' || isLocalProvider ? formBaseUrl.trim() || undefined : undefined,
             authHeader: formProvider === 'custom' ? formAuthHeader.trim() : undefined,
@@ -455,6 +460,7 @@ export function SettingsView({
           authHeader: formProvider === 'custom' ? formAuthHeader.trim() : undefined,
           chatPath: formProvider === 'custom' ? formChatPath.trim() : undefined,
           customModels: parsedCustomModels,
+          ...(extraHeaders ? { extraHeaders } : {}),
           supportsTools: formTools,
           supportsVision: formVision,
           ollamaOptions,
@@ -1782,7 +1788,7 @@ export function SettingsView({
             </button>
             <button
               type="submit"
-              disabled={(!formApiKey.trim() && !isLocalProvider) || busyKeyId === 'form-save'}
+              disabled={(!formApiKey.trim() && !isLocalProvider) || busyKeyId === 'form-save' || busyKeyId === 'form-test'}
               className="h-8 px-4 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[13px] font-medium flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
             >
               {busyKeyId === 'form-save' && <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />}

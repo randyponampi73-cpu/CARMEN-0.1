@@ -696,7 +696,8 @@ export class LocalProviderAdapter implements ProviderAdapter {
     const openOpenAiCompatStream = async (): Promise<Response> => {
       const v1Base = ensureV1Base(normalizedBaseUrl);
       const rawChatPath = (req.config.chatPath || '/chat/completions').trim();
-      const chatPath = rawChatPath.startsWith('/') ? rawChatPath : `/${rawChatPath}`;
+      const prefixed = rawChatPath.startsWith('/') ? rawChatPath : `/${rawChatPath}`;
+      const chatPath = /^\/v1(\/|$)/i.test(prefixed) ? prefixed.replace(/^\/v1(?=\/|$)/i, '') || '/chat/completions' : prefixed;
       const url = `${v1Base}${chatPath}`;
       const payload: Record<string, unknown> = {
         model: req.modelId,

@@ -149,8 +149,10 @@ import {
   extractTrustedProxyHeaderHop,
   getMasterKeyConfigurationError,
   hashPasswordAsync,
+  hashSessionToken,
   isMasterKeyConfigured,
   isPrivateOrReservedIp,
+  legacySessionTokenHash,
   maskSecretLast4,
   MASTER_KEY_MISSING_ERROR,
   normalizeHostHeader,
@@ -714,6 +716,16 @@ function getTrustedForwardedHeader(req: Request, headerName: 'x-forwarded-proto'
   return '';
 }
 
+function extractHostnameFromHostHeader(rawHost: string): string {
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    return closeIdx > 0 ? trimmed.slice(1, closeIdx) : trimmed;
+  }
+  return trimmed.split(':')[0].trim();
+}
+
 function isHttpsRequest(req: Request): boolean {
   const forwardedProto = getTrustedForwardedHeader(req, 'x-forwarded-proto').toLowerCase();
   if (forwardedProto === 'https') return true;
@@ -721,26 +733,19 @@ function isHttpsRequest(req: Request): boolean {
 
   const forwardedHost = getTrustedForwardedHeader(req, 'x-forwarded-host').toLowerCase();
   const host = (forwardedHost || String(req.headers.host || '')).toLowerCase();
-  const cleanHost = host.split(':')[0].trim();
+  const cleanHost = extractHostnameFromHostHeader(host);
   const isLocalOrIpHost =
     !cleanHost ||
     cleanHost === 'localhost' ||
     cleanHost === '127.0.0.1' ||
     cleanHost === '0.0.0.0' ||
     cleanHost === '::1' ||
-    cleanHost === '[::1]' ||
     /^\d{1,3}(?:\.\d{1,3}){3}$/.test(cleanHost);
-
-  const origin = String(req.headers.origin || '').trim().toLowerCase();
-  if (origin.startsWith('https://')) return true;
-  if (origin.startsWith('http://')) return false;
-
-  const referer = String(req.headers.referer || '').trim().toLowerCase();
-  if (referer.startsWith('https://')) return true;
-  if (referer.startsWith('http://')) return false;
 
   if (forwardedProto === 'http' && isLocalOrIpHost) return false;
 
+  // Server-authoritative HTTPS configuration MUST take precedence over untrusted client Origin/Referer headers
+  // so an attacker cannot spoof `Origin: http://...` to force a CSRF scheme downgrade or strip Secure cookies.
   const appUrl = (process.env.APP_URL || '').trim();
   if (appUrl.startsWith('https://')) {
     const appHost = extractUrlHost(appUrl);
@@ -751,11 +756,19 @@ function isHttpsRequest(req: Request): boolean {
   if (process.env.NODE_ENV === 'production' && !isLocalOrIpHost && forwardedProto !== 'http') {
     return true;
   }
+
+  // Only consult Origin/Referer as a heuristic when server-level TLS config did not already establish HTTPS
+  if (forwardedProto !== 'http') {
+    const origin = String(req.headers.origin || '').trim().toLowerCase();
+    if (origin.startsWith('https://')) return true;
+    const referer = String(req.headers.referer || '').trim().toLowerCase();
+    if (referer.startsWith('https://')) return true;
+  }
   return false;
 }
 
 function isEmbeddedPreviewHost(host: string): boolean {
-  const cleanHost = host.split(':')[0].trim().toLowerCase();
+  const cleanHost = extractHostnameFromHostHeader(host);
   if (!cleanHost) return false;
   return (
     /^ais-(?:dev|pre)-[a-z0-9-]+(?:\.[a-z0-9-]+)*\.run\.app$/i.test(cleanHost) ||
@@ -837,17 +850,29 @@ function extractSessionToken(req: Request): string | null {
   return null;
 }
 
-function hashSessionToken(token: string): string {
-  return sha256(token);
+async function findSessionByRawToken(rawToken: string): Promise<{ user_id: string; expires_at: string } | undefined> {
+  const primary = await asyncDb.get<{ user_id: string; expires_at: string }>(
+    'SELECT user_id, expires_at FROM sessions WHERE token = ?',
+    hashSessionToken(rawToken)
+  );
+  if (primary) return primary;
+  return await asyncDb.get<{ user_id: string; expires_at: string }>(
+    'SELECT user_id, expires_at FROM sessions WHERE token = ?',
+    legacySessionTokenHash(rawToken)
+  );
+}
+
+async function deleteSessionByRawToken(rawToken: string): Promise<void> {
+  const res = await asyncDb.run('DELETE FROM sessions WHERE token = ?', hashSessionToken(rawToken));
+  if (res.changes === 0) {
+    await asyncDb.run('DELETE FROM sessions WHERE token = ?', legacySessionTokenHash(rawToken));
+  }
 }
 
 async function getAuthenticatedUserFromRequest(req: Request): Promise<UserProfile | null> {
   const token = extractSessionToken(req);
   if (!token) return null;
-  const session = await asyncDb.get<{ user_id: string; expires_at: string }>(
-    'SELECT user_id, expires_at FROM sessions WHERE token = ?',
-    hashSessionToken(token)
-  );
+  const session = await findSessionByRawToken(token);
   if (!session || new Date(session.expires_at).getTime() < Date.now()) {
     return null;
   }
@@ -948,10 +973,7 @@ const requireAuth = asyncHandler(async (req: AuthedRequest, res: Response, next:
     res.status(401).json({ error: 'Sesi tidak ditemukan. Silakan masuk terlebih dahulu.' });
     return;
   }
-  const session = await asyncDb.get<{ user_id: string; expires_at: string }>(
-    'SELECT user_id, expires_at FROM sessions WHERE token = ?',
-    hashSessionToken(token)
-  );
+  const session = await findSessionByRawToken(token);
 
   if (!session || new Date(session.expires_at).getTime() < Date.now()) {
     res.status(401).json({ error: 'Sesi kedaluwarsa. Silakan masuk kembali.' });
@@ -1281,7 +1303,7 @@ app.post('/api/auth/demo', authRateLimiter, asyncHandler(async (req, res) => {
 app.post('/api/auth/logout', asyncHandler(async (req, res) => {
   const token = extractSessionToken(req);
   if (token) {
-    await asyncDb.run('DELETE FROM sessions WHERE token = ?', hashSessionToken(token));
+    await deleteSessionByRawToken(token);
   }
   const opts = getSessionCookieOptions(req);
   res.clearCookie(SESSION_COOKIE, {
@@ -1301,10 +1323,7 @@ app.get('/api/auth/session', asyncHandler(async (req, res) => {
   if (!token) {
     return res.json(embedded ? { user: null, sessionToken: null, demoEnabled, emailEnabled } : { user: null, demoEnabled, emailEnabled });
   }
-  const session = await asyncDb.get<{ user_id: string; expires_at: string }>(
-    'SELECT user_id, expires_at FROM sessions WHERE token = ?',
-    hashSessionToken(token)
-  );
+  const session = await findSessionByRawToken(token);
   if (!session || new Date(session.expires_at).getTime() < Date.now()) {
     return res.json(embedded ? { user: null, sessionToken: null, demoEnabled, emailEnabled } : { user: null, demoEnabled, emailEnabled });
   }
@@ -2438,7 +2457,7 @@ async function checkUserStorageQuota(
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const limit = getMaxUserStorageBytes();
   const row = await asyncDb.get<{ total: number | string | null }>(
-    `SELECT COALESCE(SUM(LENGTH(pf.content)), 0) as total
+    `SELECT COALESCE(SUM(OCTET_LENGTH(pf.content)), 0) as total
      FROM project_files pf
      INNER JOIN projects p ON p.id = pf.project_id
      WHERE p.user_id = ?`,
@@ -3992,9 +4011,14 @@ app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, require
     });
   }
   const runtimeBudget = computeRuntimeResourceBudget();
-  if (getActiveSessionCount() + chatAdmittingProjects.size >= runtimeBudget.maxConcurrentAgentSessions) {
+  let pendingAdmittingOnly = 0;
+  for (const pid of chatAdmittingProjects) {
+    if (!hasActiveSession(pid)) pendingAdmittingOnly += 1;
+  }
+  const effectiveConcurrent = getActiveSessionCount() + pendingAdmittingOnly;
+  if (effectiveConcurrent >= runtimeBudget.maxConcurrentAgentSessions) {
     return res.status(429).json({
-      error: `Kapasitas sesi AI bersamaan penuh (${getActiveSessionCount()}/${runtimeBudget.maxConcurrentAgentSessions}).`,
+      error: `Kapasitas sesi AI bersamaan penuh (${effectiveConcurrent}/${runtimeBudget.maxConcurrentAgentSessions}).`,
       code: 'AGENT_CAPACITY_EXCEEDED',
     });
   }

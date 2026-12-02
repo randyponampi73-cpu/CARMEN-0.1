@@ -128,7 +128,11 @@ export function formatTierLabel(tier: ModelTier, locale: Locale): string {
 }
 
 export function formatDateTime(iso: string, locale: Locale): string {
-  const date = new Date(iso);
+  const normalizedIso =
+    typeof iso === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(iso.trim())
+      ? `${iso.trim().replace(' ', 'T')}Z`
+      : iso;
+  const date = new Date(normalizedIso);
   if (Number.isNaN(date.getTime())) return iso;
   const diffSec = Math.round((Date.now() - date.getTime()) / 1000);
   const tag = locale === 'id' ? 'id-ID' : 'en-US';

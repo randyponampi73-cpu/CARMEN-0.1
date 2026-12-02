@@ -92,7 +92,7 @@ export function WorkspaceView({
   onOpenSettings,
 }: WorkspaceViewProps) {
   const t = COPY[locale];
-  const { isMobile } = useViewportBreakpoints();
+  const { isMobile, isTablet } = useViewportBreakpoints();
 
   const [data, setData] = useState<WorkspacePayload | null>(null);
   const [sandboxStatus, setSandboxStatus] = useState<SandboxIsolationStatus | null>(null);
@@ -301,6 +301,7 @@ export function WorkspaceView({
     if (!force && Date.now() - previewTokenIssuedAtRef.current <= 55 * 60_000) return null;
     try {
       const tok = await api.getPreviewToken(projectId);
+      if (!isMountedRef.current) return null;
       previewTokenIssuedAtRef.current = Date.now();
       setData((prev) =>
         prev
@@ -322,11 +323,18 @@ export function WorkspaceView({
     async (forceToken = false, resetCache = false) => {
       if (resetCache) {
         await api.resetPreview(projectId).catch(() => {});
+        if (!isMountedRef.current) return;
       }
       await refreshPreviewTokenIfNeeded(forceToken);
+      if (!isMountedRef.current) return;
+      const hSeq = ++healthSeqRef.current;
       api
         .getPreviewHealth(projectId)
-        .then((res) => setPreviewHealth(res.health))
+        .then((res) => {
+          if (isMountedRef.current && healthSeqRef.current === hSeq) {
+            setPreviewHealth(res.health);
+          }
+        })
         .catch(() => {});
       setReloadKey((k) => k + 1);
     },
@@ -341,6 +349,7 @@ export function WorkspaceView({
 
   const handlePreviewStatusChange = useCallback(
     (status: 'ready' | 'error' | 'installing', errorMessage?: string) => {
+      if (!isMountedRef.current) return;
       if (status === 'installing') {
         setPreviewHealth((prev) =>
           prev
@@ -358,9 +367,14 @@ export function WorkspaceView({
                 installStatus: 'installing',
               }
         );
+        const hSeq = ++healthSeqRef.current;
         api
           .getPreviewHealth(projectId)
-          .then((res) => setPreviewHealth(res.health))
+          .then((res) => {
+            if (isMountedRef.current && healthSeqRef.current === hSeq) {
+              setPreviewHealth(res.health);
+            }
+          })
           .catch(() => {});
       } else if (status === 'error' && errorMessage) {
         setPreviewHealth((prev) =>
@@ -378,9 +392,14 @@ export function WorkspaceView({
               }
         );
       } else if (status === 'ready') {
+        const hSeq = ++healthSeqRef.current;
         api
           .getPreviewHealth(projectId)
-          .then((res) => setPreviewHealth(res.health))
+          .then((res) => {
+            if (isMountedRef.current && healthSeqRef.current === hSeq) {
+              setPreviewHealth(res.health);
+            }
+          })
           .catch(() => {});
       }
     },
@@ -502,13 +521,18 @@ export function WorkspaceView({
         setActiveTab('activity');
       } else if (e.key.toLowerCase() === 'b' && !inEditable) {
         e.preventDefault();
-        setTabletChatOpen((o) => !o);
-        setDesktopChatOpen((o) => !o);
+        if (isMobile) {
+          setMobileTab((tab) => (tab === 'chat' ? 'preview' : 'chat'));
+        } else if (isTablet) {
+          setTabletChatOpen((o) => !o);
+        } else {
+          setDesktopChatOpen((o) => !o);
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [isMobile, isTablet]);
 
   // Resizable desktop divider pointer drag
   useEffect(() => {
@@ -1375,6 +1399,16 @@ export function WorkspaceView({
     };
   };
 
+  const openChatDrawer = () => {
+    if (isMobile) {
+      setMobileTab('chat');
+    } else if (isTablet) {
+      setTabletChatOpen(true);
+    } else {
+      setDesktopChatOpen(true);
+    }
+  };
+
   const handleVisualEditWithAi = (el: VisualSelectedElement) => {
     const matchedFile = data?.files.find(
       (f) =>
@@ -1395,8 +1429,7 @@ export function WorkspaceView({
         ? `Ubah elemen <${el.tagName}> (${el.selector})${matchedFile ? ` pada file ${matchedFile.path}` : ''}${classHint}${styleHint}${el.text ? ` dengan teks "${el.text.slice(0, 80)}"` : ''}: `
         : `Update <${el.tagName}> (${el.selector})${matchedFile ? ` in ${matchedFile.path}` : ''}${classHint}${styleHint}${el.text ? ` with text "${el.text.slice(0, 80)}"` : ''}: `;
     setChatInput(promptDraft);
-    if (isMobile) setMobileTab('chat');
-    else setDesktopChatOpen(true);
+    openChatDrawer();
   };
 
   const activeModel =
@@ -1430,11 +1463,10 @@ export function WorkspaceView({
           previewUrl: `data:${cap.imageMimeType};base64,${cap.imageBase64}`,
           label: t.capturePreviewAttached,
         });
-        if (isMobile) setMobileTab('chat');
-        else setDesktopChatOpen(true);
+        openChatDrawer();
       }}
       onFixWithAi={(err) => {
-        if (isMobile) setMobileTab('chat');
+        openChatDrawer();
         void handleSendPrompt(`${t.fixWithAiPromptPrefix}${err}`);
       }}
     />

@@ -66,6 +66,9 @@ export function ModalShell({
       const panel = panelRef.current;
       if (!panel) return;
       if (e.key === 'Escape') {
+        if (panel.querySelector('[data-custom-select-open="true"]')) {
+          return;
+        }
         if (!busyRef.current) {
           e.preventDefault();
           e.stopPropagation();

@@ -162,13 +162,13 @@ export function WorkflowModal({
     const [providerKeyId, modelId] = selectedModelKey.includes('::')
       ? selectedModelKey.split('::')
       : [undefined, undefined];
+    const isServerProviderKey = Boolean(
+      providerKeyId && providerKeyId !== 'local_device' && !providerKeyId.startsWith('key_local_')
+    );
     try {
       await api.executeWorkflow(projectId, wfId, {
-        providerKeyId:
-          providerKeyId && providerKeyId !== 'local_device' && !providerKeyId.startsWith('key_local_')
-            ? providerKeyId
-            : undefined,
-        modelId,
+        providerKeyId: isServerProviderKey ? providerKeyId : undefined,
+        modelId: isServerProviderKey ? modelId : undefined,
         maxTasksPerRun: 3,
       });
       setNotice(isId ? 'Batch eksekusi workflow selesai dijalankan.' : 'Workflow execution batch finished.');
@@ -261,9 +261,10 @@ export function WorkflowModal({
           </h2>
           <button
             type="button"
+            disabled={Boolean(busy)}
             onClick={onClose}
-            aria-label="Close"
-            className="h-7 px-2 rounded-[6px] border border-[var(--border-strong)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+            aria-label={isId ? 'Tutup' : 'Close'}
+            className="h-7 px-2 rounded-[6px] border border-[var(--border-strong)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text)] disabled:opacity-50 cursor-pointer"
           >
             ✕
           </button>

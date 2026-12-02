@@ -1521,9 +1521,13 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
 
         let syncedFiles: string[] = [];
         if (finalBin === 'npm' || finalBin === 'bun' || finalBin === 'npx') {
-          syncedFiles = await this.syncGeneratedFilesFromDiskAsync(projectId, workspaceDir);
-          if (syncedFiles.length > 0) {
-            invalidatePreviewCache(projectId);
+          try {
+            syncedFiles = await this.syncGeneratedFilesFromDiskAsync(projectId, workspaceDir);
+            if (syncedFiles.length > 0) {
+              invalidatePreviewCache(projectId);
+            }
+          } catch {
+            // Never allow DB/sync failure during finalize to strand resolve() and leak sandboxExecutionSemaphore
           }
         }
 
@@ -1902,9 +1906,9 @@ const HOST_PROVIDED_PREVIEW_PACKAGES = new Set([
   'react-dom',
   'lucide-react',
   'motion',
+  'express',
   '@monaco-editor/react',
   'monaco-editor',
-  'express',
 ]);
 
 function isPackagePresentInNodeModules(workspaceDir: string, pkgName: string): boolean {
