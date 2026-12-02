@@ -481,3 +481,150 @@ test('Global agent session admission guard returns 429 AGENT_CAPACITY_EXCEEDED w
     else process.env.CARMEN_MAX_CONCURRENT_AGENT_SESSIONS = prevCap;
   }
 });
+
+test('C-04: DB-backed workflow execution leases enforce cross-worker mutual exclusion, heartbeat, owner-fenced release, and stale-lease crash recovery', async () => {
+  const {
+    createEngineeringWorkflowAsync,
+    acquireWorkflowExecutionLeaseAsync,
+    heartbeatWorkflowExecutionLeaseAsync,
+    releaseWorkflowExecutionLeaseAsync,
+    getActiveWorkflowExecutionLeaseAsync,
+    hasActiveWorkflowExecutionAsync,
+    resumeEngineeringWorkflowAsync,
+    rollbackEngineeringWorkflowAsync,
+    WorkflowConcurrencyError,
+    WorkflowStateConflictError,
+  } = await import('./agent/workflowEngine');
+
+  const reg = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: {
+      email: `lease-c04-${Date.now()}@example.com`,
+      password: 'Password123!',
+      name: 'Lease Tester',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const setCookie = reg.headers.get('set-cookie') || '';
+  const cookieMatch = setCookie.match(/carmen_session=([^;]+)/);
+  assert.ok(cookieMatch?.[1], 'Expected carmen_session cookie on register');
+  const token = decodeURIComponent(cookieMatch[1]);
+
+  const proj = await apiJson('/api/projects', {
+    method: 'POST',
+    token,
+    body: { name: 'Distributed Lease Test', type: 'web' },
+  });
+  assert.equal(proj.status, 201);
+  const projectId = String((proj.json.project as { id: string }).id);
+
+  const wf = await createEngineeringWorkflowAsync({
+    projectId,
+    prompt: 'Build multi-instance lease-protected feature',
+  });
+
+  // 1. Worker A acquires DB lease directly (simulating a separate server instance — NOT in local Map)
+  const leaseA = await acquireWorkflowExecutionLeaseAsync({
+    projectId,
+    workflowId: wf.id,
+    ownerId: 'instance-worker-a',
+    ttlMs: 5_000,
+  });
+  assert.equal(leaseA.ownerId, 'instance-worker-a');
+  assert.equal(await hasActiveWorkflowExecutionAsync(projectId, wf.id), true);
+
+  // 2. Worker B attempting concurrent acquisition is rejected with WorkflowConcurrencyError (409)
+  await assert.rejects(
+    () =>
+      acquireWorkflowExecutionLeaseAsync({
+        projectId,
+        workflowId: wf.id,
+        ownerId: 'instance-worker-b',
+        ttlMs: 5_000,
+      }),
+    (err: unknown) => err instanceof WorkflowConcurrencyError && err.status === 409
+  );
+
+  // 3. Concurrent resume & rollback are rejected while remote instance holds a live DB lease
+  await assert.rejects(
+    () => resumeEngineeringWorkflowAsync(projectId, wf.id),
+    (err: unknown) => err instanceof WorkflowStateConflictError && err.code === 'WORKFLOW_ALREADY_RUNNING'
+  );
+  await assert.rejects(
+    () =>
+      rollbackEngineeringWorkflowAsync({
+        projectId,
+        workflowId: wf.id,
+        hydrateSnapshot: async () => ({}),
+        restoreSnapshot: async () => {},
+      }),
+    (err: unknown) => err instanceof WorkflowStateConflictError && err.code === 'WORKFLOW_ACTIVE_EXECUTION'
+  );
+
+  // 4. Heartbeat extends expiresAtMs for owner leaseId and rejects mismatched leaseId
+  const badHeartbeat = await heartbeatWorkflowExecutionLeaseAsync({
+    workflowId: wf.id,
+    leaseId: 'wrong_lease_id',
+    ttlMs: 10_000,
+  });
+  assert.equal(badHeartbeat, false);
+
+  const goodHeartbeat = await heartbeatWorkflowExecutionLeaseAsync({
+    workflowId: wf.id,
+    leaseId: leaseA.leaseId,
+    ttlMs: 10_000,
+    nowMs: leaseA.acquiredAtMs + 100,
+  });
+  assert.equal(goodHeartbeat, true);
+  const inspected = await getActiveWorkflowExecutionLeaseAsync(projectId, wf.id, leaseA.acquiredAtMs + 100);
+  assert.ok(inspected && inspected.expiresAtMs > leaseA.expiresAtMs);
+
+  // 5. Owner-fenced release: wrong leaseId cannot delete Worker A's lease; right leaseId succeeds
+  const wrongRelease = await releaseWorkflowExecutionLeaseAsync({
+    workflowId: wf.id,
+    leaseId: 'wrong_lease_id',
+  });
+  assert.equal(wrongRelease, false);
+  assert.equal(await hasActiveWorkflowExecutionAsync(projectId, wf.id), true);
+
+  const rightRelease = await releaseWorkflowExecutionLeaseAsync({
+    workflowId: wf.id,
+    leaseId: leaseA.leaseId,
+  });
+  assert.equal(rightRelease, true);
+  assert.equal(await hasActiveWorkflowExecutionAsync(projectId, wf.id), false);
+
+  // 6. Stale-lease crash recovery: short TTL expires -> Worker B reclaims atomically & resume works after expiry
+  const crashedLease = await acquireWorkflowExecutionLeaseAsync({
+    projectId,
+    workflowId: wf.id,
+    ownerId: 'crashed-worker-x',
+    ttlMs: 25,
+  });
+  await new Promise((r) => setTimeout(r, 45));
+
+  assert.equal(await hasActiveWorkflowExecutionAsync(projectId, wf.id), false);
+  const recoveredLease = await acquireWorkflowExecutionLeaseAsync({
+    projectId,
+    workflowId: wf.id,
+    ownerId: 'recovery-worker-b',
+    ttlMs: 5_000,
+  });
+  assert.equal(recoveredLease.ownerId, 'recovery-worker-b');
+  assert.notEqual(recoveredLease.leaseId, crashedLease.leaseId);
+
+  // Stale crashed worker attempting late release MUST NOT release recovery worker's lease
+  assert.equal(
+    await releaseWorkflowExecutionLeaseAsync({ workflowId: wf.id, leaseId: crashedLease.leaseId }),
+    false
+  );
+  assert.equal(await hasActiveWorkflowExecutionAsync(projectId, wf.id), true);
+
+  // Clean release allows resumeEngineeringWorkflowAsync to proceed
+  assert.equal(
+    await releaseWorkflowExecutionLeaseAsync({ workflowId: wf.id, leaseId: recoveredLease.leaseId }),
+    true
+  );
+  const resumed = await resumeEngineeringWorkflowAsync(projectId, wf.id);
+  assert.ok(resumed && resumed.status === 'running');
+});

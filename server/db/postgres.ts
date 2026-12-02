@@ -29,6 +29,8 @@ export interface DatabaseDriverStatus {
   idleTimeoutMs: number;
   sslMode?: PostgresPoolConfig['sslMode'];
   sslVerified?: boolean;
+  tenantRoleConfigured?: boolean;
+  tenantRoleRequired?: boolean;
   notes: string;
 }
 
@@ -49,6 +51,7 @@ export const CORE_PLATFORM_TABLES = [
   'project_architecture_memory',
   'project_workflows',
   'project_workflow_tasks',
+  'workflow_execution_leases',
   'project_git_remotes',
   'builds',
   'env_vars',
@@ -99,18 +102,34 @@ export function resolveTenantDbRole(env: NodeJS.ProcessEnv = process.env): strin
 }
 
 /**
- * Generates idempotent DDL SQL that creates a tenant's isolated PostgreSQL schema
- * and configures search_path exclusively for that tenant (plus optional least-privilege role grants).
+ * Returns true when strict DB-level RBAC tenant role enforcement is required (`CARMEN_PG_REQUIRE_TENANT_ROLE=1`).
+ */
+export function isTenantDbRoleRequired(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = (env.CARMEN_PG_REQUIRE_TENANT_ROLE || '').trim().toLowerCase();
+  return raw === '1' || raw === 'true';
+}
+
+/**
+ * Generates idempotent DDL SQL that creates a tenant's isolated PostgreSQL schema,
+ * revokes PUBLIC privileges on that tenant schema (never revoking core `public` schema),
+ * and configures search_path + optional least-privilege role grants.
  */
 export function buildTenantSchemaProvisionSql(projectId: string, env: NodeJS.ProcessEnv = process.env): string {
   const schema = getTenantSchemaName(projectId);
   const role = resolveTenantDbRole(env);
   const lines = [
     `CREATE SCHEMA IF NOT EXISTS "${schema}";`,
+    `REVOKE ALL ON SCHEMA "${schema}" FROM PUBLIC;`,
     `SET LOCAL search_path TO "${schema}";`,
   ];
   if (role) {
-    lines.push(`GRANT USAGE, CREATE ON SCHEMA "${schema}" TO "${role}";`);
+    lines.push(
+      `GRANT USAGE, CREATE ON SCHEMA "${schema}" TO "${role}";`,
+      `GRANT ALL ON ALL TABLES IN SCHEMA "${schema}" TO "${role}";`,
+      `GRANT ALL ON ALL SEQUENCES IN SCHEMA "${schema}" TO "${role}";`,
+      `ALTER DEFAULT PRIVILEGES IN SCHEMA "${schema}" GRANT ALL ON TABLES TO "${role}";`,
+      `ALTER DEFAULT PRIVILEGES IN SCHEMA "${schema}" GRANT ALL ON SEQUENCES TO "${role}";`
+    );
   }
   return lines.join('\n');
 }
@@ -690,6 +709,13 @@ export function getDatabaseDriverStatus(env: NodeJS.ProcessEnv = process.env): D
 
   const pgPackageInstalled = fs.existsSync(path.resolve(process.cwd(), 'node_modules/pg/package.json'));
   const compatibilityLayerReady = schemaReady && pgPackageInstalled;
+  let tenantRoleConfigured: boolean;
+  try {
+    tenantRoleConfigured = Boolean(resolveTenantDbRole(env));
+  } catch {
+    tenantRoleConfigured = false;
+  }
+  const tenantRoleRequired = isTenantDbRoleRequired(env);
 
   if (requested === 'postgres') {
     const validPostgres = Boolean(postgresConfigured && parsedPool && pgPackageInstalled);
@@ -706,8 +732,10 @@ export function getDatabaseDriverStatus(env: NodeJS.ProcessEnv = process.env): D
       idleTimeoutMs,
       sslMode: parsedPool?.sslMode,
       sslVerified: parsedPool?.sslRejectUnauthorized,
+      tenantRoleConfigured,
+      tenantRoleRequired,
       notes: validPostgres
-        ? `Driver runtime PostgreSQL aktif (${pgBouncerEnabled ? 'PgBouncer transaction pooling' : 'direct pool'}, ssl=${parsedPool?.sslMode}, verified=${parsedPool?.sslRejectUnauthorized}, max=${poolMax}, idle=${idleTimeoutMs}ms${directUrlConfigured ? ', DIRECT_URL migrasi aktif' : ''}). Skema dikelola oleh bootstrapPostgresDatabase & server/db/postgres-schema.sql.`
+        ? `Driver runtime PostgreSQL aktif (${pgBouncerEnabled ? 'PgBouncer transaction pooling' : 'direct pool'}, ssl=${parsedPool?.sslMode}, verified=${parsedPool?.sslRejectUnauthorized}, tenantRole=${tenantRoleConfigured ? 'configured' : 'unset'}, max=${poolMax}, idle=${idleTimeoutMs}ms${directUrlConfigured ? ', DIRECT_URL migrasi aktif' : ''}). Skema dikelola oleh bootstrapPostgresDatabase & server/db/postgres-schema.sql.`
         : `CARMEN_DB_DRIVER=postgres diatur tetapi ${configError || 'DATABASE_URL belum dikonfigurasi'}.`,
     };
   }
@@ -725,6 +753,8 @@ export function getDatabaseDriverStatus(env: NodeJS.ProcessEnv = process.env): D
     idleTimeoutMs,
     sslMode: parsedPool?.sslMode,
     sslVerified: parsedPool?.sslRejectUnauthorized,
+    tenantRoleConfigured,
+    tenantRoleRequired,
     notes: 'SQLite lokal (database terpisah per proyek + WAL + foreign keys + migrasi berversi) aktif sebagai mesin eksekusi runtime. Skema PostgreSQL multi-tenant tersedia di server/db/postgres-schema.sql.',
   };
 }

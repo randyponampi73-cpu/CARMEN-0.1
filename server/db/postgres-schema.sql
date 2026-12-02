@@ -365,10 +365,21 @@ CREATE TABLE IF NOT EXISTS project_mcp_servers (
   UNIQUE(project_id, name)
 );
 
+CREATE TABLE IF NOT EXISTS workflow_execution_leases (
+  workflow_id TEXT PRIMARY KEY REFERENCES project_workflows(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  owner_id TEXT NOT NULL,
+  lease_id TEXT NOT NULL,
+  acquired_at_ms BIGINT NOT NULL,
+  heartbeat_at_ms BIGINT NOT NULL,
+  expires_at_ms BIGINT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_project_workflows_project ON project_workflows(project_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_project_workflow_tasks_workflow ON project_workflow_tasks(workflow_id, status);
 CREATE INDEX IF NOT EXISTS idx_project_workflow_tasks_project ON project_workflow_tasks(project_id);
 CREATE INDEX IF NOT EXISTS idx_project_mcp_servers_project ON project_mcp_servers(project_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_execution_leases_expires ON workflow_execution_leases(expires_at_ms);
 
 INSERT INTO schema_migrations (version, name)
 VALUES
@@ -384,7 +395,8 @@ VALUES
   ('010_engineering_workflows_and_memory', 'Add persisted engineering workflows, DAG workflow tasks, and structured project architecture/code/error memory tables'),
   ('011_git_and_locked_paths', 'Add projects.locked_paths_json for AI file locking plus user_github_tokens and project_git_remotes tables'),
   ('012_project_mcp_servers', 'Add project_mcp_servers table and project index for persistent MCP server configs'),
-  ('013_provider_key_ollama_options', 'Add provider_keys.ollama_options_json column to persist Ollama model parameters for server-saved keys')
+  ('013_provider_key_ollama_options', 'Add provider_keys.ollama_options_json column to persist Ollama model parameters for server-saved keys'),
+  ('014_workflow_execution_leases', 'Add workflow_execution_leases table for cross-instance distributed workflow lease coordination and stale-lease recovery')
 ON CONFLICT (version) DO NOTHING;
 
 -- Core platform tables remain strictly in the platform schema (`users`, `sessions`, `projects`, `provider_keys`).
@@ -404,6 +416,7 @@ BEGIN
   END IF;
   v_schema := 'tenant_' || v_safe;
   EXECUTE format('CREATE SCHEMA IF NOT EXISTS %I', v_schema);
+  EXECUTE format('REVOKE ALL ON SCHEMA %I FROM PUBLIC', v_schema);
   EXECUTE format('COMMENT ON SCHEMA %I IS %L', v_schema, 'Isolated tenant application schema for CARMEN project ' || p_project_id);
   RETURN v_schema;
 END;

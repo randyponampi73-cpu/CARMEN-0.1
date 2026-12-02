@@ -409,7 +409,7 @@ describe('PostgreSQL Compatibility Layer & Dual-Mode Repositories', () => {
     assert.equal(mig2.alreadyApplied.length, POSTGRES_MIGRATIONS.length);
 
     const rolled = await rollbackLastPostgresMigration(pgClient, POSTGRES_MIGRATIONS);
-    assert.equal(rolled.rolledBack, '013_provider_key_ollama_options');
+    assert.equal(rolled.rolledBack, '014_workflow_execution_leases');
 
     const tenantSchema = await pgClient.ensureTenantSchema('prj_alpha-1');
     assert.equal(tenantSchema, 'tenant_prj_alpha_1');
@@ -802,6 +802,47 @@ describe('PostgreSQL Compatibility Layer & Dual-Mode Repositories', () => {
       `Nested block comment must be preserved intact: ${outNested}`
     );
     assert.ok(outNested.endsWith('WHERE archived = FALSE'));
+  });
+
+  it('C-08: revokes PUBLIC privileges on tenant schemas (never public), grants tenant role default privileges, and enforces fail-closed CARMEN_PG_REQUIRE_TENANT_ROLE=1', async () => {
+    const sqlNoRole = buildTenantSchemaProvisionSql('prj_acl_test_1', {});
+    assert.ok(
+      sqlNoRole.includes('REVOKE ALL ON SCHEMA "tenant_prj_acl_test_1" FROM PUBLIC;'),
+      `Tenant schema SQL must revoke PUBLIC privileges: ${sqlNoRole}`
+    );
+    assert.equal(
+      sqlNoRole.includes('REVOKE ALL ON SCHEMA "public"'),
+      false,
+      'Must never revoke privileges on core public schema'
+    );
+
+    const sqlWithRole = buildTenantSchemaProvisionSql('prj_acl_test_1', {
+      CARMEN_PG_TENANT_ROLE: 'carmen_tenant_role',
+    });
+    assert.ok(sqlWithRole.includes('GRANT USAGE, CREATE ON SCHEMA "tenant_prj_acl_test_1" TO "carmen_tenant_role";'));
+    assert.ok(sqlWithRole.includes('ALTER DEFAULT PRIVILEGES IN SCHEMA "tenant_prj_acl_test_1" GRANT ALL ON TABLES TO "carmen_tenant_role";'));
+    assert.ok(sqlWithRole.includes('ALTER DEFAULT PRIVILEGES IN SCHEMA "tenant_prj_acl_test_1" GRANT ALL ON SEQUENCES TO "carmen_tenant_role";'));
+
+    // Fail-closed CARMEN_PG_REQUIRE_TENANT_ROLE=1 when CARMEN_PG_TENANT_ROLE is unset
+    const prevRequire = process.env.CARMEN_PG_REQUIRE_TENANT_ROLE;
+    const prevRole = process.env.CARMEN_PG_TENANT_ROLE;
+    process.env.CARMEN_PG_REQUIRE_TENANT_ROLE = '1';
+    delete process.env.CARMEN_PG_TENANT_ROLE;
+    const mock = createStatefulMockPgPool();
+    const cfg = parsePostgresConfig({ DATABASE_URL: 'postgresql://carmen:pw@localhost:5432/carmen', PGSSLMODE: 'disable' })!;
+    const pgClient = new PostgresAsyncDbClient(cfg, { poolFactory: () => mock.pool });
+    try {
+      await assert.rejects(
+        () => pgClient.queryTenant('prj_acl_test_1', 'SELECT 1'),
+        /CARMEN_PG_REQUIRE_TENANT_ROLE=1.*CARMEN_PG_TENANT_ROLE/i
+      );
+    } finally {
+      await pgClient.close();
+      if (prevRequire === undefined) delete process.env.CARMEN_PG_REQUIRE_TENANT_ROLE;
+      else process.env.CARMEN_PG_REQUIRE_TENANT_ROLE = prevRequire;
+      if (prevRole === undefined) delete process.env.CARMEN_PG_TENANT_ROLE;
+      else process.env.CARMEN_PG_TENANT_ROLE = prevRole;
+    }
   });
 });
 

@@ -227,6 +227,8 @@ export interface ProjectRuntime {
   ensureReady(projectId: string): { status: 'running' | 'error'; error?: string };
   syncWorkspaceToDisk(projectId: string): string;
   writeBinaryFile(projectId: string, relPath: string, buffer: Buffer): string;
+  measureBinaryAssetBytes(projectId: string, knownTextPaths?: ReadonlySet<string>): number;
+  copyBinaryAssets(sourceProjectId: string, targetProjectId: string, knownTextPaths?: ReadonlySet<string>): number;
   syncSchema(projectId: string): { ok: boolean; error?: string };
   runCommand(projectId: string, cmd: string): { ok: boolean; output: string };
   runCommandAsync(
@@ -935,6 +937,89 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     fs.writeFileSync(tenantCheck.resolvedPath, buffer);
     invalidatePreviewCache(projectId);
     return tenantCheck.resolvedPath;
+  }
+
+  private collectWorkspaceBinaryAssets(
+    projectId: string,
+    knownTextPaths?: ReadonlySet<string>
+  ): Array<{ relPath: string; fullPath: string; size: number }> {
+    const { workspaceDir } = getWorkspacePaths(projectId);
+    if (!fs.existsSync(workspaceDir)) return [];
+    const resolvedBase = path.resolve(workspaceDir);
+    const IGNORED_DIRS = new Set([
+      'node_modules',
+      '.git',
+      'dist',
+      'build',
+      '.carmen-runtime',
+      '.vite',
+      '.next',
+      '.turbo',
+      'coverage',
+    ]);
+    const IGNORED_FILES = new Set(['package-lock.json', 'bun.lock', 'bun.lockb']);
+    const results: Array<{ relPath: string; fullPath: string; size: number }> = [];
+
+    const walk = (dir: string, relPrefix: string) => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (ent.isSymbolicLink()) continue;
+        const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          if (IGNORED_DIRS.has(ent.name)) continue;
+          walk(full, rel);
+          continue;
+        }
+        if (!ent.isFile()) continue;
+        if (
+          IGNORED_FILES.has(rel) ||
+          /\.(db|db-wal|db-shm|sqlite|sqlite3)$/i.test(ent.name)
+        ) {
+          continue;
+        }
+        const norm = normalizeProjectPath(rel);
+        if (!norm) continue;
+        if (knownTextPaths && knownTextPaths.has(norm)) continue;
+        try {
+          const stat = fs.lstatSync(full);
+          if (!stat.isFile() || stat.isSymbolicLink()) continue;
+          results.push({ relPath: norm, fullPath: full, size: stat.size });
+        } catch {
+          // Ignore races with concurrent file removal
+        }
+      }
+    };
+
+    walk(resolvedBase, '');
+    return results;
+  }
+
+  measureBinaryAssetBytes(projectId: string, knownTextPaths?: ReadonlySet<string>): number {
+    return this.collectWorkspaceBinaryAssets(projectId, knownTextPaths).reduce(
+      (sum, item) => sum + item.size,
+      0
+    );
+  }
+
+  copyBinaryAssets(
+    sourceProjectId: string,
+    targetProjectId: string,
+    knownTextPaths?: ReadonlySet<string>
+  ): number {
+    const assets = this.collectWorkspaceBinaryAssets(sourceProjectId, knownTextPaths);
+    let copiedBytes = 0;
+    for (const asset of assets) {
+      const buf = fs.readFileSync(asset.fullPath);
+      this.writeBinaryFile(targetProjectId, asset.relPath, buf);
+      copiedBytes += buf.length;
+    }
+    return copiedBytes;
   }
 
   private applySchemaContent(projectId: string, schemaContent?: string): { ok: boolean; error?: string } {

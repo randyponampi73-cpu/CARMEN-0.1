@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import os from 'node:os';
 import { asyncDb } from '../db';
 import { parseJsonColumn } from '../db/dialect';
 import { normalizeProjectPath, scrubSecrets } from '../security';
@@ -70,6 +71,209 @@ function workflowExecutionKey(projectId: string, workflowId: string): string {
 
 export function hasActiveWorkflowExecution(projectId: string, workflowId: string): boolean {
   return activeWorkflowExecutions.has(workflowExecutionKey(projectId, workflowId));
+}
+
+export const WORKFLOW_INSTANCE_OWNER_ID = `carmen-${os.hostname().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 32)}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+
+export function getWorkflowLeaseTtlMs(): number {
+  const parsed = Number.parseInt(process.env.CARMEN_WORKFLOW_LEASE_TTL_MS || '', 10);
+  if (Number.isFinite(parsed) && parsed >= 1_000) {
+    return Math.min(300_000, parsed);
+  }
+  return 30_000;
+}
+
+export interface WorkflowExecutionLease {
+  workflowId: string;
+  projectId: string;
+  ownerId: string;
+  leaseId: string;
+  acquiredAtMs: number;
+  heartbeatAtMs: number;
+  expiresAtMs: number;
+}
+
+/**
+ * Atomically acquires a persisted DB-backed execution lease for `(projectId, workflowId)`.
+ * - Reclaims expired leases (`expires_at_ms <= nowMs`) so crashed workers never deadlock workflows.
+ * - Uses `INSERT ... ON CONFLICT (workflow_id) DO NOTHING` inside a transaction for portable atomic
+ *   mutual exclusion across both SQLite and PostgreSQL (including multi-instance deployments).
+ */
+export async function acquireWorkflowExecutionLeaseAsync(params: {
+  projectId: string;
+  workflowId: string;
+  ownerId?: string;
+  leaseId?: string;
+  ttlMs?: number;
+  nowMs?: number;
+  conflictErrorKind?: 'concurrency' | 'active_execution';
+}): Promise<WorkflowExecutionLease> {
+  const nowMs = params.nowMs ?? Date.now();
+  const ttlMs = Math.max(10, params.ttlMs ?? getWorkflowLeaseTtlMs());
+  const expiresAtMs = nowMs + ttlMs;
+  const ownerId = params.ownerId || WORKFLOW_INSTANCE_OWNER_ID;
+  const leaseId = params.leaseId || `lease_${crypto.randomUUID().slice(0, 12)}`;
+
+  return await asyncDb.transaction(async (tx) => {
+    await tx.run(
+      `DELETE FROM workflow_execution_leases
+       WHERE workflow_id = ? AND expires_at_ms <= ?`,
+      params.workflowId,
+      nowMs
+    );
+
+    const insertRes = await tx.run(
+      `INSERT INTO workflow_execution_leases (
+         workflow_id, project_id, owner_id, lease_id, acquired_at_ms, heartbeat_at_ms, expires_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (workflow_id) DO NOTHING`,
+      params.workflowId,
+      params.projectId,
+      ownerId,
+      leaseId,
+      nowMs,
+      nowMs,
+      expiresAtMs
+    );
+
+    if (insertRes.changes === 1) {
+      return {
+        workflowId: params.workflowId,
+        projectId: params.projectId,
+        ownerId,
+        leaseId,
+        acquiredAtMs: nowMs,
+        heartbeatAtMs: nowMs,
+        expiresAtMs,
+      };
+    }
+
+    const holder = await tx.get<{ owner_id: string; lease_id: string; expires_at_ms: number | string }>(
+      `SELECT owner_id, lease_id, expires_at_ms
+       FROM workflow_execution_leases
+       WHERE workflow_id = ?`,
+      params.workflowId
+    );
+    const holderLabel = holder?.owner_id ? ` (owner=${holder.owner_id})` : '';
+    if (params.conflictErrorKind === 'active_execution') {
+      throw new WorkflowStateConflictError(
+        `Workflow "${params.workflowId}" sedang berjalan aktif${holderLabel}. Batalkan workflow terlebih dahulu sebelum rollback.`,
+        'WORKFLOW_ACTIVE_EXECUTION'
+      );
+    }
+    throw new WorkflowConcurrencyError(
+      `Workflow "${params.workflowId}" sudah sedang dieksekusi oleh worker lain${holderLabel}.`
+    );
+  });
+}
+
+/**
+ * Extends a live workflow execution lease strictly fenced by `(workflow_id, lease_id)`.
+ * Returns `false` if the lease was already released or reclaimed after expiry.
+ */
+export async function heartbeatWorkflowExecutionLeaseAsync(params: {
+  workflowId: string;
+  leaseId: string;
+  ttlMs?: number;
+  nowMs?: number;
+}): Promise<boolean> {
+  const nowMs = params.nowMs ?? Date.now();
+  const ttlMs = Math.max(10, params.ttlMs ?? getWorkflowLeaseTtlMs());
+  const expiresAtMs = nowMs + ttlMs;
+  const res = await asyncDb.run(
+    `UPDATE workflow_execution_leases
+     SET heartbeat_at_ms = ?, expires_at_ms = ?
+     WHERE workflow_id = ? AND lease_id = ?`,
+    nowMs,
+    expiresAtMs,
+    params.workflowId,
+    params.leaseId
+  );
+  return res.changes === 1;
+}
+
+/**
+ * Releases a workflow execution lease strictly fenced by `(workflow_id, lease_id)` so a slow or
+ * stale worker can never release a newer worker's active lease.
+ */
+export async function releaseWorkflowExecutionLeaseAsync(params: {
+  workflowId: string;
+  leaseId: string;
+}): Promise<boolean> {
+  const res = await asyncDb.run(
+    `DELETE FROM workflow_execution_leases
+     WHERE workflow_id = ? AND lease_id = ?`,
+    params.workflowId,
+    params.leaseId
+  );
+  return res.changes === 1;
+}
+
+export async function getActiveWorkflowExecutionLeaseAsync(
+  projectId: string,
+  workflowId: string,
+  nowMs = Date.now()
+): Promise<WorkflowExecutionLease | null> {
+  const row = await asyncDb.get<{
+    workflow_id: string;
+    project_id: string;
+    owner_id: string;
+    lease_id: string;
+    acquired_at_ms: number | string;
+    heartbeat_at_ms: number | string;
+    expires_at_ms: number | string;
+  }>(
+    `SELECT workflow_id, project_id, owner_id, lease_id, acquired_at_ms, heartbeat_at_ms, expires_at_ms
+     FROM workflow_execution_leases
+     WHERE workflow_id = ? AND project_id = ? AND expires_at_ms > ?`,
+    workflowId,
+    projectId,
+    nowMs
+  );
+  if (!row) return null;
+  return {
+    workflowId: row.workflow_id,
+    projectId: row.project_id,
+    ownerId: row.owner_id,
+    leaseId: row.lease_id,
+    acquiredAtMs: Number(row.acquired_at_ms),
+    heartbeatAtMs: Number(row.heartbeat_at_ms),
+    expiresAtMs: Number(row.expires_at_ms),
+  };
+}
+
+export async function hasActiveWorkflowExecutionAsync(projectId: string, workflowId: string): Promise<boolean> {
+  if (activeWorkflowExecutions.has(workflowExecutionKey(projectId, workflowId))) {
+    return true;
+  }
+  const activeDbLease = await getActiveWorkflowExecutionLeaseAsync(projectId, workflowId);
+  return Boolean(activeDbLease);
+}
+
+function startWorkflowLeaseHeartbeat(params: {
+  workflowId: string;
+  leaseId: string;
+  ttlMs: number;
+  controller: AbortController;
+}): () => void {
+  const intervalMs = Math.max(250, Math.min(10_000, Math.floor(params.ttlMs / 3)));
+  const timer = setInterval(() => {
+    void heartbeatWorkflowExecutionLeaseAsync({
+      workflowId: params.workflowId,
+      leaseId: params.leaseId,
+      ttlMs: params.ttlMs,
+    })
+      .then((stillOwned) => {
+        if (!stillOwned && !params.controller.signal.aborted) {
+          params.controller.abort(new Error('Workflow execution lease expired or reclaimed by another worker'));
+        }
+      })
+      .catch(() => {
+        // Transient DB hiccup: retry on next interval before TTL expires
+      });
+  }, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 export type PersistedWorkflowStatus =
@@ -678,7 +882,7 @@ export async function resumeEngineeringWorkflowAsync(
   workflowId: string,
   activeSecrets: string[] = []
 ): Promise<PersistedWorkflow | null> {
-  if (hasActiveWorkflowExecution(projectId, workflowId)) {
+  if (await hasActiveWorkflowExecutionAsync(projectId, workflowId)) {
     throw new WorkflowStateConflictError(
       `Workflow "${workflowId}" sedang berjalan aktif dan tidak dapat di-resume bersamaan.`,
       'WORKFLOW_ALREADY_RUNNING'
@@ -916,9 +1120,28 @@ export async function rollbackEngineeringWorkflowAsync(params: {
     startedAt: Date.now(),
   });
 
+  let dbLeaseAcquired = false;
+  let stopHeartbeat: (() => void) | null = null;
   try {
     const wf = await getEngineeringWorkflowAsync(projectId, workflowId);
     if (!wf) return null;
+
+    const leaseTtlMs = getWorkflowLeaseTtlMs();
+    await acquireWorkflowExecutionLeaseAsync({
+      projectId,
+      workflowId,
+      leaseId,
+      ttlMs: leaseTtlMs,
+      conflictErrorKind: 'active_execution',
+    });
+    dbLeaseAcquired = true;
+    stopHeartbeat = startWorkflowLeaseHeartbeat({
+      workflowId,
+      leaseId,
+      ttlMs: leaseTtlMs,
+      controller: rollbackController,
+    });
+
     if (!wf.checkpointVersionId) {
       throw new WorkflowStateConflictError(
         'Workflow tidak memiliki checkpoint versi untuk rollback.',
@@ -1010,6 +1233,10 @@ export async function rollbackEngineeringWorkflowAsync(params: {
       rolledBackAt,
     };
   } finally {
+    if (stopHeartbeat) stopHeartbeat();
+    if (dbLeaseAcquired) {
+      await releaseWorkflowExecutionLeaseAsync({ workflowId, leaseId }).catch(() => {});
+    }
     const current = activeWorkflowExecutions.get(execKey);
     if (current?.leaseId === leaseId) {
       activeWorkflowExecutions.delete(execKey);
@@ -1172,6 +1399,8 @@ export async function executePersistedStateMachineAsync(params: {
     startedAt: Date.now(),
   });
 
+  let dbLeaseAcquired = false;
+  let stopHeartbeat: (() => void) | null = null;
   try {
     const wf = await getEngineeringWorkflowAsync(params.projectId, params.workflowId);
     if (!wf) {
@@ -1183,6 +1412,21 @@ export async function executePersistedStateMachineAsync(params: {
         'EXECUTE_TERMINAL_WORKFLOW'
       );
     }
+
+    const leaseTtlMs = getWorkflowLeaseTtlMs();
+    await acquireWorkflowExecutionLeaseAsync({
+      projectId: params.projectId,
+      workflowId: params.workflowId,
+      leaseId,
+      ttlMs: leaseTtlMs,
+    });
+    dbLeaseAcquired = true;
+    stopHeartbeat = startWorkflowLeaseHeartbeat({
+      workflowId: params.workflowId,
+      leaseId,
+      ttlMs: leaseTtlMs,
+      controller: execController,
+    });
 
     let snapshot: PersistedStateMachineSnapshot;
     if (wf.stateMachine) {
@@ -1279,6 +1523,10 @@ export async function executePersistedStateMachineAsync(params: {
 
     return (await getEngineeringWorkflowAsync(params.projectId, params.workflowId))!;
   } finally {
+    if (stopHeartbeat) stopHeartbeat();
+    if (dbLeaseAcquired) {
+      await releaseWorkflowExecutionLeaseAsync({ workflowId: params.workflowId, leaseId }).catch(() => {});
+    }
     if (params.signal) {
       params.signal.removeEventListener('abort', onExternalAbort);
     }
@@ -1609,6 +1857,8 @@ export async function executeEngineeringWorkflowAsync(params: {
     startedAt,
   });
 
+  let dbLeaseAcquired = false;
+  let stopHeartbeat: (() => void) | null = null;
   let wf: PersistedWorkflow | null;
   try {
     wf = await getEngineeringWorkflowAsync(projectId, workflowId);
@@ -1621,7 +1871,26 @@ export async function executeEngineeringWorkflowAsync(params: {
         'EXECUTE_TERMINAL_WORKFLOW'
       );
     }
+
+    const leaseTtlMs = getWorkflowLeaseTtlMs();
+    await acquireWorkflowExecutionLeaseAsync({
+      projectId,
+      workflowId,
+      leaseId,
+      ttlMs: leaseTtlMs,
+    });
+    dbLeaseAcquired = true;
+    stopHeartbeat = startWorkflowLeaseHeartbeat({
+      workflowId,
+      leaseId,
+      ttlMs: leaseTtlMs,
+      controller: execController,
+    });
   } catch (preErr) {
+    if (stopHeartbeat) stopHeartbeat();
+    if (dbLeaseAcquired) {
+      await releaseWorkflowExecutionLeaseAsync({ workflowId, leaseId }).catch(() => {});
+    }
     if (signal) {
       signal.removeEventListener('abort', onExternalAbort);
     }
@@ -1987,6 +2256,10 @@ export async function executeEngineeringWorkflowAsync(params: {
 
     return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
   } finally {
+    if (stopHeartbeat) stopHeartbeat();
+    if (dbLeaseAcquired) {
+      await releaseWorkflowExecutionLeaseAsync({ workflowId, leaseId }).catch(() => {});
+    }
     if (signal) {
       signal.removeEventListener('abort', onExternalAbort);
     }

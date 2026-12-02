@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import type { Browser, BrowserType } from 'playwright-core';
 import { scrubSecrets } from '../security';
 import { backendRuntimeManager } from './backendRuntime';
@@ -10,7 +12,8 @@ import { AsyncSemaphore } from './resourceBudget';
 import { projectRuntime } from './sandbox';
 
 const browserVerifySemaphore = new AsyncSemaphore(() => 2);
-const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
+export const MAX_PROXY_REQUEST_BYTES = 512 * 1024;
+export const MAX_PROXY_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 let cachedChromiumLoader: Promise<BrowserType | null> | null = null;
 
@@ -24,6 +27,7 @@ async function loadPlaywrightChromium(): Promise<BrowserType | null> {
 }
 
 export type BrowserVerificationStatus = 'PASS' | 'FAIL' | 'BLOCKED';
+export type BrowserSandboxMode = 'chromium-sandbox' | 'no-sandbox-fallback';
 
 export interface BrowserVerificationCheck {
   name: string;
@@ -39,6 +43,7 @@ export interface BrowserVerificationReport {
   httpStatus: number;
   title: string;
   routePath: string;
+  sandboxMode?: BrowserSandboxMode;
   blockedReason?: string;
   consoleErrors: string[];
   pageErrors: string[];
@@ -72,6 +77,76 @@ const DEFAULT_VERIFY_TIMEOUT_MS = 18_000;
 const MAX_VERIFY_TIMEOUT_MS = 35_000;
 const MAX_CAPTURE_SCREENSHOT_BYTES = 300 * 1024;
 const MAX_COLLECTED_ITEMS = 20;
+
+const ALLOWED_CHROMIUM_ENV_KEYS = [
+  'PATH',
+  'LANG',
+  'LC_ALL',
+  'TZ',
+  'DISPLAY',
+  'DBUS_SESSION_BUS_ADDRESS',
+  'FONTCONFIG_PATH',
+  'FONTCONFIG_FILE',
+] as const;
+
+/**
+ * Builds a minimal allowlisted environment for the headless Chromium worker so host secrets
+ * (`CARMEN_MASTER_KEY`, `ENCRYPTION_SECRET`, `SESSION_SECRET`, `DATABASE_URL`, provider API keys)
+ * are never inherited by untrusted browser renderer processes (C-01).
+ */
+export function buildIsolatedChromiumEnv(
+  profileDir: string,
+  sourceEnv: NodeJS.ProcessEnv = process.env
+): Record<string, string> {
+  const cleanEnv: Record<string, string> = {
+    PATH: sourceEnv.PATH || '/usr/local/bin:/usr/bin:/bin',
+    HOME: profileDir,
+    TMPDIR: profileDir,
+    XDG_CONFIG_HOME: path.join(profileDir, '.config'),
+    XDG_CACHE_HOME: path.join(profileDir, '.cache'),
+  };
+  for (const key of ALLOWED_CHROMIUM_ENV_KEYS) {
+    const val = sourceEnv[key];
+    if (typeof val === 'string' && val.length > 0) {
+      cleanEnv[key] = val;
+    }
+  }
+  return cleanEnv;
+}
+
+/**
+ * Constructs hardened Chromium flags with OS-level network egress blackholing (proxy to dead
+ * loopback port 1, bypassing ONLY 127.0.0.1) and native Chromium sandbox enabled by default (C-01).
+ */
+export function buildHardenedChromiumArgs(options?: { disableSandbox?: boolean }): string[] {
+  const args = [
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
+    '--disable-background-networking',
+    '--disable-sync',
+    '--disable-default-apps',
+    '--disable-extensions',
+    '--disable-component-update',
+    '--no-first-run',
+    '--mute-audio',
+    '--disable-features=Translate',
+    // Belt-and-suspenders OS-level egress restriction backing Playwright's context.route():
+    // any non-loopback connection attempt from Chromium fails closed at dead loopback port 1.
+    '--proxy-server=http://127.0.0.1:1',
+    '--proxy-bypass-list=127.0.0.1',
+  ];
+  if (options?.disableSandbox) {
+    args.unshift('--no-sandbox');
+  }
+  return args;
+}
+
+function isChromiumSandboxUnsupportedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /no usable sandbox|setuid|suid sandbox|clone_newuser|operation not permitted|running as root without --no-sandbox|namespace|seccomp/i.test(
+    msg
+  );
+}
 
 export function resolveHeadlessChromiumExecutable(
   overridePath?: string | null,
@@ -118,6 +193,207 @@ function normalizeRoutePath(raw?: string): string {
   return withLeadingSlash.slice(0, 200);
 }
 
+export class ProxyPayloadLimitError extends Error {
+  readonly statusCode: number;
+  readonly code: string;
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.name = 'ProxyPayloadLimitError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+/**
+ * Proxies an HTTP request to a project backend with strict fail-closed request (512 KB -> 413)
+ * and response (2 MB -> 502) byte limits, timeout handling (504), and client-abort cleanup (C-02).
+ * Never silently truncates payloads or returns partial JSON as HTTP 200.
+ */
+export async function proxyBackendApiRequestWithLimits(params: {
+  req: http.IncomingMessage;
+  res: http.ServerResponse;
+  target: { socketPath?: string | null; port?: number | null; path: string };
+  maxRequestBytes?: number;
+  maxResponseBytes?: number;
+  timeoutMs?: number;
+}): Promise<void> {
+  const {
+    req,
+    res,
+    target,
+    maxRequestBytes = MAX_PROXY_REQUEST_BYTES,
+    maxResponseBytes = MAX_PROXY_RESPONSE_BYTES,
+    timeoutMs = 5_000,
+  } = params;
+
+  const method = (req.method || 'GET').toUpperCase();
+  const declaredContentLength = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredContentLength) && declaredContentLength > maxRequestBytes) {
+    req.resume();
+    res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(
+      JSON.stringify({
+        error: `Request payload exceeds ${Math.round(maxRequestBytes / 1024)} KB proxy limit.`,
+        code: 'PAYLOAD_TOO_LARGE',
+      })
+    );
+    return;
+  }
+
+  let reqBody: Buffer | undefined;
+  if (method !== 'GET' && method !== 'HEAD') {
+    const chunks: Buffer[] = [];
+    let reqBytes = 0;
+    try {
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        reqBytes += buf.byteLength;
+        if (reqBytes > maxRequestBytes) {
+          req.resume();
+          res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(
+            JSON.stringify({
+              error: `Request payload exceeds ${Math.round(maxRequestBytes / 1024)} KB proxy limit.`,
+              code: 'PAYLOAD_TOO_LARGE',
+            })
+          );
+          return;
+        }
+        chunks.push(buf);
+      }
+    } catch {
+      if (!res.headersSent) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ error: 'Malformed or aborted request stream.', code: 'BAD_REQUEST' }));
+      }
+      return;
+    }
+    if (chunks.length > 0) {
+      reqBody = Buffer.concat(chunks);
+    }
+  }
+
+  try {
+    const upstream = await new Promise<{ status: number; contentType: string; body: Buffer }>((resolve, reject) => {
+      let settled = false;
+      const finish = (err: Error | null, result?: { status: number; contentType: string; body: Buffer }) => {
+        if (settled) return;
+        settled = true;
+        res.off('close', onClientClose);
+        if (err) reject(err);
+        else resolve(result!);
+      };
+
+      const reqOpts: http.RequestOptions = target.socketPath
+        ? {
+            socketPath: target.socketPath,
+            path: target.path,
+            method,
+            headers: {
+              host: `127.0.0.1:${target.port || 3000}`,
+              accept: String(req.headers.accept || '*/*'),
+              ...(req.headers['content-type'] ? { 'content-type': String(req.headers['content-type']) } : {}),
+              ...(reqBody ? { 'content-length': String(reqBody.byteLength) } : {}),
+            },
+            timeout: timeoutMs,
+          }
+        : {
+            hostname: '127.0.0.1',
+            port: target.port!,
+            path: target.path,
+            method,
+            headers: {
+              accept: String(req.headers.accept || '*/*'),
+              ...(req.headers['content-type'] ? { 'content-type': String(req.headers['content-type']) } : {}),
+              ...(reqBody ? { 'content-length': String(reqBody.byteLength) } : {}),
+            },
+            timeout: timeoutMs,
+          };
+
+      const proxyReq = http.request(reqOpts, (up) => {
+        const declaredUpLen = Number(up.headers['content-length']);
+        if (Number.isFinite(declaredUpLen) && declaredUpLen > maxResponseBytes) {
+          finish(
+            new ProxyPayloadLimitError(
+              502,
+              'UPSTREAM_RESPONSE_TOO_LARGE',
+              `Upstream response exceeds ${Math.round(maxResponseBytes / (1024 * 1024))} MB proxy limit.`
+            )
+          );
+          up.destroy();
+          proxyReq.destroy();
+          return;
+        }
+        const bodyChunks: Buffer[] = [];
+        let total = 0;
+        up.on('data', (d: Buffer | string) => {
+          if (settled) return;
+          const b = Buffer.isBuffer(d) ? d : Buffer.from(d);
+          if (total + b.byteLength > maxResponseBytes) {
+            finish(
+              new ProxyPayloadLimitError(
+                502,
+                'UPSTREAM_RESPONSE_TOO_LARGE',
+                `Upstream response exceeds ${Math.round(maxResponseBytes / (1024 * 1024))} MB proxy limit.`
+              )
+            );
+            up.destroy();
+            proxyReq.destroy();
+            return;
+          }
+          bodyChunks.push(b);
+          total += b.byteLength;
+        });
+        up.on('end', () => {
+          finish(null, {
+            status: up.statusCode || 502,
+            contentType: String(up.headers['content-type'] || 'application/json; charset=utf-8'),
+            body: Buffer.concat(bodyChunks),
+          });
+        });
+        up.on('aborted', () => {
+          finish(new ProxyPayloadLimitError(502, 'UPSTREAM_ABORTED', 'Upstream backend closed response prematurely.'));
+        });
+        up.on('error', (err) => finish(err));
+      });
+
+      const onClientClose = () => {
+        if (!settled && !res.writableEnded) {
+          finish(new ProxyPayloadLimitError(499, 'CLIENT_CLOSED', 'Client closed connection during proxy request.'));
+          proxyReq.destroy();
+        }
+      };
+      res.on('close', onClientClose);
+
+      proxyReq.on('timeout', () => {
+        finish(new ProxyPayloadLimitError(504, 'UPSTREAM_TIMEOUT', 'Project backend API timed out during browser verification.'));
+        proxyReq.destroy();
+      });
+      proxyReq.on('error', (err) => finish(err));
+      if (reqBody) proxyReq.write(reqBody);
+      proxyReq.end();
+    });
+
+    if (!res.writableEnded) {
+      res.writeHead(upstream.status, {
+        'Content-Type': upstream.contentType,
+        'Cache-Control': 'no-store',
+      });
+      res.end(upstream.body);
+    }
+  } catch (err) {
+    if (res.writableEnded) return;
+    if (err instanceof ProxyPayloadLimitError) {
+      if (err.statusCode === 499) return;
+      res.writeHead(err.statusCode, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ error: err.message, code: err.code }));
+      return;
+    }
+    res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ error: 'Project backend unreachable during browser verification.', code: 'UPSTREAM_UNREACHABLE' }));
+  }
+}
+
 /**
  * Starts an ephemeral loopback-only (`127.0.0.1:0`) preview server dedicated to a single isolated
  * browser verification run. Never exposes CARMEN's main server, session cookies, or host secrets.
@@ -155,80 +431,16 @@ async function startEphemeralPreviewServer(
         const backendStatus = backendRuntimeManager.getStatus(projectId);
         const backendSocket = backendRuntimeManager.getRunningSocketPath(projectId);
         if (backendStatus.status === 'running' && (backendSocket || backendStatus.port)) {
-          try {
-            const method = (req.method || 'GET').toUpperCase();
-            const chunks: Buffer[] = [];
-            let reqBytes = 0;
-            if (method !== 'GET' && method !== 'HEAD') {
-              for await (const chunk of req) {
-                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-                reqBytes += buf.byteLength;
-                if (reqBytes > 512 * 1024) break;
-                chunks.push(buf);
-              }
-            }
-            const reqBody = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
-            const upstream = await new Promise<{ status: number; contentType: string; body: Buffer }>((resolve, reject) => {
-              const reqOpts: http.RequestOptions = backendSocket
-                ? {
-                    socketPath: backendSocket,
-                    path: `/api/${apiRest}${parsed.search}`,
-                    method,
-                    headers: {
-                      host: `127.0.0.1:${backendStatus.port || 3000}`,
-                      accept: String(req.headers.accept || '*/*'),
-                      ...(req.headers['content-type'] ? { 'content-type': String(req.headers['content-type']) } : {}),
-                      ...(reqBody ? { 'content-length': String(reqBody.byteLength) } : {}),
-                    },
-                    timeout: 5_000,
-                  }
-                : {
-                    hostname: '127.0.0.1',
-                    port: backendStatus.port!,
-                    path: `/api/${apiRest}${parsed.search}`,
-                    method,
-                    headers: {
-                      accept: String(req.headers.accept || '*/*'),
-                      ...(req.headers['content-type'] ? { 'content-type': String(req.headers['content-type']) } : {}),
-                      ...(reqBody ? { 'content-length': String(reqBody.byteLength) } : {}),
-                    },
-                    timeout: 5_000,
-                  };
-              const proxyReq = http.request(reqOpts, (up) => {
-                const bodyChunks: Buffer[] = [];
-                let total = 0;
-                up.on('data', (d: Buffer | string) => {
-                  const b = Buffer.isBuffer(d) ? d : Buffer.from(d);
-                  if (total + b.byteLength <= MAX_PROXY_BODY_BYTES) {
-                    bodyChunks.push(b);
-                    total += b.byteLength;
-                  }
-                });
-                up.on('end', () => {
-                  resolve({
-                    status: up.statusCode || 502,
-                    contentType: String(up.headers['content-type'] || 'application/json; charset=utf-8'),
-                    body: Buffer.concat(bodyChunks),
-                  });
-                });
-                up.on('error', reject);
-              });
-              proxyReq.on('timeout', () => proxyReq.destroy(new Error('Backend API proxy timeout')));
-              proxyReq.on('error', reject);
-              if (reqBody) proxyReq.write(reqBody);
-              proxyReq.end();
-            });
-            res.writeHead(upstream.status, {
-              'Content-Type': upstream.contentType,
-              'Cache-Control': 'no-store',
-            });
-            res.end(upstream.body);
-            return;
-          } catch {
-            res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ error: 'Project backend unreachable during browser verification.' }));
-            return;
-          }
+          await proxyBackendApiRequestWithLimits({
+            req,
+            res,
+            target: {
+              socketPath: backendSocket,
+              port: backendStatus.port,
+              path: `/api/${apiRest}${parsed.search}`,
+            },
+          });
+          return;
         }
 
         if (apiRest === 'health') {
@@ -305,9 +517,10 @@ async function startEphemeralPreviewServer(
  * Verifies a generated CARMEN user project inside an isolated headless Chromium session.
  *
  * Security invariants:
- * - Zero `carmen_session` cookies, zero host credentials, zero host API keys.
- * - Strict route interception blocks all external/private/metadata network requests (SSRF-safe).
- * - Honest 3-state reporting (`PASS | FAIL | BLOCKED`) — never upgrades `BLOCKED` to `PASS`.
+ * - Sanitized environment allowlist (zero host DB credentials, master keys, or provider keys).
+ * - Chromium native sandbox enabled by default with controlled fallback only on unsupported kernels.
+ * - Zero `carmen_session` cookies, OS-level proxy blackhole + strict Playwright route interception.
+ * - Honest 3-state reporting (`PASS | FAIL | BLOCKED`) + explicit `WARN` for blocked external deps.
  */
 export async function verifyProjectInBrowserAsync(
   projectId: string,
@@ -442,6 +655,8 @@ export async function verifyProjectInBrowserAsync(
 
   let server: http.Server | null = null;
   let browser: Browser | null = null;
+  let isolatedProfileDir: string | null = null;
+  let sandboxMode: BrowserSandboxMode = 'chromium-sandbox';
   const onAbort = () => {
     void browser?.close().catch(() => {});
   };
@@ -458,12 +673,42 @@ export async function verifyProjectInBrowserAsync(
     server = ephemeral.server;
     const { origin, previewBasePath } = ephemeral;
 
+    isolatedProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-browser-'));
+    const isolatedEnv = buildIsolatedChromiumEnv(isolatedProfileDir);
+    const forceNoSandbox = process.env.CARMEN_BROWSER_NO_SANDBOX === '1';
+    const requireSandbox = process.env.CARMEN_BROWSER_REQUIRE_SANDBOX === '1';
+
     try {
-      browser = await playwrightChromium.launch({
-        executablePath,
-        headless: true,
-        args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
-      });
+      if (forceNoSandbox && !requireSandbox) {
+        sandboxMode = 'no-sandbox-fallback';
+        browser = await playwrightChromium.launch({
+          executablePath,
+          headless: true,
+          env: isolatedEnv,
+          args: buildHardenedChromiumArgs({ disableSandbox: true }),
+        });
+      } else {
+        try {
+          sandboxMode = 'chromium-sandbox';
+          browser = await playwrightChromium.launch({
+            executablePath,
+            headless: true,
+            env: isolatedEnv,
+            args: buildHardenedChromiumArgs({ disableSandbox: false }),
+          });
+        } catch (sandboxErr) {
+          if (requireSandbox || !isChromiumSandboxUnsupportedError(sandboxErr)) {
+            throw sandboxErr;
+          }
+          sandboxMode = 'no-sandbox-fallback';
+          browser = await playwrightChromium.launch({
+            executablePath,
+            headless: true,
+            env: isolatedEnv,
+            args: buildHardenedChromiumArgs({ disableSandbox: true }),
+          });
+        }
+      }
     } catch (launchErr) {
       return {
         status: 'BLOCKED',
@@ -617,6 +862,46 @@ export async function verifyProjectInBrowserAsync(
       };
     });
 
+    // Safe, bounded interactive smoke-check (C-06): exercise up to 1 non-destructive input/button
+    // without leaving the preview origin, and detect uncaught exceptions triggered by interaction.
+    let interactiveSmokeStatus: 'PASS' | 'WARN' | 'FAIL' = 'PASS';
+    let interactiveSmokeDetail = 'Tidak ada kontrol interaktif untuk uji klik (hanya verifikasi render DOM)';
+    if (!desktopEval.blankRoot && !desktopEval.isCarmenErrorPage) {
+      const errorsBeforeInteraction = pageErrors.length;
+      const interacted: string[] = [];
+      try {
+        const firstTextInput = page.locator('input:not([disabled]):not([type="hidden"]):not([type="file"]):not([type="submit"]):not([type="button"]):not([type="checkbox"]):not([type="radio"]), textarea:not([disabled])').first();
+        if ((await firstTextInput.count()) > 0 && (await firstTextInput.isVisible().catch(() => false))) {
+          await firstTextInput.fill('smoke-test', { timeout: 1_500 }).catch(() => {});
+          interacted.push('input');
+        }
+        const safeBtn = page
+          .locator('button:not([disabled]):not([type="submit"])')
+          .filter({ hasNotText: /delete|hapus|remove|reset|logout|sign out|destroy/i })
+          .first();
+        if ((await safeBtn.count()) > 0 && (await safeBtn.isVisible().catch(() => false))) {
+          await safeBtn.click({ timeout: 1_500 }).catch(() => {});
+          interacted.push('button');
+        }
+        if (interacted.length > 0) {
+          await page.waitForTimeout(120);
+        }
+      } catch {
+        // Non-fatal interaction probe timeout
+      }
+      const newPageErrors = pageErrors.length - errorsBeforeInteraction;
+      if (newPageErrors > 0) {
+        interactiveSmokeStatus = 'FAIL';
+        interactiveSmokeDetail = `Interaksi (${interacted.join('+')}) memicu ${newPageErrors} uncaught pageerror: ${pageErrors[errorsBeforeInteraction]}`;
+      } else if (interacted.length > 0) {
+        interactiveSmokeStatus = 'PASS';
+        interactiveSmokeDetail = `Uji interaksi dasar (${interacted.join(' + ')}) lulus tanpa uncaught error (bukan E2E alur bisnis penuh)`;
+      } else if (desktopEval.interactiveCounts.buttons + desktopEval.interactiveCounts.inputs + desktopEval.interactiveCounts.forms > 0) {
+        interactiveSmokeStatus = 'WARN';
+        interactiveSmokeDetail = 'Kontrol interaktif terdeteksi tetapi tidak ada tombol/input non-destruktif yang dapat diklik otomatis (hanya render DOM terverifikasi)';
+      }
+    }
+
     let screenshotDataUrl: string | undefined;
     if (options.captureScreenshot) {
       try {
@@ -676,6 +961,19 @@ export async function verifyProjectInBrowserAsync(
           : 'Root aplikasi kosong (blank screen terdeteksi)',
       },
       {
+        name: 'interactive_smoke',
+        status: interactiveSmokeStatus,
+        detail: interactiveSmokeDetail,
+      },
+      {
+        name: 'external_dependencies',
+        status: blockedExternalRequests.length === 0 ? 'PASS' : 'WARN',
+        detail:
+          blockedExternalRequests.length === 0
+            ? '0 permintaan eksternal (aplikasi mandiri tanpa dependensi jaringan luar)'
+            : `${blockedExternalRequests.length} permintaan eksternal diblokir oleh isolasi verifikasi (bukan otomatis kegagalan/serangan; mis. CDN/font/API luar): ${blockedExternalRequests.slice(0, 3).join(', ')}`,
+      },
+      {
         name: 'broken_images',
         status: desktopEval.brokenImages.length === 0 ? 'PASS' : 'WARN',
         detail:
@@ -697,7 +995,7 @@ export async function verifyProjectInBrowserAsync(
 
     const summary =
       status === 'PASS'
-        ? `PASS: Aplikasi ter-render bersih di Headless Chromium (HTTP ${httpStatus}, 0 pageerror, 0 console.error, desktop/mobile overflow ${desktopEval.desktopOverflowPx}px/${mobileOverflowPx}px)${warnNames.length > 0 ? ` — catatan: ${warnNames.join('; ')}` : ''}.`
+        ? `PASS: Render, layout & uji interaksi dasar lulus di Headless Chromium (${sandboxMode}, HTTP ${httpStatus}, 0 pageerror, 0 console.error, overflow ${desktopEval.desktopOverflowPx}px/${mobileOverflowPx}px)${warnNames.length > 0 ? ` — peringatan: ${warnNames.join('; ')}` : ''}.`
         : `FAIL: Verifikasi browser menemukan ${failNames.length} kegagalan — ${failNames.join(' | ')}.`;
 
     return {
@@ -708,6 +1006,7 @@ export async function verifyProjectInBrowserAsync(
       httpStatus,
       title: desktopEval.title,
       routePath,
+      sandboxMode,
       consoleErrors,
       pageErrors,
       failedRequests,
@@ -735,6 +1034,7 @@ export async function verifyProjectInBrowserAsync(
       httpStatus: 0,
       title: '',
       routePath,
+      sandboxMode,
       ...(wasAborted ? { blockedReason: 'Verifikasi browser dibatalkan saat berjalan.' } : {}),
       consoleErrors,
       pageErrors: wasAborted ? pageErrors : [...pageErrors, errText].slice(0, MAX_COLLECTED_ITEMS),
@@ -759,6 +1059,13 @@ export async function verifyProjectInBrowserAsync(
   } finally {
     options.signal?.removeEventListener('abort', onAbort);
     await browser?.close().catch(() => {});
+    if (isolatedProfileDir) {
+      try {
+        fs.rmSync(isolatedProfileDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort temp profile cleanup
+      }
+    }
     if (server) {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => {

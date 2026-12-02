@@ -431,6 +431,30 @@ export const SQLITE_MIGRATIONS: DbMigration[] = [
       }
     },
   },
+  {
+    version: '014_workflow_execution_leases',
+    name: 'Add workflow_execution_leases table for cross-instance distributed workflow lease coordination and stale-lease recovery',
+    upSql: `
+      CREATE TABLE IF NOT EXISTS workflow_execution_leases (
+        workflow_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        lease_id TEXT NOT NULL,
+        acquired_at_ms INTEGER NOT NULL,
+        heartbeat_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        FOREIGN KEY (workflow_id) REFERENCES project_workflows(id) ON DELETE CASCADE,
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_workflow_execution_leases_expires
+        ON workflow_execution_leases(expires_at_ms);
+    `,
+    downSql: `
+      DROP INDEX IF EXISTS idx_workflow_execution_leases_expires;
+      DROP TABLE IF EXISTS workflow_execution_leases;
+    `,
+  },
 ];
 
 export interface MigrationRunResult {

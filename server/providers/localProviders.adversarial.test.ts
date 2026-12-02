@@ -241,3 +241,77 @@ test('adversarial local provider: DNS rebinding and redirect pivot to metadata/p
   assert.equal(lookupCalls, 1, 'DNS lookup must happen exactly once before pinned transport');
   assert.equal(seenPinnedIp, '127.0.0.1');
 });
+
+test('C-05: host.docker.internal strictly allows Docker gateway RFC1918/loopback IPs and blocks public, CGNAT, metadata, and unspecified IPs', async () => {
+  const { isAllowedDockerHostGatewayIp } = await import('../security');
+  const env: NodeJS.ProcessEnv = {
+    CARMEN_LOCAL_PROVIDER_ALLOWLIST: 'host.docker.internal:11434',
+  };
+
+  // Direct helper assertions
+  assert.equal(isAllowedDockerHostGatewayIp('172.17.0.1', env), true);
+  assert.equal(isAllowedDockerHostGatewayIp('192.168.65.254', env), true);
+  assert.equal(isAllowedDockerHostGatewayIp('10.0.2.2', env), true);
+  assert.equal(isAllowedDockerHostGatewayIp('127.0.0.1', env), true);
+  assert.equal(isAllowedDockerHostGatewayIp('::ffff:172.17.0.1', env), true);
+  assert.equal(isAllowedDockerHostGatewayIp('8.8.8.8', env), false);
+  assert.equal(isAllowedDockerHostGatewayIp('1.1.1.1', env), false);
+  assert.equal(isAllowedDockerHostGatewayIp('2606:4700:4700::1111', env), false);
+  assert.equal(isAllowedDockerHostGatewayIp('100.64.0.1', env), false);
+  assert.equal(isAllowedDockerHostGatewayIp('169.254.169.254', env), false);
+  assert.equal(isAllowedDockerHostGatewayIp('0.0.0.0', env), false);
+  assert.equal(isAllowedDockerHostGatewayIp('::ffff:8.8.8.8', env), false);
+
+  // Explicit CARMEN_DOCKER_HOST_GATEWAY_IP pin overrides RFC1918 broad match
+  const pinnedEnv: NodeJS.ProcessEnv = {
+    CARMEN_LOCAL_PROVIDER_ALLOWLIST: 'host.docker.internal:11434',
+    CARMEN_DOCKER_HOST_GATEWAY_IP: '172.17.0.1',
+  };
+  assert.equal(isAllowedDockerHostGatewayIp('172.17.0.1', pinnedEnv), true);
+  assert.equal(isAllowedDockerHostGatewayIp('192.168.65.254', pinnedEnv), false);
+
+  // End-to-end safeOutboundFetch: legitimate Docker bridge gateway succeeds with pinned IP
+  let seenGatewayIp = '';
+  const okRes = await safeOutboundFetch(
+    'http://host.docker.internal:11434/api/tags',
+    { method: 'GET' },
+    {
+      urlPolicy: 'local_provider',
+      localAllowlistEnv: env,
+      lookupFn: async () => [{ address: '172.17.0.1', family: 4 }],
+      transportFn: async (ctx) => {
+        seenGatewayIp = ctx.pinnedAddress;
+        return new Response('{"models":[]}', { status: 200 });
+      },
+    }
+  );
+  assert.equal(okRes.status, 200);
+  assert.equal(seenGatewayIp, '172.17.0.1');
+
+  // Adversarial DNS resolutions for host.docker.internal must ALL be rejected
+  for (const maliciousIp of [
+    { address: '8.8.8.8', family: 4 as const },
+    { address: '2606:4700:4700::1111', family: 6 as const },
+    { address: '100.64.0.1', family: 4 as const },
+    { address: '0.0.0.0', family: 4 as const },
+    { address: '::ffff:8.8.8.8', family: 6 as const },
+  ]) {
+    await assert.rejects(
+      () =>
+        safeOutboundFetch(
+          'http://host.docker.internal:11434/api/tags',
+          { method: 'GET' },
+          {
+            urlPolicy: 'local_provider',
+            localAllowlistEnv: env,
+            lookupFn: async () => [maliciousIp],
+            transportFn: async () => {
+              throw new Error(`Transport must NOT run for disallowed host.docker.internal IP ${maliciousIp.address}`);
+            },
+          }
+        ),
+      /host\.docker\.internal|gateway|SSRF|metadata|link-local/i,
+      `Expected host.docker.internal -> ${maliciousIp.address} to be blocked`
+    );
+  }
+});

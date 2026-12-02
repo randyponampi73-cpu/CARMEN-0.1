@@ -248,5 +248,35 @@ describe('Live PostgreSQL Integration Verification (Requires Real PostgreSQL Ser
       await client.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
     }
   });
+
+  it('C-04 & C-08 live PG16: verifies workflow_execution_leases migration 014 and tenant schema REVOKE PUBLIC isolation', { skip: skipReason }, async () => {
+    const client = probe.client!;
+    const pid = `prj_live_c04_c08_${Date.now()}`;
+    const schema = await client.ensureTenantSchema(pid);
+    try {
+      // C-08: PUBLIC must NOT have CREATE or USAGE on newly provisioned tenant schema
+      const pubPriv = await client.get<{ can_create: boolean; can_usage: boolean }>(
+        `SELECT has_schema_privilege('public', $1, 'CREATE') AS can_create,
+                has_schema_privilege('public', $1, 'USAGE') AS can_usage`,
+        schema
+      );
+      assert.equal(pubPriv?.can_create, false, 'PUBLIC must not have CREATE privilege on tenant schema');
+      assert.equal(pubPriv?.can_usage, false, 'PUBLIC must not have USAGE privilege on tenant schema');
+
+      // C-04: migration 014 workflow_execution_leases table exists with BIGINT columns
+      const leaseCols = await client.all<{ column_name: string; data_type: string }>(
+        `SELECT column_name, data_type
+         FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'workflow_execution_leases'`
+      );
+      const colMap = new Map(leaseCols.map((c) => [c.column_name, c.data_type]));
+      assert.equal(colMap.get('workflow_id'), 'text');
+      assert.equal(colMap.get('owner_id'), 'text');
+      assert.equal(colMap.get('lease_id'), 'text');
+      assert.equal(colMap.get('expires_at_ms'), 'bigint');
+    } finally {
+      await client.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {});
+    }
+  });
 });
 

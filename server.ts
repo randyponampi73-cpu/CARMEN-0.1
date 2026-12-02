@@ -2468,6 +2468,31 @@ function getMaxUserStorageBytes(): number {
     : 256 * 1024 * 1024;
 }
 
+const userStorageLocks = new Map<string, Promise<void>>();
+
+/**
+ * Serializes quota-checked storage writes per user to eliminate TOCTOU race conditions
+ * where concurrent project creations, imports, duplications, or file writes bypass limits.
+ */
+async function withUserStorageLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = userStorageLocks.get(userId) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => next, () => next);
+  userStorageLocks.set(userId, tail);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (userStorageLocks.get(userId) === tail) {
+      userStorageLocks.delete(userId);
+    }
+  }
+}
+
 async function checkUserProjectCountQuota(userId: string): Promise<{ ok: true } | { ok: false; error: string }> {
   const limit = getMaxProjectsPerUser();
   const row = await asyncDb.get<{ c: number | string }>(
@@ -2488,14 +2513,40 @@ async function checkUserStorageQuota(
   additionalBytes: number
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const limit = getMaxUserStorageBytes();
-  const row = await asyncDb.get<{ total: number | string | null }>(
-    `SELECT COALESCE(SUM(OCTET_LENGTH(pf.content)), 0) as total
+  const projects = await asyncDb.all<{ id: string }>(
+    'SELECT id FROM projects WHERE user_id = ?',
+    userId
+  );
+  const fileRows = await asyncDb.all<{ project_id: string; path: string; byte_len: number | string | null }>(
+    `SELECT pf.project_id, pf.path, OCTET_LENGTH(pf.content) as byte_len
      FROM project_files pf
      INNER JOIN projects p ON p.id = pf.project_id
      WHERE p.user_id = ?`,
     userId
   );
-  const currentBytes = Number(row?.total ?? 0);
+
+  let dbBytes = 0;
+  const knownTextPathsByProject = new Map<string, Set<string>>();
+  for (const row of fileRows) {
+    dbBytes += Number(row.byte_len ?? 0);
+    let set = knownTextPathsByProject.get(row.project_id);
+    if (!set) {
+      set = new Set<string>();
+      knownTextPathsByProject.set(row.project_id, set);
+    }
+    const norm = normalizeProjectPath(row.path);
+    if (norm) set.add(norm);
+  }
+
+  let binaryAssetBytes = 0;
+  for (const proj of projects) {
+    binaryAssetBytes += projectRuntime.measureBinaryAssetBytes(
+      proj.id,
+      knownTextPathsByProject.get(proj.id)
+    );
+  }
+
+  const currentBytes = dbBytes + binaryAssetBytes;
   if (currentBytes + Math.max(0, additionalBytes) > limit) {
     return {
       ok: false,
@@ -2506,11 +2557,6 @@ async function checkUserStorageQuota(
 }
 
 app.post('/api/projects', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
-  const countQuota = await checkUserProjectCountQuota(req.user!.id);
-  if (!countQuota.ok) {
-    return res.status(403).json({ error: countQuota.error, code: 'PROJECT_QUOTA_EXCEEDED' });
-  }
-
   const { name, templateId, initialPrompt } = req.body as {
     name?: string;
     type?: ProjectType;
@@ -2534,34 +2580,46 @@ app.post('/api/projects', requireAuth, asyncHandler(async (req: AuthedRequest, r
   const projectId = `prj_${crypto.randomUUID().slice(0, 10)}`;
   const files = tpl ? tpl.files : buildBlankProjectFiles(cleanName, projectType, safeInitialPrompt);
   const newBytes = Object.values(files).reduce((sum, c) => sum + Buffer.byteLength(c, 'utf8'), 0);
-  const storageQuota = await checkUserStorageQuota(req.user!.id, newBytes);
-  if (!storageQuota.ok) {
-    return res.status(413).json({ error: storageQuota.error, code: 'STORAGE_QUOTA_EXCEEDED' });
-  }
 
-  await asyncDb.transaction(async (tx) => {
-    await tx.run(
-      `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      projectId,
-      req.user!.id,
-      cleanName,
-      projectType,
-      stack,
-      tpl?.defaultRules || '',
-      '{}'
-    );
-
-    for (const [filePath, content] of Object.entries(files)) {
-      await tx.run(
-        `INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)`,
-        crypto.randomUUID(),
-        projectId,
-        filePath,
-        content,
-        sha256(content)
-      );
+  const creationResult = await withUserStorageLock(req.user!.id, async () => {
+    const countQuota = await checkUserProjectCountQuota(req.user!.id);
+    if (!countQuota.ok) {
+      return { status: 403 as const, body: { error: countQuota.error, code: 'PROJECT_QUOTA_EXCEEDED' } };
     }
+    const storageQuota = await checkUserStorageQuota(req.user!.id, newBytes);
+    if (!storageQuota.ok) {
+      return { status: 413 as const, body: { error: storageQuota.error, code: 'STORAGE_QUOTA_EXCEEDED' } };
+    }
+
+    await asyncDb.transaction(async (tx) => {
+      await tx.run(
+        `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        projectId,
+        req.user!.id,
+        cleanName,
+        projectType,
+        stack,
+        tpl?.defaultRules || '',
+        '{}'
+      );
+
+      for (const [filePath, content] of Object.entries(files)) {
+        await tx.run(
+          `INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)`,
+          crypto.randomUUID(),
+          projectId,
+          filePath,
+          content,
+          sha256(content)
+        );
+      }
+    });
+    return { status: 201 as const, body: null };
   });
+
+  if (creationResult.status !== 201) {
+    return res.status(creationResult.status).json(creationResult.body);
+  }
 
   await createVersionSnapshotAsync(projectId, null, 'Inisialisasi proyek');
   await projectRuntime.ensureReadyAsync(projectId);
@@ -2829,56 +2887,68 @@ app.post('/api/projects/import-zip', requireAuth, importRateLimiter, importZipJs
     const importBytes =
       textFiles.reduce((sum, f) => sum + Buffer.byteLength(f.content, 'utf8'), 0) +
       binaryFiles.reduce((sum, f) => sum + f.buffer.length, 0);
-    const storageQuota = await checkUserStorageQuota(req.user!.id, importBytes);
-    if (!storageQuota.ok) {
-      return res.status(413).json({ error: storageQuota.error, code: 'STORAGE_QUOTA_EXCEEDED' });
-    }
 
-    let projectCreatedInDb = false;
-    try {
-      await asyncDb.transaction(async (tx) => {
-        await tx.run(
-          `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, '', ?)`,
-          projectId,
-          req.user!.id,
-          projectName,
-          projectType,
-          'Imported ZIP Project',
-          '{}'
-        );
-
-        for (const file of textFiles) {
-          await tx.run(
-            `INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)`,
-            crypto.randomUUID(),
-            projectId,
-            file.path,
-            file.content,
-            sha256(file.content)
-          );
-        }
-      });
-      projectCreatedInDb = true;
-
-      await createVersionSnapshotAsync(projectId, null, 'Impor dari ZIP');
-      await projectRuntime.ensureReadyAsync(projectId);
-      for (const binFile of binaryFiles) {
-        projectRuntime.writeBinaryFile(projectId, binFile.path, binFile.buffer);
+    const importPersistResult = await withUserStorageLock(req.user!.id, async () => {
+      const lockedCountQuota = await checkUserProjectCountQuota(req.user!.id);
+      if (!lockedCountQuota.ok) {
+        return { status: 403 as const, body: { error: lockedCountQuota.error, code: 'PROJECT_QUOTA_EXCEEDED' } };
       }
-    } catch (persistErr) {
-      if (projectCreatedInDb) {
-        try {
-          await asyncDb.run('DELETE FROM projects WHERE id = ? AND user_id = ?', projectId, req.user!.id);
-        } catch {
-          // Best effort rollback cleanup
-        }
+      const storageQuota = await checkUserStorageQuota(req.user!.id, importBytes);
+      if (!storageQuota.ok) {
+        return { status: 413 as const, body: { error: storageQuota.error, code: 'STORAGE_QUOTA_EXCEEDED' } };
       }
+
+      let projectCreatedInDb = false;
       try {
-        projectRuntime.cleanupProjectSandbox(projectId);
-      } catch {
-        // Best effort sandbox cleanup
+        await asyncDb.transaction(async (tx) => {
+          await tx.run(
+            `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, '', ?)`,
+            projectId,
+            req.user!.id,
+            projectName,
+            projectType,
+            'Imported ZIP Project',
+            '{}'
+          );
+
+          for (const file of textFiles) {
+            await tx.run(
+              `INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)`,
+              crypto.randomUUID(),
+              projectId,
+              file.path,
+              file.content,
+              sha256(file.content)
+            );
+          }
+        });
+        projectCreatedInDb = true;
+
+        await createVersionSnapshotAsync(projectId, null, 'Impor dari ZIP');
+        await projectRuntime.ensureReadyAsync(projectId);
+        for (const binFile of binaryFiles) {
+          projectRuntime.writeBinaryFile(projectId, binFile.path, binFile.buffer);
+        }
+        return { status: 201 as const, body: null };
+      } catch (persistErr) {
+        if (projectCreatedInDb) {
+          try {
+            await asyncDb.run('DELETE FROM projects WHERE id = ? AND user_id = ?', projectId, req.user!.id);
+          } catch {
+            // Best effort rollback cleanup
+          }
+        }
+        try {
+          projectRuntime.cleanupProjectSandbox(projectId);
+        } catch {
+          // Best effort sandbox cleanup
+        }
+        throw persistErr;
       }
-      throw persistErr;
+    });
+
+    if (importPersistResult.status !== 201) {
+      return res.status(importPersistResult.status).json(importPersistResult.body);
     }
 
     let installingDependencies = false;
@@ -2944,66 +3014,105 @@ app.patch('/api/projects/:id', requireAuth, requireProjectOwner, asyncHandler(as
 }));
 
 app.post('/api/projects/:id/duplicate', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
-  const countQuota = await checkUserProjectCountQuota(req.user!.id);
-  if (!countQuota.ok) {
-    return res.status(403).json({ error: countQuota.error, code: 'PROJECT_QUOTA_EXCEEDED' });
-  }
-  const origSizeRow = await asyncDb.get<{ total: number | string | null }>(
-    'SELECT COALESCE(SUM(LENGTH(content)), 0) as total FROM project_files WHERE project_id = ?',
-    req.params.id
-  );
-  const storageQuota = await checkUserStorageQuota(req.user!.id, Number(origSizeRow?.total ?? 0));
-  if (!storageQuota.ok) {
-    return res.status(413).json({ error: storageQuota.error, code: 'STORAGE_QUOTA_EXCEEDED' });
-  }
-
   const orig = req.project!;
   const newId = `prj_${crypto.randomUUID().slice(0, 10)}`;
   const newName = `${String(orig.name)} (Salinan)`.slice(0, 80);
 
-  await asyncDb.transaction(async (tx) => {
-    await tx.run(
-      `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      newId,
-      req.user!.id,
-      newName,
-      'web',
-      String(orig.stack),
-      String(orig.rules || ''),
-      '{}'
-    );
-
-    const files = await tx.all<{ path: string; content: string; hash: string }>(
-      'SELECT path, content, hash FROM project_files WHERE project_id = ?',
-      req.params.id
-    );
-    for (const f of files) {
-      await tx.run(
-        `INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)`,
-        crypto.randomUUID(),
-        newId,
-        f.path,
-        f.content,
-        f.hash
-      );
+  const dupResult = await withUserStorageLock(req.user!.id, async () => {
+    const countQuota = await checkUserProjectCountQuota(req.user!.id);
+    if (!countQuota.ok) {
+      return { status: 403 as const, body: { error: countQuota.error, code: 'PROJECT_QUOTA_EXCEEDED' } };
     }
 
-    const memRow = await tx.get<{ content: string }>(
-      'SELECT content FROM project_memory WHERE project_id = ?',
+    const origFileRows = await asyncDb.all<{ path: string; byte_len: number | string | null }>(
+      'SELECT path, OCTET_LENGTH(content) as byte_len FROM project_files WHERE project_id = ?',
       req.params.id
     );
-    if (memRow?.content) {
-      await tx.run(`INSERT INTO project_memory (project_id, content) VALUES (?, ?)`, newId, memRow.content);
+    const origTextBytes = origFileRows.reduce((sum, r) => sum + Number(r.byte_len ?? 0), 0);
+    const origTextPaths = new Set<string>();
+    for (const r of origFileRows) {
+      const norm = normalizeProjectPath(r.path);
+      if (norm) origTextPaths.add(norm);
+    }
+    const origBinaryBytes = projectRuntime.measureBinaryAssetBytes(req.params.id, origTextPaths);
+
+    const storageQuota = await checkUserStorageQuota(req.user!.id, origTextBytes + origBinaryBytes);
+    if (!storageQuota.ok) {
+      return { status: 413 as const, body: { error: storageQuota.error, code: 'STORAGE_QUOTA_EXCEEDED' } };
     }
 
-    const handoffRow = await tx.get<{ content: string }>(
-      'SELECT content FROM project_handoff WHERE project_id = ?',
-      req.params.id
-    );
-    if (handoffRow?.content) {
-      await tx.run(`INSERT INTO project_handoff (project_id, content) VALUES (?, ?)`, newId, handoffRow.content);
+    let projectCreatedInDb = false;
+    try {
+      await asyncDb.transaction(async (tx) => {
+        await tx.run(
+          `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          newId,
+          req.user!.id,
+          newName,
+          'web',
+          String(orig.stack),
+          String(orig.rules || ''),
+          '{}'
+        );
+
+        const files = await tx.all<{ path: string; content: string; hash: string }>(
+          'SELECT path, content, hash FROM project_files WHERE project_id = ?',
+          req.params.id
+        );
+        for (const f of files) {
+          await tx.run(
+            `INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)`,
+            crypto.randomUUID(),
+            newId,
+            f.path,
+            f.content,
+            f.hash
+          );
+        }
+
+        const memRow = await tx.get<{ content: string }>(
+          'SELECT content FROM project_memory WHERE project_id = ?',
+          req.params.id
+        );
+        if (memRow?.content) {
+          await tx.run(`INSERT INTO project_memory (project_id, content) VALUES (?, ?)`, newId, memRow.content);
+        }
+
+        const handoffRow = await tx.get<{ content: string }>(
+          'SELECT content FROM project_handoff WHERE project_id = ?',
+          req.params.id
+        );
+        if (handoffRow?.content) {
+          await tx.run(`INSERT INTO project_handoff (project_id, content) VALUES (?, ?)`, newId, handoffRow.content);
+        }
+      });
+      projectCreatedInDb = true;
+
+      if (origBinaryBytes > 0) {
+        await projectRuntime.ensureReadyAsync(newId);
+        projectRuntime.copyBinaryAssets(req.params.id, newId, origTextPaths);
+      }
+      return { status: 201 as const, body: null };
+    } catch (dupErr) {
+      if (projectCreatedInDb) {
+        try {
+          await asyncDb.run('DELETE FROM projects WHERE id = ? AND user_id = ?', newId, req.user!.id);
+        } catch {
+          // Best effort rollback cleanup
+        }
+      }
+      try {
+        projectRuntime.cleanupProjectSandbox(newId);
+      } catch {
+        // Best effort sandbox cleanup
+      }
+      throw dupErr;
     }
   });
+
+  if (dupResult.status !== 201) {
+    return res.status(dupResult.status).json(dupResult.body);
+  }
 
   await createVersionSnapshotAsync(newId, null, 'Duplikasi proyek');
   return res.status(201).json({ id: newId, name: newName });
@@ -3160,43 +3269,53 @@ app.put('/api/projects/:id/files', requireAuth, requireProjectOwner, asyncHandle
   }
 
   const cleanContent = scrubSecrets(rawContent, await getAllUserSecrets(req.user!.id));
-  const existing = await asyncDb.get<{ id: string; content: string }>(
-    'SELECT id, content FROM project_files WHERE project_id = ? AND path = ?',
-    req.params.id,
-    norm
-  );
-  const previousBytes = existing ? Buffer.byteLength(existing.content, 'utf8') : 0;
-  const deltaBytes = Math.max(0, Buffer.byteLength(cleanContent, 'utf8') - previousBytes);
-  if (deltaBytes > 0) {
-    const storageQuota = await checkUserStorageQuota(req.user!.id, deltaBytes);
-    if (!storageQuota.ok) {
-      return res.status(413).json({ error: storageQuota.error, code: 'STORAGE_QUOTA_EXCEEDED' });
-    }
-  }
-
-  if (existing) {
-    await asyncDb.run(
-      `UPDATE project_files SET content = ?, hash = ?, updated_at = datetime('now') WHERE id = ?`,
-      cleanContent,
-      sha256(cleanContent),
-      existing.id
-    );
-  } else {
-    const countRow = await asyncDb.get<{ c: number | string }>(
-      'SELECT COUNT(*) as c FROM project_files WHERE project_id = ?',
-      req.params.id
-    );
-    if (Number(countRow?.c ?? 0) >= MAX_PROJECT_FILES) {
-      return res.status(400).json({ error: `Batas maksimal ${MAX_PROJECT_FILES} file per proyek tercapai.` });
-    }
-    await asyncDb.run(
-      `INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)`,
-      crypto.randomUUID(),
+  const writeResult = await withUserStorageLock(req.user!.id, async () => {
+    const existing = await asyncDb.get<{ id: string; content: string }>(
+      'SELECT id, content FROM project_files WHERE project_id = ? AND path = ?',
       req.params.id,
-      norm,
-      cleanContent,
-      sha256(cleanContent)
+      norm
     );
+    const previousBytes = existing ? Buffer.byteLength(existing.content, 'utf8') : 0;
+    const deltaBytes = Math.max(0, Buffer.byteLength(cleanContent, 'utf8') - previousBytes);
+    if (deltaBytes > 0) {
+      const storageQuota = await checkUserStorageQuota(req.user!.id, deltaBytes);
+      if (!storageQuota.ok) {
+        return { status: 413 as const, body: { error: storageQuota.error, code: 'STORAGE_QUOTA_EXCEEDED' } };
+      }
+    }
+
+    if (existing) {
+      await asyncDb.run(
+        `UPDATE project_files SET content = ?, hash = ?, updated_at = datetime('now') WHERE id = ?`,
+        cleanContent,
+        sha256(cleanContent),
+        existing.id
+      );
+    } else {
+      const countRow = await asyncDb.get<{ c: number | string }>(
+        'SELECT COUNT(*) as c FROM project_files WHERE project_id = ?',
+        req.params.id
+      );
+      if (Number(countRow?.c ?? 0) >= MAX_PROJECT_FILES) {
+        return {
+          status: 400 as const,
+          body: { error: `Batas maksimal ${MAX_PROJECT_FILES} file per proyek tercapai.` },
+        };
+      }
+      await asyncDb.run(
+        `INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)`,
+        crypto.randomUUID(),
+        req.params.id,
+        norm,
+        cleanContent,
+        sha256(cleanContent)
+      );
+    }
+    return { status: 200 as const, body: null };
+  });
+
+  if (writeResult.status !== 200) {
+    return res.status(writeResult.status).json(writeResult.body);
   }
 
   await asyncDb.run(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`, req.params.id);
@@ -4406,24 +4525,34 @@ app.delete('/api/github/connection', requireAuth, asyncHandler(async (req: Authe
 }));
 
 app.post('/api/projects/import-github', requireAuth, importRateLimiter, asyncHandler(async (req: AuthedRequest, res) => {
-  const countQuota = await checkUserProjectCountQuota(req.user!.id);
-  if (!countQuota.ok) {
-    return res.status(403).json({ error: countQuota.error, code: 'PROJECT_QUOTA_EXCEEDED' });
-  }
   const body = req.body && typeof req.body === 'object'
     ? (req.body as { repoUrl?: unknown; branch?: unknown; name?: unknown })
     : {};
   if (typeof body.repoUrl !== 'string' || !body.repoUrl.trim()) {
     return res.status(400).json({ error: 'URL repositori GitHub wajib diisi.' });
   }
+  const repoUrl = body.repoUrl.trim();
+  const branch = typeof body.branch === 'string' && body.branch.trim() ? body.branch.trim() : undefined;
+  const projectName = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : undefined;
   try {
-    const imported = await importGitHubRepositoryAsync({
-      userId: req.user!.id,
-      repoUrl: body.repoUrl.trim(),
-      branch: typeof body.branch === 'string' && body.branch.trim() ? body.branch.trim() : undefined,
-      projectName: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : undefined,
-      checkStorageQuota: (bytes) => checkUserStorageQuota(req.user!.id, bytes),
+    const lockedImport = await withUserStorageLock(req.user!.id, async () => {
+      const countQuota = await checkUserProjectCountQuota(req.user!.id);
+      if (!countQuota.ok) {
+        return { errorStatus: 403 as const, errorBody: { error: countQuota.error, code: 'PROJECT_QUOTA_EXCEEDED' } };
+      }
+      const imported = await importGitHubRepositoryAsync({
+        userId: req.user!.id,
+        repoUrl,
+        branch,
+        projectName,
+        checkStorageQuota: (bytes) => checkUserStorageQuota(req.user!.id, bytes),
+      });
+      return { errorStatus: null, imported };
     });
+    if (lockedImport.errorStatus !== null) {
+      return res.status(lockedImport.errorStatus).json(lockedImport.errorBody);
+    }
+    const imported = lockedImport.imported;
     await refreshProjectCodeIndexAsync(imported.projectId).catch(() => {});
     const proj = await asyncDb.get<Record<string, unknown>>(
       'SELECT * FROM projects WHERE id = ?',

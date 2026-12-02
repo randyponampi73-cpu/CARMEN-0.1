@@ -592,6 +592,42 @@ export function isCloudMetadataOrLinkLocalIp(rawIp: string): boolean {
   return true;
 }
 
+function isRfc1918PrivateIpv4(ip: string): boolean {
+  if (net.isIP(ip) !== 4) return false;
+  const octets = ip.split('.').map(Number);
+  if (octets.length !== 4 || octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return false;
+  const [a, b] = octets;
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+/**
+ * Validates that an IP resolved for `host.docker.internal` is strictly a loopback address,
+ * an RFC1918 private IPv4 Docker/Podman bridge gateway (`10.0.0.0/8`, `172.16.0.0/12`,
+ * `192.168.0.0/16`), or an explicit admin-pinned `CARMEN_DOCKER_HOST_GATEWAY_IP`.
+ * Strictly rejects public IPv4/IPv6, cloud metadata/link-local, CGNAT, 0.0.0.0, and multicast (C-05).
+ */
+export function isAllowedDockerHostGatewayIp(rawIp: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!ip || isCloudMetadataOrLinkLocalIp(ip)) return false;
+  if (isLoopbackIp(ip)) return true;
+
+  const pinned = (env.CARMEN_DOCKER_HOST_GATEWAY_IP || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (pinned && net.isIP(pinned) !== 0 && !isCloudMetadataOrLinkLocalIp(pinned)) {
+    return ip === pinned;
+  }
+
+  const ipType = net.isIP(ip);
+  if (ipType === 4) {
+    return isRfc1918PrivateIpv4(ip);
+  }
+  if (ipType === 6) {
+    // Allow IPv4-mapped RFC1918 addresses (e.g. ::ffff:172.17.0.1) only; reject public/ULA/arbitrary IPv6
+    const mapped = extractMappedIpv4(ip);
+    return mapped ? isLoopbackIp(mapped) || isRfc1918PrivateIpv4(mapped) : false;
+  }
+  return false;
+}
+
 function normalizeHostPortEntry(rawEntry: string): string | null {
   const trimmed = rawEntry.trim().toLowerCase();
   if (!trimmed) return null;
@@ -845,10 +881,18 @@ export async function resolveAndValidateOutboundUrl(
           error: `Host "${host}" mengarah ke alamat metadata cloud / link-local dan diblokir oleh perlindungan SSRF.`,
         };
       }
-      // Only `host.docker.internal` may resolve to a non-loopback Docker bridge gateway;
-      // all other allowlisted local hosts (including localhost) must resolve strictly to loopback.
+      // Only `host.docker.internal` may resolve to a non-loopback Docker bridge gateway (strictly
+      // RFC1918 private IPv4 or admin-pinned CARMEN_DOCKER_HOST_GATEWAY_IP — NEVER public IPs,
+      // CGNAT, multicast, 0.0.0.0, or arbitrary IPv6). All other allowlisted local hosts MUST be loopback.
       const allowDockerGateway = host === 'host.docker.internal';
-      if (!allowDockerGateway && !isLoopbackIp(rec.address)) {
+      if (allowDockerGateway) {
+        if (!isAllowedDockerHostGatewayIp(rec.address, options?.localAllowlistEnv)) {
+          return {
+            valid: false,
+            error: `Host "${host}" mengarah ke alamat non-gateway Docker (${rec.address}) dan diblokir (perlindungan DNS rebinding & SSRF).`,
+          };
+        }
+      } else if (!isLoopbackIp(rec.address)) {
         return {
           valid: false,
           error: `Host lokal "${host}" mengarah ke alamat non-loopback (${rec.address}) dan diblokir (perlindungan DNS rebinding & SSRF).`,

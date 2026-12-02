@@ -3748,6 +3748,110 @@ test('FIND-007: server-saved Ollama provider keys persist, return, update, and c
   }
 });
 
+test('C-03: storage quota counts disk binary assets, enforces UTF-8 OCTET_LENGTH + copies binary assets on duplicate, reclaims quota on delete, and prevents concurrent quota bypass', async () => {
+  resetRateLimitsForTest();
+  const prevStorageLimit = process.env.CARMEN_MAX_USER_STORAGE_BYTES;
+  // Set tight 16 KB per-user storage quota for deterministic testing
+  process.env.CARMEN_MAX_USER_STORAGE_BYTES = '16384';
+
+  try {
+    const email = `quota-c03-${Date.now()}-${Math.random().toString(36).slice(2, 6)}@example.com`;
+    const reg = await apiJson('/api/auth/register', {
+      method: 'POST',
+      body: { email, password: 'Password123!', name: 'Quota C03 User' },
+    });
+    assert.equal(reg.status, 201);
+    const token = reg.cookieToken;
+
+    // 1. Import a ZIP containing ~10 KB binary asset + multi-byte UTF-8 text file (~1.2 KB) -> fits under 16 KB
+    const binaryPayload = Buffer.alloc(10_000, 0xab);
+    const utf8Text = '🚀'.repeat(300); // 300 chars = 1,200 UTF-8 bytes (4 bytes/char)
+    const zip1 = new JSZip();
+    zip1.file('index.html', `<!doctype html><html><body>${utf8Text}</body></html>`);
+    zip1.file('public/data/payload.bin', binaryPayload);
+    const zip1B64 = (await zip1.generateAsync({ type: 'nodebuffer' })).toString('base64');
+
+    const imp1 = await apiJson('/api/projects/import-zip', {
+      method: 'POST',
+      token,
+      body: { name: 'Binary Quota Project 1', type: 'web', zipBase64: zip1B64 },
+    });
+    assert.equal(imp1.status, 201);
+    const projectId = String(imp1.json.projectId);
+
+    // 2. Second ZIP import with another 8 KB binary asset MUST fail with 413 STORAGE_QUOTA_EXCEEDED
+    //    (proves disk binary assets from project 1 are counted in checkUserStorageQuota!)
+    const zip2 = new JSZip();
+    zip2.file('index.html', '<!doctype html><html><body>Second</body></html>');
+    zip2.file('public/data/second.bin', Buffer.alloc(8_000, 0xcd));
+    const zip2B64 = (await zip2.generateAsync({ type: 'nodebuffer' })).toString('base64');
+
+    const imp2 = await apiJson('/api/projects/import-zip', {
+      method: 'POST',
+      token,
+      body: { name: 'Binary Quota Project 2', type: 'web', zipBase64: zip2B64 },
+    });
+    assert.equal(imp2.status, 413, `Expected 413 when disk binary assets push total past 16 KB, got ${imp2.status}`);
+    assert.equal(imp2.json.code, 'STORAGE_QUOTA_EXCEEDED');
+
+    // 3. Duplicating project 1 (~11.2 KB) when only ~5 KB remains MUST fail with 413 STORAGE_QUOTA_EXCEEDED
+    const dupFail = await apiJson(`/api/projects/${projectId}/duplicate`, {
+      method: 'POST',
+      token,
+    });
+    assert.equal(dupFail.status, 413);
+    assert.equal(dupFail.json.code, 'STORAGE_QUOTA_EXCEEDED');
+
+    // 4. Raise quota to 26 KB -> duplicate succeeds AND copies the binary asset intact to the new project
+    process.env.CARMEN_MAX_USER_STORAGE_BYTES = '26624';
+    const dupOk = await apiJson(`/api/projects/${projectId}/duplicate`, {
+      method: 'POST',
+      token,
+    });
+    assert.equal(dupOk.status, 201, `Expected duplicate to succeed under 26 KB quota, got ${dupOk.status}`);
+    const dupProjectId = String(dupOk.json.id);
+
+    const exportDup = await fetch(`${baseUrl}/api/projects/${dupProjectId}/export.zip`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(exportDup.status, 200);
+    const dupZip = await JSZip.loadAsync(Buffer.from(await exportDup.arrayBuffer()));
+    assert.ok(dupZip.file('public/data/payload.bin'), 'Duplicated project must preserve binary assets');
+    assert.deepEqual(await dupZip.file('public/data/payload.bin')!.async('nodebuffer'), binaryPayload);
+
+    // 5. Concurrent file writes racing for the remaining ~4 KB must serialize cleanly via withUserStorageLock
+    //    Each file is 2.5 KB -> strictly at most 1 of 4 parallel writes can succeed without exceeding 26 KB!
+    const chunk2500 = 'a'.repeat(2_500);
+    const raceResults = await Promise.all(
+      [1, 2, 3, 4].map((idx) =>
+        apiJson(`/api/projects/${dupProjectId}/files`, {
+          method: 'PUT',
+          token,
+          body: { path: `src/race_${idx}.txt`, content: chunk2500 },
+        })
+      )
+    );
+    const succeeded = raceResults.filter((r) => r.status === 200).length;
+    const quotaRejected = raceResults.filter((r) => r.status === 413 && r.json.code === 'STORAGE_QUOTA_EXCEEDED').length;
+    assert.equal(succeeded, 1, `Expected strictly 1 concurrent write to fit in remaining quota, got ${succeeded}`);
+    assert.equal(quotaRejected, 3, `Expected 3 concurrent writes to receive 413 STORAGE_QUOTA_EXCEEDED, got ${quotaRejected}`);
+
+    // 6. Deleting duplicated project reclaims both DB and binary disk quota -> 8 KB ZIP import now succeeds
+    const delDup = await apiJson(`/api/projects/${dupProjectId}`, { method: 'DELETE', token });
+    assert.equal(delDup.status, 200);
+
+    const impAfterDelete = await apiJson('/api/projects/import-zip', {
+      method: 'POST',
+      token,
+      body: { name: 'Reclaimed Quota Project', type: 'web', zipBase64: zip2B64 },
+    });
+    assert.equal(impAfterDelete.status, 201);
+  } finally {
+    if (prevStorageLimit === undefined) delete process.env.CARMEN_MAX_USER_STORAGE_BYTES;
+    else process.env.CARMEN_MAX_USER_STORAGE_BYTES = prevStorageLimit;
+  }
+});
+
 
 
 

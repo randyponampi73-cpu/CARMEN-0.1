@@ -5,6 +5,7 @@ import { translateSqliteToPostgres } from './dialect';
 import {
   buildTenantSchemaProvisionSql,
   getTenantSchemaName,
+  isTenantDbRoleRequired,
   parsePostgresConfig,
   resolveTenantDbRole,
   validateTenantQuerySql,
@@ -442,6 +443,11 @@ export class PostgresAsyncDbClient implements AsyncDbClient {
       throw new Error(check.reason || 'Query tenant ditolak oleh kebijakan isolasi skema.');
     }
     const tenantRole = resolveTenantDbRole();
+    if (!tenantRole && isTenantDbRoleRequired()) {
+      throw new Error(
+        'CARMEN_PG_REQUIRE_TENANT_ROLE=1 aktif tetapi CARMEN_PG_TENANT_ROLE belum diatur; eksekusi SQL tenant ditolak (fail-closed).'
+      );
+    }
     return await this.transaction(async (tx) => {
       await tx.exec(`SET LOCAL search_path TO "${check.tenantSchema}"`);
       if (tenantRole) {
