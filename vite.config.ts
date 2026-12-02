@@ -80,6 +80,21 @@ export default defineConfig(() => {
         '@': path.resolve(rootDir, '.'),
       },
     },
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'vendor-monaco',
+                test: /[\\/]node_modules[\\/]monaco-editor[\\/]/,
+                priority: 20,
+              },
+            ],
+          },
+        },
+      },
+    },
     server: {
       host: (process.env.HOST || (process.env.VITE_LOCAL_ONLY === 'true' ? '127.0.0.1' : '0.0.0.0')).trim(),
       port: 3000,
