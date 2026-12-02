@@ -106,7 +106,8 @@ const FORBIDDEN_STDIO_ENV_KEYS = new Set([
 ]);
 
 export function isValidMcpIdentifier(name: string): boolean {
-  return MCP_IDENTIFIER_RE.test(name.trim());
+  const clean = name.trim();
+  return MCP_IDENTIFIER_RE.test(clean) && !clean.includes('__');
 }
 
 export function formatMcpToolName(serverName: string, toolName: string): string {
@@ -178,7 +179,9 @@ export function validateMcpStdioConfig(params: {
       return { valid: false, error: `Argumen stdio MCP "${arg.slice(0, 40)}" ditolak karena mencoba mengakses path host sensitif.` };
     }
     const flagHead = arg.split('=')[0].toLowerCase();
-    if (FORBIDDEN_STDIO_ARG_FLAGS.has(flagHead)) {
+    const isCombinedForbiddenShortFlag =
+      /^-[a-z]{2,}$/.test(flagHead) && /[eprc]/.test(flagHead.slice(1));
+    if (FORBIDDEN_STDIO_ARG_FLAGS.has(flagHead) || isCombinedForbiddenShortFlag) {
       return { valid: false, error: `Flag stdio MCP "${flagHead}" dilarang demi keamanan sandbox.` };
     }
     if (/^(?:https?|file|git|ssh|ftp):\/\//i.test(arg)) {

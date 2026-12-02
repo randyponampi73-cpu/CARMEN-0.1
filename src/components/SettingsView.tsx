@@ -1249,7 +1249,7 @@ export function SettingsView({
                     type="text"
                     value={deleteConfirm}
                     onChange={(e) => setDeleteConfirm(e.target.value)}
-                    placeholder="HAPUS"
+                    placeholder={locale === 'id' ? 'HAPUS' : 'DELETE'}
                     aria-label={t.deleteAccountAria}
                     className="h-10 sm:h-8 flex-1 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 text-[16px] sm:text-[13px] font-mono text-[var(--text)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
                   />
@@ -1264,7 +1264,11 @@ export function SettingsView({
                   />
                   <button
                     type="button"
-                    disabled={deleteConfirm !== 'HAPUS' || !deletePassword || deletingAccount}
+                    disabled={
+                      (deleteConfirm !== 'HAPUS' && deleteConfirm !== 'DELETE') ||
+                      !deletePassword ||
+                      deletingAccount
+                    }
                     onClick={() => {
                       setDeleteAccountError(null);
                       setConfirmDeleteAccountOpen(true);
@@ -1445,7 +1449,7 @@ export function SettingsView({
                         value={formOllamaNumCtx}
                         onChange={(e) => setFormOllamaNumCtx(e.target.value)}
                         placeholder="e.g. 32768"
-                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-2 text-[12px] font-mono text-[var(--text)]"
                       />
                     </div>
                     <div>
@@ -1459,7 +1463,7 @@ export function SettingsView({
                         value={formOllamaNumPredict}
                         onChange={(e) => setFormOllamaNumPredict(e.target.value)}
                         placeholder="-1"
-                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-2 text-[12px] font-mono text-[var(--text)]"
                       />
                     </div>
                     <div>
@@ -1475,7 +1479,7 @@ export function SettingsView({
                         value={formOllamaTemperature}
                         onChange={(e) => setFormOllamaTemperature(e.target.value)}
                         placeholder="0.7"
-                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-2 text-[12px] font-mono text-[var(--text)]"
                       />
                     </div>
                     <div>
@@ -1491,7 +1495,7 @@ export function SettingsView({
                         value={formOllamaTopP}
                         onChange={(e) => setFormOllamaTopP(e.target.value)}
                         placeholder="0.9"
-                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-2 text-[12px] font-mono text-[var(--text)]"
                       />
                     </div>
                     <div>
@@ -1505,7 +1509,7 @@ export function SettingsView({
                         value={formOllamaTopK}
                         onChange={(e) => setFormOllamaTopK(e.target.value)}
                         placeholder="40"
-                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-2 text-[12px] font-mono text-[var(--text)]"
                       />
                     </div>
                     <div>
@@ -1521,7 +1525,7 @@ export function SettingsView({
                         value={formOllamaRepeatPenalty}
                         onChange={(e) => setFormOllamaRepeatPenalty(e.target.value)}
                         placeholder="1.1"
-                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-2 text-[12px] font-mono text-[var(--text)]"
                       />
                     </div>
                     <div>
@@ -1534,7 +1538,7 @@ export function SettingsView({
                         value={formOllamaSeed}
                         onChange={(e) => setFormOllamaSeed(e.target.value)}
                         placeholder="auto"
-                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-2 text-[12px] font-mono text-[var(--text)]"
                       />
                     </div>
                     <div>
@@ -1545,7 +1549,7 @@ export function SettingsView({
                         id="ollama-think"
                         value={formOllamaThink}
                         onChange={(e) => setFormOllamaThink(e.target.value as 'default' | 'on' | 'off')}
-                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] text-[var(--text)]"
+                        className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-2 text-[12px] text-[var(--text)]"
                       >
                         <option value="default">{locale === 'id' ? 'Default model' : 'Model default'}</option>
                         <option value="on">{locale === 'id' ? 'Aktif (true)' : 'Enabled (true)'}</option>
@@ -1563,7 +1567,7 @@ export function SettingsView({
                       value={formOllamaStop}
                       onChange={(e) => setFormOllamaStop(e.target.value)}
                       placeholder="</end>, ###"
-                      className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-1)] px-2 text-[12px] font-mono text-[var(--text)]"
+                      className="w-full h-7 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-2 text-[12px] font-mono text-[var(--text)]"
                     />
                   </div>
                   <label className="mt-2 flex items-center gap-2 text-[11px] text-[var(--text-muted)] cursor-pointer">

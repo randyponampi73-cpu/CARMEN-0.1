@@ -386,7 +386,10 @@ export class WorkflowStateConflictError extends Error {
 const EPHEMERAL_EVIDENCE_SEED = crypto.randomBytes(32).toString('hex');
 
 function getEvidenceSigningKey(): Buffer {
-  const rootSecret = (process.env.CARMEN_MASTER_KEY || '').trim() || EPHEMERAL_EVIDENCE_SEED;
+  const rootSecret =
+    (process.env.CARMEN_MASTER_KEY || '').trim() ||
+    (process.env.ENCRYPTION_SECRET || '').trim() ||
+    EPHEMERAL_EVIDENCE_SEED;
   return crypto.createHmac('sha256', rootSecret).update('carmen:workflow-evidence:v1').digest();
 }
 
@@ -585,13 +588,6 @@ export function verifyStateEvidence(
       reason: `Evidence state "${String(evidence.state || '')}" does not match "${expected.state}".`,
     };
   }
-  if (expected.expectedRole && evidence.executedByRole && evidence.executedByRole !== expected.expectedRole) {
-    return {
-      valid: false,
-      code: 'EVIDENCE_ROLE_MISMATCH',
-      reason: `Evidence executedByRole "${evidence.executedByRole}" does not match expected role "${expected.expectedRole}".`,
-    };
-  }
   if (typeof evidence.exitCode !== 'number' || evidence.exitCode !== 0) {
     return {
       valid: false,
@@ -649,6 +645,14 @@ export function verifyStateEvidence(
       valid: false,
       code: 'FAKE_OR_UNSIGNED_EVIDENCE',
       reason: `Evidence attestation signature verification failed for state "${expected.state}".`,
+    };
+  }
+
+  if (expected.expectedRole && evidence.executedByRole !== expected.expectedRole) {
+    return {
+      valid: false,
+      code: 'EVIDENCE_ROLE_MISMATCH',
+      reason: `Evidence executedByRole "${String(evidence.executedByRole || 'missing')}" does not match expected role "${expected.expectedRole}".`,
     };
   }
 

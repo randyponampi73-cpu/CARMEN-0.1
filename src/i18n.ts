@@ -201,6 +201,8 @@ export function formatActionVerb(tool: ToolActionEvent['tool'], locale: Locale):
       return id ? 'Menelusuri indeks kode' : 'Query code index';
     case 'inspect_runtime':
       return id ? 'Memeriksa runtime' : 'Inspect runtime';
+    case 'verify_browser':
+      return id ? 'Menguji di browser' : 'Verify in browser';
     case 'check_migrations':
       return id ? 'Memeriksa migrasi DB' : 'Check DB migrations';
     case 'web_search':

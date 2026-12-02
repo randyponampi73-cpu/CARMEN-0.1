@@ -75,6 +75,8 @@ export function AuthView({
     setMode(nextMode);
     setError(null);
     setRegisteredEmailConflict(false);
+    setMagicAwaitingCode(false);
+    setMagicToken('');
     setMagicNotice(nextNotice);
   }
 
@@ -292,9 +294,23 @@ export function AuthView({
 
             {effectiveMode === 'magic' && magicAwaitingCode && (
               <div>
-                <label htmlFor="auth-magic-token" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
-                  {t.authMagicTokenLabel}
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label htmlFor="auth-magic-token" className="block text-[12px] font-medium text-[var(--text-muted)]">
+                    {t.authMagicTokenLabel}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMagicAwaitingCode(false);
+                      setMagicToken('');
+                      setMagicNotice(null);
+                      setError(null);
+                    }}
+                    className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    {locale === 'id' ? 'Ganti email / kirim ulang' : 'Change email / resend'}
+                  </button>
+                </div>
                 <input
                   id="auth-magic-token"
                   type="text"

@@ -814,10 +814,12 @@ export async function reviewProjectGitChangesAsync(projectId: string): Promise<G
     if (!/\.[cm]?[jt]sx?$/.test(changedPath) || /\.(?:test|spec)\./.test(changedPath)) continue;
     const stem = changedPath.replace(/\.[^.]+$/, '').split('/').pop() || '';
     if (stem.length < 3) continue;
+    const escapedStem = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const importRe = new RegExp(`from\\s+['"][^'"]*/${escapedStem}(?:\\.[cm]?[jt]sx?)?['"]`);
     const importers: string[] = [];
     for (const [otherPath, otherContent] of fileMap.entries()) {
       if (otherPath === changedPath || changedSet.has(otherPath)) continue;
-      if (new RegExp(`from\\s+['"][^'"]*/${stem}(?:\\.[cm]?[jt]sx?)?['"]`).test(otherContent)) {
+      if (importRe.test(otherContent)) {
         importers.push(otherPath);
       }
     }
@@ -1051,7 +1053,16 @@ export async function pullProjectFromGitHubAsync(params: {
   const token = await getDecryptedUserGitHubTokenAsync(params.userId);
   const workspaceDir = await ensureProjectGitRepoAsync(params.projectId);
   const status = await getProjectGitStatusAsync(params.projectId);
-  const targetBranch = validateGitBranchName(params.branch || status.branch || remote.defaultBranch) || remote.defaultBranch;
+  let targetBranch: string;
+  if (params.branch !== undefined && params.branch.trim() !== '') {
+    const validated = validateGitBranchName(params.branch);
+    if (!validated) {
+      throw new Error(`Nama branch tidak valid: "${params.branch}".`);
+    }
+    targetBranch = validated;
+  } else {
+    targetBranch = validateGitBranchName(status.branch) || validateGitBranchName(remote.defaultBranch) || 'main';
+  }
 
   try {
     await execConfinedGit(workspaceDir, ['pull', '--no-rebase', 'origin', targetBranch], {
@@ -1109,7 +1120,23 @@ export async function pushProjectToGitHubAsync(params: {
   if (status.commitsCount === 0) {
     throw new Error('Belum ada commit untuk di-push. Buat commit terlebih dahulu.');
   }
-  const targetBranch = validateGitBranchName(params.branch || status.branch) || status.branch;
+  let targetBranch: string;
+  if (params.branch !== undefined && params.branch.trim() !== '') {
+    const validated = validateGitBranchName(params.branch);
+    if (!validated) {
+      throw new Error(`Nama branch tidak valid: "${params.branch}".`);
+    }
+    targetBranch = validated;
+  } else {
+    if (status.branch.startsWith('detached@')) {
+      throw new Error('HEAD sedang dalam kondisi detached. Pindah ke branch aktif terlebih dahulu sebelum push.');
+    }
+    const validated = validateGitBranchName(status.branch);
+    if (!validated) {
+      throw new Error(`Branch aktif tidak valid untuk push: "${status.branch}".`);
+    }
+    targetBranch = validated;
+  }
 
   await execConfinedGit(workspaceDir, ['push', '-u', 'origin', targetBranch], {
     timeoutMs: GIT_NETWORK_TIMEOUT_MS,

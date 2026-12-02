@@ -361,8 +361,8 @@ export function seedDemoWorkspace(): void {
 
   runInTransaction(() => {
     rawSqliteDb
-      .prepare(`INSERT INTO users (id, email, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, 'id', 'dark')`)
-      .run(userId, 'dev@carmen.app', passwordHash, 'Raka Pratama');
+      .prepare(`INSERT INTO users (id, email, email_canonical, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, ?, 'id', 'dark')`)
+      .run(userId, 'dev@carmen.app', 'dev@carmen.app', passwordHash, 'Raka Pratama');
 
     ensureServerGeminiKey(userId);
 
@@ -438,8 +438,9 @@ export async function seedDemoWorkspaceAsync(): Promise<void> {
     if (inside) return;
 
     await tx.run(
-      `INSERT INTO users (id, email, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, 'id', 'dark')`,
+      `INSERT INTO users (id, email, email_canonical, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, ?, 'id', 'dark')`,
       userId,
+      'dev@carmen.app',
       'dev@carmen.app',
       passwordHash,
       'Raka Pratama'

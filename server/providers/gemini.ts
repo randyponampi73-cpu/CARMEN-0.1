@@ -264,6 +264,26 @@ export class GeminiAdapter implements ProviderAdapter {
 
     const contents = buildGeminiContents(messages);
 
+    const mapGeminiSchemaProp = (v: Record<string, unknown>): Record<string, unknown> => {
+      const mappedType = mapGeminiParamType(typeof v.type === 'string' ? v.type : 'string');
+      const schema: Record<string, unknown> = {
+        type: mappedType,
+        ...(typeof v.description === 'string' ? { description: v.description } : {}),
+      };
+      if (mappedType === Type.ARRAY) {
+        const rawItems = v.items && typeof v.items === 'object' ? (v.items as Record<string, unknown>) : null;
+        schema.items = rawItems ? mapGeminiSchemaProp(rawItems) : { type: Type.STRING };
+      } else if (mappedType === Type.OBJECT && v.properties && typeof v.properties === 'object') {
+        schema.properties = Object.fromEntries(
+          Object.entries(v.properties as Record<string, Record<string, unknown>>).map(([nk, nv]) => [
+            nk,
+            mapGeminiSchemaProp(nv),
+          ])
+        );
+      }
+      return schema;
+    };
+
     const functionDeclarations: FunctionDeclaration[] | undefined =
       tools && tools.length > 0
         ? tools.map((t) => ({
@@ -274,7 +294,7 @@ export class GeminiAdapter implements ProviderAdapter {
               properties: Object.fromEntries(
                 Object.entries(t.parameters.properties).map(([k, v]) => [
                   k,
-                  { type: mapGeminiParamType(v.type), description: v.description },
+                  mapGeminiSchemaProp(v as unknown as Record<string, unknown>),
                 ])
               ),
               required: t.parameters.required,

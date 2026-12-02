@@ -38,7 +38,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ['server.ts', 'server/**/*.ts', 'scripts/**/*.ts', 'scripts/**/*.mjs', 'vite.config.ts'],
+    files: ['server.ts', 'server/**/*.ts', 'shared/**/*.ts', 'scripts/**/*.ts', 'scripts/**/*.mjs', 'vite.config.ts'],
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: 'module',

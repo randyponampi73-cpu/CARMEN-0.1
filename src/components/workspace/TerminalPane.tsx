@@ -1,25 +1,45 @@
-import { AlertCircle, Loader2, Play, Square } from 'lucide-react';
+import { AlertCircle, Loader2, Play, RotateCw, Server, Square } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { COPY } from '../../i18n';
-import type { Locale, SandboxIsolationStatus, TerminalLogEntry } from '../../types';
+import type { BackendRuntimeStatus, Locale, SandboxIsolationStatus, TerminalLogEntry } from '../../types';
 
 interface TerminalPaneProps {
   locale: Locale;
   logs: TerminalLogEntry[];
   sandboxStatus?: SandboxIsolationStatus | null;
+  backendStatus?: BackendRuntimeStatus | null;
+  hasCustomBackend?: boolean;
+  missingPackages?: string[];
   onRunCommand: (cmd: string) => Promise<{ ok?: boolean; exitCode?: number } | void>;
   onStopProcess?: () => Promise<void>;
+  onStartBackend?: () => Promise<void>;
+  onRestartBackend?: () => Promise<void>;
+  onStopBackend?: () => Promise<void>;
 }
 
 const QUICK_COMMANDS = ['ls', 'db:sync', 'node -v', 'npm --version', 'npm run build', 'npm test'];
 
-export function TerminalPane({ locale, logs, sandboxStatus, onRunCommand, onStopProcess }: TerminalPaneProps) {
+export function TerminalPane({
+  locale,
+  logs,
+  sandboxStatus,
+  backendStatus,
+  hasCustomBackend = false,
+  missingPackages = [],
+  onRunCommand,
+  onStopProcess,
+  onStartBackend,
+  onRestartBackend,
+  onStopBackend,
+}: TerminalPaneProps) {
   const t = COPY[locale];
+  const isId = locale === 'id';
   const [procFilter, setProcFilter] = useState<'all' | 'dev' | 'install' | 'build'>('all');
   const [cmd, setCmd] = useState('');
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [running, setRunning] = useState(false);
+  const [backendBusy, setBackendBusy] = useState<'start' | 'restart' | 'stop' | null>(null);
   const [lastExitCode, setLastExitCode] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const logsEndRef = useRef<HTMLDivElement>(null);
@@ -67,6 +87,21 @@ export function TerminalPane({ locale, logs, sandboxStatus, onRunCommand, onStop
     }
   }
 
+  async function handleBackendAction(action: 'start' | 'restart' | 'stop') {
+    const handler =
+      action === 'start' ? onStartBackend : action === 'restart' ? onRestartBackend : onStopBackend;
+    if (!handler || backendBusy) return;
+    setErrorMsg(null);
+    setBackendBusy(action);
+    try {
+      await handler();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : isId ? 'Aksi server backend gagal.' : 'Backend server action failed.');
+    } finally {
+      setBackendBusy(null);
+    }
+  }
+
   function handleInputKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
     if (cmdHistory.length === 0) return;
     if (e.key === 'ArrowUp') {
@@ -95,6 +130,8 @@ export function TerminalPane({ locale, logs, sandboxStatus, onRunCommand, onStop
         : sandboxStatus?.driver === 'linux-namespace'
           ? t.sandboxNamespace
           : t.sandboxRestrictedHost;
+
+  const showBackendStrip = hasCustomBackend || Boolean(backendStatus && backendStatus.status !== 'stopped');
 
   return (
     <div className="h-full flex flex-col bg-[var(--bg)]">
@@ -145,6 +182,84 @@ export function TerminalPane({ locale, logs, sandboxStatus, onRunCommand, onStop
           </span>
         </div>
       </div>
+
+      {showBackendStrip && (
+        <div className="px-3 py-1.5 border-b border-[var(--border)] bg-[var(--surface-2)] flex flex-wrap items-center justify-between gap-2 text-[12px] shrink-0">
+          <div className="flex items-center gap-2 min-w-0 font-mono text-[11px]">
+            <Server className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
+            <span className="text-[var(--text)] font-medium">Backend:</span>
+            <span
+              className={`px-1.5 py-0.5 rounded border ${
+                backendStatus?.status === 'running'
+                  ? 'border-[var(--success)] text-[var(--success-text)]'
+                  : backendStatus?.status === 'error'
+                    ? 'border-[var(--error)] text-[var(--error-text)]'
+                    : 'border-[var(--border-strong)] text-[var(--text-muted)]'
+              }`}
+            >
+              {backendStatus?.status ?? 'stopped'}
+            </span>
+            {backendStatus?.port && (
+              <span className="text-[var(--text-muted)]">:{backendStatus.port}</span>
+            )}
+            {backendStatus?.entryPoint && (
+              <span className="text-[var(--text-muted)] truncate">{backendStatus.entryPoint}</span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onStartBackend && backendStatus?.status !== 'running' && (
+              <button
+                type="button"
+                disabled={Boolean(backendBusy)}
+                onClick={() => void handleBackendAction('start')}
+                className="h-6 px-2 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface)] hover:text-[var(--text)] text-[11px] text-[var(--text)] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                {backendBusy === 'start' ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
+                <span>{isId ? 'Mulai' : 'Start'}</span>
+              </button>
+            )}
+            {onRestartBackend && (
+              <button
+                type="button"
+                disabled={Boolean(backendBusy)}
+                onClick={() => void handleBackendAction('restart')}
+                className="h-6 px-2 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface)] hover:text-[var(--text)] text-[11px] text-[var(--text-muted)] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                {backendBusy === 'restart' ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCw className="w-3 h-3" />}
+                <span>Restart</span>
+              </button>
+            )}
+            {onStopBackend && backendStatus?.status === 'running' && (
+              <button
+                type="button"
+                disabled={Boolean(backendBusy)}
+                onClick={() => void handleBackendAction('stop')}
+                className="h-6 px-2 rounded-[5px] border border-[var(--error)] bg-[var(--surface)] text-[11px] text-[var(--error-text)] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                <Square className="w-2.5 h-2.5 fill-current" />
+                <span>{t.stop}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {missingPackages.length > 0 && (
+        <div className="px-3 py-1.5 border-b border-[var(--warning)] bg-[var(--surface-2)] flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+          <span className="text-[var(--warning-text)] font-mono truncate">
+            {isId ? 'Paket belum terpasang:' : 'Missing packages:'} {missingPackages.slice(0, 6).join(', ')}
+            {missingPackages.length > 6 ? ` (+${missingPackages.length - 6})` : ''}
+          </span>
+          <button
+            type="button"
+            disabled={running}
+            onClick={() => void execute('npm install')}
+            className="h-6 px-2 rounded-[5px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white font-mono text-[11px] cursor-pointer disabled:opacity-50 shrink-0"
+          >
+            $ npm install
+          </button>
+        </div>
+      )}
 
       <div className="px-3 py-1.5 border-b border-[var(--border)] bg-[var(--surface)] flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
         {QUICK_COMMANDS.map((quick) => (

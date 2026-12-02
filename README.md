@@ -25,12 +25,13 @@ CARMEN adalah platform pembuat **aplikasi web full-stack** (*web-only*) berbasis
   - Klasifikasi intent terstruktur, rencana eksekusi live (`event: plan`), *pre-turn workspace checkpoint* untuk `rollback_checkpoint`, gerbang verifikasi otomatis pasca-mutasi (`validate_project` + `build_project` + `run_tests`), dan fallback yang menghormati preferensi fallback pengguna.
 - **Database Migrations & PostgreSQL (`server/db/migrations.ts`, `server/db/postgres-schema.sql`, `server/db/postgres.ts`)**:
   - Runner migrasi SQLite berversi dengan `PRAGMA integrity_check`, serta skema dan runner migrasi PostgreSQL (`server/db/postgresMigrations.ts`).
+- **Verifikasi Browser Terisolasi (`server/runtime/browserVerifier.ts`, tool `verify_browser`)**: Menjalankan aplikasi buatan pengguna di Headless Chromium tanpa cookie sesi CARMEN dan dengan pemblokiran jaringan eksternal (anti-SSRF) untuk memeriksa render HTTP, `console.error`, uncaught `pageerror`, blank root, gambar rusak, serta layout desktop/mobile (`PASS | FAIL | BLOCKED`).
 - **Deployment (`server/deploy/adapters.ts`, `DeployModal.tsx`)**:
-  - Mendukung **Vercel**, **Netlify**, **Cloudflare Pages** (membangun proyek di sandbox terlebih dahulu sebelum mengunggah output `dist/`, menolak target statis untuk proyek dengan backend kustom, dan polling status deployment hingga `READY`/`ERROR`), serta **Self-Hosted** (`Dockerfile` + `docker-compose.yml` + ZIP bersih).
+  - Mendukung **Vercel**, **Netlify**, **Cloudflare Pages** (membangun proyek di sandbox terlebih dahulu sebelum mengunggah output `dist/`, menolak target statis untuk proyek dengan backend kustom, dan polling status deployment hingga `READY`/`ERROR`), serta **Self-Hosted** (menyimpan `Dockerfile`, `docker-compose.yml`, dan `.dockerignore` langsung ke proyek + ZIP bersih).
 
 ---
 
-## Matriks Kompatibilitas Provider (7 Provider)
+## Matriks Kompatibilitas Provider (9 Provider)
 
 | Provider | Adapter | Endpoint Default | Validasi Kunci | Penemuan Model | Streaming | Tool Calling | Vision | Usage |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -40,6 +41,8 @@ CARMEN adalah platform pembuat **aplikasi web full-stack** (*web-only*) berbasis
 | **OpenAI** | OpenAI-compatible | `https://api.openai.com/v1` | `GET /v1/models` (Bearer) | Dinamis via `GET /v1/models` | Ya (SSE) | Ya | Ya (`image_url`) | Ya (`stream_options`) |
 | **OpenRouter** | OpenAI-compatible | `https://openrouter.ai/api/v1` | `GET /api/v1/key` (Bearer + `HTTP-Referer`, `X-Title`) | Dinamis + kalkulasi tier | Ya (SSE) | Sesuai `supported_parameters` | Sesuai katalog | Ya (`stream_options`) |
 | **Groq** | OpenAI-compatible | `https://api.groq.com/openai/v1` | `GET /openai/v1/models` (Bearer) | Dinamis via `GET /openai/v1/models` | Ya (SSE) | Ya | Sesuai model | Ya (`stream_options`) |
+| **Ollama (Lokal)** | Local Native + OpenAI-compat (`server/providers/localProviders.ts`) | `http://localhost:11434` (opt-in allowlist / browser-direct) | `GET /api/tags` | Dinamis (`/api/tags` + `/api/show`) | Ya (NDJSON / SSE) | Ya (native & `/v1`) | Sesuai model | Ya (`eval_count`) |
+| **LM Studio (Lokal)** | Local OpenAI-compat (`server/providers/localProviders.ts`) | `http://localhost:1234/v1` (opt-in allowlist / browser-direct) | `GET /v1/models` | Dinamis via `GET /v1/models` | Ya (SSE) | Ya (`delta.tool_calls`) | Sesuai model | Ya |
 | **Custom Provider** | OpenAI-compatible | Wajib HTTPS publik (pengguna) | `GET /models` (fallback `POST <chatPath>`) | Dinamis + daftar model manual opsional | Ya (SSE) | Konfigurasi pengguna | Konfigurasi pengguna | Ya (bila dikembalikan server) |
 
 ---

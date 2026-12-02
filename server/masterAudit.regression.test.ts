@@ -918,3 +918,112 @@ test('Master Audit AI-10: codeMemory targeted single-column upserts preserve con
   assert.equal(mem.errorFixes.length, 1);
 });
 
+test('Audit 2026-12: isLoopbackIp rejects non-loopback IPv6 bypasses and isCloudMetadataOrLinkLocalIp catches NAT64 metadata', async () => {
+  const { isLoopbackIp, isCloudMetadataOrLinkLocalIp } = await import('./security');
+
+  assert.equal(isLoopbackIp('::1'), true);
+  assert.equal(isLoopbackIp('0:0:0:0:0:0:0:1'), true);
+  assert.equal(isLoopbackIp('127.0.0.1'), true);
+  assert.equal(isLoopbackIp('::ffff:127.0.0.1'), true);
+
+  // Must NOT misclassify non-loopback IPv6 addresses containing only 0, :, and a single 1
+  assert.equal(isLoopbackIp('1::'), false);
+  assert.equal(isLoopbackIp('1000::'), false);
+  assert.equal(isLoopbackIp('::10'), false);
+  assert.equal(isLoopbackIp('0:1::'), false);
+  assert.equal(isLoopbackIp('::100'), false);
+
+  // NAT64 well-known prefix embedding AWS/GCP metadata IPv4 169.254.169.254
+  assert.equal(isCloudMetadataOrLinkLocalIp('64:ff9b::169.254.169.254'), true);
+  assert.equal(isCloudMetadataOrLinkLocalIp('64:ff9b::a9fe:a9fe'), true);
+  assert.equal(isCloudMetadataOrLinkLocalIp('2606:2800:220:1:248:1893:25c8:1946'), false);
+});
+
+test('Audit 2026-12: AST indexer handles export default <Identifier> (ExportAssignment)', async () => {
+  const { parseFileAst } = await import('./agent/astIndexer');
+  const ast = parseFileAst(
+    'src/App.tsx',
+    `function App() { return <div>Hi</div>; }\nexport default App;\n`
+  );
+  assert.ok(ast.exports.includes('default'), 'exports must include "default"');
+  const appSym = ast.symbols.find((s) => s.name === 'App');
+  assert.ok(appSym, 'App symbol must be indexed');
+  assert.equal(appSym?.exported, true);
+  assert.equal(appSym?.isDefaultExport, true);
+});
+
+test('Audit 2026-12: MCP blocks double-underscore server names, combined short flags, and preserves secrets on metadata update', async () => {
+  const { isValidMcpIdentifier, validateMcpStdioConfig } = await import('./mcp/types');
+  const { upsertProjectMcpServerAsync } = await import('./mcp/manager');
+
+  assert.equal(isValidMcpIdentifier('my_server'), true);
+  assert.equal(isValidMcpIdentifier('my__server'), false);
+
+  const combinedFlag = validateMcpStdioConfig({ command: 'python3', args: ['-uc', 'import os'] });
+  assert.equal(combinedFlag.valid, false);
+
+  const userId = `usr_mcp_sec_${crypto.randomUUID().slice(0, 8)}`;
+  const projId = `prj_mcp_sec_${crypto.randomUUID().slice(0, 8)}`;
+  await asyncDb.run(
+    `INSERT INTO users (id, email, email_canonical, password_hash, name) VALUES (?, ?, ?, ?, ?)`,
+    userId,
+    `${userId}@example.com`,
+    `${userId}@example.com`,
+    'hash',
+    'MCP Sec'
+  );
+  await asyncDb.run(
+    `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, 'web', 'node', '', '{}')`,
+    projId,
+    userId,
+    projId
+  );
+
+  const created = await upsertProjectMcpServerAsync(projId, {
+    name: 'vault_server',
+    transport: 'streamable-http',
+    url: 'https://mcp.example.org/rpc',
+    headers: { Authorization: 'Bearer keep-me-secret-12345' },
+  });
+  assert.equal(created.ok, true);
+  const beforeRow = await asyncDb.get<{ encrypted_secrets: string | null }>(
+    'SELECT encrypted_secrets FROM project_mcp_servers WHERE project_id = ? AND name = ?',
+    projId,
+    'vault_server'
+  );
+  assert.ok(beforeRow?.encrypted_secrets);
+
+  // Updating timeoutMs without passing headers must preserve encrypted_secrets
+  const updated = await upsertProjectMcpServerAsync(projId, {
+    name: 'vault_server',
+    transport: 'streamable-http',
+    url: 'https://mcp.example.org/rpc',
+    timeoutMs: 25_000,
+  });
+  assert.equal(updated.ok, true);
+  const afterRow = await asyncDb.get<{ encrypted_secrets: string | null }>(
+    'SELECT encrypted_secrets FROM project_mcp_servers WHERE project_id = ? AND name = ?',
+    projId,
+    'vault_server'
+  );
+  assert.equal(afterRow?.encrypted_secrets, beforeRow?.encrypted_secrets);
+});
+
+test('Audit 2026-12: verifyStateEvidence rejects role-less evidence when expectedRole is required', async () => {
+  const { executeVerifiedToolForWorkflowStateAsync, verifyStateEvidence } = await import('./agent/workflowStateMachine');
+  const { evidence } = await executeVerifiedToolForWorkflowStateAsync({
+    workflowId: 'wf_role_strict',
+    state: 'SECURITY_REVIEW',
+    toolName: 'check_migrations',
+    runTool: async () => ({ ok: true, exitCode: 0, output: 'ok', summary: 'ok' }),
+  });
+  const res = verifyStateEvidence(evidence, {
+    workflowId: 'wf_role_strict',
+    state: 'SECURITY_REVIEW',
+    expectedRole: 'security_engineer',
+  });
+  assert.equal(res.valid, false);
+  if (!res.valid) assert.equal(res.code, 'EVIDENCE_ROLE_MISMATCH');
+});
+
+

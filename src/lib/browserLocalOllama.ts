@@ -155,7 +155,22 @@ function buildBrowserChatPayload(opts: BrowserLocalChatRequest, style: BrowserLo
   if (style === 'openai') {
     const payload: Record<string, unknown> = {
       model: opts.model,
-      messages: opts.messages.map((m) => ({ role: m.role, content: m.content })),
+      messages: opts.messages.map((m) => {
+        if (Array.isArray(m.images) && m.images.length > 0 && m.role === 'user') {
+          const parts: Array<Record<string, unknown>> = [];
+          if (m.content) parts.push({ type: 'text', text: m.content });
+          for (const img of m.images) {
+            const url = img.startsWith('data:') ? img : `data:image/png;base64,${img}`;
+            parts.push({ type: 'image_url', image_url: { url } });
+          }
+          return { role: m.role, content: parts };
+        }
+        return {
+          role: m.role,
+          content: m.content,
+          ...(m.tool_name ? { name: m.tool_name } : {}),
+        };
+      }),
       stream,
     };
     if (typeof opts.options?.temperature === 'number') payload.temperature = opts.options.temperature;
@@ -383,13 +398,40 @@ export async function* streamBrowserLocalChat(
   let buf = '';
   let finished = false;
 
+  const openAiToolBuffers = new Map<number, { id: string; name: string; args: string }>();
+  const flushOpenAiToolCalls = (): BrowserLocalToolCall[] | undefined => {
+    if (openAiToolBuffers.size === 0) return undefined;
+    const out: BrowserLocalToolCall[] = [];
+    for (const idx of Array.from(openAiToolBuffers.keys()).sort((a, b) => a - b)) {
+      const entry = openAiToolBuffers.get(idx);
+      if (!entry || !entry.name) continue;
+      let parsedArgs: Record<string, unknown> = {};
+      if (entry.args.trim()) {
+        try {
+          const parsed = JSON.parse(entry.args);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            parsedArgs = parsed as Record<string, unknown>;
+          }
+        } catch {
+          // Keep empty object if streaming JSON was incomplete
+        }
+      }
+      out.push({ id: entry.id || `call_${idx}`, name: entry.name, arguments: parsedArgs });
+    }
+    openAiToolBuffers.clear();
+    return out.length > 0 ? out : undefined;
+  };
+
   const parseLine = (raw: string): BrowserLocalChunk | null => {
     let line = raw.trim();
     if (!line) return null;
     if (style === 'openai') {
       if (!line.startsWith('data:')) return null;
       line = line.slice(5).trim();
-      if (line === '[DONE]') return { text: '', done: true };
+      if (line === '[DONE]') {
+        const flushed = flushOpenAiToolCalls();
+        return { text: '', ...(flushed ? { toolCalls: flushed } : {}), done: true };
+      }
     }
     let j: Record<string, any>;
     try {
@@ -398,12 +440,31 @@ export async function* streamBrowserLocalChat(
       return null;
     }
     if (style === 'openai') {
-      const text: string = j?.choices?.[0]?.delta?.content ?? '';
-      const thinking: string | undefined = j?.choices?.[0]?.delta?.reasoning_content || undefined;
+      const delta = j?.choices?.[0]?.delta;
+      const text: string = delta?.content ?? '';
+      const thinking: string | undefined = delta?.reasoning_content || undefined;
+      if (Array.isArray(delta?.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          const idx = typeof tc?.index === 'number' ? tc.index : 0;
+          const prev = openAiToolBuffers.get(idx) || { id: '', name: '', args: '' };
+          if (typeof tc?.id === 'string' && tc.id) {
+            prev.id = tc.id;
+          }
+          if (typeof tc?.function?.name === 'string' && tc.function.name) {
+            prev.name += tc.function.name;
+          }
+          if (typeof tc?.function?.arguments === 'string' && tc.function.arguments) {
+            prev.args += tc.function.arguments;
+          }
+          openAiToolBuffers.set(idx, prev);
+        }
+      }
       const fin = Boolean(j?.choices?.[0]?.finish_reason);
+      const toolCalls = fin ? flushOpenAiToolCalls() : undefined;
       return {
         text,
         ...(thinking ? { thinking } : {}),
+        ...(toolCalls ? { toolCalls } : {}),
         done: fin,
         doneReason: j?.choices?.[0]?.finish_reason || undefined,
         tokensIn: j?.usage?.prompt_tokens,

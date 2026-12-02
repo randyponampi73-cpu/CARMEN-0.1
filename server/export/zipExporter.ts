@@ -6,6 +6,9 @@ import { normalizeProjectPath, sanitizeDownloadFilename, scrubSecrets, validateT
 
 const BINARY_EXPORT_EXT_RE =
   /\.(woff2?|ttf|otf|eot|png|jpe?g|gif|webp|avif|ico|wasm|svgz|mp3|mp4|wav|ogg|webm|bin)$/i;
+const MAX_EXPORT_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_EXPORT_TOTAL_BYTES = 64 * 1024 * 1024;
+const MAX_EXPORT_FILE_COUNT = 2000;
 
 export interface CollectedProjectFile {
   path: string;
@@ -79,6 +82,7 @@ export async function collectProjectFilesForDistribution(
 
   const collected: CollectedProjectFile[] = [];
   const addedPaths = new Set<string>();
+  let totalExportBytes = 0;
   let hasPackageJson = false;
   let packageJsonContent: string | null = null;
 
@@ -87,6 +91,12 @@ export async function collectProjectFilesForDistribution(
     if (!norm || isExcludedFromExport(norm)) continue;
     if (norm === '.env.example' && envVars.length > 0) continue;
     const scrubbed = scrubSecrets(file.content, activeUserSecrets);
+    const buf = Buffer.from(scrubbed, 'utf8');
+    if (buf.byteLength > MAX_EXPORT_FILE_BYTES) continue;
+    if (collected.length >= MAX_EXPORT_FILE_COUNT || totalExportBytes + buf.byteLength > MAX_EXPORT_TOTAL_BYTES) {
+      break;
+    }
+    totalExportBytes += buf.byteLength;
     if (norm === 'package.json') {
       hasPackageJson = true;
       packageJsonContent = scrubbed;
@@ -95,7 +105,7 @@ export async function collectProjectFilesForDistribution(
       path: norm,
       isBinary: false,
       textContent: scrubbed,
-      buffer: Buffer.from(scrubbed, 'utf8'),
+      buffer: buf,
     });
     addedPaths.add(norm);
   }
@@ -137,7 +147,13 @@ export async function collectProjectFilesForDistribution(
             const tenantCheck = validateTenantWorkspacePath(workspaceDir, norm, SANDBOX_DIR);
             if (!tenantCheck.valid || !tenantCheck.resolvedPath) continue;
             try {
+              const stat = fs.statSync(tenantCheck.resolvedPath);
+              if (!stat.isFile() || stat.size > MAX_EXPORT_FILE_BYTES) continue;
+              if (collected.length >= MAX_EXPORT_FILE_COUNT || totalExportBytes + stat.size > MAX_EXPORT_TOTAL_BYTES) {
+                continue;
+              }
               const buf = fs.readFileSync(tenantCheck.resolvedPath);
+              totalExportBytes += buf.byteLength;
               addedPaths.add(norm);
               const isBinary = BINARY_EXPORT_EXT_RE.test(norm) || buf.includes(0);
               if (isBinary) {

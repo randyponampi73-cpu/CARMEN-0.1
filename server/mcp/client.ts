@@ -194,6 +194,8 @@ export class HttpMcpClient implements McpClientSession {
     this.deps = params.deps || {};
   }
 
+  private sessionId: string | null = null;
+
   private async rpc(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     const id = this.rpcId++;
     const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params });
@@ -207,6 +209,7 @@ export class HttpMcpClient implements McpClientSession {
           headers: {
             Accept: 'application/json, text/event-stream',
             'Content-Type': 'application/json',
+            ...(this.sessionId ? { 'Mcp-Session-Id': this.sessionId } : {}),
             ...this.headers,
           },
           body: payload,
@@ -226,6 +229,11 @@ export class HttpMcpClient implements McpClientSession {
       });
     }
 
+    const returnedSession = response.headers.get('mcp-session-id');
+    if (returnedSession && returnedSession.trim()) {
+      this.sessionId = returnedSession.trim();
+    }
+
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       throw new Error(`Server MCP "${this.serverName}" mengembalikan HTTP ${response.status}.`);
@@ -242,6 +250,35 @@ export class HttpMcpClient implements McpClientSession {
     return parsed.result;
   }
 
+  private async sendNotificationBestEffort(method: string, signal?: AbortSignal): Promise<void> {
+    try {
+      const resp = await safeOutboundFetch(
+        this.url,
+        {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json, text/event-stream',
+            'Content-Type': 'application/json',
+            ...(this.sessionId ? { 'Mcp-Session-Id': this.sessionId } : {}),
+            ...this.headers,
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', method, params: {} }),
+          signal,
+        },
+        {
+          timeoutMs: Math.min(this.timeoutMs, 5_000),
+          maxRedirects: 2,
+          urlPolicy: 'custom_provider',
+          lookupFn: this.deps.lookupFn,
+          transportFn: this.deps.transportFn,
+        }
+      );
+      await resp.body?.cancel().catch(() => {});
+    } catch {
+      // Best-effort notification for spec-compliant stateful MCP servers
+    }
+  }
+
   private async ensureInitialized(signal?: AbortSignal): Promise<void> {
     if (this.initialized) return;
     await this.rpc(
@@ -253,6 +290,7 @@ export class HttpMcpClient implements McpClientSession {
       },
       signal
     );
+    await this.sendNotificationBestEffort('notifications/initialized', signal);
     this.initialized = true;
   }
 
@@ -270,6 +308,7 @@ export class HttpMcpClient implements McpClientSession {
 
   async close(): Promise<void> {
     this.initialized = false;
+    this.sessionId = null;
   }
 }
 

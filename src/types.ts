@@ -215,12 +215,47 @@ export interface ToolActionEvent {
     | 'read_logs'
     | 'query_code_index'
     | 'inspect_runtime'
+    | 'verify_browser'
     | 'check_migrations'
     | 'web_search'
     | 'web_fetch';
   target: string;
   status: 'running' | 'success' | 'error';
   detail?: string;
+}
+
+export interface BrowserVerificationCheck {
+  name: string;
+  status: 'PASS' | 'FAIL' | 'WARN';
+  detail: string;
+}
+
+export interface BrowserVerificationReport {
+  status: 'PASS' | 'FAIL' | 'BLOCKED';
+  projectId: string;
+  checkedAt: string;
+  durationMs: number;
+  httpStatus: number;
+  title: string;
+  routePath: string;
+  blockedReason?: string;
+  consoleErrors: string[];
+  pageErrors: string[];
+  failedRequests: Array<{ url: string; status: number }>;
+  blockedExternalRequests: string[];
+  brokenImages: string[];
+  blankRoot: boolean;
+  desktopOverflowPx: number;
+  mobileOverflowPx: number;
+  interactiveCounts: {
+    buttons: number;
+    links: number;
+    inputs: number;
+    forms: number;
+  };
+  checks: BrowserVerificationCheck[];
+  summary: string;
+  screenshotDataUrl?: string;
 }
 
 export interface AgentPlanStep {
@@ -230,12 +265,21 @@ export interface AgentPlanStep {
   status: 'pending' | 'running' | 'done' | 'failed';
 }
 
+export interface AgentPlanRiskItem {
+  area: 'security' | 'database' | 'architecture' | 'runtime' | 'performance';
+  severity: 'low' | 'medium' | 'high';
+  detail: string;
+}
+
 export interface AgentPlanSummary {
   intent: 'new_app' | 'fullstack_feature' | 'bug_repair' | 'simple_edit' | 'architecture_discuss';
   complexity: 'low' | 'medium' | 'high';
   objective: string;
   requiresHeavyPlanning: boolean;
   steps: AgentPlanStep[];
+  ambiguities?: string[];
+  missingTechnicalInfo?: string[];
+  architecturalRisks?: AgentPlanRiskItem[];
 }
 
 export interface FallbackEvent {

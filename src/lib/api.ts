@@ -1,5 +1,7 @@
 import type {
   ActivityLogEntry,
+  BackendRuntimeStatus,
+  BrowserVerificationReport,
   ChatMessage,
   DashboardActivityItem,
   DatabaseIsolationInfo,
@@ -35,6 +37,7 @@ import type {
   UserProfile,
 } from '../types';
 import {
+  deleteEncryptedVaultItems,
   isEncryptedIndexedDbVaultSupported,
   LEGACY_LOCAL_KEYS_STORAGE,
   readEncryptedVaultItems,
@@ -443,10 +446,32 @@ export const api = {
     request<{ ok: boolean; stopped: boolean; logs: TerminalLogEntry[] }>(`/api/projects/${projectId}/terminal/stop`, {
       method: 'POST',
     }),
+  getBackendStatus: (projectId: string) =>
+    request<{ backend: BackendRuntimeStatus; logs: TerminalLogEntry[] }>(`/api/projects/${projectId}/backend/status`),
+  startBackend: (projectId: string) =>
+    request<{ ok: boolean; backend: BackendRuntimeStatus; logs: TerminalLogEntry[] }>(
+      `/api/projects/${projectId}/backend/start`,
+      { method: 'POST' }
+    ),
+  restartBackend: (projectId: string) =>
+    request<{ ok: boolean; backend: BackendRuntimeStatus; logs: TerminalLogEntry[] }>(
+      `/api/projects/${projectId}/backend/restart`,
+      { method: 'POST' }
+    ),
+  stopBackend: (projectId: string) =>
+    request<{ ok: boolean; stopped: boolean; backend: BackendRuntimeStatus }>(
+      `/api/projects/${projectId}/backend/stop`,
+      { method: 'POST' }
+    ),
   reportPreviewError: (projectId: string, message: string) =>
     request<{ ok: boolean }>(`/api/projects/${projectId}/preview-error`, {
       method: 'POST',
       body: JSON.stringify({ message }),
+    }),
+  verifyProjectBrowser: (projectId: string, body?: { routePath?: string; captureScreenshot?: boolean }) =>
+    request<{ report: BrowserVerificationReport }>(`/api/projects/${projectId}/verify-browser`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
     }),
   getPreviewHealth: (projectId: string) =>
     request<{ health: PreviewHealthReport }>(`/api/projects/${projectId}/preview-health`),
@@ -749,6 +774,7 @@ let localKeysHydrated = false;
 let localKeysHydrationPromise: Promise<LocalOnlyKey[]> | null = null;
 let localKeysVaultPersistent = isEncryptedIndexedDbVaultSupported();
 let localKeysPersistQueue: Promise<unknown> = Promise.resolve();
+let activeLocalVaultScopeId: string | null = null;
 
 function sanitizeLocalOnlyKeyList(raw: unknown): LocalOnlyKey[] {
   if (!Array.isArray(raw)) return [];
@@ -779,7 +805,35 @@ export function isLocalOnlyVaultPersistent(): boolean {
   return localKeysVaultPersistent && isEncryptedIndexedDbVaultSupported();
 }
 
+export function setLocalOnlyVaultScope(userId: string | null): void {
+  const nextScope = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
+  if (nextScope === activeLocalVaultScopeId) return;
+  activeLocalVaultScopeId = nextScope;
+  localKeysMemoryCache = [];
+  localKeysHydrated = false;
+  localKeysHydrationPromise = null;
+  localKeysVaultPersistent = isEncryptedIndexedDbVaultSupported();
+}
+
+export function clearLocalOnlyKeySession(): void {
+  activeLocalVaultScopeId = null;
+  localKeysMemoryCache = [];
+  localKeysHydrated = false;
+  localKeysHydrationPromise = null;
+}
+
+export async function purgeLocalOnlyVaultForUser(userId: string | null): Promise<void> {
+  const scope = typeof userId === 'string' && userId.trim() ? userId.trim() : activeLocalVaultScopeId;
+  clearLocalOnlyKeySession();
+  try {
+    await deleteEncryptedVaultItems(scope);
+  } catch {
+    // Non-fatal IndexedDB cleanup failure
+  }
+}
+
 export function resetLocalOnlyKeyCacheForTest(): void {
+  activeLocalVaultScopeId = null;
   localKeysMemoryCache = [];
   localKeysHydrated = false;
   localKeysHydrationPromise = null;
@@ -787,14 +841,21 @@ export function resetLocalOnlyKeyCacheForTest(): void {
   localKeysPersistQueue = Promise.resolve();
 }
 
-export async function hydrateLocalOnlyKeys(): Promise<LocalOnlyKey[]> {
+export async function hydrateLocalOnlyKeys(scopeOverride?: string | null): Promise<LocalOnlyKey[]> {
+  if (scopeOverride !== undefined) {
+    setLocalOnlyVaultScope(scopeOverride);
+  }
   if (localKeysHydrated) return localKeysMemoryCache.slice();
   if (localKeysHydrationPromise) return localKeysHydrationPromise;
 
+  const targetScope = activeLocalVaultScopeId;
   localKeysHydrationPromise = (async () => {
     try {
       const legacyItems = readAndPurgeLegacyLocalStorageKeys();
-      const { items, supported } = await readEncryptedVaultItems<LocalOnlyKey>();
+      const { items, supported } = await readEncryptedVaultItems<LocalOnlyKey>(targetScope);
+      if (targetScope !== activeLocalVaultScopeId) {
+        return localKeysMemoryCache.slice();
+      }
       localKeysVaultPersistent = supported;
 
       const vaultItems = sanitizeLocalOnlyKeyList(items || []);
@@ -814,7 +875,7 @@ export async function hydrateLocalOnlyKeys(): Promise<LocalOnlyKey[]> {
       localKeysHydrated = true;
 
       if (supported && legacyItems.length > 0) {
-        await writeEncryptedVaultItems(merged);
+        await writeEncryptedVaultItems(merged, targetScope);
       }
       return merged.slice();
     } catch {
@@ -837,6 +898,7 @@ function enqueueLocalKeyMutation(
   computeNext: (current: LocalOnlyKey[]) => LocalOnlyKey[]
 ): Promise<LocalOnlyPersistResult> {
   const run = async (): Promise<LocalOnlyPersistResult> => {
+    const targetScope = activeLocalVaultScopeId;
     await hydrateLocalOnlyKeys();
     const previous = localKeysMemoryCache.slice();
     const next = computeNext(previous);
@@ -849,7 +911,7 @@ function enqueueLocalKeyMutation(
     }
 
     try {
-      const { persisted } = await writeEncryptedVaultItems(next);
+      const { persisted } = await writeEncryptedVaultItems(next, targetScope);
       if (!persisted) {
         localKeysMemoryCache = next.slice();
         localKeysHydrated = true;
@@ -864,7 +926,7 @@ function enqueueLocalKeyMutation(
       localKeysMemoryCache = previous;
       localKeysVaultPersistent = false;
       const reason = err instanceof Error ? err.message : String(err);
-      throw new Error(`Gagal menyimpan API key ke vault terenkripsi IndexedDB: ${reason}`, { cause: err });
+      throw new Error(`Failed to store API key in encrypted IndexedDB vault: ${reason}`, { cause: err });
     }
   };
 

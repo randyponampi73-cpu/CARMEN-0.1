@@ -668,7 +668,8 @@ export function sanitizeUntrustedWebText(text: string, activeSecrets: string[] =
   const scrubbed = scrubSecrets(String(text || ''), activeSecrets);
   return scrubbed
     .replace(/<\/?untrusted_web_content\b[^>]*>/gi, '[blocked_tag]')
-    .replace(/<\/?carmen_action\b[^>]*>/gi, '[blocked_action_tag]');
+    .replace(/<\/?carmen_action\b[^>]*>/gi, '[blocked_action_tag]')
+    .replace(/<\/?(?:catatan_proyek|serah_terima_proyek)\b[^>]*>/gi, '[blocked_memory_tag]');
 }
 
 export function formatWebSearchToolOutput(

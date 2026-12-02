@@ -133,22 +133,70 @@ function idbPut<T>(db: IDBDatabase, storeName: string, key: string, value: T): P
   });
 }
 
+function idbAdd<T>(db: IDBDatabase, storeName: string, key: string, value: T): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    const req = tx.objectStore(storeName).add(value, key);
+    let added = false;
+    req.onsuccess = () => {
+      added = true;
+    };
+    req.onerror = () => {
+      if (req.error?.name === 'ConstraintError') {
+        tx.abort();
+        resolve(false);
+        return;
+      }
+      reject(req.error || new Error('IndexedDB add failed'));
+    };
+    tx.oncomplete = () => resolve(added);
+    tx.onerror = () => {
+      if (tx.error?.name === 'ConstraintError') {
+        resolve(false);
+        return;
+      }
+      reject(tx.error || req.error || new Error('IndexedDB add transaction failed'));
+    };
+  });
+}
+
+function idbDelete(db: IDBDatabase, storeName: string, key: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    const req = tx.objectStore(storeName).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || req.error || new Error('IndexedDB delete failed'));
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB delete aborted'));
+  });
+}
+
+function resolvePayloadKey(scopeId?: string | null): string {
+  const clean = typeof scopeId === 'string' ? scopeId.trim() : '';
+  return clean ? `${PAYLOAD_ID}:${clean}` : PAYLOAD_ID;
+}
+
 async function getOrCreateVaultCryptoKey(db: IDBDatabase): Promise<CryptoKey> {
   const existing = await idbGet<CryptoKey>(db, STORE_KEYS, MASTER_KEY_ID);
   if (existing) return existing;
   const created = await generateNonExtractableVaultKey(globalThis.crypto.subtle);
+  const added = await idbAdd(db, STORE_KEYS, MASTER_KEY_ID, created).catch(() => false);
+  if (added) return created;
+  const concurrent = await idbGet<CryptoKey>(db, STORE_KEYS, MASTER_KEY_ID);
+  if (concurrent) return concurrent;
   await idbPut(db, STORE_KEYS, MASTER_KEY_ID, created);
   return created;
 }
 
-export async function readEncryptedVaultItems<T>(): Promise<{ items: T[] | null; supported: boolean }> {
+export async function readEncryptedVaultItems<T>(
+  scopeId?: string | null
+): Promise<{ items: T[] | null; supported: boolean }> {
   if (!isEncryptedIndexedDbVaultSupported()) {
     return { items: null, supported: false };
   }
   const db = await openVaultDb();
   try {
     const key = await getOrCreateVaultCryptoKey(db);
-    const record = await idbGet<EncryptedBlobRecord>(db, STORE_PAYLOADS, PAYLOAD_ID);
+    const record = await idbGet<EncryptedBlobRecord>(db, STORE_PAYLOADS, resolvePayloadKey(scopeId));
     if (!record) return { items: [], supported: true };
     const decoded = await decryptVaultJson<T[]>(globalThis.crypto.subtle, key, record);
     return { items: Array.isArray(decoded) ? decoded : [], supported: true };
@@ -157,7 +205,10 @@ export async function readEncryptedVaultItems<T>(): Promise<{ items: T[] | null;
   }
 }
 
-export async function writeEncryptedVaultItems<T>(items: T[]): Promise<{ persisted: boolean }> {
+export async function writeEncryptedVaultItems<T>(
+  items: T[],
+  scopeId?: string | null
+): Promise<{ persisted: boolean }> {
   if (!isEncryptedIndexedDbVaultSupported()) {
     return { persisted: false };
   }
@@ -165,8 +216,18 @@ export async function writeEncryptedVaultItems<T>(items: T[]): Promise<{ persist
   try {
     const key = await getOrCreateVaultCryptoKey(db);
     const record = await encryptVaultJson(globalThis.crypto.subtle, key, items);
-    await idbPut(db, STORE_PAYLOADS, PAYLOAD_ID, record);
+    await idbPut(db, STORE_PAYLOADS, resolvePayloadKey(scopeId), record);
     return { persisted: true };
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteEncryptedVaultItems(scopeId?: string | null): Promise<void> {
+  if (!isEncryptedIndexedDbVaultSupported()) return;
+  const db = await openVaultDb();
+  try {
+    await idbDelete(db, STORE_PAYLOADS, resolvePayloadKey(scopeId));
   } finally {
     db.close();
   }

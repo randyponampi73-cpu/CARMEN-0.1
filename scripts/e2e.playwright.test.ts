@@ -155,10 +155,12 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
 
   after(async () => {
     await browser?.close().catch(() => {});
-    if (serverProc && !serverProc.killed) {
+    if (serverProc && serverProc.exitCode === null && serverProc.signalCode === null) {
       serverProc.kill('SIGTERM');
       await new Promise((r) => setTimeout(r, 400));
-      if (!serverProc.killed) serverProc.kill('SIGKILL');
+      if (serverProc.exitCode === null && serverProc.signalCode === null) {
+        serverProc.kill('SIGKILL');
+      }
     }
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
@@ -238,11 +240,13 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
       const legacyLocalStorageRaw = await page.evaluate(() => localStorage.getItem('carmen_local_only_keys_v1'));
       assert.equal(legacyLocalStorageRaw, null, 'Local-only key must NEVER be stored in plaintext localStorage');
 
-      // 2) Inspect real IndexedDB vault: non-extractable CryptoKey + encrypted ciphertext without plaintext secret
+      // 2) Inspect real IndexedDB vault: non-extractable CryptoKey + per-user scoped encrypted ciphertext without plaintext secret
       const idbInspection = await page.evaluate(async () => {
         return await new Promise<{
           keyExists: boolean;
           keyExtractable: boolean | null;
+          scopedKeyFound: boolean;
+          unscopedLegacyKeyExists: boolean;
           payloadVersion: number | null;
           ivLen: number;
           ctLen: number;
@@ -254,15 +258,21 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
             const db = req.result;
             const tx = db.transaction(['crypto_keys', 'encrypted_payloads'], 'readonly');
             const keyReq = tx.objectStore('crypto_keys').get('device_aes_gcm_key');
-            const payloadReq = tx.objectStore('encrypted_payloads').get('local_only_provider_keys');
+            const allKeysReq = tx.objectStore('encrypted_payloads').getAllKeys();
+            const allValuesReq = tx.objectStore('encrypted_payloads').getAll();
             tx.oncomplete = () => {
               const keyObj = keyReq.result as CryptoKey | undefined;
-              const payload = payloadReq.result as { v?: number; ivB64?: string; ctB64?: string } | undefined;
-              const serialized = JSON.stringify(payload || {});
+              const keys = (allKeysReq.result as string[]) || [];
+              const values = (allValuesReq.result as Array<{ v?: number; ivB64?: string; ctB64?: string }>) || [];
+              const scopedIdx = keys.findIndex((k) => typeof k === 'string' && k.startsWith('local_only_provider_keys:'));
+              const payload = scopedIdx >= 0 ? values[scopedIdx] : undefined;
+              const serialized = JSON.stringify(values);
               db.close();
               resolve({
                 keyExists: Boolean(keyObj),
                 keyExtractable: keyObj ? Boolean(keyObj.extractable) : null,
+                scopedKeyFound: scopedIdx >= 0,
+                unscopedLegacyKeyExists: keys.includes('local_only_provider_keys'),
                 payloadVersion: typeof payload?.v === 'number' ? payload.v : null,
                 ivLen: payload?.ivB64?.length ?? 0,
                 ctLen: payload?.ctB64?.length ?? 0,
@@ -279,6 +289,8 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
 
       assert.equal(idbInspection.keyExists, true, 'Non-extractable CryptoKey must be stored in IndexedDB');
       assert.equal(idbInspection.keyExtractable, false, 'Vault CryptoKey MUST be non-extractable');
+      assert.equal(idbInspection.scopedKeyFound, true, 'Encrypted payload must be stored under a user-scoped vault key');
+      assert.equal(idbInspection.unscopedLegacyKeyExists, false, 'Legacy unscoped global vault key must NOT be written');
       assert.equal(idbInspection.payloadVersion, 1);
       assert.ok(idbInspection.ivLen >= 16);
       assert.ok(idbInspection.ctLen > 20);

@@ -884,6 +884,12 @@ export async function saveUserSkillPackage(params: {
   }
 
   const parsed = validation.parsed;
+  if (params.source !== 'builtin' && parsed.manifest.provenance?.origin === 'carmen-builtin') {
+    parsed.manifest.provenance = {
+      ...parsed.manifest.provenance,
+      origin: params.source === 'imported' ? 'imported' : params.source === 'marketplace' ? 'remote' : 'user-created',
+    };
+  }
   const checksum = computePackageChecksum({
     skillMd: params.skillMd,
     references,
@@ -922,7 +928,7 @@ export async function saveUserSkillPackage(params: {
       const prevScripts = parseJsonColumn<Record<string, string>>(existing.scripts_json, {});
       const scriptsChanged = JSON.stringify(prevScripts) !== JSON.stringify(scripts);
       const checksumChanged = Boolean(existing.checksum) && existing.checksum !== checksum;
-      const elevatedSet = new Set<SkillPermission>(['WRITE', 'EXECUTE', 'NETWORK', 'DEPLOY']);
+      const elevatedSet = new Set<SkillPermission>(['WRITE', 'EXECUTE', 'NETWORK', 'DATABASE', 'DEPLOY']);
       const prevPerms = new Set<SkillPermission>(prevManifest.permissions);
       const prevTools = new Set<string>(prevManifest.tools);
       const newElevatedPerm = parsed.manifest.permissions.some(
@@ -1115,7 +1121,7 @@ export async function rollbackSkillVersion(
     const prevScripts = parseJsonColumn<Record<string, string>>(existing.scripts_json, {});
     const scriptsChanged = JSON.stringify(prevScripts) !== JSON.stringify(scripts);
     const checksumChanged = Boolean(existing.checksum) && existing.checksum !== ver.checksum;
-    const elevatedSet = new Set<SkillPermission>(['WRITE', 'EXECUTE', 'NETWORK', 'DEPLOY']);
+    const elevatedSet = new Set<SkillPermission>(['WRITE', 'EXECUTE', 'NETWORK', 'DATABASE', 'DEPLOY']);
     const prevPerms = new Set<SkillPermission>(prevManifest.permissions);
     const prevTools = new Set<string>(prevManifest.tools);
     const newElevatedPerm = validation.parsed.manifest.permissions.some(
@@ -1327,7 +1333,7 @@ export async function listSkillInstallHistory(params: {
       version: String(r.version || '1.0.0'),
       source: String(r.source || 'builtin'),
       detail: r.detail ? String(r.detail) : null,
-      createdAt: String(r.created_at),
+      createdAt: toIsoTimestamp(r.created_at),
     }));
   } catch {
     return [];

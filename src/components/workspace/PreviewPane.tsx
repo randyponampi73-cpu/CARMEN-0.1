@@ -16,7 +16,7 @@ import {
   validatePreviewCaptureResultMessage,
   type PreviewLifecycleStage,
 } from '../../lib/previewState';
-import type { Locale, VisualSelectedElement } from '../../types';
+import type { BrowserVerificationReport, Locale, VisualSelectedElement } from '../../types';
 
 interface PreviewPaneProps {
   projectId: string;
@@ -100,6 +100,9 @@ export function PreviewPane({
   const [editClassDraft, setEditClassDraft] = useState('');
   const [applyingVisualEdit, setApplyingVisualEdit] = useState(false);
   const [visualEditFeedback, setVisualEditFeedback] = useState<string | null>(null);
+  const [verifyingBrowser, setVerifyingBrowser] = useState(false);
+  const [verifyReport, setVerifyReport] = useState<BrowserVerificationReport | null>(null);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
   const [stage, setStage] = useState<PreviewLifecycleStage>(
     isEmptyApp ? 'empty' : installingDependencies ? 'installing' : 'loading_html'
   );
@@ -902,6 +905,26 @@ export function PreviewPane({
     );
   }
 
+  async function handleVerifyBrowser() {
+    if (verifyingBrowser || isEmptyApp) return;
+    setVerifyingBrowser(true);
+    setVerifyError(null);
+    try {
+      const res = await api.verifyProjectBrowser(projectId, { routePath: '/' });
+      setVerifyReport(res.report);
+    } catch (err) {
+      setVerifyError(
+        err instanceof Error
+          ? err.message
+          : locale === 'id'
+            ? 'Gagal menjalankan verifikasi browser.'
+            : 'Browser verification failed.'
+      );
+    } finally {
+      setVerifyingBrowser(false);
+    }
+  }
+
   const effectiveInstalling = installingDependencies || stage === 'installing';
   const effectivePackageManager = localInstallMeta?.packageManager ?? installPackageManager;
   const effectiveMissingPackages =
@@ -953,6 +976,34 @@ export function PreviewPane({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {!isEmptyApp && !effectiveInstalling && (
+            <button
+              type="button"
+              disabled={verifyingBrowser}
+              onClick={() => void handleVerifyBrowser()}
+              title={
+                locale === 'id'
+                  ? 'Uji aplikasi secara terisolasi di Headless Chromium (console, pageerror, blank root, responsif)'
+                  : 'Verify app in isolated Headless Chromium (console, pageerror, blank root, responsive)'
+              }
+              className={`h-7 px-2 rounded-[6px] border text-[12px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
+                verifyReport?.status === 'PASS'
+                  ? 'border-[var(--success)] bg-[var(--surface-2)] text-[var(--success-text)]'
+                  : verifyReport?.status === 'FAIL'
+                    ? 'border-[var(--error)] bg-[var(--surface-2)] text-[var(--error-text)]'
+                    : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-muted)] hover:text-[var(--text)]'
+              }`}
+            >
+              {verifyingBrowser ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.6} />
+              ) : (
+                <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.6} />
+              )}
+              <span className="hidden md:inline">
+                {locale === 'id' ? 'Uji Browser' : 'Verify App'}
+              </span>
+            </button>
+          )}
           {(onApplyVisualEdit || onVisualEditWithAi) && stage === 'ready' && !isEmptyApp && (
             <button
               type="button"
@@ -1045,6 +1096,89 @@ export function PreviewPane({
         </div>
       </div>
 
+      {(verifyReport || verifyError) && (
+        <div
+          role={verifyReport?.status === 'FAIL' || verifyError ? 'alert' : 'status'}
+          className={`px-3 py-2 border-b text-[12px] shrink-0 space-y-1.5 ${
+            verifyError || verifyReport?.status === 'FAIL'
+              ? 'border-[var(--error)] bg-[var(--surface)]'
+              : verifyReport?.status === 'BLOCKED'
+                ? 'border-[var(--warning)] bg-[var(--surface-2)]'
+                : 'border-[var(--success)] bg-[var(--surface-2)]'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span
+                className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold border shrink-0 ${
+                  verifyError || verifyReport?.status === 'FAIL'
+                    ? 'border-[var(--error)] text-[var(--error-text)]'
+                    : verifyReport?.status === 'BLOCKED'
+                      ? 'border-[var(--warning)] text-[var(--warning-text)]'
+                      : 'border-[var(--success)] text-[var(--success-text)]'
+                }`}
+              >
+                {verifyError ? 'ERROR' : verifyReport?.status}
+              </span>
+              <span className="text-[var(--text)] truncate">
+                {verifyError || verifyReport?.summary}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {verifyReport?.status === 'FAIL' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const details = [
+                      verifyReport.summary,
+                      ...verifyReport.pageErrors.map((e) => `pageerror: ${e}`),
+                      ...verifyReport.consoleErrors.map((e) => `console.error: ${e}`),
+                      ...verifyReport.failedRequests.map((r) => `HTTP ${r.status} ${r.url}`),
+                    ].join('\n');
+                    onFixWithAi(details);
+                  }}
+                  className="h-6 px-2 rounded-[5px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                >
+                  <Wrench className="w-3 h-3" strokeWidth={1.6} />
+                  <span>{t.fixWithAi}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setVerifyReport(null);
+                  setVerifyError(null);
+                }}
+                aria-label={t.close}
+                className="h-6 w-6 rounded text-[var(--text-muted)] hover:text-[var(--text)] flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" strokeWidth={1.5} />
+              </button>
+            </div>
+          </div>
+          {verifyReport && verifyReport.checks.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+              {verifyReport.checks.map((c) => (
+                <span
+                  key={c.name}
+                  title={c.detail}
+                  className={`px-1.5 py-0.5 rounded border ${
+                    c.status === 'PASS'
+                      ? 'border-[var(--border)] text-[var(--success-text)] bg-[var(--bg)]'
+                      : c.status === 'WARN'
+                        ? 'border-[var(--warning)] text-[var(--warning-text)] bg-[var(--bg)]'
+                        : 'border-[var(--error)] text-[var(--error-text)] bg-[var(--bg)]'
+                  }`}
+                >
+                  {c.name}: {c.status}
+                </span>
+              ))}
+              <span className="text-[var(--text-muted)]">{verifyReport.durationMs}ms</span>
+            </div>
+          )}
+        </div>
+      )}
+
       {captureNotice && (
         <div
           role="status"
@@ -1101,6 +1235,31 @@ export function PreviewPane({
               </button>
             </div>
           </div>
+
+          {selectedElement.computedStyles && (
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-[var(--text-muted)]">
+              {selectedElement.computedStyles.color && (
+                <span className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)]">
+                  color: {selectedElement.computedStyles.color}
+                </span>
+              )}
+              {selectedElement.computedStyles.backgroundColor && (
+                <span className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)]">
+                  bg: {selectedElement.computedStyles.backgroundColor}
+                </span>
+              )}
+              {selectedElement.computedStyles.fontSize && (
+                <span className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)]">
+                  font: {selectedElement.computedStyles.fontSize}
+                </span>
+              )}
+              {selectedElement.computedStyles.padding && (
+                <span className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)]">
+                  pad: {selectedElement.computedStyles.padding}
+                </span>
+              )}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
             <input

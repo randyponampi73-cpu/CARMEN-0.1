@@ -41,6 +41,16 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
   const [commits, setCommits] = useState<GitCommitSummary[]>([]);
   const [diffText, setDiffText] = useState('');
   const [diffTruncated, setDiffTruncated] = useState(false);
+  const [reviewSummary, setReviewSummary] = useState<{
+    totalChangedFiles: number;
+    addedLines: number;
+    deletedLines: number;
+    functionalSummary: string[];
+    potentialRegressions: string[];
+    securityImplications: string[];
+    mergeConflictFiles: string[];
+    suggestedCommitMessage: string;
+  } | null>(null);
   const [ghConn, setGhConn] = useState<GitHubConnectionStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
@@ -62,17 +72,19 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
     setLoading(true);
     setError(null);
     try {
-      const [stRes, diffRes, logRes, connRes] = await Promise.all([
+      const [stRes, diffRes, logRes, connRes, revRes] = await Promise.all([
         api.getGitStatus(projectId),
         api.getGitDiff(projectId),
         api.getGitLog(projectId, 30),
         api.getGitHubConnection(),
+        api.getGitReview(projectId).catch(() => null),
       ]);
       setStatus(stRes.status);
       setDiffText(diffRes.diff || '');
       setDiffTruncated(Boolean(diffRes.truncated));
       setCommits(logRes.commits || []);
       setGhConn(connRes.connection);
+      setReviewSummary(revRes);
       if (stRes.status.remote) {
         setRemoteUrlInput(stRes.status.remote.repoUrl);
         setRemoteBranchInput(stRes.status.remote.defaultBranch || 'main');
@@ -408,6 +420,54 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
                 <span>Commit</span>
               </button>
             </form>
+
+            {reviewSummary && reviewSummary.totalChangedFiles > 0 && (
+              <div className="rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] p-2.5 space-y-2 text-[12px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-mono text-[11px]">
+                    <span className="font-semibold text-[var(--text)]">
+                      {isId ? 'Tinjauan Pra-Commit' : 'Pre-Commit Review'}
+                    </span>
+                    <span className="text-[var(--success-text)]">+{reviewSummary.addedLines}</span>
+                    <span className="text-[var(--error-text)]">-{reviewSummary.deletedLines}</span>
+                  </div>
+                  {reviewSummary.suggestedCommitMessage && (
+                    <button
+                      type="button"
+                      onClick={() => setCommitMessage(reviewSummary.suggestedCommitMessage)}
+                      className="h-6 px-2 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface)] hover:bg-[var(--bg)] text-[11px] font-mono text-[var(--text)] cursor-pointer"
+                    >
+                      {isId ? 'Pakai Pesan Saran' : 'Use Suggested Message'}
+                    </button>
+                  )}
+                </div>
+                {reviewSummary.functionalSummary.length > 0 && (
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    {reviewSummary.functionalSummary.join(' · ')}
+                  </div>
+                )}
+                {reviewSummary.securityImplications.length > 0 && (
+                  <div className="rounded-[5px] border border-[var(--error)] bg-[var(--bg)] px-2 py-1.5 text-[11px] text-[var(--error-text)] space-y-0.5">
+                    <div className="font-semibold">
+                      {isId ? 'Peringatan Keamanan Diff:' : 'Diff Security Alerts:'}
+                    </div>
+                    {reviewSummary.securityImplications.slice(0, 4).map((item, idx) => (
+                      <div key={idx}>• {item}</div>
+                    ))}
+                  </div>
+                )}
+                {reviewSummary.potentialRegressions.length > 0 && (
+                  <div className="rounded-[5px] border border-[var(--warning)] bg-[var(--bg)] px-2 py-1.5 text-[11px] text-[var(--warning-text)] space-y-0.5">
+                    <div className="font-semibold">
+                      {isId ? 'Potensi Regresi:' : 'Potential Regressions:'}
+                    </div>
+                    {reviewSummary.potentialRegressions.slice(0, 4).map((item, idx) => (
+                      <div key={idx}>• {item}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="rounded-[6px] border border-[var(--border)] bg-[var(--bg)] p-2.5 space-y-1.5">
               <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">

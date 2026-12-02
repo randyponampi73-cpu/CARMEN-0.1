@@ -50,6 +50,29 @@ interface WorkflowView {
     pending: number;
     completionRate: number;
   };
+  metrics?: {
+    buildSuccessRate?: number;
+    testSuccessRate?: number;
+    durationMs?: number;
+  };
+  architecture?: {
+    stack?: string;
+    modules?: Array<{ name?: string; layer?: string }>;
+  };
+  stateMachine?: {
+    currentState?: string;
+    status?: string;
+    recoveryCycles?: number;
+    stateRecords?: Record<
+      string,
+      {
+        state?: string;
+        status?: string;
+        assignedRole?: string;
+        evidence?: { verifiedByTool?: boolean; toolName?: string };
+      }
+    >;
+  };
 }
 
 interface IndexedFileView {
@@ -384,6 +407,44 @@ export function WorkflowModal({
                     {wf.lastError && (
                       <div className="text-[11px] font-mono text-[var(--error-text)] bg-[var(--bg)] rounded p-2">
                         {wf.lastError}
+                      </div>
+                    )}
+                    {(wf.metrics || wf.stateMachine || wf.architecture) && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                        {wf.stateMachine?.currentState && (
+                          <span className="px-1.5 py-0.5 rounded border border-[var(--border-strong)] bg-[var(--bg)] text-[var(--text)]">
+                            SM: {wf.stateMachine.currentState}
+                          </span>
+                        )}
+                        {wf.stateMachine?.stateRecords && (() => {
+                          const records = Object.values(wf.stateMachine.stateRecords);
+                          const attestedCount = records.filter((r) => r.evidence?.verifiedByTool).length;
+                          return attestedCount > 0 ? (
+                            <span className="px-1.5 py-0.5 rounded border border-[var(--success)] bg-[var(--bg)] text-[var(--success-text)]">
+                              {attestedCount} verified tool gate{attestedCount > 1 ? 's' : ''}
+                            </span>
+                          ) : null;
+                        })()}
+                        {typeof wf.metrics?.buildSuccessRate === 'number' && (
+                          <span className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--text-muted)]">
+                            build: {Math.round(wf.metrics.buildSuccessRate * 100)}%
+                          </span>
+                        )}
+                        {typeof wf.metrics?.testSuccessRate === 'number' && (
+                          <span className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--text-muted)]">
+                            test: {Math.round(wf.metrics.testSuccessRate * 100)}%
+                          </span>
+                        )}
+                        {typeof wf.metrics?.durationMs === 'number' && wf.metrics.durationMs > 0 && (
+                          <span className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--text-muted)]">
+                            {(wf.metrics.durationMs / 1000).toFixed(1)}s
+                          </span>
+                        )}
+                        {wf.architecture?.modules && wf.architecture.modules.length > 0 && (
+                          <span className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--text-muted)]">
+                            {wf.architecture.modules.length} modules
+                          </span>
+                        )}
                       </div>
                     )}
                     <div className="space-y-1">

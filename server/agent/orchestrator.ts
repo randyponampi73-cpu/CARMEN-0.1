@@ -11,6 +11,7 @@ import {
   type ProviderAdapterConfig,
 } from '../providers';
 import { backendRuntimeManager } from '../runtime/backendRuntime';
+import { formatBrowserVerificationReportForAgent, verifyProjectInBrowserAsync } from '../runtime/browserVerifier';
 import { inspectPreviewEntryHealth } from '../runtime/preview';
 import { projectRuntime } from '../runtime/sandbox';
 import { normalizeProjectPath, scrubSecrets, sha256, validateSqlSchemaSafe } from '../security';
@@ -1070,6 +1071,24 @@ export async function executeTool(
       `Error runtime terakhir: ${lastError ? scrubSecrets(lastError, activeSecrets) : 'tidak ada'}`,
     ].join('\n');
     return { ok: Boolean(entryHealth.ok && !lastError), target: 'runtime', result: report, mutated: false };
+  }
+
+  if (name === 'verify_browser') {
+    const routePath = typeof safeArgs.route_path === 'string' ? safeArgs.route_path.trim() : '/';
+    const captureScreenshot = safeArgs.capture_screenshot === true;
+    const report = await verifyProjectInBrowserAsync(projectId, {
+      routePath,
+      captureScreenshot,
+      activeSecrets,
+    });
+    const formatted = formatBrowserVerificationReportForAgent(report);
+    return {
+      ok: report.status === 'PASS',
+      target: report.routePath || '/',
+      result: formatted,
+      mutated: false,
+      isVerificationCmd: true,
+    };
   }
 
   if (name === 'check_migrations') {
@@ -2609,6 +2628,15 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     objective: executionPlan.objective,
     requiresHeavyPlanning: executionPlan.requiresHeavyPlanning,
     steps: executionPlan.steps,
+    ...(executionPlan.ambiguities && executionPlan.ambiguities.length > 0
+      ? { ambiguities: executionPlan.ambiguities }
+      : {}),
+    ...(executionPlan.missingTechnicalInfo && executionPlan.missingTechnicalInfo.length > 0
+      ? { missingTechnicalInfo: executionPlan.missingTechnicalInfo }
+      : {}),
+    ...(executionPlan.architecturalRisks && executionPlan.architecturalRisks.length > 0
+      ? { architecturalRisks: executionPlan.architecturalRisks }
+      : {}),
   });
 
   emit('status', { stage: 'thinking', sessionId });
@@ -2628,7 +2656,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     arguments: Record<string, unknown>;
   }
 
-  const VERIFICATION_TOOL_NAMES = new Set(['validate_project', 'build_project', 'run_tests']);
+  const VERIFICATION_TOOL_NAMES = new Set(['validate_project', 'build_project', 'run_tests', 'verify_browser']);
   const runWebBudget = createWebCallBudget(DEFAULT_MAX_WEB_CALLS_PER_RUN);
 
   // Shared tool execution & outcome recording helper used by native tool-calls, structured fallback, and auto-verification (A7)

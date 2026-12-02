@@ -249,6 +249,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'validate_project',
       'build_project',
       'run_tests',
+      'verify_browser',
       'web_search',
       'web_fetch',
     ],
@@ -306,17 +307,18 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     responsibilities: [
       'Author real unit and HTTP integration tests using node:test and node:assert/strict',
       'Verify business rules, authorization denials (401/403), cross-tenant isolation, and edge cases',
-      'Execute validate_project, build_project, and run_tests with zero hidden failures',
+      'Execute validate_project, build_project, run_tests, and verify_browser with zero hidden failures',
     ],
     promptDirective:
-      'ROLE: QA Engineer. Tulis dan jalankan pengujian nyata (node:test) untuk integrasi API, aturan bisnis, RBAC 401/403, dan regresi. Hanya boleh menulis file uji (tests/*, *.test.*, *.spec.*) dan dilarang mengubah kode produksi untuk memalsukan kelulusan.',
-    preferredTools: ['read_file', 'write_file', 'edit_file', 'query_code_index', 'run_tests', 'build_project', 'validate_project', 'inspect_runtime', 'read_logs'],
+      'ROLE: QA Engineer. Tulis dan jalankan pengujian nyata (node:test) serta verify_browser untuk integrasi API, aturan bisnis, RBAC 401/403, dan regresi UI. Hanya boleh menulis file uji (tests/*, *.test.*, *.spec.*) dan dilarang mengubah kode produksi untuk memalsukan kelulusan.',
+    preferredTools: ['read_file', 'write_file', 'edit_file', 'query_code_index', 'run_tests', 'build_project', 'validate_project', 'verify_browser', 'inspect_runtime', 'read_logs'],
     allowedTools: [
       'list_files',
       'read_file',
       'search_files',
       'query_code_index',
       'inspect_runtime',
+      'verify_browser',
       'workspace_diff',
       'read_logs',
       'validate_project',
@@ -349,7 +351,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     ],
     promptDirective:
       'ROLE: Debugger. Inspeksi stack trace, log, dan baris kode sumber yang gagal untuk menentukan akar masalah. Terapkan patch minimal dengan edit_file lalu verifikasi ulang dengan uji target dan regresi.',
-    preferredTools: ['read_file', 'search_files', 'query_code_index', 'read_logs', 'inspect_runtime', 'edit_file', 'run_tests', 'build_project', 'rollback_checkpoint'],
+    preferredTools: ['read_file', 'search_files', 'query_code_index', 'read_logs', 'inspect_runtime', 'verify_browser', 'edit_file', 'run_tests', 'build_project', 'rollback_checkpoint'],
     allowedTools: [
       'list_files',
       'read_file',
@@ -357,6 +359,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'query_code_index',
       'inspect_dependencies',
       'inspect_runtime',
+      'verify_browser',
       'workspace_diff',
       'read_logs',
       'validate_project',
@@ -397,6 +400,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'query_code_index',
       'inspect_dependencies',
       'inspect_runtime',
+      'verify_browser',
       'workspace_diff',
       'read_logs',
       'validate_project',
@@ -504,7 +508,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     ],
     promptDirective:
       'ROLE: Integration Engineer. Pastikan kontrak tipe, endpoint API, skema database, dan komponen frontend sinkron penuh tanpa regresi lintas modul.',
-    preferredTools: ['query_code_index', 'read_file', 'search_files', 'edit_file', 'workspace_diff', 'build_project', 'run_tests', 'inspect_runtime'],
+    preferredTools: ['query_code_index', 'read_file', 'search_files', 'edit_file', 'workspace_diff', 'build_project', 'run_tests', 'inspect_runtime', 'verify_browser'],
     allowedTools: [
       'list_files',
       'read_file',
@@ -512,6 +516,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'query_code_index',
       'inspect_dependencies',
       'inspect_runtime',
+      'verify_browser',
       'workspace_diff',
       'read_logs',
       'edit_file',
@@ -541,7 +546,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     ],
     promptDirective:
       'ROLE: Code Review Engineer. Lakukan tinjauan kode independen secara read-only atas diff, kontrak publik, keamanan, dan kecukupan pengujian. Dilarang mengubah file proyek.',
-    preferredTools: ['workspace_diff', 'read_file', 'search_files', 'query_code_index', 'validate_project', 'read_logs'],
+    preferredTools: ['workspace_diff', 'read_file', 'search_files', 'query_code_index', 'validate_project', 'verify_browser', 'read_logs'],
     allowedTools: [
       'list_files',
       'read_file',
@@ -549,6 +554,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'query_code_index',
       'inspect_dependencies',
       'inspect_runtime',
+      'verify_browser',
       'workspace_diff',
       'read_logs',
       'validate_project',

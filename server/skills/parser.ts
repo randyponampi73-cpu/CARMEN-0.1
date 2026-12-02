@@ -324,7 +324,10 @@ function escapeXmlAttr(value: string): string {
 
 function sanitizeSkillPromptBody(text: string): string {
   return String(text || '')
-    .replace(/<\s*(\/?)\s*(skill_playbook|system|developer|carmen_action|tool_call|instructions)\b/gi, '&lt;$1$2')
+    .replace(
+      /<\s*(\/?)\s*(skill_playbook|system|developer|carmen_action|tool_call|instructions|catatan_proyek|serah_terima_proyek)\b/gi,
+      '&lt;$1$2'
+    )
     .replace(/<\|(im_start|im_end|system|assistant|user)\|>/gi, '[delimiter:$1]');
 }
 

@@ -405,6 +405,10 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       return;
     }
 
+    const modelCaps = this.capabilities(modelId, config);
+    const allowVision = modelCaps.vision !== 'no';
+    const allowTools = modelCaps.toolCalling !== 'no';
+
     const mappedMessages: Array<Record<string, unknown>> = [
       { role: 'system', content: systemPrompt },
       ...messages.map((m) => {
@@ -426,7 +430,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
             })),
           };
         }
-        if (m.imageBase64 && m.imageMimeType) {
+        if (allowVision && m.imageBase64 && m.imageMimeType) {
           return {
             role: m.role,
             content: [
@@ -442,7 +446,6 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       }),
     ];
 
-    const modelCaps = this.capabilities(modelId, config);
     const resolvedMaxTokens =
       typeof modelCaps.maxOutput === 'number' && Number.isFinite(modelCaps.maxOutput) && modelCaps.maxOutput > 0
         ? Math.max(1024, Math.min(32_768, Math.floor(modelCaps.maxOutput)))
@@ -459,7 +462,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       messages: mappedMessages,
     };
 
-    if (tools && tools.length > 0) {
+    if (allowTools && tools && tools.length > 0) {
       payload.tools = tools.map((t) => ({
         type: 'function',
         function: {

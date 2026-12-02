@@ -1376,10 +1376,18 @@ export function WorkspaceView({
         ((el.text.trim() && f.content.includes(el.text.trim())) ||
           (el.className.trim() && f.content.includes(el.className.trim())))
     );
+    const styleParts = [
+      el.computedStyles?.color ? `color=${el.computedStyles.color}` : '',
+      el.computedStyles?.backgroundColor ? `bg=${el.computedStyles.backgroundColor}` : '',
+      el.computedStyles?.fontSize ? `font=${el.computedStyles.fontSize}` : '',
+      el.computedStyles?.padding ? `padding=${el.computedStyles.padding}` : '',
+    ].filter(Boolean);
+    const classHint = el.className.trim() ? ` class="${el.className.trim().slice(0, 100)}"` : '';
+    const styleHint = styleParts.length > 0 ? ` [${styleParts.join(', ')}]` : '';
     const promptDraft =
       locale === 'id'
-        ? `Ubah elemen <${el.tagName}> (${el.selector})${matchedFile ? ` pada file ${matchedFile.path}` : ''}${el.text ? ` dengan teks "${el.text.slice(0, 80)}"` : ''}: `
-        : `Update <${el.tagName}> (${el.selector})${matchedFile ? ` in ${matchedFile.path}` : ''}${el.text ? ` with text "${el.text.slice(0, 80)}"` : ''}: `;
+        ? `Ubah elemen <${el.tagName}> (${el.selector})${matchedFile ? ` pada file ${matchedFile.path}` : ''}${classHint}${styleHint}${el.text ? ` dengan teks "${el.text.slice(0, 80)}"` : ''}: `
+        : `Update <${el.tagName}> (${el.selector})${matchedFile ? ` in ${matchedFile.path}` : ''}${classHint}${styleHint}${el.text ? ` with text "${el.text.slice(0, 80)}"` : ''}: `;
     setChatInput(promptDraft);
     if (isMobile) setMobileTab('chat');
     else setDesktopChatOpen(true);
@@ -1460,6 +1468,9 @@ export function WorkspaceView({
       locale={locale}
       logs={data.logs}
       sandboxStatus={sandboxStatus}
+      backendStatus={previewHealth?.backend ?? null}
+      hasCustomBackend={Boolean(previewHealth?.architecture?.hasCustomBackend)}
+      missingPackages={previewHealth?.missingPackages || []}
       onRunCommand={async (cmd) => {
         const res = await api.runTerminalCommand(projectId, cmd);
         setData((prev) => (prev ? { ...prev, logs: res.logs } : prev));
@@ -1470,6 +1481,22 @@ export function WorkspaceView({
       onStopProcess={async () => {
         const res = await api.stopTerminalProcess(projectId);
         setData((prev) => (prev ? { ...prev, logs: res.logs } : prev));
+      }}
+      onStartBackend={async () => {
+        const res = await api.startBackend(projectId);
+        setData((prev) => (prev ? { ...prev, logs: res.logs } : prev));
+        setPreviewHealth((prev) => (prev ? { ...prev, backend: res.backend } : prev));
+        void handleRefreshPreview();
+      }}
+      onRestartBackend={async () => {
+        const res = await api.restartBackend(projectId);
+        setData((prev) => (prev ? { ...prev, logs: res.logs } : prev));
+        setPreviewHealth((prev) => (prev ? { ...prev, backend: res.backend } : prev));
+        void handleRefreshPreview();
+      }}
+      onStopBackend={async () => {
+        const res = await api.stopBackend(projectId);
+        setPreviewHealth((prev) => (prev ? { ...prev, backend: res.backend } : prev));
       }}
     />
   );

@@ -147,26 +147,9 @@ export async function upsertProjectMcpServerAsync(
   }
 
   const cfg = validation.normalized;
-  const existing = await asyncDb.get<ProjectMcpRow>(
-    'SELECT * FROM project_mcp_servers WHERE project_id = ? AND name = ?',
-    projectId,
-    cfg.name
-  );
-
-  if (!existing) {
-    const countRow = await asyncDb.get<{ cnt: number }>(
-      'SELECT COUNT(*) as cnt FROM project_mcp_servers WHERE project_id = ?',
-      projectId
-    );
-    if (Number(countRow?.cnt || 0) >= MAX_MCP_SERVERS_PER_PROJECT) {
-      return {
-        ok: false,
-        status: 400,
-        error: `Maksimal ${MAX_MCP_SERVERS_PER_PROJECT} server MCP per proyek telah tercapai.`,
-      };
-    }
-  }
-
+  const rawInputObj = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+  const hasExplicitHeaders = rawInputObj.headers !== undefined;
+  const hasExplicitEnv = rawInputObj.env !== undefined;
   const hasSecrets = Object.keys(cfg.headers).length > 0 || Object.keys(cfg.env).length > 0;
   let encryptedSecrets: string | null = null;
   if (hasSecrets) {
@@ -184,8 +167,50 @@ export async function upsertProjectMcpServerAsync(
   const now = new Date().toISOString();
   const enabledVal = dbBool(asyncDb.dialect, cfg.enabled);
   const falseVal = dbBool(asyncDb.dialect, false);
-  if (existing) {
-    await asyncDb.run(
+
+  const txOutcome = await asyncDb.transaction(async (tx) => {
+    const existing = await tx.get<ProjectMcpRow>(
+      'SELECT * FROM project_mcp_servers WHERE project_id = ? AND name = ?',
+      projectId,
+      cfg.name
+    );
+
+    if (!existing) {
+      const countRow = await tx.get<{ cnt: number }>(
+        'SELECT COUNT(*) as cnt FROM project_mcp_servers WHERE project_id = ?',
+        projectId
+      );
+      if (Number(countRow?.cnt || 0) >= MAX_MCP_SERVERS_PER_PROJECT) {
+        return {
+          ok: false as const,
+          status: 400,
+          error: `Maksimal ${MAX_MCP_SERVERS_PER_PROJECT} server MCP per proyek telah tercapai.`,
+        };
+      }
+      await tx.run(
+        `INSERT INTO project_mcp_servers
+          (id, project_id, name, transport, enabled, url, command, args_json, encrypted_secrets, timeout_ms, approved, approved_tools_json, discovered_tools_json, last_status, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', 'untested', ?)`,
+        `mcp_${crypto.randomUUID().slice(0, 12)}`,
+        projectId,
+        cfg.name,
+        cfg.transport,
+        enabledVal,
+        cfg.url,
+        cfg.command,
+        JSON.stringify(cfg.args),
+        encryptedSecrets,
+        cfg.timeoutMs,
+        falseVal,
+        now
+      );
+      return { ok: true as const };
+    }
+
+    const nextEncryptedSecrets =
+      hasSecrets || hasExplicitHeaders || hasExplicitEnv ? encryptedSecrets : existing.encrypted_secrets;
+
+    await tx.run(
       `UPDATE project_mcp_servers
        SET transport = ?, enabled = ?, url = ?, command = ?, args_json = ?, encrypted_secrets = ?,
            timeout_ms = ?, approved = ?, approved_at = NULL, approved_tools_json = '[]',
@@ -196,31 +221,18 @@ export async function upsertProjectMcpServerAsync(
       cfg.url,
       cfg.command,
       JSON.stringify(cfg.args),
-      encryptedSecrets,
+      nextEncryptedSecrets,
       cfg.timeoutMs,
       falseVal,
       now,
       projectId,
       cfg.name
     );
-  } else {
-    await asyncDb.run(
-      `INSERT INTO project_mcp_servers
-        (id, project_id, name, transport, enabled, url, command, args_json, encrypted_secrets, timeout_ms, approved, approved_tools_json, discovered_tools_json, last_status, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', 'untested', ?)`,
-      `mcp_${crypto.randomUUID().slice(0, 12)}`,
-      projectId,
-      cfg.name,
-      cfg.transport,
-      enabledVal,
-      cfg.url,
-      cfg.command,
-      JSON.stringify(cfg.args),
-      encryptedSecrets,
-      cfg.timeoutMs,
-      falseVal,
-      now
-    );
+    return { ok: true as const };
+  });
+
+  if (!txOutcome.ok) {
+    return txOutcome;
   }
 
   const saved = await asyncDb.get<ProjectMcpRow>(

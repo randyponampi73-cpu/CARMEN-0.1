@@ -172,8 +172,8 @@ export function HomeView({
       await onStartFromPrompt({
         prompt: prompt.trim(),
         type: 'web',
-        imageBase64: attachedImage?.base64,
-        imageMimeType: attachedImage?.mimeType,
+        imageBase64: canAttachImage ? attachedImage?.base64 : undefined,
+        imageMimeType: canAttachImage ? attachedImage?.mimeType : undefined,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : t.startProjectFail);

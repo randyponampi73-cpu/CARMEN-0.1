@@ -532,8 +532,18 @@ export function isLoopbackIp(rawIp: string): boolean {
     if (ip === '::1') return true;
     const mapped = extractMappedIpv4(ip);
     if (mapped) return isLoopbackIp(mapped);
-    const stripped = ip.replace(/0/g, '').replace(/:/g, '');
-    return stripped === '1';
+    const groups = parseIpv6Groups(ip);
+    if (!groups) return false;
+    return (
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0 &&
+      groups[6] === 0 &&
+      groups[7] === 1
+    );
   }
   return false;
 }
@@ -551,17 +561,23 @@ export function isCloudMetadataOrLinkLocalIp(rawIp: string): boolean {
     if (ip === '::') return true;
     const mapped = extractMappedIpv4(ip);
     if (mapped) return isCloudMetadataOrLinkLocalIp(mapped);
-    if (
-      ip.startsWith('fe8') ||
-      ip.startsWith('fe9') ||
-      ip.startsWith('fea') ||
-      ip.startsWith('feb') ||
-      ip.startsWith('ff')
-    ) {
+    const groups = parseIpv6Groups(ip);
+    if (!groups) return true;
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+    // All-zero unspecified address (::)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0) {
       return true;
     }
-    const stripped = ip.replace(/0/g, '').replace(/:/g, '');
-    return stripped === '';
+    // NAT64 well-known prefix 64:ff9b::/96 — check embedded IPv4 target
+    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+      const embeddedIpv4 = `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`;
+      return isCloudMetadataOrLinkLocalIp(embeddedIpv4);
+    }
+    // Link-local fe80::/10 or multicast ff00::/8
+    if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xff00) === 0xff00) {
+      return true;
+    }
+    return false;
   }
   return true;
 }
@@ -1016,9 +1032,10 @@ async function defaultPinnedTransport(ctx: PinnedRequestContext): Promise<Respon
       reqHeaders['content-length'] = String(ctx.body.byteLength);
     }
 
+    const cleanHostname = parsed.hostname.replace(/^\[|\]$/g, '');
     const reqOptions: https.RequestOptions = {
       protocol: parsed.protocol,
-      hostname: parsed.hostname.replace(/^\[|\]$/g, ''),
+      hostname: cleanHostname,
       port: parsed.port || (isHttps ? 443 : 80),
       path: `${parsed.pathname}${parsed.search}`,
       method: ctx.method,
@@ -1026,7 +1043,7 @@ async function defaultPinnedTransport(ctx: PinnedRequestContext): Promise<Respon
       lookup: pinnedLookup as unknown as https.RequestOptions['lookup'],
       ...(isHttps
         ? {
-            servername: parsed.hostname.replace(/^\[|\]$/g, ''),
+            ...(net.isIP(cleanHostname) === 0 ? { servername: cleanHostname } : {}),
             rejectUnauthorized: true,
           }
         : {}),

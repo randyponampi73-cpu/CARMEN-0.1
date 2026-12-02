@@ -760,6 +760,7 @@ export function advancePlanForTool(
     web_search: 'inspect',
     web_fetch: 'inspect',
     inspect_runtime: 'verify',
+    verify_browser: 'verify',
     check_migrations: 'verify',
     rollback_checkpoint: 'repair',
   };

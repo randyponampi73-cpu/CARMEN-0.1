@@ -363,10 +363,12 @@ export class PostgresAsyncDbClient implements AsyncDbClient {
     await this.pool.query(sql);
   }
 
+  private savepointSeq = 0;
+
   async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
     const existingClient = this.txStorage.getStore();
     if (existingClient) {
-      const sp = `sp_${Date.now()}_${Math.floor(Math.random() * 100_000)}`;
+      const sp = `sp_${++this.savepointSeq}`;
       await existingClient.query(`SAVEPOINT ${sp}`);
       try {
         const result = await fn(new PostgresTxExecutor(existingClient));
@@ -375,6 +377,7 @@ export class PostgresAsyncDbClient implements AsyncDbClient {
       } catch (err) {
         try {
           await existingClient.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+          await existingClient.query(`RELEASE SAVEPOINT ${sp}`);
         } catch {
           // Propagate original error
         }
@@ -427,10 +430,9 @@ export class PostgresAsyncDbClient implements AsyncDbClient {
     if (!check.safe) {
       throw new Error(check.reason || 'Query tenant ditolak oleh kebijakan isolasi skema.');
     }
-    const pgSql = translateSqliteToPostgres(sql);
     return await this.transaction(async (tx) => {
       await tx.exec(`SET LOCAL search_path TO "${check.tenantSchema}"`);
-      const rows = await tx.all<T>(pgSql, ...params);
+      const rows = await tx.all<T>(sql, ...params);
       return { rows, rowCount: rows.length, tenantSchema: check.tenantSchema };
     });
   }
@@ -438,7 +440,12 @@ export class PostgresAsyncDbClient implements AsyncDbClient {
   async healthCheck(): Promise<{ ok: boolean; dialect: DbDialect; detail: string; latencyMs?: number }> {
     const start = Date.now();
     try {
-      await this.pool.query('SELECT 1 AS ok');
+      const activeClient = this.txStorage.getStore();
+      if (activeClient) {
+        await activeClient.query('SELECT 1 AS ok');
+      } else {
+        await this.pool.query('SELECT 1 AS ok');
+      }
       return {
         ok: true,
         dialect: 'postgres',

@@ -690,6 +690,25 @@ export function ChatPanel({
                     </div>
                   ))}
                 </div>
+                {streamingPlan.architecturalRisks && streamingPlan.architecturalRisks.length > 0 && (
+                  <div className="pt-1.5 border-t border-[var(--border)] space-y-1">
+                    {streamingPlan.architecturalRisks.slice(0, 3).map((risk, idx) => (
+                      <div key={idx} className="text-[11px] text-[var(--warning-text)] flex items-start gap-1.5">
+                        <span className="font-mono uppercase px-1 py-0.2 rounded border border-[var(--warning)] shrink-0">
+                          {risk.area}
+                        </span>
+                        <span>{risk.detail}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {streamingPlan.ambiguities && streamingPlan.ambiguities.length > 0 && (
+                  <div className="pt-1 border-t border-[var(--border)] text-[11px] text-[var(--text-muted)] space-y-0.5">
+                    {streamingPlan.ambiguities.slice(0, 2).map((note, idx) => (
+                      <div key={idx}>• {note}</div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
             {streaming && (streamingSkillTrace.length > 0 || builtinOnlyTurnNotice) && (

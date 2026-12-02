@@ -696,8 +696,9 @@ const server = http.createServer(async (req, res) => {
   return sendJson(res, 404, { error: 'Endpoint tidak ditemukan.' });
 });
 
-server.listen(port, '127.0.0.1', () => {
-  console.log(\`Node API listening on http://127.0.0.1:\${port}\`);
+const host = process.env.HOST || '127.0.0.1';
+server.listen(port, host, () => {
+  console.log(\`Node API listening on http://\${host}:\${port}\`);
 });
 `,
   'index.html': `<!doctype html>
@@ -836,8 +837,9 @@ app.delete('/api/notes/:id', (req, res) => {
   return res.json({ ok: true });
 });
 
-app.listen(port, '127.0.0.1', () => {
-  console.log(\`Express API listening on http://127.0.0.1:\${port}\`);
+const host = process.env.HOST || '127.0.0.1';
+app.listen(port, host, () => {
+  console.log(\`Express API listening on http://\${host}:\${port}\`);
 });
 `,
   'index.html': `<!doctype html>

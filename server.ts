@@ -72,6 +72,7 @@ import {
   saveUserGitHubTokenAsync,
 } from './server/git/gitService';
 import { providerHealthMonitor, type RouteCandidate } from './server/agent/router';
+import { verifyProjectInBrowserAsync } from './server/runtime/browserVerifier';
 import { validateRedisConfiguration } from './server/runtime/redisConfig';
 import {
   ACTIVE_DB_DRIVER,
@@ -3881,6 +3882,19 @@ app.post('/api/projects/:id/preview-error', requireAuth, requireProjectOwner, (r
   projectRuntime.recordPreviewError(req.params.id, cleanMsg);
   return res.json({ ok: true });
 });
+
+app.post('/api/projects/:id/verify-browser', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  const projectId = req.params.id;
+  const body = req.body && typeof req.body === 'object' ? (req.body as { routePath?: unknown; captureScreenshot?: unknown }) : {};
+  const routePath = typeof body.routePath === 'string' ? body.routePath.trim().slice(0, 200) : '/';
+  const captureScreenshot = body.captureScreenshot === true;
+  previewLifecycleManager.touchPreviewSession(projectId, req.user!.id);
+  const report = await verifyProjectInBrowserAsync(projectId, {
+    routePath,
+    captureScreenshot,
+  });
+  return res.json({ report });
+}));
 
 app.get('/api/projects/:id/preview-health', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
   const projectId = req.params.id;

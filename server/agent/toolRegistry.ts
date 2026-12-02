@@ -255,6 +255,25 @@ export const CANONICAL_AGENT_TOOLS: AdapterToolDefinition[] = [
       required: ['url'],
     },
   },
+  {
+    name: 'verify_browser',
+    description:
+      'Menjalankan verifikasi aplikasi terisolasi di Headless Chromium (tanpa cookie sesi CARMEN & blokir jaringan eksternal): memeriksa HTTP render, console.error, uncaught pageerror, blank root, gambar rusak, serta layout desktop (1280x800) & mobile (390x844). Mengembalikan status jujur PASS / FAIL / BLOCKED.',
+    parameters: {
+      type: 'object',
+      properties: {
+        route_path: {
+          type: 'string',
+          description: 'Sub-path halaman lokal yang ingin diuji (opsional, default "/").',
+        },
+        capture_screenshot: {
+          type: 'boolean',
+          description: 'Sertakan ringkasan status tangkapan layar PNG (opsional, default false).',
+        },
+      },
+      required: [],
+    },
+  },
 ];
 
 const TOOL_METADATA: Record<
@@ -288,6 +307,7 @@ const TOOL_METADATA: Record<
   check_migrations: { category: 'verification', requiredPermission: 'DATABASE', mutating: false, parallelSafe: true },
   web_search: { category: 'analysis', requiredPermission: 'NETWORK', mutating: false, parallelSafe: true },
   web_fetch: { category: 'analysis', requiredPermission: 'NETWORK', mutating: false, parallelSafe: true },
+  verify_browser: { category: 'verification', requiredPermission: 'EXECUTE', mutating: false, parallelSafe: false },
 };
 
 const REGISTERED_MAP = new Map<string, RegisteredToolSpec>(

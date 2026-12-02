@@ -15,7 +15,8 @@ const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const SAFE_TAG_RE = /^[a-z0-9][a-z0-9._:-]{0,62}$/i;
 
 function hasControlOrBidiChars(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
+  const start = value.charCodeAt(0) === 0xfeff ? 1 : 0;
+  for (let i = start; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
     if (
       (code >= 0x0000 && code <= 0x0008) ||
@@ -69,7 +70,7 @@ const PROMPT_INJECTION_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
   },
   {
     label: 'spoofed-system-tag',
-    pattern: /<\s*\/?(?:system|developer|carmen_action|skill_playbook|tool_call|instructions)\b/i,
+    pattern: /<\s*\/?(?:system|developer|carmen_action|skill_playbook|tool_call|instructions|catatan_proyek|serah_terima_proyek)\b/i,
   },
   {
     label: 'spoofed-role-delimiter',

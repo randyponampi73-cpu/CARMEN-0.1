@@ -8,7 +8,7 @@ import { parseJsonColumn, toIsoTimestamp } from '../db/dialect';
 import { collectProjectFilesForDistribution, type CollectedProjectFile } from '../export/zipExporter';
 import { detectProjectArchitectureAsync } from '../runtime/preview';
 import { ensureProjectDependenciesInstalled, getWorkspacePaths, projectRuntime } from '../runtime/sandbox';
-import { normalizeProjectPath, readResponseTextWithLimit, safeOutboundFetch, scrubSecrets } from '../security';
+import { normalizeProjectPath, readResponseTextWithLimit, safeOutboundFetch, scrubSecrets, sha256 } from '../security';
 
 export interface DeployRequest {
   projectId: string;
@@ -125,6 +125,7 @@ export function generateSelfHostedArtifacts(
       'RUN npm run build',
       '',
       'FROM nginxinc/nginx-unprivileged:1.27-alpine',
+      'RUN printf "server { listen 8080; root /usr/share/nginx/html; index index.html; location / { try_files \\$uri \\$uri/ /index.html; } }\\n" > /etc/nginx/conf.d/default.conf',
       `COPY --from=builder --chown=nginx:nginx /app/${frontendOutDir} /usr/share/nginx/html`,
       'USER 101',
       'EXPOSE 8080',
@@ -157,6 +158,7 @@ export function generateSelfHostedArtifacts(
     composeLines.push(
       '    environment:',
       '      NODE_ENV: production',
+      '      HOST: 0.0.0.0',
       '      PORT: 8080',
       '      SQLITE_DB_PATH: /app/data/app.db',
       '    volumes:',
@@ -174,6 +176,7 @@ export function generateSelfHostedArtifacts(
   return {
     Dockerfile: `${dockerfile}\n`,
     'docker-compose.yml': `${compose}\n`,
+    '.dockerignore': 'node_modules\n.git\n.env\n.env.*\ndata\n*.db\n*.sqlite\n',
   };
 }
 
@@ -308,6 +311,7 @@ function collectBuiltOutputFiles(
     if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) continue;
 
     const files: CollectedProjectFile[] = [];
+    let totalBytes = 0;
     const walk = (curAbs: string, relPrefix: string) => {
       const entries = fs.readdirSync(curAbs, { withFileTypes: true });
       for (const entry of entries) {
@@ -323,7 +327,11 @@ function collectBuiltOutputFiles(
         if (base === '.env' || base.startsWith('.env.') || /\.(pem|key|p12|pfx|jks|keystore)$/i.test(base)) {
           continue;
         }
+        const stat = fs.statSync(entryAbs);
+        if (stat.size > 10 * 1024 * 1024) continue;
+        if (files.length >= 2000 || totalBytes + stat.size > 64 * 1024 * 1024) continue;
         const buf = fs.readFileSync(entryAbs);
+        totalBytes += buf.byteLength;
         const isBinary = buf.includes(0);
         if (isBinary) {
           files.push({ path: entryRel, buffer: buf, isBinary: true });
@@ -397,9 +405,42 @@ export async function executeDeployment(
     const artifacts = generateSelfHostedArtifacts(slug, distribution.hasPackageJson, architecture, {
       packageJsonContent: distribution.packageJsonContent,
     });
+    const persistedFiles: string[] = [];
+    for (const [artifactPath, artifactContent] of Object.entries(artifacts)) {
+      const existing = await asyncDb.get<{ id: string }>(
+        'SELECT id FROM project_files WHERE project_id = ? AND path = ?',
+        req.projectId,
+        artifactPath
+      );
+      if (existing) {
+        await asyncDb.run(
+          'UPDATE project_files SET content = ?, hash = ?, updated_at = ? WHERE id = ?',
+          artifactContent,
+          sha256(artifactContent),
+          createdAt,
+          existing.id
+        );
+      } else {
+        await asyncDb.run(
+          'INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+          crypto.randomUUID(),
+          req.projectId,
+          artifactPath,
+          artifactContent,
+          sha256(artifactContent),
+          createdAt
+        );
+      }
+      persistedFiles.push(artifactPath);
+    }
+    try {
+      await projectRuntime.ensureReadyAsync(req.projectId);
+    } catch {
+      // Non-fatal if sandbox workspace is not yet initialized
+    }
     logs.push(
       makeLog('info', `Memvalidasi ${collectedFiles.length} file proyek bersih (tanpa secret/env, arsitektur=${architecture.stackKind}).`),
-      makeLog('success', `Konfigurasi self-hosted (${Object.keys(artifacts).join(', ')}) siap. Unduh ZIP proyek lalu jalankan: docker compose up --build -d`)
+      makeLog('success', `Konfigurasi self-hosted (${persistedFiles.join(', ')}) siap dan disimpan ke proyek. Unduh ZIP proyek lalu jalankan: docker compose up --build -d`)
     );
     const record: DeploymentRecord = {
       id: deployId,

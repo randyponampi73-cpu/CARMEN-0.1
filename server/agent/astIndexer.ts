@@ -421,6 +421,21 @@ export function parseFileAst(
       return;
     }
 
+    // 2b) Default export assignments (`export default App;`, `export default () => ...`)
+    if (ts.isExportAssignment(node) && !node.isExportEquals) {
+      exportedNames.add('default');
+      if (ts.isIdentifier(node.expression)) {
+        const targetName = node.expression.text;
+        for (const sym of symbols) {
+          if (sym.name === targetName && !sym.parentSymbol) {
+            sym.exported = true;
+            sym.isDefaultExport = true;
+          }
+        }
+      }
+      return;
+    }
+
     // 3) Function declarations
     if (ts.isFunctionDeclaration(node)) {
       const exported = hasModifier(node, ts.SyntaxKind.ExportKeyword);

@@ -7,7 +7,15 @@ import { HomeView } from './components/HomeView';
 import { ToastContainer } from './components/ToastContainer';
 import { COPY } from './i18n';
 import { useViewportBreakpoints } from './hooks/useMediaQuery';
-import { api, hydrateLocalOnlyKeys, setDefaultUnauthorizedMessage, setUnauthorizedHandler } from './lib/api';
+import {
+  api,
+  clearLocalOnlyKeySession,
+  hydrateLocalOnlyKeys,
+  purgeLocalOnlyVaultForUser,
+  setDefaultUnauthorizedMessage,
+  setLocalOnlyVaultScope,
+  setUnauthorizedHandler,
+} from './lib/api';
 import { listBrowserLocalModels, showBrowserLocalModel } from './lib/browserLocalOllama';
 import { applyAccentCssVariables, getStoredAccentId, saveStoredAccentId } from './lib/theme';
 import type {
@@ -158,8 +166,10 @@ export default function App() {
     const t = COPY[effectiveLocale];
     setDefaultUnauthorizedMessage(t.sessionMissing);
     setUnauthorizedHandler((msg) => {
+      clearLocalOnlyKeySession();
       setUser(null);
       userRef.current = null;
+      setRoute('home');
       setActiveProjectId(null);
       setShowOnboarding(false);
       setKeys([]);
@@ -221,7 +231,8 @@ export default function App() {
 
   const loadKeysAndModels = useCallback(
     async (forceRefresh = false, profileOverride?: UserProfile) => {
-      const localKeys = await hydrateLocalOnlyKeys();
+      const activeUserId = profileOverride?.id ?? userRef.current?.id ?? null;
+      const localKeys = activeUserId ? await hydrateLocalOnlyKeys(activeUserId) : [];
       const [keysRes, modelsRes, ephemeralResults] = await Promise.all([
         api.listKeys(),
         api.listModels(forceRefresh),
@@ -402,6 +413,7 @@ export default function App() {
 
   const hydrateAuthed = useCallback(
     async (u: UserProfile) => {
+      setLocalOnlyVaultScope(u.id);
       setUser(u);
       userRef.current = u;
       const [tplRes] = await Promise.all([
@@ -455,8 +467,10 @@ export default function App() {
     } catch {
       // Token is already cleared client-side; always complete local sign-out even if server is unreachable
     }
+    clearLocalOnlyKeySession();
     setUser(null);
     userRef.current = null;
+    setRoute('home');
     setActiveProjectId(null);
     setShowOnboarding(false);
     setKeys([]);
@@ -472,7 +486,9 @@ export default function App() {
   }
 
   async function handleDeleteAccount(password: string) {
+    const deletingUserId = userRef.current?.id ?? null;
     await api.deleteAccount(password);
+    await purgeLocalOnlyVaultForUser(deletingUserId);
     try {
       localStorage.removeItem('carmen_last_email');
     } catch {
@@ -480,6 +496,7 @@ export default function App() {
     }
     setUser(null);
     userRef.current = null;
+    setRoute('home');
     setActiveProjectId(null);
     setShowOnboarding(false);
     setKeys([]);
