@@ -6,6 +6,7 @@ import {
   buildTenantSchemaProvisionSql,
   getTenantSchemaName,
   parsePostgresConfig,
+  resolveTenantDbRole,
   validateTenantQuerySql,
   type PostgresPoolConfig,
 } from './postgres';
@@ -430,8 +431,12 @@ export class PostgresAsyncDbClient implements AsyncDbClient {
     if (!check.safe) {
       throw new Error(check.reason || 'Query tenant ditolak oleh kebijakan isolasi skema.');
     }
+    const tenantRole = resolveTenantDbRole();
     return await this.transaction(async (tx) => {
       await tx.exec(`SET LOCAL search_path TO "${check.tenantSchema}"`);
+      if (tenantRole) {
+        await tx.exec(`SET LOCAL ROLE "${tenantRole}"`);
+      }
       const rows = await tx.all<T>(sql, ...params);
       return { rows, rowCount: rows.length, tenantSchema: check.tenantSchema };
     });

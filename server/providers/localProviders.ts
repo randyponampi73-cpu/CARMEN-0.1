@@ -291,6 +291,9 @@ export class LocalProviderAdapter implements ProviderAdapter {
   private getCachedMetadata(modelId: string, config?: ProviderAdapterConfig): OllamaModelMetadata | null {
     const exact = this.metadataCache.get(this.getMetadataCacheKey(config?.baseUrl, modelId));
     if (exact) return exact;
+    if (config?.baseUrl?.trim()) {
+      return null;
+    }
     const suffix = `::${modelId.trim()}`;
     for (const [k, v] of this.metadataCache.entries()) {
       if (k.endsWith(suffix)) return v;

@@ -140,19 +140,18 @@ export async function closeSharedQuotaRedis(): Promise<void> {
 export async function checkAndReserveSharedKeyQuota(
   userId: string,
   env: NodeJS.ProcessEnv = process.env,
-  now: Date = new Date()
+  now: Date = new Date(),
+  dbClient: Pick<typeof asyncDb, 'transaction' | 'run'> = asyncDb
 ): Promise<{ ok: boolean; error?: string; summary: SharedKeyUsageSummary }> {
   const usageDate = getUtcUsageDate(now);
   const limits = getSharedKeyQuotaConfig(env);
 
-  const txResult = await asyncDb.transaction(async (tx) => {
-    // Serialize concurrent daily quota reservations under PostgreSQL READ COMMITTED (safe with PgBouncer transaction pooling)
-    if (ACTIVE_DB_DRIVER === 'postgres') {
-      try {
-        await tx.get(`SELECT pg_advisory_xact_lock(hashtext(?))`, `shared_quota:${usageDate}`);
-      } catch {
-        // Fallback for mock/restricted clients without pg_advisory_xact_lock
-      }
+  const txResult = await dbClient.transaction(async (tx) => {
+    // Serialize concurrent daily quota reservations under PostgreSQL READ COMMITTED (safe with PgBouncer transaction pooling).
+    // Fail-closed: NEVER swallow lock failures, because an error aborts the PG transaction (SQLSTATE 25P02) and
+    // ignoring lock acquisition would disable serialization across concurrent requests.
+    if (tx.dialect === 'postgres' || ACTIVE_DB_DRIVER === 'postgres') {
+      await tx.get(`SELECT pg_advisory_xact_lock(hashtext(?))`, `shared_quota:${usageDate}`);
     }
 
     const globalRow = await tx.get<{
@@ -244,7 +243,7 @@ export async function checkAndReserveSharedKeyQuota(
       };
     }
 
-    // Ensure row exists without incrementing, then perform atomic conditional increment guarded by caps
+    // Ensure row exists without incrementing, then perform atomic conditional increment guarded by per-user + global caps
     await tx.run(
       `INSERT INTO shared_key_usage (user_id, usage_date, request_count, tokens_used, estimated_cost_usd)
        VALUES (?, ?, 0, 0, 0)
@@ -261,14 +260,20 @@ export async function checkAndReserveSharedKeyQuota(
          AND request_count < ?
          AND tokens_used < ?
          AND estimated_cost_usd < ?
-         AND (SELECT COALESCE(SUM(request_count), 0) FROM shared_key_usage WHERE usage_date = ?) < ?`,
+         AND (SELECT COALESCE(SUM(request_count), 0) FROM shared_key_usage WHERE usage_date = ?) < ?
+         AND (SELECT COALESCE(SUM(tokens_used), 0) FROM shared_key_usage WHERE usage_date = ?) < ?
+         AND (SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM shared_key_usage WHERE usage_date = ?) < ?`,
       userId,
       usageDate,
       limits.maxRequestsPerDay,
       limits.maxTokensPerDay,
       limits.maxCostUsdPerDay,
       usageDate,
-      limits.globalMaxRequestsPerDay
+      limits.globalMaxRequestsPerDay,
+      usageDate,
+      limits.globalMaxTokensPerDay,
+      usageDate,
+      limits.globalMaxCostUsdPerDay
     );
 
     if (incRes.changes !== 1) {
@@ -301,7 +306,7 @@ export async function checkAndReserveSharedKeyQuota(
   const redisRes = await tryIncrementRedisDailyCounter(userId, usageDate, limits);
   if (redisRes.checked && redisRes.exceeded) {
     // Roll back DB request reservation if another node already exhausted Redis daily counter
-    await asyncDb.run(
+    await dbClient.run(
       `UPDATE shared_key_usage
        SET request_count = CASE WHEN request_count > 0 THEN request_count - 1 ELSE 0 END
        WHERE user_id = ? AND usage_date = ?`,

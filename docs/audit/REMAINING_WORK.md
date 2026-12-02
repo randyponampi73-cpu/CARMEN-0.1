@@ -1,26 +1,26 @@
 # CARMEN — Remaining Work & Unverified Environments
 
-This document records all remaining P2/P3 improvements and explicitly lists every capability that could NOT be verified in this offline/sandboxed VM.
+This document records remaining non-blocking engineering backlog items and explicitly lists external environments that remain `[UNVERIFIED]`.
 
 ---
 
-## 1. Remaining Engineering Backlog (Non-Blocking P2 / P3)
+## 1. Remaining Engineering Backlog
 
 | Priority | Item | Location | Notes |
 |---|---|---|---|
-| **P2** | Binary asset byte accounting in per-user storage quota (`B-11`) | `server.ts:2441-2461` (`checkUserStorageQuota`) | Currently sums `LENGTH(pf.content)` in `project_files`; disk-only binary assets imported via ZIP are bounded by ZIP import limits (`CARMEN_MAX_FILE_BYTES`) but not summed into `checkUserStorageQuota`. |
-| **P2** | Multi-instance distributed workflow lease | `server/agent/workflowEngine.ts:65` (`activeWorkflowExecutions`) | Currently enforces exclusive in-process leasing + cross-process DB CAS revision checks. Adding a DB/Redis heartbeat lease would prevent two separate Node processes from starting the same workflow simultaneously before the first CAS commit. |
-| **P3** | Real-time SSE progress stream for workflow runs | `server.ts`, `src/components/WorkspaceView.tsx` | Production `POST /execute` currently responds upon run completion; adding SSE streaming would surface live task verification reports and cancel feedback in the UI. |
-| **P3** | Bundle chunk size optimization (`CodePane` Monaco chunk ~4 MB raw / 1 MB gzip) | `vite.config.ts`, `src/components/workspace/CodePane.tsx` | Already lazy-loaded; Vite warns on chunks > 500 kB due to Monaco language workers. |
-| **P3** | Live reproducible benchmark suite against real LLMs | `server/agent/competitiveBenchmark.test.ts` | Current benchmark suites verify deterministic harnesses locally; live model accuracy/latency evaluation requires external API keys. |
+| **P1** | Session token hash upgrade (64-bit -> 256-bit SHA-256) | `server/security.ts` (`sha256`) | Requires dual-lookup migration window so active sessions are not invalidated abruptly. |
+| **P2** | Continue incremental route extraction from `server.ts` | `server.ts`, `server/routes/` | `systemRoutes.ts` & `deploymentRoutes.ts` extracted cleanly; auth, projects, workflows, git, skills, and preview routes can follow the same zero-breaking-change registrar pattern. |
+| **P2** | Legacy MCP `sse` transport support | `server/mcp/client.ts` | Streamable HTTP (`Mcp-Session-Id`) and stdio transports are implemented; legacy SSE (`event: endpoint` -> POST) remains backlog. |
+| **P2** | Wire remaining 4/12 engineering roles into workflow router | `server/agent/roles.ts`, `server/agent/workflowEngine.ts` | `research_engineer`, `performance_engineer`, `integration_engineer`, `code_reviewer` policies exist but are not yet dynamically routed in `resolveRoleForWorkflowState`. |
+| **P2** | Multi-instance distributed workflow lease | `server/agent/workflowEngine.ts` | In-process lease + DB CAS revision checks exist; Redis/DB heartbeat lease needed for multi-replica concurrent starts. |
+| **P2** | Binary asset byte accounting in per-user storage quota | `server.ts` (`checkUserStorageQuota`) | Disk-only ZIP binary assets are bounded by `CARMEN_MAX_FILE_BYTES`, not yet summed into DB text-byte quota. |
+| **P3** | Live LLM benchmark suite & URL routing / OAuth / CRDT | `server/agent/competitiveBenchmark.test.ts`, `src/App.tsx` | Live model evaluation requires live API keys; single-owner SPA model currently in place. |
 
 ---
 
-## 2. Explicitly Unverified Items (`[NOT VERIFIED — insufficient evidence]`)
+## 2. Explicitly Unverified Environments (`[UNVERIFIED]`)
 
-1. **Live PostgreSQL Server Execution:** `TEST_POSTGRES_URL` is not provisioned in this VM (`server/db/postgres.integration.test.ts` requires a running PostgreSQL server; unit/mock PG tests in `server/db/postgres.test.ts` DID pass).
-2. **Live Redis Cluster / Failover:** `REDIS_URL` is not provisioned in this VM (Redis config validation and Lua script structure were inspected; live multi-node rate-limit/quota failover was not executed).
-3. **Live Cloud Run / Reverse Proxy IAP Deployment:** Google AI Studio / Cloud Run HTTPS reverse proxy behavior and Caddy ACME TLS certificate provisioning were not tested against a live public domain.
-4. **Live External AI Provider Calls:** Live outbound calls to OpenAI, Anthropic, Gemini, OpenRouter, Groq, DeepSeek, Coarena, or local Ollama daemon were not run due to offline sandbox constraints and no live credentials.
-5. **Offline `npm` Registry Constraints:** VM environment returns `EALLOWREMOTE` for remote npm tarball fetches; no packages were added or upgraded (`npm audit` against remote advisory DB cannot execute offline).
-6. **Live Competitor Benchmarks (Bolt.new / v0.app):** Not executed; no external comparison scores claimed.
+1. **Live Redis Cluster / Failover:** `REDIS_URL` is not provisioned in this VM.
+2. **Live External AI Provider Calls:** Live outbound calls to Gemini, Groq, OpenRouter, Coarena, OpenAI, Anthropic, Ollama, and LM Studio were not executed due to absence of live credentials/daemons.
+3. **Live Cloud Deployment & Public TLS:** Live Vercel/Netlify/Cloudflare token deploys, GitHub.com remote push/PR, and public-domain Caddy ACME TLS were not executed.
+4. **Live Competitor Benchmarks:** Replit Agent, Google AI Studio, Bolt.new, v0, and Lovable were not benchmarked live.

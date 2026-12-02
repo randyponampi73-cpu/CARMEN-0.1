@@ -1,10 +1,4 @@
 import Editor, { loader, type BeforeMount, type OnMount } from '@monaco-editor/react';
-import * as monaco from 'monaco-editor';
-import editorWorker from 'monaco-editor/editor/editor.worker.js?worker';
-import cssWorker from 'monaco-editor/language/css/css.worker.js?worker';
-import htmlWorker from 'monaco-editor/language/html/html.worker.js?worker';
-import jsonWorker from 'monaco-editor/language/json/json.worker.js?worker';
-import tsWorker from 'monaco-editor/language/typescript/ts.worker.js?worker';
 import {
   AlertCircle,
   ChevronDown,
@@ -35,26 +29,10 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useViewportBreakpoints } from '../../hooks/useMediaQuery';
 import { COPY } from '../../i18n';
+import { monaco } from '../../lib/monacoSetup';
 import type { Locale, ProjectFile, ThemeMode } from '../../types';
 import { ConfirmDialog } from '../ConfirmDialog';
 
-// Configure Monaco to use local bundled workers (no external CDN fetches)
-if (typeof self !== 'undefined') {
-  const g = self as unknown as {
-    MonacoEnvironment?: { getWorker: (_moduleId: string, label: string) => Worker };
-  };
-  if (!g.MonacoEnvironment) {
-    g.MonacoEnvironment = {
-      getWorker(_moduleId: string, label: string) {
-        if (label === 'json') return new jsonWorker();
-        if (label === 'css' || label === 'scss' || label === 'less') return new cssWorker();
-        if (label === 'html' || label === 'handlebars' || label === 'razor') return new htmlWorker();
-        if (label === 'typescript' || label === 'javascript') return new tsWorker();
-        return new editorWorker();
-      },
-    };
-  }
-}
 loader.config({ monaco });
 
 interface CodePaneProps {
@@ -197,6 +175,22 @@ function FileIcon({ fileName }: { fileName: string }) {
   }
 }
 
+function CursorStatusBadge({
+  locale,
+  subscribe,
+}: {
+  locale: Locale;
+  subscribe: (listener: (pos: { line: number; column: number }) => void) => () => void;
+}) {
+  const [pos, setPos] = useState({ line: 1, column: 1 });
+  useEffect(() => subscribe(setPos), [subscribe]);
+  return (
+    <span>
+      {locale === 'id' ? `Baris ${pos.line}, Kolom ${pos.column}` : `Ln ${pos.line}, Col ${pos.column}`}
+    </span>
+  );
+}
+
 export function CodePane({
   locale,
   theme,
@@ -234,7 +228,25 @@ export function CodePane({
   const [actionError, setActionError] = useState<string | null>(null);
   const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
 
-  const [cursor, setCursor] = useState<{ line: number; column: number }>({ line: 1, column: 1 });
+  const [cursorBus] = useState(() => {
+    const listeners = new Set<(pos: { line: number; column: number }) => void>();
+    return {
+      subscribe(listener: (pos: { line: number; column: number }) => void) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      emit(line: number, column: number) {
+        for (const listener of listeners) {
+          listener({ line, column });
+        }
+      },
+    };
+  });
+  const cursorDisposableRef = useRef<monaco.IDisposable | null>(null);
+  const subscribeCursor = cursorBus.subscribe;
+  const emitCursor = cursorBus.emit;
   const [sidebarMode, setSidebarMode] = useState<'explorer' | 'search'>('explorer');
   const [searchQuery, setSearchQuery] = useState('');
   const [replaceQuery, setReplaceQuery] = useState('');
@@ -251,6 +263,13 @@ export function CodePane({
 
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const saveActionRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    return () => {
+      cursorDisposableRef.current?.dispose();
+      cursorDisposableRef.current = null;
+      editorRef.current = null;
+    };
+  }, []);
 
   const subscribeReducedMotion = useCallback((onStoreChange: () => void) => {
     if (typeof window === 'undefined' || !window.matchMedia) return () => {};
@@ -351,13 +370,13 @@ export function CodePane({
         return base.includes(path) ? base : [...base, path];
       });
       setActivePath(path);
-      setCursor({ line: line || 1, column: 1 });
+      emitCursor(line || 1, 1);
       if (isMobile) setMobileDrawerOpen(false);
       if (line && line > 0) {
         setRevealRequest((prev) => ({ line, seq: (prev?.seq ?? 0) + 1 }));
       }
     },
-    [fileMap, isMobile]
+    [fileMap, isMobile, emitCursor]
   );
 
   const searchMatches = useMemo(() => {
@@ -459,6 +478,14 @@ export function CodePane({
         delete copy[path];
         return copy;
       });
+      try {
+        const model = monaco.editor.getModel(monaco.Uri.parse(path));
+        if (model && !model.isDisposed()) {
+          model.dispose();
+        }
+      } catch {
+        // Ignore URI/model disposal edge cases
+      }
     },
     [drafts, effectiveActivePath, effectiveOpenTabs, fileMap, locale]
   );
@@ -627,15 +654,19 @@ export function CodePane({
     });
   }, []);
 
-  const handleEditorMount: OnMount = useCallback((editor, monacoInstance) => {
-    editorRef.current = editor;
-    editor.onDidChangeCursorPosition((ev) => {
-      setCursor({ line: ev.position.lineNumber, column: ev.position.column });
-    });
-    editor.addCommand(monacoInstance.KeyMod.CtrlCmd | monacoInstance.KeyCode.KeyS, () => {
-      saveActionRef.current();
-    });
-  }, []);
+  const handleEditorMount: OnMount = useCallback(
+    (editor, monacoInstance) => {
+      editorRef.current = editor;
+      cursorDisposableRef.current?.dispose();
+      cursorDisposableRef.current = editor.onDidChangeCursorPosition((ev) => {
+        emitCursor(ev.position.lineNumber, ev.position.column);
+      });
+      editor.addCommand(monacoInstance.KeyMod.CtrlCmd | monacoInstance.KeyCode.KeyS, () => {
+        saveActionRef.current();
+      });
+    },
+    [emitCursor]
+  );
 
   const treeNodes = useMemo(() => buildFileTree(files, extraFolders), [files, extraFolders]);
   const langInfo = currentFile ? getMonacoLanguage(currentFile.path) : { id: 'plaintext', label: 'Plain Text' };
@@ -1149,11 +1180,7 @@ export function CodePane({
           </span>
         </div>
         <div className="flex items-center gap-4 shrink-0 text-[12px] font-mono tabular-nums">
-          <span>
-            {locale === 'id'
-              ? `Baris ${cursor.line}, Kolom ${cursor.column}`
-              : `Ln ${cursor.line}, Col ${cursor.column}`}
-          </span>
+          <CursorStatusBadge locale={locale} subscribe={subscribeCursor} />
           <span className="hidden sm:inline">UTF-8</span>
           <span>{langInfo.label}</span>
         </div>

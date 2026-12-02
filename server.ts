@@ -71,7 +71,7 @@ import {
   rollbackProjectToCommitAsync,
   saveUserGitHubTokenAsync,
 } from './server/git/gitService';
-import { providerHealthMonitor, type RouteCandidate } from './server/agent/router';
+import { type RouteCandidate } from './server/agent/router';
 import { verifyProjectInBrowserAsync } from './server/runtime/browserVerifier';
 import { validateRedisConfiguration } from './server/runtime/redisConfig';
 import {
@@ -79,11 +79,9 @@ import {
   ARTIFACT_DIR,
   asyncDb,
   closeDatabaseAsync,
-  db,
   ensureServerGeminiKey,
   initDatabase,
   initDatabaseAsync,
-  repositories,
 } from './server/db';
 import {
   dbBool,
@@ -92,14 +90,11 @@ import {
   toBooleanFlag,
   toIsoTimestamp,
 } from './server/db/dialect';
-import { checkSqliteIntegrity, getSqliteTenantIsolationStatus } from './server/db/migrations';
-import { getDatabaseDriverStatus, getTenantSchemaName } from './server/db/postgres';
-import {
-  executeDeployment,
-  generateSelfHostedArtifacts,
-  getDeploymentByIdAsync,
-  listProjectDeploymentsAsync,
-} from './server/deploy/adapters';
+import { getSqliteTenantIsolationStatus } from './server/db/migrations';
+import { getTenantSchemaName } from './server/db/postgres';
+import { listProjectDeploymentsAsync } from './server/deploy/adapters';
+import { registerDeploymentRoutes } from './server/routes/deploymentRoutes';
+import { registerSystemRoutes } from './server/routes/systemRoutes';
 import { exportProjectZip, isExcludedFromExport } from './server/export/zipExporter';
 import {
   buildPlatformFallbackAdapterConfig,
@@ -145,7 +140,7 @@ import {
   projectRuntime,
   triggerProjectDependenciesInstallIfNeededAsync,
 } from './server/runtime/sandbox';
-import { computeRuntimeResourceBudget, inspectRuntimeCapacitySnapshot } from './server/runtime/resourceBudget';
+import { computeRuntimeResourceBudget } from './server/runtime/resourceBudget';
 import {
   createPreviewToken,
   decryptSecret,
@@ -1460,82 +1455,13 @@ app.delete('/api/auth/account', authRateLimiter, requireAuth, asyncHandler(async
 const SERVER_STARTED_AT = Date.now();
 let isServerShuttingDown = false;
 
-app.get('/api/ready', asyncHandler(async (_req, res) => {
-  if (isServerShuttingDown) {
-    return res.status(503).json({ ok: false, ready: false, shuttingDown: true });
-  }
-  const dbHealth = await asyncDb.healthCheck();
-  const ready = dbHealth.ok;
-  return res.status(ready ? 200 : 503).json({ ok: ready, ready });
-}));
-
-app.get('/api/health', asyncHandler(async (req, res) => {
-  if (isServerShuttingDown) {
-    return res.status(503).json({ ok: false, shuttingDown: true });
-  }
-  const integrity = ACTIVE_DB_DRIVER === 'sqlite' ? checkSqliteIntegrity(db) : await asyncDb.healthCheck();
-  const ok = integrity.ok;
-  // S2: Unauthenticated /api/health returns only minimal liveness boolean
-  const authedUser = await getAuthenticatedUserFromRequest(req);
-  if (!authedUser) {
-    return res.status(ok ? 200 : 503).json({ ok });
-  }
-  const driverStatus = getDatabaseDriverStatus();
-  const sandboxCaps = projectRuntime.getIsolationCapabilities();
-  const activeAgentSessions = getActiveSessionCount();
-  const resources = inspectRuntimeCapacitySnapshot(activeAgentSessions);
-  const envSummary = validateEnvironmentConfig(process.env);
-  return res.status(ok ? 200 : 503).json({
-    ok,
-    service: 'carmen',
-    deploymentMode: envSummary.redis.configured ? 'multi-instance-capable' : 'single-instance',
-    environment: {
-      profile: envSummary.profile,
-      profileSource: envSummary.profileSource,
-      masterKeyConfigured: envSummary.secrets.masterKeyConfigured,
-      rotationConfigured: envSummary.secrets.rotationConfigured,
-      previewSigningSecretConfigured: envSummary.secrets.previewSigningSecretConfigured,
-      demoEnabled: envSummary.secrets.demoEnabled,
-      redisMode: envSummary.redis.mode,
-      warningsCount: envSummary.warnings.length,
-    },
-    uptimeSeconds: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
-    database: {
-      driver: driverStatus.activeDriver,
-      integrityOk: integrity.ok,
-      postgresConfigured: driverStatus.postgresConfigured,
-      directUrlConfigured: driverStatus.directUrlConfigured,
-      postgresSchemaReady: driverStatus.schemaReady,
-      postgresCompatibilityReady: driverStatus.compatibilityLayerReady,
-      pgDriverInstalled: driverStatus.pgPackageInstalled,
-      sslMode: driverStatus.sslMode,
-      sslVerified: driverStatus.sslVerified,
-      asyncLayerDialect: asyncDb.dialect,
-      repositoryCount: Object.keys(repositories).length,
-    },
-    sandbox: {
-      driver: sandboxCaps.driver,
-      osLevelIsolation: sandboxCaps.osLevelIsolation,
-      warning: sandboxCaps.osLevelIsolation
-        ? null
-        : 'OS-level sandbox isolation is unavailable on this host; untrusted command execution fails closed.',
-    },
-    rateLimiter: getRateLimiterHealthStatus(),
-    resources,
-    activeAgentSessions,
-    timestamp: new Date().toISOString(),
-  });
-}));
-
-app.get('/api/system/provider-health', requireAuth, (_req, res) => {
-  return res.json({ health: providerHealthMonitor.snapshot() });
-});
-
-app.get('/api/system/sandbox-status', requireAuth, (_req, res) => {
-  return res.json({
-    sandbox: projectRuntime.getIsolationCapabilities(),
-    resources: inspectRuntimeCapacitySnapshot(getActiveSessionCount()),
-  });
+registerSystemRoutes(app, {
+  requireAuth,
+  asyncHandler,
+  getAuthenticatedUserFromRequest,
+  getRateLimiterHealthStatus,
+  isShuttingDown: () => isServerShuttingDown,
+  serverStartedAt: SERVER_STARTED_AT,
 });
 
 // ============================================================
@@ -4702,74 +4628,11 @@ app.post('/api/projects/:id/git/pr', requireAuth, requireProjectOwner, gitNetwor
 // ============================================================
 // PRODUCTION DEPLOYMENTS (Vercel, Netlify, Cloudflare Pages, Self-Hosted)
 // ============================================================
-app.get('/api/projects/:id/deployments', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
-  return res.json({ deployments: await listProjectDeploymentsAsync(req.params.id) });
-}));
-
-app.post('/api/projects/:id/deployments', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
-  const { target, projectName, apiToken, siteId, accountId, teamId, production } = req.body as {
-    target?: DeploymentTarget;
-    projectName?: string;
-    apiToken?: string;
-    siteId?: string;
-    accountId?: string;
-    teamId?: string;
-    production?: boolean;
-  };
-
-  if (!target || !['vercel', 'netlify', 'cloudflare-pages', 'self-hosted'].includes(target)) {
-    return res.status(400).json({ error: 'Target deployment tidak valid. Pilih vercel, netlify, cloudflare-pages, atau self-hosted.' });
-  }
-
-  const resolvedName = (
-    typeof projectName === 'string' && projectName.trim()
-      ? projectName.trim()
-      : String(req.project!.name || 'carmen-app').trim()
-  ) || 'carmen-app';
-  const deployment = await executeDeployment({
-    projectId: req.params.id,
-    target,
-    projectName: resolvedName,
-    apiToken: typeof apiToken === 'string' ? apiToken.trim() : undefined,
-    siteId: typeof siteId === 'string' ? siteId.trim() : undefined,
-    accountId: typeof accountId === 'string' ? accountId.trim() : undefined,
-    teamId: typeof teamId === 'string' ? teamId.trim() : undefined,
-    production: Boolean(production),
-  });
-
-  const pkgRow = await asyncDb.get<{ content: string }>(
-    'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
-    req.params.id,
-    'package.json'
-  );
-  const selfHostedArtifacts =
-    target === 'self-hosted'
-      ? generateSelfHostedArtifacts(resolvedName, Boolean(pkgRow), await detectProjectArchitectureAsync(req.params.id), {
-          packageJsonContent: pkgRow?.content ?? null,
-        })
-      : undefined;
-
-  return res.status(deployment.status === 'failed' ? 400 : 201).json({
-    deployment,
-    artifacts: selfHostedArtifacts,
-  });
-}));
-
-app.get('/api/deployments/:deployId', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
-  const deployment = await getDeploymentByIdAsync(req.params.deployId);
-  if (!deployment) {
-    return res.status(404).json({ error: 'Riwayat deployment tidak ditemukan.' });
-  }
-  const owned = await asyncDb.get<{ id: string }>(
-    'SELECT id FROM projects WHERE id = ? AND user_id = ?',
-    deployment.projectId,
-    req.user!.id
-  );
-  if (!owned) {
-    return res.status(404).json({ error: 'Riwayat deployment tidak ditemukan.' });
-  }
-  return res.json({ deployment });
-}));
+registerDeploymentRoutes(app, {
+  requireAuth,
+  requireProjectOwner,
+  asyncHandler,
+});
 
 // ============================================================
 // CARMEN DYNAMIC SKILL INTELLIGENCE API (Skill-Optional Architecture)

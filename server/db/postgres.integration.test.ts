@@ -130,4 +130,87 @@ describe('Live PostgreSQL Integration Verification (Requires Real PostgreSQL Ser
       await client.run('DELETE FROM users WHERE id = ?', userId).catch(() => {});
     }
   });
+
+  it('F-002 live PG16: blocks comment-in-string SQL bypasses and enforces least-privilege CARMEN_PG_TENANT_ROLE', { skip: skipReason }, async () => {
+    const client = probe.client!;
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const projectId = `prj_iso_${suffix}`;
+    const prevRole = process.env.CARMEN_PG_TENANT_ROLE;
+    try {
+      await client.exec(
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'carmen_tenant_min') THEN CREATE ROLE carmen_tenant_min NOLOGIN; END IF; END $$;"
+      );
+      await client.exec(
+        'REVOKE ALL ON SCHEMA public FROM carmen_tenant_min; REVOKE ALL ON ALL TABLES IN SCHEMA public FROM carmen_tenant_min;'
+      );
+      process.env.CARMEN_PG_TENANT_ROLE = 'carmen_tenant_min';
+
+      await client.ensureTenantSchema(projectId);
+      await client.queryTenant(projectId, 'CREATE TABLE IF NOT EXISTS notes (id SERIAL PRIMARY KEY, body TEXT NOT NULL)');
+      await client.queryTenant(projectId, 'INSERT INTO notes (body) VALUES (?)', ['-- benign marker --']);
+      const okRows = await client.queryTenant<{ body: string }>(
+        projectId,
+        "SELECT body FROM notes WHERE body = '-- benign marker --'"
+      );
+      assert.equal(okRows.rowCount, 1);
+
+      await assert.rejects(
+        () => client.queryTenant(projectId, "SELECT '--' AS marker FROM public.users;"),
+        /Akses lintas skema/i
+      );
+      await assert.rejects(
+        () => client.queryTenant(projectId, "SELECT '/*' AS a FROM public.users WHERE '*/' = 'x';"),
+        /Akses lintas skema/i
+      );
+    } finally {
+      if (prevRole === undefined) delete process.env.CARMEN_PG_TENANT_ROLE;
+      else process.env.CARMEN_PG_TENANT_ROLE = prevRole;
+    }
+  });
+
+  it('F-003 live PG16: pg_advisory_xact_lock serializes 20 concurrent multi-user shared-key quota reservations to exact global cap', { skip: skipReason }, async () => {
+    const client = probe.client!;
+    const { checkAndReserveSharedKeyQuota } = await import('../providers/sharedQuota');
+    const usageDate = '2026-12-28';
+    const testDate = new Date(`${usageDate}T12:00:00Z`);
+    const suffix = crypto.randomUUID().slice(0, 6);
+    const userIds = Array.from({ length: 4 }, (_, i) => `usr_pg_race_${suffix}_${i}`);
+
+    try {
+      await client.run('DELETE FROM shared_key_usage WHERE usage_date = ?', usageDate);
+      for (const uid of userIds) {
+        await client.run(
+          `INSERT INTO users (id, email, email_canonical, password_hash, name)
+           VALUES (?, ?, ?, 'hash', 'PG Concurrency Tester')
+           ON CONFLICT (id) DO NOTHING`,
+          uid,
+          `${uid}@example.com`,
+          `${uid}@example.com`
+        );
+      }
+      const qEnv: NodeJS.ProcessEnv = {
+        CARMEN_SHARED_KEY_MAX_REQUESTS_PER_DAY: '10',
+        CARMEN_SHARED_KEY_GLOBAL_MAX_REQUESTS_PER_DAY: '5',
+        CARMEN_SHARED_KEY_MAX_TOKENS_PER_DAY: '500000',
+        CARMEN_SHARED_KEY_GLOBAL_MAX_TOKENS_PER_DAY: '5000000',
+        CARMEN_SHARED_KEY_MAX_COST_USD_PER_DAY: '5',
+        CARMEN_SHARED_KEY_GLOBAL_MAX_COST_USD_PER_DAY: '50',
+      };
+      const results = await Promise.all(
+        Array.from({ length: 20 }, (_, idx) =>
+          checkAndReserveSharedKeyQuota(userIds[idx % userIds.length], qEnv, testDate, client)
+        )
+      );
+      const granted = results.filter((r) => r.ok).length;
+      const denied = results.filter((r) => !r.ok).length;
+      assert.equal(granted, 5, `Expected strictly 5 grants under PG16 global cap 5, got ${granted}`);
+      assert.equal(denied, 15, `Expected strictly 15 denials under PG16 global cap 5, got ${denied}`);
+    } finally {
+      await client.run('DELETE FROM shared_key_usage WHERE usage_date = ?', usageDate).catch(() => {});
+      for (const uid of userIds) {
+        await client.run('DELETE FROM users WHERE id = ?', uid).catch(() => {});
+      }
+    }
+  });
 });
+

@@ -6,6 +6,7 @@ import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { tokenizeSqlForValidation } from './db/sqlLexer';
 
 export const MIN_MASTER_KEY_LENGTH = 32;
 
@@ -1682,24 +1683,32 @@ export function sha256(content: string): string {
  * escape the project DB and read/corrupt host databases.
  */
 export function validateSqlSchemaSafe(sql: string): { safe: boolean; reason?: string } {
-  // Strip SQL comments before checking keywords
-  const withoutComments = sql
-    .replace(/--[^\n]*/g, ' ')
-    .replace(/\/\*[\s\S]*?\*\//g, ' ');
-  // Strip single-quoted string literals so benign text values don't trigger false positives
-  const withoutStrings = withoutComments.replace(/'(?:''|[^'])*'/g, "''");
-
-  if (/\bATTACH\b/i.test(withoutStrings) || /\bDETACH\b/i.test(withoutStrings)) {
-    return { safe: false, reason: 'Perintah SQL ATTACH/DETACH diblokir demi isolasi database proyek.' };
+  const lex = tokenizeSqlForValidation(sql);
+  if (!lex.ok) {
+    return { safe: false, reason: lex.error };
   }
-  if (/\bload_extension\s*\(/i.test(withoutStrings)) {
-    return { safe: false, reason: 'Fungsi SQL load_extension diblokir oleh kebijakan keamanan.' };
-  }
-  if (/\bPRAGMA\b/i.test(withoutStrings)) {
-    return { safe: false, reason: 'Perintah PRAGMA tidak diizinkan pada schema.sql proyek.' };
-  }
-  if (/\bVACUUM\b/i.test(withoutStrings)) {
-    return { safe: false, reason: 'Perintah VACUUM tidak diizinkan dalam schema.sql proyek (perlindungan keamanan).' };
+  const { tokens } = lex;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.type === 'word') {
+      if (tok.upper === 'ATTACH' || tok.upper === 'DETACH') {
+        return { safe: false, reason: 'Perintah SQL ATTACH/DETACH diblokir demi isolasi database proyek.' };
+      }
+      if (tok.upper === 'PRAGMA') {
+        return { safe: false, reason: 'Perintah PRAGMA tidak diizinkan pada schema.sql proyek.' };
+      }
+      if (tok.upper === 'VACUUM') {
+        return { safe: false, reason: 'Perintah VACUUM tidak diizinkan dalam schema.sql proyek (perlindungan keamanan).' };
+      }
+    }
+    if (
+      (tok.type === 'word' || tok.type === 'quoted_ident') &&
+      tok.lower === 'load_extension' &&
+      tokens[i + 1]?.type === 'symbol' &&
+      tokens[i + 1]?.value === '('
+    ) {
+      return { safe: false, reason: 'Fungsi SQL load_extension diblokir oleh kebijakan keamanan.' };
+    }
   }
   return { safe: true };
 }

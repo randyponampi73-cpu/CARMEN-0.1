@@ -1,7 +1,7 @@
 # CARMEN — Current Verification Summary
 
-**Verified Against:** Post-remediation working tree on `main` (based on `c61040807a2d1e68b9a03785192a6c1361eadb42`)  
-**Runtime:** Linux Ubuntu 24.04 VM, Node.js 22, `/usr/bin/google-chrome` (Playwright Chromium E2E)
+**Verified Against:** Post-remediation working tree on `main` (based on `75d60b327aacbe4bf391f8e15864e62bbd238d01`)  
+**Runtime:** Linux Ubuntu 24.04 VM, Node.js 22, Docker Engine (`postgres:16-alpine` + production `Dockerfile`), Playwright + Chromium
 
 ---
 
@@ -9,29 +9,28 @@
 
 | Check / Suite | Command | Result | Tests | Failed | Skipped | Duration |
 |---|---|---|---:|---:|---:|---:|
-| TypeScript | `npm run typecheck` (`tsc --noEmit`) | **PASS** | — | 0 | — | — |
-| ESLint | `npm run lint` (`eslint .`) | **PASS** | — | 0 | — | — |
-| Production Build | `npm run build` (`vite build`) | **PASS** | — | 0 | — | ~9.7s |
-| Unit Tests | `npm run test:unit` | **PASS** | 201 | 0 | 0 | 45.20s |
-| Skills Tests | `npm run test:skills` | **PASS** | 19 | 0 | 0 | 18.22s |
-| Adversarial Security | `npm run test:security` | **PASS** | 25 | 0 | 0 | 13.76s |
-| Git Service | `npm run test:git` | **PASS** | 5 | 0 | 0 | 3.63s |
-| Agent Benchmark | `npm run test:benchmark` | **PASS** | 2 | 0 | 0 | 11.72s |
-| Competitive Harness | `npm run test:competitive` | **PASS** | 11 | 0 | 0 | 13.72s |
-| Reliability | `npm run test:reliability` | **PASS** | 3 | 0 | 0 | 3.56s |
-| Concurrency | `npm run test:concurrency` | **PASS** | 6 | 0 | 0 | 9.22s |
-| HTTP Integration | `npm run test:integration` | **PASS** | 31 | 0 | 0 | 22.83s |
-| Enterprise Acceptance | `npm run test:acceptance` | **PASS** | 2 | 0 | 0 | 21.92s |
-| **Subtotal `npm test`** | **`npm test`** | **PASS** | **305** | **0** | **0** | **163.79s** |
-| Real Browser E2E | `npm run test:e2e` (Chromium) | **PASS** | 6 | 0 | 0 | 28.47s |
-| **Grand Total** | **All Automated Suites** | **PASS** | **311** | **0** | **0** | **192.26s** |
-| Docker Compose Syntax | `ENCRYPTION_SECRET=... SESSION_SECRET=... docker compose config` | **PASS** | — | 0 | — | <1s |
+| TypeScript | `npm run typecheck` (`tsc --noEmit`) | **PASS** | — | 0 | 0 | — |
+| ESLint | `npm run lint` (`eslint .`) | **PASS** | — | 0 | 0 | — |
+| Production Build | `npm run build` (`vite build`) | **PASS** | — | 0 | 0 | 9.36s |
+| Unit Tests | `npm run test:unit` | **PASS** | 221 | 0 | 0 | 91.57s |
+| Skills Tests | `npm run test:skills` | **PASS** | 19 | 0 | 0 | 47.67s |
+| Adversarial Security | `npm run test:security` | **PASS** | 25 | 0 | 0 | 22.21s |
+| Git Service | `npm run test:git` | **PASS** | 6 | 0 | 0 | 5.92s |
+| Agent Benchmark | `npm run test:benchmark` | **PASS** | 2 | 0 | 0 | 16.88s |
+| Competitive Harness | `npm run test:competitive` | **PASS** | 21 | 0 | 0 | 25.22s |
+| Reliability | `npm run test:reliability` | **PASS** | 3 | 0 | 0 | 4.42s |
+| Concurrency | `npm run test:concurrency` | **PASS** | 6 | 0 | 0 | ~9s |
+| HTTP Integration | `npm run test:integration` | **PASS** | 32 | 0 | 0 | 24.10s |
+| Enterprise Acceptance | `npm run test:acceptance` | **PASS** | 2 | 0 | 0 | 23.46s |
+| Live PostgreSQL 16 | `TEST_POSTGRES_URL=... PGSSLMODE=disable npm run test:postgres` | **PASS** | 11 | 0 | 0 | 8.42s |
+| Real Browser E2E | `npm run test:e2e` (Playwright + Chromium) | **PASS** | 6 | 0 | 0 | 28.46s |
+| Docker Prod + Default-Deny Seccomp + Chromium | `docker build` + `docker run --cap-drop ALL --security-opt seccomp=./docker/seccomp-unshare.json` | **PASS** | — | 0 | 0 | Verified live |
 
 ---
 
-## 2. Unverified Items (`NOT VERIFIED — insufficient evidence`)
+## 2. Explicitly Unverified Items (`[UNVERIFIED]`)
 
-- Live PostgreSQL server (`server/db/postgres.integration.test.ts` requires `TEST_POSTGRES_URL`).
-- Live Redis instance (`REDIS_URL` not provisioned).
-- Live Cloud Run / Caddy ACME TLS / Google AI Studio reverse-proxy deployment.
-- Live external AI provider API calls and live competitor benchmarks (Bolt.new / v0.app).
+- Live Redis server (`REDIS_URL` not provisioned).
+- Live external AI provider inference calls (Gemini, Groq, OpenRouter, Coarena, OpenAI, Anthropic, Ollama, LM Studio — no live API keys/local daemon in VM).
+- Live GitHub.com remote push/PR and live cloud deployment tokens (Vercel, Netlify, Cloudflare Pages).
+- Live public-domain Caddy ACME TLS certificate provisioning.

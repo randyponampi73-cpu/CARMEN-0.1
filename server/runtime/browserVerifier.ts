@@ -2,11 +2,22 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { chromium } from 'playwright-core';
+import type { Browser, BrowserType } from 'playwright-core';
 import { scrubSecrets } from '../security';
 import { backendRuntimeManager } from './backendRuntime';
 import { servePreviewStaticAsset } from './preview';
 import { projectRuntime } from './sandbox';
+
+let cachedChromiumLoader: Promise<BrowserType | null> | null = null;
+
+async function loadPlaywrightChromium(): Promise<BrowserType | null> {
+  if (!cachedChromiumLoader) {
+    cachedChromiumLoader = import('playwright-core')
+      .then((mod) => mod.chromium ?? null)
+      .catch(() => null);
+  }
+  return await cachedChromiumLoader;
+}
 
 export type BrowserVerificationStatus = 'PASS' | 'FAIL' | 'BLOCKED';
 
@@ -57,7 +68,10 @@ const MAX_VERIFY_TIMEOUT_MS = 35_000;
 const MAX_CAPTURE_SCREENSHOT_BYTES = 300 * 1024;
 const MAX_COLLECTED_ITEMS = 20;
 
-export function resolveHeadlessChromiumExecutable(overridePath?: string | null): string | null {
+export function resolveHeadlessChromiumExecutable(
+  overridePath?: string | null,
+  playwrightChromium?: BrowserType | null
+): string | null {
   if (overridePath === '') return null;
   if (typeof overridePath === 'string' && overridePath.trim()) {
     return fs.existsSync(overridePath.trim()) ? overridePath.trim() : null;
@@ -75,13 +89,15 @@ export function resolveHeadlessChromiumExecutable(overridePath?: string | null):
     if (fs.existsSync(candidate)) return candidate;
   }
 
-  try {
-    const playwrightPath = chromium.executablePath();
-    if (playwrightPath && fs.existsSync(playwrightPath)) {
-      return playwrightPath;
+  if (playwrightChromium) {
+    try {
+      const playwrightPath = playwrightChromium.executablePath();
+      if (playwrightPath && fs.existsSync(playwrightPath)) {
+        return playwrightPath;
+      }
+    } catch {
+      // Playwright executable lookup failed — return null so caller marks BLOCKED honestly
     }
-  } catch {
-    // Playwright executable lookup failed — return null so caller marks BLOCKED honestly
   }
   return null;
 }
@@ -256,7 +272,39 @@ export async function verifyProjectInBrowserAsync(
   const timeoutMs = Math.max(4_000, Math.min(MAX_VERIFY_TIMEOUT_MS, options.timeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS));
   const activeSecrets = options.activeSecrets ?? [];
 
-  const executablePath = resolveHeadlessChromiumExecutable(options.chromiumExecutablePath);
+  const playwrightChromium = await loadPlaywrightChromium();
+  if (!playwrightChromium) {
+    return {
+      status: 'BLOCKED',
+      projectId,
+      checkedAt,
+      durationMs: Date.now() - startedAt,
+      httpStatus: 0,
+      title: '',
+      routePath,
+      blockedReason:
+        'Paket playwright-core tidak tersedia di lingkungan runtime server. Pasang dependency playwright-core untuk menjalankan verify_browser.',
+      consoleErrors: [],
+      pageErrors: [],
+      failedRequests: [],
+      blockedExternalRequests: [],
+      brokenImages: [],
+      blankRoot: false,
+      desktopOverflowPx: 0,
+      mobileOverflowPx: 0,
+      interactiveCounts: { buttons: 0, links: 0, inputs: 0, forms: 0 },
+      checks: [
+        {
+          name: 'browser_runtime',
+          status: 'FAIL',
+          detail: 'BLOCKED: Paket playwright-core tidak tersedia.',
+        },
+      ],
+      summary: 'BLOCKED: Verifikasi browser tidak dapat dijalankan karena paket playwright-core tidak terpasang.',
+    };
+  }
+
+  const executablePath = resolveHeadlessChromiumExecutable(options.chromiumExecutablePath, playwrightChromium);
   if (!executablePath) {
     return {
       status: 'BLOCKED',
@@ -291,7 +339,7 @@ export async function verifyProjectInBrowserAsync(
   await projectRuntime.ensureReadyAsync(projectId);
 
   const { server, origin, previewBasePath } = await startEphemeralPreviewServer(projectId, activeSecrets);
-  let browser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
+  let browser: Browser | null = null;
 
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
@@ -300,7 +348,7 @@ export async function verifyProjectInBrowserAsync(
 
   try {
     try {
-      browser = await chromium.launch({
+      browser = await playwrightChromium.launch({
         executablePath,
         headless: true,
         args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],

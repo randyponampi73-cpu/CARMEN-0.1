@@ -139,8 +139,41 @@ export class CoarenaAdapter implements ProviderAdapter {
     return headers;
   }
 
+  private buildCapabilityCacheKey(modelId: string, baseUrl: string, providerKeyId?: string): string {
+    const cleanUrl = baseUrl.trim().replace(/\/+$/, '').toLowerCase();
+    const keyScope = (providerKeyId || 'default').trim();
+    return `${cleanUrl}::${keyScope}::${modelId.trim()}`;
+  }
+
+  private getScopedCapabilities(modelId: string, config?: ProviderAdapterConfig): ModelCapabilities | undefined {
+    let resolvedUrl = COARENA_DEFAULT_BASE_URL;
+    if (config?.baseUrl?.trim()) {
+      try {
+        resolvedUrl = this.resolveBaseUrl(config);
+      } catch {
+        resolvedUrl = config.baseUrl.trim();
+      }
+    }
+    const exactKey = this.buildCapabilityCacheKey(modelId, resolvedUrl, config?.providerKeyId);
+    const exact = this.discoveredCapabilities.get(exactKey);
+    if (exact) return exact;
+
+    // If caller did not specify a providerKeyId, allow fallback ONLY within the exact same baseUrl
+    if (!config?.providerKeyId) {
+      const cleanUrl = resolvedUrl.trim().replace(/\/+$/, '').toLowerCase();
+      const prefix = `${cleanUrl}::`;
+      const suffix = `::${modelId.trim()}`;
+      for (const [k, v] of this.discoveredCapabilities.entries()) {
+        if (k.startsWith(prefix) && k.endsWith(suffix)) {
+          return v;
+        }
+      }
+    }
+    return undefined;
+  }
+
   capabilities(modelId: string, config?: ProviderAdapterConfig): ModelCapabilities {
-    const cached = this.discoveredCapabilities.get(modelId);
+    const cached = this.getScopedCapabilities(modelId, config);
     const fallbackTools: TriState = config?.supportsTools && config.supportsTools !== 'unknown' ? config.supportsTools : 'unknown';
     const fallbackVision: TriState =
       config?.supportsVision && config.supportsVision !== 'unknown' ? config.supportsVision : 'unknown';
@@ -230,11 +263,14 @@ export class CoarenaAdapter implements ProviderAdapter {
       const maxContext = item.context_length ?? item.max_input_tokens ?? 'unknown';
       const maxOutput = item.max_completion_tokens ?? item.max_tokens ?? 'unknown';
 
-      if (this.discoveredCapabilities.size >= 2000) {
+      const cacheKey = this.buildCapabilityCacheKey(item.id, baseUrl, config.providerKeyId);
+      if (this.discoveredCapabilities.has(cacheKey)) {
+        this.discoveredCapabilities.delete(cacheKey);
+      } else if (this.discoveredCapabilities.size >= 2000) {
         const oldestKey = this.discoveredCapabilities.keys().next().value;
         if (oldestKey !== undefined) this.discoveredCapabilities.delete(oldestKey);
       }
-      this.discoveredCapabilities.set(item.id, {
+      this.discoveredCapabilities.set(cacheKey, {
         toolCalling,
         vision,
         maxContext,

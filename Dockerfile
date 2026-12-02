@@ -32,13 +32,15 @@ FROM node:22-bookworm-slim AS runner
 ENV NODE_ENV=production \
     PORT=8080 \
     HOST=0.0.0.0 \
-    CARMEN_DB_PATH=/app/data/carmen.db
+    CARMEN_DB_PATH=/app/data/carmen.db \
+    CHROMIUM_PATH=/usr/bin/chromium
 
 WORKDIR /app
 
-# util-linux provides unshare/setpriv/prlimit for Linux namespace workspace isolation; git supports workspace git workflows
+# util-linux provides unshare/setpriv/prlimit for Linux namespace workspace isolation;
+# git supports workspace git workflows; chromium enables isolated verify_browser checks
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates util-linux git \
+      ca-certificates util-linux git chromium \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=prod-deps /app/node_modules ./node_modules

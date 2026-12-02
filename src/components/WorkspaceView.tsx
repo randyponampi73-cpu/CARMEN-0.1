@@ -46,15 +46,21 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { ActivityPane } from './workspace/ActivityPane';
 import { ChatPanel } from './workspace/ChatPanel';
 import { DatabasePane } from './workspace/DatabasePane';
-import { DeployModal } from './workspace/DeployModal';
-import { GitModal } from './workspace/GitModal';
 import { PreviewPane } from './workspace/PreviewPane';
 import { TerminalPane } from './workspace/TerminalPane';
-import { WorkflowModal } from './workspace/WorkflowModal';
 import { DiffModal, EnvVarsModal, ProjectRulesModal } from './workspace/WorkspaceModals';
 
 const CodePane = lazy(() =>
   import('./workspace/CodePane').then((m) => ({ default: m.CodePane }))
+);
+const DeployModal = lazy(() =>
+  import('./workspace/DeployModal').then((m) => ({ default: m.DeployModal }))
+);
+const GitModal = lazy(() =>
+  import('./workspace/GitModal').then((m) => ({ default: m.GitModal }))
+);
+const WorkflowModal = lazy(() =>
+  import('./workspace/WorkflowModal').then((m) => ({ default: m.WorkflowModal }))
 );
 
 interface WorkspaceViewProps {
@@ -2043,40 +2049,46 @@ export function WorkspaceView({
       )}
 
       {modal === 'deploy' && (
-        <DeployModal
-          projectId={projectId}
-          projectName={data.project.name}
-          locale={locale}
-          onClose={() => {
-            setModal('none');
-            void loadWorkspace();
-          }}
-        />
+        <Suspense fallback={null}>
+          <DeployModal
+            projectId={projectId}
+            projectName={data.project.name}
+            locale={locale}
+            onClose={() => {
+              setModal('none');
+              void loadWorkspace();
+            }}
+          />
+        </Suspense>
       )}
 
       {modal === 'git' && (
-        <GitModal
-          projectId={projectId}
-          locale={locale}
-          onWorkspaceChanged={async () => {
-            await loadWorkspace();
-            await handleRefreshPreview();
-          }}
-          onClose={() => setModal('none')}
-        />
+        <Suspense fallback={null}>
+          <GitModal
+            projectId={projectId}
+            locale={locale}
+            onWorkspaceChanged={async () => {
+              await loadWorkspace();
+              await handleRefreshPreview();
+            }}
+            onClose={() => setModal('none')}
+          />
+        </Suspense>
       )}
 
       {modal === 'workflow' && (
-        <WorkflowModal
-          projectId={projectId}
-          locale={locale}
-          selectedModelKey={selectedModelKey}
-          onWorkspaceChanged={async () => {
-            await loadWorkspace();
-            await handleRefreshPreview();
-          }}
-          onClose={() => setModal('none')}
-        />
+        <Suspense fallback={null}>
+          <WorkflowModal
+            projectId={projectId}
+            locale={locale}
+            selectedModelKey={selectedModelKey}
+            onWorkspaceChanged={async () => {
+              await loadWorkspace();
+              await handleRefreshPreview();
+            }}
+            onClose={() => setModal('none')}
+          />
+        </Suspense>
       )}
 
       <ConfirmDialog

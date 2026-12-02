@@ -1,0 +1,305 @@
+/**
+ * Single-pass SQL lexical scanner for security validation across PostgreSQL and SQLite.
+ *
+ * Unlike fragile regex comment/string stripping (which can be bypassed by placing `--` or `/*`
+ * inside string literals, dollar-quoted strings, or quoted identifiers), this lexer tracks
+ * exact SQL lexical state in one left-to-right pass and fails closed on unterminated constructs
+ * or Unicode-escaped identifiers (`U&"..."`).
+ */
+
+export type SqlTokenType = 'word' | 'quoted_ident' | 'string' | 'dollar_string' | 'number' | 'symbol';
+
+export interface SqlToken {
+  type: SqlTokenType;
+  /** Unescaped text for words/quoted_ident/symbols, tag name for dollar_string, or normalized literal placeholder. */
+  value: string;
+  upper: string;
+  lower: string;
+  position: number;
+}
+
+export type SqlLexResult =
+  | { ok: true; tokens: SqlToken[] }
+  | { ok: false; error: string };
+
+function isIdentStart(ch: string): boolean {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_';
+}
+
+function isIdentPart(ch: string): boolean {
+  return isIdentStart(ch) || (ch >= '0' && ch <= '9') || ch === '$';
+}
+
+function isDigit(ch: string): boolean {
+  return ch >= '0' && ch <= '9';
+}
+
+function isWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v';
+}
+
+/**
+ * Matches a PostgreSQL dollar-quote delimiter at position `pos` (`$$` or `$tag$` where tag starts
+ * with `[A-Za-z_]`, never positional parameters like `$1`).
+ */
+function matchDollarTag(sql: string, pos: number): string | null {
+  if (sql[pos] !== '$') return null;
+  let j = pos + 1;
+  if (j < sql.length && sql[j] === '$') {
+    return '$$';
+  }
+  if (j >= sql.length || !isIdentStart(sql[j])) {
+    return null;
+  }
+  j += 1;
+  while (j < sql.length && (isIdentStart(sql[j]) || isDigit(sql[j]))) {
+    j += 1;
+  }
+  if (j < sql.length && sql[j] === '$') {
+    return sql.slice(pos, j + 1);
+  }
+  return null;
+}
+
+export function tokenizeSqlForValidation(rawSql: string): SqlLexResult {
+  const sql = String(rawSql ?? '');
+  if (sql.includes('\0')) {
+    return { ok: false, error: 'Null byte (\\0) dalam query SQL ditolak demi keamanan.' };
+  }
+
+  const tokens: SqlToken[] = [];
+  let i = 0;
+  const len = sql.length;
+
+  while (i < len) {
+    const ch = sql[i];
+
+    // 1. Whitespace
+    if (isWhitespace(ch)) {
+      i += 1;
+      continue;
+    }
+
+    // 2. Line comment (-- ... \n)
+    if (ch === '-' && i + 1 < len && sql[i + 1] === '-') {
+      i += 2;
+      while (i < len && sql[i] !== '\n') {
+        i += 1;
+      }
+      continue;
+    }
+
+    // 3. Nested block comment (/* ... /* ... */ ... */) per PostgreSQL specification
+    if (ch === '/' && i + 1 < len && sql[i + 1] === '*') {
+      let depth = 1;
+      i += 2;
+      while (i < len && depth > 0) {
+        if (sql[i] === '/' && i + 1 < len && sql[i + 1] === '*') {
+          depth += 1;
+          i += 2;
+        } else if (sql[i] === '*' && i + 1 < len && sql[i + 1] === '/') {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      if (depth > 0) {
+        return { ok: false, error: 'Komentar blok SQL tidak ditutup (unterminated /* comment).' };
+      }
+      continue;
+    }
+
+    // 4. Reject Unicode-escaped identifiers/strings (U&"..." / U&'...') fail-closed to prevent identifier obfuscation
+    if ((ch === 'u' || ch === 'U') && i + 2 < len && sql[i + 1] === '&' && (sql[i + 2] === '"' || sql[i + 2] === "'")) {
+      return {
+        ok: false,
+        error: 'Identifier atau literal SQL dengan escape Unicode (U&) tidak diizinkan demi isolasi tenant.',
+      };
+    }
+
+    // 5. PostgreSQL C-style escape string literal (E'...' / e'...') supporting \' and \\ as well as ''
+    if ((ch === 'e' || ch === 'E') && i + 1 < len && sql[i + 1] === "'") {
+      const start = i;
+      i += 2;
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          if (i + 1 < len && sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        return { ok: false, error: "String literal escape SQL (E'...') tidak ditutup." };
+      }
+      tokens.push({ type: 'string', value: "''", upper: "''", lower: "''", position: start });
+      continue;
+    }
+
+    // 6. Standard single-quoted string literal ('...' with '' escapes)
+    if (ch === "'") {
+      const start = i;
+      i += 1;
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === "'") {
+          if (i + 1 < len && sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        return { ok: false, error: 'String literal SQL tidak ditutup.' };
+      }
+      tokens.push({ type: 'string', value: "''", upper: "''", lower: "''", position: start });
+      continue;
+    }
+
+    // 7. Double-quoted identifier ("..." with "" escapes)
+    if (ch === '"') {
+      const start = i;
+      i += 1;
+      let value = '';
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === '"') {
+          if (i + 1 < len && sql[i + 1] === '"') {
+            value += '"';
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        value += sql[i];
+        i += 1;
+      }
+      if (!closed) {
+        return { ok: false, error: 'Quoted identifier SQL tidak ditutup.' };
+      }
+      tokens.push({
+        type: 'quoted_ident',
+        value,
+        upper: value.toUpperCase(),
+        lower: value.toLowerCase(),
+        position: start,
+      });
+      continue;
+    }
+
+    // 8. Backtick / bracket quoted identifiers (SQLite compatibility)
+    if (ch === '`') {
+      const start = i;
+      i += 1;
+      let value = '';
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === '`') {
+          if (i + 1 < len && sql[i + 1] === '`') {
+            value += '`';
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        value += sql[i];
+        i += 1;
+      }
+      if (!closed) {
+        return { ok: false, error: 'Backtick identifier SQL tidak ditutup.' };
+      }
+      tokens.push({
+        type: 'quoted_ident',
+        value,
+        upper: value.toUpperCase(),
+        lower: value.toLowerCase(),
+        position: start,
+      });
+      continue;
+    }
+
+    // 9. Dollar-quoted string ($tag$...$tag$)
+    if (ch === '$') {
+      const tag = matchDollarTag(sql, i);
+      if (tag) {
+        const start = i;
+        const closeIdx = sql.indexOf(tag, i + tag.length);
+        if (closeIdx === -1) {
+          return { ok: false, error: `Dollar-quoted SQL literal (${tag}) tidak ditutup.` };
+        }
+        i = closeIdx + tag.length;
+        tokens.push({
+          type: 'dollar_string',
+          value: tag,
+          upper: tag.toUpperCase(),
+          lower: tag.toLowerCase(),
+          position: start,
+        });
+        continue;
+      }
+      // Positional parameter ($1, $2, ...)
+      if (i + 1 < len && isDigit(sql[i + 1])) {
+        const start = i;
+        i += 1;
+        while (i < len && isDigit(sql[i])) i += 1;
+        const val = sql.slice(start, i);
+        tokens.push({ type: 'symbol', value: val, upper: val, lower: val, position: start });
+        continue;
+      }
+    }
+
+    // 10. Unquoted identifier or keyword
+    if (isIdentStart(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && isIdentPart(sql[i])) {
+        i += 1;
+      }
+      const val = sql.slice(start, i);
+      tokens.push({
+        type: 'word',
+        value: val,
+        upper: val.toUpperCase(),
+        lower: val.toLowerCase(),
+        position: start,
+      });
+      continue;
+    }
+
+    // 11. Numeric literal
+    if (isDigit(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && (isDigit(sql[i]) || sql[i] === '.')) {
+        i += 1;
+      }
+      const val = sql.slice(start, i);
+      tokens.push({ type: 'number', value: val, upper: val, lower: val, position: start });
+      continue;
+    }
+
+    // 12. Single-character symbol/punctuation
+    tokens.push({ type: 'symbol', value: ch, upper: ch, lower: ch, position: i });
+    i += 1;
+  }
+
+  return { ok: true, tokens };
+}

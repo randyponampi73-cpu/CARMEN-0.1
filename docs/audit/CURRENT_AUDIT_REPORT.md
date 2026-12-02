@@ -2,40 +2,38 @@
 
 **Repository:** `https://github.com/randyponampi73-cpu/Carmen1.git`  
 **Branch:** `main`  
-**Audit Baseline Commit:** `c61040807a2d1e68b9a03785192a6c1361eadb42`  
-**Audit Scope:** Full code re-audit, P0 security remediation, P1 workflow engine correctness, P2 concurrency hardening, and real-browser E2E verification.
+**Audit Baseline Commit:** `75d60b327aacbe4bf391f8e15864e62bbd238d01`  
+**Audit Scope:** Full forensic re-audit (318 baseline tracked files + 4 new modules = 322 files), verification & remediation of F-001..F-008, live PostgreSQL 16 integration verification, and live production Docker + default-deny seccomp + Chromium runtime verification.
 
 ---
 
 ## 1. Executive Summary
 
-[FACT] A complete re-audit of the live CARMEN codebase at `HEAD = c61040807a2d1e68b9a03785192a6c1361eadb42` verified prior audit waves (env configuration profiles, SQLite/PostgreSQL dual driver, IPv6/SSRF protections, skill integrity, host Git confinement) and confirmed **one live P0 security vulnerability** and **five live P1 workflow correctness defects**, plus **two P2 concurrency/template defects**:
+`[FAKTA]` Audit forensik menyeluruh pada `HEAD = 75d60b327aacbe4bf391f8e15864e62bbd238d01` mengonfirmasi dan memperbaiki seluruh 8 target prioritas (`F-001`..`F-008`) beserta temuan tambahan pada SQLite `validateSqlSchemaSafe` dan `localProviders` cache:
 
 | Priority | ID | Finding | Status After Remediation |
 |---|---|---|---|
-| **P0** | `F-P0-01` | Preview API Bridge encoded path traversal (`%2e%2e`, `%2E%2E`, `%252e%252e`, `%2f`, `%5c`) + parent `carmen_session` cookie exposure on untrusted iframe bridge fetches | **FIXED & VERIFIED** (unit + raw HTTP + WHATWG fetch + real Chromium E2E) |
-| **P1** | `F-P1-01` | Split workflow execution paths: production `POST /execute` called `executeEngineeringWorkflowAsync`, bypassing `activeWorkflowExecutions` lease, `AbortController`, and terminal-state checks | **FIXED & VERIFIED** |
-| **P1** | `F-P1-02` | Workflow cancellation (`POST /cancel`) did not abort active `runAgentTurn` streams/tools/subprocesses, left `pending` tasks uncancelled, and allowed late tasks to mark `completed` after cancel | **FIXED & VERIFIED** |
-| **P1** | `F-P1-03` | Workflow rollback (`POST /rollback`) lacked active-execution rejection, project write locking, and structured rollback metadata persistence | **FIXED & VERIFIED** |
-| **P1** | `F-P1-04` | Backend role authorization (`roleContext`) was ignored in `server.ts` `/execute` and hardcoded `undefined` inside `runAgentTurn` -> `executeTool` (prompt-only enforcement) | **FIXED & VERIFIED** |
-| **P1** | `F-P1-05` | Production workflow tasks equated "no exception" (`!hadError && !verifyFailed`) with completed work without structured verification evidence | **FIXED & VERIFIED** |
-| **P2** | `F-P2-01` | Shared-key daily quota check-then-increment race under PostgreSQL `READ COMMITTED` | **FIXED & VERIFIED** (PG `pg_advisory_xact_lock` + atomic conditional `UPDATE ... WHERE`) |
-| **P2** | `F-P2-02` | `web-todo-sqlite` template `package.json` contained non-runnable `"start": "node server/routes.ts"` pointing to an `express.Router()` module | **FIXED & VERIFIED** |
+| **P0** | `F-001` | `playwright-core` berada di `devDependencies` sementara `Dockerfile` menjalankan `npm ci --omit=dev` dan `browserVerifier.ts` mengimpor statis `playwright-core` (startup crash di Docker production) + belum ada binary `chromium` di runner image | **FIXED & VERIFIED LIVE** (`playwright-core` -> `dependencies`, lazy dynamic import, `chromium` + `CHROMIUM_PATH=/usr/bin/chromium` di `Dockerfile`, live `docker build` + `/api/health` + `verify-browser` PASS) |
+| **P0** | `F-002` | Regex comment-stripping sebelum string-literal tokenization pada `validateTenantQuerySql` (PG) dan `validateSqlSchemaSafe` (SQLite) dapat dilewati payload `SELECT '--' AS marker FROM public.users;` & `SELECT '--'; ATTACH DATABASE ...` | **FIXED & VERIFIED LIVE** (single-pass `server/db/sqlLexer.ts` + token-stream validator + optional `CARMEN_PG_TENANT_ROLE` `SET LOCAL ROLE`, verified live di PostgreSQL 16) |
+| **P1** | `F-003` | `pg_advisory_xact_lock` error ditelan oleh `try/catch` di `server/providers/sharedQuota.ts` (merusak transaksi PG `25P02` & membuka celah race condition global quota) | **FIXED & VERIFIED LIVE** (fail-closed tanpa menelan error lock + guard semua global caps di atomic `UPDATE`, verified live 20 concurrent calls -> tepat 5 grants di PostgreSQL 16) |
+| **P2** | `F-004` | `docker/seccomp-unshare.json` menggunakan `defaultAction: SCMP_ACT_ALLOW` (denylist) | **FIXED & VERIFIED LIVE** (diupgrade ke least-privilege `defaultAction: SCMP_ACT_ERRNO` allowlist; diverifikasi live dengan `docker run --security-opt seccomp=./docker/seccomp-unshare.json --cap-drop ALL`) |
+| **P2** | `F-005` | Cache `discoveredCapabilities` di `CoarenaAdapter` hanya di-key dengan `modelId` (mencampur capability antar `baseUrl`/`providerKeyId`) + fallback lintas-endpoint di `localProviders.ts` | **FIXED & VERIFIED** (scoped key `${baseUrl}::${providerKeyId}::${modelId}` + regression test multi-endpoint) |
+| **P2** | `F-006` | `CodePane.tsx` mengimpor seluruh 81 grammar Monaco (`4,066 kB`), tidak mendispose cursor listener/model tab tertutup, re-render penuh saat kursor bergerak, dan `WorkspaceView` mengimpor modal berat secara eager (`191.6 kB`) | **FIXED & VERIFIED** (`src/lib/monacoSetup.ts` selektif + `CursorStatusBadge` + model/listener disposal + lazy `DeployModal`/`GitModal`/`WorkflowModal`; `WorkspaceView` `-25.4%`, `CodePane` `-11.6%` / `-472 kB`, 63 grammar tak terpakai dihilangkan) |
+| **P2/P3** | `F-007` | `server.ts` berukuran 5,992 baris dengan 115 route | **IMPROVED INCREMENTALLY** (ekstraksi `server/routes/systemRoutes.ts` & `server/routes/deploymentRoutes.ts` dengan backward compatibility 100%) |
+| **P3** | `F-008` | Dokumen audit `docs/audit/*` masih merujuk commit lama `c610408`, 75 skills, 201 unit tests, dan PostgreSQL belum terverifikasi | **FIXED & SYNCHRONIZED** |
 
 ---
 
 ## 2. Architecture & Runtime State (Verified Facts)
 
-- **[FACT]** **Stack:** Express 4 (`server.ts`), React 19 + Vite 8 + Tailwind CSS v4 + Monaco Editor (`src/`), TypeScript 6 (`tsc --noEmit`), Node.js `>=22.0.0` (`node:sqlite` + `pg` + optional `ioredis`).
-- **[FACT]** **Database Default:** SQLite (`node:sqlite`) is the default primary database (`ACTIVE_DB_DRIVER = 'sqlite'`), with full PostgreSQL + PgBouncer adapter and 12 migrations (`001`–`012`) preserved intact.
-- **[FACT]** **AI Providers Preserved:** All 9 integrated providers remain intact (OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, DeepSeek, Coarena, Custom OpenAI-compatible, Local Ollama/LM Studio/vLLM).
-- **[FACT]** **Skills & MCP Preserved:** 75 built-in skill packages across `skills/`, dynamic skill discovery/permission enforcement, and MCP client/routes remain intact.
-- **[FACT]** **Preview & Sandbox Isolation:** Sandboxed opaque-origin `srcdoc` iframe (`PreviewPane.tsx`), CSP meta/header injection (`server.ts`), per-project SQLite database isolation, Docker/OS sandbox runner (`server/runtime/sandbox.ts`), and scoped HMAC preview tokens (`X-Carmen-Preview-Token`).
-- **[FACT]** **Real Browser Availability:** `/usr/bin/google-chrome` is installed in this VM; Playwright E2E (`scripts/e2e.playwright.test.ts`) executes against a live production-built CARMEN Express server.
+- **`[FAKTA]` Stack:** Express 4 (`server.ts` + `server/routes/*`), React 19 + Vite 8 + Tailwind CSS v4 + Monaco Editor 0.57 (`src/`), TypeScript 6 (`tsc --noEmit`), Node.js `>=22.0.0` (`node:sqlite` + `pg` + `playwright-core` + optional `ioredis`).
+- **`[FAKTA]` Dual Database Verified Live:** SQLite (`node:sqlite`) default dan PostgreSQL 16 (`pg`, migrasi berversi, rollback, tenant schema isolation, `CARMEN_PG_TENANT_ROLE`, dan `pg_advisory_xact_lock` concurrency) keduanya lulus verifikasi nyata.
+- **`[FAKTA]` AI Providers Preserved:** Seluruh 9 provider tetap utuh (Gemini, Groq, OpenRouter, Coarena, OpenAI, Anthropic, Ollama, LM Studio, Custom OpenAI-compatible).
+- **`[FAKTA]` Skills, MCP, Browser Verification & Sandbox:** 71 built-in Grade-A skills (`skills/`), 23 canonical tools (termasuk `verify_browser`), MCP stdio/HTTP client, Docker + Linux namespace sandbox, dan default-deny seccomp profile (`docker/seccomp-unshare.json`).
 
 ---
 
 ## 3. Verification Boundaries (Strict Honesty)
 
-- **[FACT]** Verified in this environment: `npm run typecheck`, `npm run lint`, `npm run build`, all 10 `npm test` suites (unit, skills, adversarial security, git, benchmark, competitive, reliability, concurrency, HTTP API integration, enterprise workflow acceptance), real Chromium browser E2E (`npm run test:e2e`), and `docker compose config`.
-- **[NOT VERIFIED — insufficient evidence]** Live external PostgreSQL server (`TEST_POSTGRES_URL` not provisioned), live external Redis server (`REDIS_URL` not provisioned), live cloud deployment (Cloud Run / VPS TLS), live third-party AI provider billing/latency calls, and head-to-head live benchmark runs against Bolt.new or v0.app.
+- **`[FAKTA]` Verified Live in VM:** `typecheck`, `lint`, `build`, seluruh 10 suite `npm test` (337 tests), `test:postgres` LIVE melawan container `postgres:16-alpine` (11/11 PASS, 0 skipped), `test:e2e` Playwright + Chromium (6/6 PASS), serta live `docker build` + `docker run --cap-drop ALL --security-opt seccomp=./docker/seccomp-unshare.json` (`/api/health`, `/api/ready`, `git`, dan `verify-browser` Chromium PASS).
+- **`[UNVERIFIED]`:** Live Redis server (`REDIS_URL`), live external AI provider API calls (memerlukan API key live), live GitHub.com push/PR, live cloud deploy tokens (Vercel/Netlify/Cloudflare), dan live Caddy ACME TLS di domain publik.

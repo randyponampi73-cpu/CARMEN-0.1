@@ -1026,4 +1026,226 @@ test('Audit 2026-12: verifyStateEvidence rejects role-less evidence when expecte
   if (!res.valid) assert.equal(res.code, 'EVIDENCE_ROLE_MISMATCH');
 });
 
+test('F-001: playwright-core is a production dependency, Dockerfile installs chromium, and browserVerifier uses lazy dynamic import', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')) as {
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+  };
+  assert.ok(pkg.dependencies?.['playwright-core'], 'playwright-core MUST be in dependencies for npm ci --omit=dev');
+  assert.equal(pkg.devDependencies?.['playwright-core'], undefined);
+
+  const dockerfile = fs.readFileSync(path.resolve(process.cwd(), 'Dockerfile'), 'utf8');
+  assert.match(dockerfile, /\bchromium\b/);
+  assert.match(dockerfile, /CHROMIUM_PATH=\/usr\/bin\/chromium/);
+
+  const verifierSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/runtime/browserVerifier.ts'), 'utf8');
+  assert.equal(
+    /^\s*import\s+\{[^}]*chromium[^}]*\}\s+from\s+['"]playwright-core['"]/m.test(verifierSrc),
+    false,
+    'browserVerifier must NOT use static value import of playwright-core so minimal environments never crash on startup'
+  );
+  assert.match(verifierSrc, /import\(['"]playwright-core['"]\)/);
+});
+
+test('F-002: SQL lexical validator blocks comment-in-string, nested-comment, dollar-quote, quoted-ident, Unicode, and comma-join bypasses on PG & SQLite', async () => {
+  const { validateTenantQuerySql, buildTenantSchemaProvisionSql } = await import('./db/postgres');
+  const { validateSqlSchemaSafe } = await import('./security');
+
+  const pgAdversarialPayloads = [
+    "SELECT '--' AS marker FROM public.users;",
+    "SELECT '/*' AS a FROM public.users WHERE '*/' = 'x';",
+    "SELECT $a$--$a$ FROM public.provider_keys;",
+    "SELECT '--' AS a; RESET search_path; SELECT * FROM public.users;",
+    'SELECT "a--b" FROM public.sessions;',
+    'SELECT * FROM items, users;',
+    "SELECT U&'test' FROM items;",
+    'SELECT /* nested /* comment */ still comment */ * FROM public.users;',
+    "SELECT E'\\'--' FROM public.users;",
+    'SELECT /* unclosed comment FROM items',
+    "SELECT 'unclosed string",
+    'SELECT $$unclosed dollar',
+    'SELECT * FROM tenant_otherproj.items;',
+    'SET ROLE postgres; SELECT 1;',
+  ];
+  for (const payload of pgAdversarialPayloads) {
+    const res = validateTenantQuerySql(payload, 'proj_iso');
+    assert.equal(res.safe, false, `Expected PG validator to REJECT adversarial payload: ${payload}`);
+  }
+
+  // Legitimate queries containing -- or /* inside string literals MUST still be allowed
+  assert.equal(validateTenantQuerySql("SELECT '--' AS marker, '/* ok */' AS note FROM items WHERE title != '--'", 'proj_iso').safe, true);
+  assert.equal(validateTenantQuerySql('UPDATE items SET title = \'a--b\' WHERE id = 1', 'proj_iso').safe, true);
+  assert.equal(validateTenantQuerySql('SELECT * FROM "tenant_proj_iso".items', 'proj_iso').safe, true);
+
+  // Least-privilege tenant role SQL provisioning
+  const provisionWithRole = buildTenantSchemaProvisionSql('proj_iso', { CARMEN_PG_TENANT_ROLE: 'carmen_tenant_ro' });
+  assert.match(provisionWithRole, /GRANT USAGE, CREATE ON SCHEMA "tenant_proj_iso" TO "carmen_tenant_ro"/);
+
+  // SQLite schema.sql validator must block identical comment-in-string bypass
+  assert.equal(
+    validateSqlSchemaSafe("SELECT '--'; ATTACH DATABASE '/app/data/carmen.db' AS host;").safe,
+    false,
+    'SQLite validator must block ATTACH hidden after string containing --'
+  );
+  assert.equal(
+    validateSqlSchemaSafe("SELECT '/*'; PRAGMA foreign_keys=OFF; SELECT '*/';").safe,
+    false
+  );
+  assert.equal(
+    validateSqlSchemaSafe("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT DEFAULT '-- safe --');").safe,
+    true
+  );
+});
+
+test('F-003: PostgreSQL shared-key quota fails closed when pg_advisory_xact_lock errors and enforces strict concurrency caps', async () => {
+  const { checkAndReserveSharedKeyQuota } = await import('./providers/sharedQuota');
+
+  // 1. Failing pg_advisory_xact_lock MUST reject (never swallowed)
+  let lockCalled = false;
+  const failingPgClient = {
+    async transaction<T>(fn: (tx: { dialect: 'postgres'; get: () => Promise<undefined>; all: () => Promise<never[]>; run: () => Promise<{ changes: number }>; exec: () => Promise<void> }) => Promise<T>): Promise<T> {
+      return await fn({
+        dialect: 'postgres',
+        async get() {
+          lockCalled = true;
+          throw new Error('permission denied for function pg_advisory_xact_lock');
+        },
+        async all() {
+          return [];
+        },
+        async run() {
+          return { changes: 0 };
+        },
+        async exec() {},
+      });
+    },
+    async run() {
+      return { changes: 0 };
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      checkAndReserveSharedKeyQuota(
+        'usr_lock_fail',
+        { CARMEN_SHARED_KEY_MAX_REQUESTS_PER_DAY: '5', CARMEN_SHARED_KEY_GLOBAL_MAX_REQUESTS_PER_DAY: '5' },
+        new Date('2026-12-01T00:00:00Z'),
+        failingPgClient as never
+      ),
+    /pg_advisory_xact_lock/i
+  );
+  assert.equal(lockCalled, true);
+
+  // 2. Concurrent reservation burst against global cap = 5 must allow strictly 5
+  const usageDate = '2026-12-19';
+  const testDate = new Date(`${usageDate}T12:00:00Z`);
+  await asyncDb.run('DELETE FROM shared_key_usage WHERE usage_date = ?', usageDate);
+  for (let i = 0; i < 4; i += 1) {
+    const uid = `usr_quota_race_${i}`;
+    await asyncDb.run(
+      `INSERT OR IGNORE INTO users (id, email, email_canonical, password_hash, name) VALUES (?, ?, ?, 'hash', 'Quota User')`,
+      uid,
+      `${uid}@example.com`,
+      `${uid}@example.com`
+    );
+  }
+  const quotaEnv: NodeJS.ProcessEnv = {
+    CARMEN_SHARED_KEY_MAX_REQUESTS_PER_DAY: '10',
+    CARMEN_SHARED_KEY_GLOBAL_MAX_REQUESTS_PER_DAY: '5',
+    CARMEN_SHARED_KEY_MAX_TOKENS_PER_DAY: '500000',
+    CARMEN_SHARED_KEY_GLOBAL_MAX_TOKENS_PER_DAY: '5000000',
+    CARMEN_SHARED_KEY_MAX_COST_USD_PER_DAY: '5',
+    CARMEN_SHARED_KEY_GLOBAL_MAX_COST_USD_PER_DAY: '50',
+  };
+  const results = await Promise.all(
+    Array.from({ length: 20 }, (_, idx) => checkAndReserveSharedKeyQuota(`usr_quota_race_${idx % 4}`, quotaEnv, testDate))
+  );
+  const granted = results.filter((r) => r.ok).length;
+  const denied = results.filter((r) => !r.ok).length;
+  assert.equal(granted, 5, 'Exactly 5 concurrent reservations should succeed under global cap 5');
+  assert.equal(denied, 15, 'Remaining 15 concurrent reservations must be rejected');
+});
+
+test('F-004: docker/seccomp-unshare.json enforces default-deny (SCMP_ACT_ERRNO) while allowing sandbox/runtime syscalls and omitting dangerous kernel syscalls', () => {
+  const seccomp = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'docker/seccomp-unshare.json'), 'utf8')) as {
+    defaultAction: string;
+    syscalls: Array<{ names: string[]; action: string }>;
+  };
+  assert.equal(seccomp.defaultAction, 'SCMP_ACT_ERRNO');
+  const allowed = new Set(
+    seccomp.syscalls.filter((s) => s.action === 'SCMP_ACT_ALLOW').flatMap((s) => s.names)
+  );
+  // Required for Node.js, Vite, git, and Linux user-namespace sandbox
+  for (const req of ['read', 'write', 'openat', 'execve', 'clone', 'clone3', 'unshare', 'mount', 'umount2', 'pivot_root']) {
+    assert.equal(allowed.has(req), true, `Required runtime syscall missing from allowlist: ${req}`);
+  }
+  // High-risk syscalls MUST NOT be allowed
+  for (const denied of ['ptrace', 'bpf', 'io_uring_setup', 'io_uring_enter', 'kexec_load', 'init_module', 'setns', 'chroot', 'keyctl', 'userfaultfd']) {
+    assert.equal(allowed.has(denied), false, `Dangerous syscall MUST NOT be in allowlist: ${denied}`);
+  }
+});
+
+test('F-005: CoarenaAdapter isolates discovered model capabilities across different baseUrls and providerKeyIds', async () => {
+  const { CoarenaAdapter } = await import('./providers/coarena');
+  const adapter = new CoarenaAdapter(async (url) => {
+    if (url.startsWith('https://coarena.ai/api/v1/models')) {
+      return new Response(
+        JSON.stringify({
+          data: [{ id: 'shared-model-x', capabilities: { tools: true, vision: true }, context_length: 128000 }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        data: [{ id: 'shared-model-x', capabilities: { tools: false, vision: false }, context_length: 8192 }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  });
+
+  const officialCfg = {
+    providerKeyId: 'k_coarena_official',
+    provider: 'coarena' as const,
+    label: 'Coarena Official',
+    apiKey: 'coa_official_key',
+    baseUrl: 'https://coarena.ai/api/v1',
+    tierDeclared: 'unknown' as const,
+  };
+  const customProxyCfg = {
+    providerKeyId: 'k_coarena_proxy',
+    provider: 'coarena' as const,
+    label: 'Coarena Proxy',
+    apiKey: 'coa_proxy_key',
+    baseUrl: 'https://proxy.example.com/v1',
+    tierDeclared: 'unknown' as const,
+  };
+
+  await adapter.listModels(officialCfg);
+  await adapter.listModels(customProxyCfg);
+
+  const officialCaps = adapter.capabilities('shared-model-x', officialCfg);
+  const proxyCaps = adapter.capabilities('shared-model-x', customProxyCfg);
+  const unknownEndpointCaps = adapter.capabilities('shared-model-x', {
+    providerKeyId: 'k_other',
+    provider: 'coarena',
+    label: 'Other Proxy',
+    apiKey: 'coa_other',
+    baseUrl: 'https://other.example.com/v1',
+    tierDeclared: 'unknown',
+  });
+
+  assert.equal(officialCaps.toolCalling, 'yes');
+  assert.equal(officialCaps.vision, 'yes');
+  assert.equal(officialCaps.maxContext, 128000);
+
+  assert.equal(proxyCaps.toolCalling, 'no');
+  assert.equal(proxyCaps.vision, 'no');
+  assert.equal(proxyCaps.maxContext, 8192);
+
+  assert.equal(unknownEndpointCaps.toolCalling, 'unknown');
+  assert.equal(unknownEndpointCaps.vision, 'unknown');
+});
+
+
 
