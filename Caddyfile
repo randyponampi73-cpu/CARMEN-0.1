@@ -5,7 +5,8 @@
 # Main CARMEN Workspace & API Reverse Proxy (automatic TLS via Let's Encrypt / internal CA)
 {$CARMEN_DOMAIN:localhost} {
 	header {
-		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		# Optional for production HTTPS-only deployments (do NOT enable on local HTTP/localhost):
+		# Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "strict-origin-when-cross-origin"
 		-Server
