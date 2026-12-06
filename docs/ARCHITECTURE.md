@@ -19,7 +19,7 @@ flowchart TD
   PREV["Sandboxed Live Preview & Browser Verifier (server/runtime/preview.ts, browserVerifier.ts)<br/>Opaque-Origin iframe · Nonce Bridge · Visual Inspector · Isolated Headless Chromium Verify"]
   GIT["Workspace Git & GitHub Engine (server/git/gitService.ts)<br/>Confined git CLI · Pre-Commit Review · Encrypted PAT Vault · Branch/Diff/Commit/Rollback/PR"]
   DEP["Deployment Adapters (server/deploy/adapters.ts)<br/>Vercel · Netlify · Cloudflare Pages · Self-Hosted Docker (Persisted Artifacts)"]
-  DB[("SQLite (default) / PostgreSQL (dual-driver)<br/>Migrations 001–012 · Content-Addressed Blobs")]
+  DB[("SQLite (default) / PostgreSQL (dual-driver)<br/>Migrations 001–014 · Content-Addressed Blobs")]
 
   UI <--> API
   API --> ORCH
@@ -80,7 +80,7 @@ flowchart TD
 
 ### 2.6 Database & Migrations (`server/db/*`)
 - Dual-driver architecture supporting SQLite (`node:sqlite`) by default and PostgreSQL (`pg`) via `DATABASE_URL`.
-- Idempotent, reversible numbered migrations `001` through `012_project_mcp_servers` across both [`server/db/migrations.ts`](../server/db/migrations.ts) and [`server/db/postgresMigrations.ts`](../server/db/postgresMigrations.ts).
+- Idempotent, reversible numbered migrations `001` through `014_workflow_execution_leases` (13 SQLite migrations `001..009, 011..014`; 14 PostgreSQL migrations `001..014`) across both [`server/db/migrations.ts`](../server/db/migrations.ts) and [`server/db/postgresMigrations.ts`](../server/db/postgresMigrations.ts).
 - Version snapshots use content-addressed blob deduplication (`project_version_blobs`).
 
 ### 2.7 Deployment Adapters (`server/deploy/adapters.ts`)

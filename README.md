@@ -56,20 +56,23 @@ Salin `.env.example` menjadi `.env` atau atur melalui panel **Secrets**:
 | `CARMEN_MASTER_KEY` / `ENCRYPTION_SECRET` | **Wajib** (penyimpanan key di server) | Kunci rahasia (minimal 32 karakter acak) untuk enkripsi AES-256-GCM API key & env var proyek. |
 | `ENCRYPTION_SECRET_PREVIOUS` | Opsional | Kunci vault lama untuk rotasi tanpa downtime (mendekripsi ciphertext lama, mengenkripsi ulang dengan kunci baru). |
 | `SESSION_SECRET` | Direkomendasikan | Kunci rahasia terpisah untuk penandatanganan HMAC token pratinjau (terpisah dari vault master key). |
-| `PORT` | Opsional | Port server HTTP (default: `3000`). |
+| `PORT`, `HOST` | Opsional | Port HTTP (default `3000` saat dijalankan langsung lewat `npm run dev`/`npm start` melalui `resolveServerListenOptions`, dapat di-override lewat env `PORT` atau flag `--port`; `Dockerfile` & `docker-compose.yml` menyetel `PORT=8080` di belakang `Caddyfile`). Default `HOST=0.0.0.0`. |
 | `APP_URL` | Opsional | URL publik aplikasi (HTTPS) untuk header referer dan cookie `Secure`. |
 | `CARMEN_EMBEDDED` | Opsional | Setel `1` **hanya** bila CARMEN di-embed di iframe lintas-situs (mengaktifkan `SameSite=None; Partitioned` dan token Bearer fallback; default mati → `SameSite=Lax`). |
 | `CARMEN_TRUST_PROXY` | Opsional | Konfigurasi Express `trust proxy` untuk reverse proxy (default: `1`, atau `false`/`0` bila langsung terpapar tanpa proxy). |
-| `CARMEN_DB_PATH` | Opsional | Path file SQLite utama (default: `data/carmen.db`). |
-| `CARMEN_DB_DRIVER`, `DATABASE_URL`, `DIRECT_URL` | Opsional | Driver database (`sqlite` default atau `postgres` dengan `PGSSLMODE=verify-full`). |
+| `CARMEN_DB_PATH`, `ARTIFACT_DIR` | Opsional | Path file SQLite utama (default: `./data/carmen.db`) dan root direktori artefak proyek (default: `<DATA_DIR>/artifacts`, dibersihkan otomatis saat penghapusan proyek/akun). |
+| `CARMEN_DB_DRIVER`, `DATABASE_URL`, `DIRECT_URL`, `CARMEN_PG_TENANT_ROLE`, `CARMEN_PG_REQUIRE_TENANT_ROLE` | Opsional | Driver database (`sqlite` default atau `postgres` dengan `PGSSLMODE=verify-full`), serta role PostgreSQL hak minimal opsional (`SET LOCAL ROLE` untuk query tenant; set `CARMEN_PG_REQUIRE_TENANT_ROLE=1` untuk mode fail-closed bila role belum diatur). |
 | `CARMEN_SANDBOX_DRIVER` | Opsional | Override driver isolasi: `auto` (default), `docker`, `podman`, `linux-namespace`, atau `restricted-host`. |
-| `CARMEN_SANDBOX_IMAGE` | Opsional | Image OCI untuk mode Docker/Podman (default: `node:22-alpine`). |
+| `CARMEN_SANDBOX_IMAGE`, `CARMEN_SANDBOX_PULL_TIMEOUT_MS` | Opsional | Image OCI untuk mode Docker/Podman (default: `node:22-alpine`) dan timeout tarik image `docker pull`/`podman pull` dalam ms (default: `180000`, batas `15000..600000`). |
+| `CARMEN_BROWSER_NO_SANDBOX`, `CARMEN_BROWSER_REQUIRE_SANDBOX` | Opsional | Kontrol sandbox Headless Chromium pada `verify_browser`: default mencoba native OS sandbox terlebih dahulu lalu fallback bila tidak didukung host; `CARMEN_BROWSER_NO_SANDBOX=1` langsung memakai `--no-sandbox` (kecuali di-override `CARMEN_BROWSER_REQUIRE_SANDBOX=1` yang fail-closed `BLOCKED` bila sandbox Chromium tidak tersedia). |
 | `PREVIEW_ORIGIN` | Opsional | Origin terpisah untuk hosting preview produksi. |
 | `CARMEN_ENABLE_DEMO` | Opsional | Setel `1` untuk mengaktifkan akun demo (`POST /api/auth/demo`, default: mati). |
 | `CARMEN_SHARED_KEY_MAX_*_PER_DAY` & `CARMEN_SHARED_KEY_GLOBAL_MAX_*_PER_DAY` | Opsional | Batas harian per pengguna dan batas **global** untuk delegasi API key server bersama (`server/providers/sharedQuota.ts`). |
 | `CARMEN_MAX_TURN_TOKENS`, `CARMEN_MAX_TURN_DURATION_MS` | Opsional | Batas anggaran token (default `1000000`) dan durasi (default `600000` ms) per giliran agent; hanya pengaman runaway. |
 | `CARMEN_MAX_WEB_CALLS_PER_RUN`, `CARMEN_MAX_WEB_CALLS_PER_STATE` | Opsional | Batas maksimum pemanggilan tool `web_search`/`web_fetch` per run (default `8`) dan per state workflow (default `5`). |
 | `CARMEN_ROLLBACK_ON_VERIFY_FAIL` | Opsional | Setel `1` untuk rollback otomatis ke pre-turn checkpoint bila verifikasi gagal (default: `0`). |
+| `CARMEN_WRITE_FILE_GUARD_MODE`, `CARMEN_WORKFLOW_LEASE_TTL_MS` | Opsional | Guard tulis ulang penuh file besar via `write_file` (`enforce` default \| `warn`, batas baris `CARMEN_WRITE_FILE_OVERWRITE_LINE_LIMIT` default `300`) dan TTL lease eksekusi workflow berbasis DB dalam ms (default `30000`, batas `1000..300000`). |
+| `CARMEN_DISABLE_AUTO_START` | Internal / Uji | Setel `1` untuk mencegah `server.ts` menyalakan HTTP listener otomatis saat diimpor oleh test/skrip (default: tidak disetel). |
 
 ---
 
@@ -111,8 +114,8 @@ Mode operasional saat ini dirancang untuk **single-instance** (`deploymentMode: 
 # 1. Pasang dependensi
 npm install
 
-# 2. Jalankan server pengembangan (Express + Vite di port 3000)
-CARMEN_MASTER_KEY="ganti-dengan-kunci-acak-minimal-32-karakter" npm run dev
+# 2. Jalankan server pengembangan (Express + Vite di port default 3000; zero-config juga bekerja)
+ENCRYPTION_SECRET="$(openssl rand -hex 32)" npm run dev
 
 # 3. Pemeriksaan tipe & lint
 npm run typecheck
@@ -139,7 +142,7 @@ npm start
   - Endpoint server-side tersedia di `GET /api/providers/local/health` dan `POST /api/providers/local/show`.
   - `Custom Provider` **tidak pernah** dapat diarahkan ke host lokal atau allowlist ini; alamat metadata cloud (`169.254.169.254`, `metadata.google.internal`) serta rentang privat non-loopback tetap diblokir.
   - **Mode Docker**: Di dalam container Docker, `localhost` menunjuk ke container CARMEN sendiri. Arahkan ke host dengan `host.docker.internal:11434` (`extra_hosts: ["host.docker.internal:host-gateway"]`) dan tambahkan `host.docker.internal:11434` ke `CARMEN_LOCAL_PROVIDER_ALLOWLIST`.
-  - **Mode Codespaces / Remote CARMEN (Browser-Direct)**: Bila CARMEN berjalan remote sementara Ollama berjalan di laptop/desktop Anda, aktifkan mode **Key hanya di perangkat (Local-Only)** di Pengaturan > Provider dan jalankan Ollama dengan `OLLAMA_ORIGINS="*"` (atau origin aplikasi CARMEN) agar browser dapat terhubung langsung ke `http://localhost:11434`.
+  - **Mode Codespaces / Remote CARMEN (Browser-Direct)**: Bila CARMEN berjalan remote sementara Ollama berjalan di laptop/desktop Anda, aktifkan mode **Key hanya di perangkat (Local-Only)** di Pengaturan > Provider dan jalankan Ollama dengan `OLLAMA_ORIGINS` disetel ke origin exact aplikasi CARMEN (mis. `OLLAMA_ORIGINS="https://your-carmen-origin"`). Hindari wildcard `OLLAMA_ORIGINS="*"` kecuali untuk pengujian lokal sementara.
 
 ---
 

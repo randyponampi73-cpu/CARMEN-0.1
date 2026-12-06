@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import {
   detectRuntimeProfile,
@@ -180,5 +182,34 @@ test('Group 2 regression: whitespace ENCRYPTION_SECRET falls back, restricted-ho
   assert.ok(summary.warnings.some((w) => w.code === 'SANDBOX_OS_ISOLATION_UNAVAILABLE'));
   assert.ok(summary.warnings.some((w) => w.code === 'PREVIEW_SIGNING_SECRET_TOO_SHORT'));
   assert.equal(summary.localProviders.serverAllowlistEnabled, false);
+});
+
+test('Group 6 regression: all 8 newly audited env vars and PORT are documented cleanly without hardcoded file:/// links', () => {
+  const root = process.cwd();
+  const envExample = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
+  const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+  const configDoc = fs.readFileSync(path.join(root, 'docs/CONFIGURATION.md'), 'utf8');
+  const gapDoc = fs.readFileSync(path.join(root, 'docs/ENGINEERING_GAP_ANALYSIS.md'), 'utf8');
+
+  const requiredVars = [
+    'CARMEN_WRITE_FILE_GUARD_MODE',
+    'CARMEN_WORKFLOW_LEASE_TTL_MS',
+    'CARMEN_PG_TENANT_ROLE',
+    'CARMEN_BROWSER_NO_SANDBOX',
+    'CARMEN_BROWSER_REQUIRE_SANDBOX',
+    'CARMEN_SANDBOX_PULL_TIMEOUT_MS',
+    'ARTIFACT_DIR',
+    'CARMEN_DISABLE_AUTO_START',
+    'PORT',
+  ];
+
+  for (const varName of requiredVars) {
+    assert.ok(envExample.includes(varName), `.env.example must document ${varName}`);
+    assert.ok(readme.includes(varName), `README.md must document ${varName}`);
+    assert.ok(configDoc.includes(varName), `docs/CONFIGURATION.md must document ${varName}`);
+  }
+
+  assert.equal(configDoc.includes('file:///'), false, 'docs/CONFIGURATION.md must not contain local file:/// links');
+  assert.equal(gapDoc.includes('file:///'), false, 'docs/ENGINEERING_GAP_ANALYSIS.md must not contain local file:/// links');
 });
 

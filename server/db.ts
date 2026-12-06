@@ -16,7 +16,9 @@ export const DATA_DIR = path.dirname(path.resolve(DB_PATH));
 export const SANDBOX_DIR = process.env.CARMEN_SANDBOX_ROOT?.trim()
   ? path.resolve(process.env.CARMEN_SANDBOX_ROOT.trim())
   : path.join(DATA_DIR, 'sandboxes');
-export const ARTIFACT_DIR = path.join(DATA_DIR, 'artifacts');
+export const ARTIFACT_DIR = process.env.ARTIFACT_DIR?.trim()
+  ? path.resolve(process.env.ARTIFACT_DIR.trim())
+  : path.join(DATA_DIR, 'artifacts');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(SANDBOX_DIR, { recursive: true });
