@@ -10,7 +10,7 @@ import {
   Rocket,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useId, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { COPY, formatDateTime } from '../../i18n';
 import { api } from '../../lib/api';
 import type { DeploymentRecord, DeploymentTarget, Locale } from '../../types';
@@ -64,6 +64,8 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
   const t = COPY[locale];
   const isId = locale === 'id';
   const titleId = useId();
+  const mountedRef = useRef(true);
+  const historySeqRef = useRef(0);
 
   const [target, setTarget] = useState<DeploymentTarget>('self-hosted');
   const [deployName, setDeployName] = useState(projectName);
@@ -80,25 +82,44 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
   const [selfHostedArtifacts, setSelfHostedArtifacts] = useState<Record<string, string> | null>(null);
   const [history, setHistory] = useState<DeploymentRecord[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(true);
+  const [historyError, setHistoryError] = useState<string | null>(null);
 
   const loadHistory = useCallback(async () => {
+    const seq = ++historySeqRef.current;
+    if (mountedRef.current) {
+      setHistoryError(null);
+    }
     try {
       const res = await api.listDeployments(projectId);
+      if (!mountedRef.current || seq !== historySeqRef.current) return;
       setHistory(res.deployments);
-    } catch {
-      // Ignore transient load errors
+    } catch (err) {
+      if (!mountedRef.current || seq !== historySeqRef.current) return;
+      setHistoryError(
+        err instanceof Error
+          ? err.message
+          : isId
+            ? 'Gagal memuat riwayat deployment.'
+            : 'Failed to load deployment history.'
+      );
     } finally {
-      setLoadingHistory(false);
+      if (mountedRef.current && seq === historySeqRef.current) {
+        setLoadingHistory(false);
+      }
     }
-  }, [projectId]);
+  }, [isId, projectId]);
 
   useEffect(() => {
+    mountedRef.current = true;
     let cancelled = false;
     Promise.resolve().then(() => {
-      if (!cancelled) void loadHistory();
+      if (!cancelled && mountedRef.current) {
+        void loadHistory();
+      }
     });
     return () => {
       cancelled = true;
+      mountedRef.current = false;
     };
   }, [loadHistory]);
 
@@ -119,6 +140,7 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
         accountId: accountId.trim() || undefined,
         production,
       });
+      if (!mountedRef.current) return;
       setLatestDeployment(res.deployment);
       if (res.artifacts) {
         setSelfHostedArtifacts(res.artifacts);
@@ -129,9 +151,12 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
       }
       await loadHistory();
     } catch (err) {
+      if (!mountedRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : t.deployStartFail);
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   }
 
@@ -142,9 +167,12 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
     try {
       await api.downloadProjectZip(projectId);
     } catch (err) {
+      if (!mountedRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : t.exportZipFail);
     } finally {
-      setDownloadingZip(false);
+      if (mountedRef.current) {
+        setDownloadingZip(false);
+      }
     }
   }
 
@@ -409,6 +437,14 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
           <div className="text-[12px] font-semibold text-[var(--text)]">{t.deployHistoryTitle}</div>
           {loadingHistory ? (
             <div className="text-[12px] text-[var(--text-muted)]">{t.deployLoadingHistory}</div>
+          ) : historyError ? (
+            <div
+              role="alert"
+              className="rounded-[6px] border border-[var(--error)] bg-[var(--surface-2)] px-3 py-2 text-[12px] text-[var(--error-text)] flex items-start gap-2"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.6} />
+              <span className="break-words">{historyError}</span>
+            </div>
           ) : history.length === 0 ? (
             <div className="text-[12px] text-[var(--text-muted)]">{t.deployNoHistory}</div>
           ) : (

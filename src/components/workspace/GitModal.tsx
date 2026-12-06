@@ -15,7 +15,7 @@ import {
   UploadCloud,
   DownloadCloud,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { api } from '../../lib/api';
 import type {
   GitCommitSummary,
@@ -36,6 +36,9 @@ type GitTab = 'changes' | 'history' | 'branches' | 'github';
 
 export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: GitModalProps) {
   const isId = locale === 'id';
+  const titleId = useId();
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
   const [tab, setTab] = useState<GitTab>('changes');
   const [status, setStatus] = useState<ProjectGitStatus | null>(null);
   const [commits, setCommits] = useState<GitCommitSummary[]>([]);
@@ -68,7 +71,16 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
   const [prBody, setPrBody] = useState('');
   const [createdPrUrl, setCreatedPrUrl] = useState<string | null>(null);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
+
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -79,6 +91,7 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
         api.getGitHubConnection(),
         api.getGitReview(projectId).catch(() => null),
       ]);
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       setStatus(stRes.status);
       setDiffText(diffRes.diff || '');
       setDiffTruncated(Boolean(diffRes.truncated));
@@ -90,15 +103,20 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
         setRemoteBranchInput(stRes.status.remote.defaultBranch || 'main');
       }
     } catch (err) {
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       setError(err instanceof Error ? err.message : isId ? 'Gagal memuat status Git.' : 'Failed to load Git status.');
     } finally {
-      setLoading(false);
+      if (mountedRef.current && loadSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [projectId, isId]);
 
   useEffect(() => {
     queueMicrotask(() => {
-      void loadAll();
+      if (mountedRef.current) {
+        void loadAll();
+      }
     });
   }, [loadAll]);
 
@@ -110,13 +128,15 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
     setNotice(null);
     try {
       const res = await api.commitGit(projectId, commitMessage.trim());
+      if (!mountedRef.current) return;
       setCommitMessage('');
       setNotice(res.summary);
       await loadAll();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Commit gagal.');
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
@@ -127,6 +147,7 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
     setNotice(null);
     try {
       const res = await api.switchGitBranch(projectId, branch.trim(), createNew);
+      if (!mountedRef.current) return;
       setNewBranchName('');
       setNotice(
         isId
@@ -134,11 +155,13 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
           : `Switched to branch "${res.branch}" (${res.syncedFiles} files synced).`
       );
       await onWorkspaceChanged();
+      if (!mountedRef.current) return;
       await loadAll();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Gagal berpindah branch.');
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
@@ -149,17 +172,20 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
     setNotice(null);
     try {
       const res = await api.rollbackGit(projectId, commitHash);
+      if (!mountedRef.current) return;
       setNotice(
         isId
           ? `Workspace dipulihkan ke commit ${res.commitHash.slice(0, 7)} (${res.restoredFiles} file). Snapshot cadangan disimpan.`
           : `Restored workspace to ${res.commitHash.slice(0, 7)} (${res.restoredFiles} files). Pre-rollback snapshot saved.`
       );
       await onWorkspaceChanged();
+      if (!mountedRef.current) return;
       await loadAll();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Rollback gagal.');
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
@@ -171,6 +197,7 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
     setNotice(null);
     try {
       const res = await api.saveGitHubToken(ghTokenInput.trim());
+      if (!mountedRef.current) return;
       setGhConn(res.connection);
       setGhTokenInput('');
       setNotice(
@@ -179,9 +206,10 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
           : `Encrypted GitHub token saved (${res.connection.username ? `@${res.connection.username}` : `****${res.connection.tokenLast4}`}).`
       );
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Gagal menyimpan token GitHub.');
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
@@ -192,12 +220,14 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
     setNotice(null);
     try {
       const res = await api.deleteGitHubToken();
+      if (!mountedRef.current) return;
       setGhConn(res.connection);
       setNotice(isId ? 'Token GitHub telah diputuskan.' : 'GitHub token disconnected.');
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Gagal menghapus token.');
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
@@ -209,6 +239,7 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
     setNotice(null);
     try {
       const res = await api.connectGitRemote(projectId, remoteUrlInput.trim(), remoteBranchInput.trim() || 'main');
+      if (!mountedRef.current) return;
       setStatus(res.status);
       setNotice(
         isId
@@ -216,9 +247,10 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
           : `Connected remote ${res.remote.owner}/${res.remote.repoName}.`
       );
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Gagal menghubungkan remote.');
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
@@ -229,14 +261,17 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
     setNotice(null);
     try {
       const res = await api.pullGit(projectId, status?.branch);
+      if (!mountedRef.current) return;
       setNotice(res.message);
       await onWorkspaceChanged();
+      if (!mountedRef.current) return;
       await loadAll();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Pull gagal.');
       await loadAll();
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
@@ -251,13 +286,15 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
     setNotice(null);
     try {
       const res = await api.pushGit(projectId, status?.branch, true);
+      if (!mountedRef.current) return;
       setConfirmPushArmed(false);
       setNotice(res.message);
       await loadAll();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Push gagal.');
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
@@ -275,14 +312,16 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
         head: status?.branch,
         base: status?.remote?.defaultBranch || 'main',
       });
+      if (!mountedRef.current) return;
       setCreatedPrUrl(res.pullRequest.url);
       setPrTitle('');
       setPrBody('');
       setNotice(`Pull Request #${res.pullRequest.number} berhasil dibuat.`);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Gagal membuat Pull Request.');
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
@@ -295,13 +334,13 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
       open
       busy={Boolean(busy)}
       onClose={onClose}
-      ariaLabel={isId ? 'Git & GitHub Workspace' : 'Workspace Git & GitHub'}
+      ariaLabelledBy={titleId}
       maxWidthClass="max-w-3xl"
       className="p-5 max-h-[88vh] overflow-y-auto"
     >
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[15px] font-semibold text-[var(--text)]">
+          <h2 id={titleId} className="text-[15px] font-semibold text-[var(--text)]">
             {isId ? 'Git & GitHub Workspace' : 'Workspace Git & GitHub'}
           </h2>
           <button

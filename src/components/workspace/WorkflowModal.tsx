@@ -10,7 +10,7 @@ import {
   RotateCcw,
   Square,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { api } from '../../lib/api';
 import type { Locale } from '../../types';
 import { ModalShell } from '../ConfirmDialog';
@@ -101,6 +101,9 @@ export function WorkflowModal({
   onClose,
 }: WorkflowModalProps) {
   const isId = locale === 'id';
+  const titleId = useId();
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
   const [tab, setTab] = useState<'workflows' | 'memory'>('workflows');
   const [workflows, setWorkflows] = useState<WorkflowView[]>([]);
   const [memory, setMemory] = useState<MemoryView | null>(null);
@@ -110,8 +113,17 @@ export function WorkflowModal({
   const [notice, setNotice] = useState<string | null>(null);
   const [promptInput, setPromptInput] = useState('');
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
+
   const loadData = useCallback(
     async (refreshAst = false) => {
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       setError(null);
       try {
@@ -119,12 +131,16 @@ export function WorkflowModal({
           api.listWorkflows(projectId),
           api.getEngineeringMemory(projectId, refreshAst),
         ]);
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
         setWorkflows((wfRes.workflows as unknown as WorkflowView[]) || []);
         setMemory((memRes.memory as unknown as MemoryView) || null);
       } catch (err) {
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
         setError(err instanceof Error ? err.message : 'Gagal memuat data workflow.');
       } finally {
-        setLoading(false);
+        if (mountedRef.current && loadSeqRef.current === seq) {
+          setLoading(false);
+        }
       }
     },
     [projectId]
@@ -132,7 +148,9 @@ export function WorkflowModal({
 
   useEffect(() => {
     queueMicrotask(() => {
-      void loadData(false);
+      if (mountedRef.current) {
+        void loadData(false);
+      }
     });
   }, [loadData]);
 
@@ -144,13 +162,15 @@ export function WorkflowModal({
     setNotice(null);
     try {
       await api.createWorkflow(projectId, promptInput.trim());
+      if (!mountedRef.current) return;
       setPromptInput('');
       setNotice(isId ? 'Workflow engineering baru dibuat dengan checkpoint otomatis.' : 'New engineering workflow created with checkpoint.');
       await loadData(false);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Gagal membuat workflow.');
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
@@ -159,9 +179,9 @@ export function WorkflowModal({
     setBusy(`exec:${wfId}`);
     setError(null);
     setNotice(null);
-    const [providerKeyId, modelId] = selectedModelKey.includes('::')
-      ? selectedModelKey.split('::')
-      : [undefined, undefined];
+    const sepIdx = selectedModelKey.indexOf('::');
+    const providerKeyId = sepIdx > 0 ? selectedModelKey.slice(0, sepIdx) : undefined;
+    const modelId = sepIdx > 0 ? selectedModelKey.slice(sepIdx + 2) : undefined;
     const isServerProviderKey = Boolean(
       providerKeyId && providerKeyId !== 'local_device' && !providerKeyId.startsWith('key_local_')
     );
@@ -171,14 +191,17 @@ export function WorkflowModal({
         modelId: isServerProviderKey ? modelId : undefined,
         maxTasksPerRun: 3,
       });
+      if (!mountedRef.current) return;
       setNotice(isId ? 'Batch eksekusi workflow selesai dijalankan.' : 'Workflow execution batch finished.');
       await onWorkspaceChanged();
+      if (!mountedRef.current) return;
       await loadData(true);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Eksekusi workflow gagal.');
       await loadData(false);
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
@@ -188,11 +211,13 @@ export function WorkflowModal({
     setError(null);
     try {
       await api.resumeWorkflow(projectId, wfId);
+      if (!mountedRef.current) return;
       await loadData(false);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Gagal melanjutkan workflow.');
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
@@ -202,11 +227,13 @@ export function WorkflowModal({
     setError(null);
     try {
       await api.cancelWorkflow(projectId, wfId, 'Dibatalkan oleh pengguna melalui panel Workflow.');
+      if (!mountedRef.current) return;
       await loadData(false);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Gagal membatalkan workflow.');
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
@@ -217,17 +244,20 @@ export function WorkflowModal({
     setNotice(null);
     try {
       const res = await api.rollbackWorkflow(projectId, wfId);
+      if (!mountedRef.current) return;
       setNotice(
         isId
           ? `Rollback selesai (${res.restoredFiles} file dipulihkan ke checkpoint workflow).`
           : `Rollback completed (${res.restoredFiles} files restored to workflow checkpoint).`
       );
       await onWorkspaceChanged();
+      if (!mountedRef.current) return;
       await loadData(true);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Rollback workflow gagal.');
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
@@ -250,13 +280,13 @@ export function WorkflowModal({
       open
       busy={Boolean(busy)}
       onClose={onClose}
-      ariaLabel="Engineering Workflows & AST Code Memory"
+      ariaLabelledBy={titleId}
       maxWidthClass="max-w-3xl"
       className="p-5 max-h-[88vh] overflow-y-auto"
     >
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[15px] font-semibold text-[var(--text)]">
+          <h2 id={titleId} className="text-[15px] font-semibold text-[var(--text)]">
             Engineering Workflows &amp; AST Code Memory
           </h2>
           <button

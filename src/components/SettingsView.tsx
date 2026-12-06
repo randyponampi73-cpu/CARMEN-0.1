@@ -505,8 +505,8 @@ export function SettingsView({
       } else {
         await api.deleteKey(deleteKeyTarget.id);
       }
-      setDeleteKeyTarget(null);
       await onRefreshKeysAndModels(true);
+      setDeleteKeyTarget(null);
     } catch (err) {
       setDeleteKeyError(err instanceof Error ? err.message : t.providerDeleteFail);
     } finally {
@@ -728,6 +728,7 @@ export function SettingsView({
                                                   authHeader: rawLocal.authHeader,
                                                   chatPath: rawLocal.chatPath,
                                                   customModels: rawLocal.customModels,
+                                                  ...(rawLocal.extraHeaders ? { extraHeaders: rawLocal.extraHeaders } : {}),
                                                 });
                                                 finalOk = testRes.ok;
                                                 finalMsg = testRes.message;

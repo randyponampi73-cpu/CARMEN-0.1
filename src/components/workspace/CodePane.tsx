@@ -36,6 +36,7 @@ import { ConfirmDialog } from '../ConfirmDialog';
 loader.config({ monaco });
 
 interface CodePaneProps {
+  projectId: string;
   locale: Locale;
   theme: ThemeMode;
   files: ProjectFile[];
@@ -192,6 +193,7 @@ function CursorStatusBadge({
 }
 
 export function CodePane({
+  projectId,
   locale,
   theme,
   files,
@@ -261,6 +263,12 @@ export function CodePane({
     [lockedPaths]
   );
 
+  const modelUriPrefix = `file:///carmen/${encodeURIComponent(projectId)}/`;
+  const getModelUri = useCallback(
+    (filePath: string) => `${modelUriPrefix}${filePath.replace(/^\/+/, '')}`,
+    [modelUriPrefix]
+  );
+
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const saveActionRef = useRef<() => void>(() => {});
   useEffect(() => {
@@ -270,6 +278,20 @@ export function CodePane({
       editorRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    return () => {
+      try {
+        for (const model of monaco.editor.getModels()) {
+          if (!model.isDisposed() && model.uri.toString().startsWith(modelUriPrefix)) {
+            model.dispose();
+          }
+        }
+      } catch {
+        // Ignore model disposal edge cases
+      }
+    };
+  }, [modelUriPrefix]);
 
   const subscribeReducedMotion = useCallback((onStoreChange: () => void) => {
     if (typeof window === 'undefined' || !window.matchMedia) return () => {};
@@ -481,7 +503,7 @@ export function CodePane({
         return copy;
       });
       try {
-        const model = monaco.editor.getModel(monaco.Uri.parse(path));
+        const model = monaco.editor.getModel(monaco.Uri.parse(getModelUri(path)));
         if (model && !model.isDisposed()) {
           model.dispose();
         }
@@ -489,7 +511,7 @@ export function CodePane({
         // Ignore URI/model disposal edge cases
       }
     },
-    [drafts, effectiveActivePath, effectiveOpenTabs, fileMap, locale]
+    [drafts, effectiveActivePath, effectiveOpenTabs, fileMap, getModelUri, locale]
   );
 
   const handleSave = useCallback(async () => {
@@ -558,6 +580,14 @@ export function CodePane({
       await onSaveFile(target, content);
       if (sourcePath !== 'index.html') {
         await onDeleteFile(sourcePath);
+        try {
+          const oldModel = monaco.editor.getModel(monaco.Uri.parse(getModelUri(sourcePath)));
+          if (oldModel && !oldModel.isDisposed()) {
+            oldModel.dispose();
+          }
+        } catch {
+          // Ignore URI/model disposal edge cases
+        }
       }
       setOpenTabs((prev) => prev.map((p) => (p === sourcePath ? target : p)));
       if (effectiveActivePath === sourcePath) setActivePath(target);
@@ -622,7 +652,7 @@ export function CodePane({
           });
           for (const p of deletedPaths) {
             try {
-              const model = monaco.editor.getModel(monaco.Uri.parse(p));
+              const model = monaco.editor.getModel(monaco.Uri.parse(getModelUri(p)));
               if (model && !model.isDisposed()) {
                 model.dispose();
               }
@@ -1178,7 +1208,7 @@ export function CodePane({
           <div className="flex-1 min-h-0 relative bg-[var(--bg)]">
             {currentFile ? (
               <Editor
-                path={currentFile.path}
+                path={getModelUri(currentFile.path)}
                 language={langInfo.id}
                 value={activeContent}
                 theme={isDark ? 'carmen-vs-dark' : 'carmen-vs-light'}

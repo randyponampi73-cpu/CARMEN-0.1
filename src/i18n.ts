@@ -954,7 +954,7 @@ export const COPY = {
     accountNameLabel: 'Name',
     deleteAccountTitle: 'Delete Account Permanently',
     deleteAccountDesc:
-      'This permanently deletes your account, all projects, versions, and encrypted API keys. Type HAPUS and enter your current password to confirm.',
+      'This permanently deletes your account, all projects, versions, and encrypted API keys. Type DELETE and enter your current password to confirm.',
     deleteAccountAria: 'Confirm account deletion',
     deleteAccountButton: 'Delete Account',
     confirmDeleteAccountTitle: 'Final confirmation to delete account?',

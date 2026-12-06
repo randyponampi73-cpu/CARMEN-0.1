@@ -49,7 +49,9 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       return this.props.children;
     }
 
-    const isId = this.props.locale === 'id';
+    const isId = this.props.locale
+      ? this.props.locale === 'id'
+      : typeof document !== 'undefined' && document.documentElement.lang === 'id';
     const title =
       this.props.fallbackTitle ||
       (isId ? 'Terjadi kesalahan pada tampilan antarmuka' : 'Something went wrong in this view');

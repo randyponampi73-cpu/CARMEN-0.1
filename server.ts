@@ -3604,6 +3604,10 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
       return res.status(400).json({ error: localChatPathCheck.error });
     }
     const localRaw = localProviderConfig as Record<string, unknown>;
+    const localExtraHeadersCheck = validateProviderExtraHeaders(localRaw.extraHeaders);
+    if (!localExtraHeadersCheck.valid) {
+      return res.status(400).json({ error: localExtraHeadersCheck.error });
+    }
     const localCustomModels = Array.isArray(localRaw.customModels)
       ? localRaw.customModels.filter((m): m is string => typeof m === 'string').map((m) => m.trim()).filter(Boolean)
       : undefined;
@@ -3633,6 +3637,7 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
       authHeader: normalizedLocalAuthHeader,
       chatPath: localChatPathCheck.normalized,
       customModels: localCustomModels,
+      ...(localExtraHeadersCheck.normalized ? { extraHeaders: localExtraHeadersCheck.normalized } : {}),
       supportsTools: localSupportsTools,
       supportsVision: localSupportsVision,
       ...(sanitizedLocalOllamaOptions ? { ollamaOptions: sanitizedLocalOllamaOptions } : {}),

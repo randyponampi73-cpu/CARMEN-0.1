@@ -708,6 +708,7 @@ export function WorkspaceView({
                     authHeader: localKey.authHeader,
                     chatPath: localKey.chatPath,
                     customModels: localKey.customModels,
+                    ...(localKey.extraHeaders ? { extraHeaders: localKey.extraHeaders } : {}),
                     supportsTools: localKey.supportsTools,
                     supportsVision: localKey.supportsVision,
                     ...(localKey.ollamaOptions ? { ollamaOptions: localKey.ollamaOptions } : {}),
@@ -1145,10 +1146,10 @@ export function WorkspaceView({
     setRestoreVersionError(null);
     try {
       await api.restoreVersion(projectId, pendingRestoreVersionId);
-      setPendingRestoreVersionId(null);
-      setVersionsOpen(false);
       await loadWorkspace();
       await handleRefreshPreview();
+      setPendingRestoreVersionId(null);
+      setVersionsOpen(false);
     } catch (err) {
       setRestoreVersionError(err instanceof Error ? err.message : t.restoreVersionFail);
     } finally {
@@ -1488,6 +1489,7 @@ export function WorkspaceView({
       }
     >
       <CodePane
+        projectId={projectId}
         locale={locale}
         theme={theme}
         files={data.files}

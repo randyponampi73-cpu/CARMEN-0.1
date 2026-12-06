@@ -256,6 +256,7 @@ export default function App() {
                   authHeader: lk.authHeader,
                   chatPath: lk.chatPath,
                   customModels: lk.customModels,
+                  ...(lk.extraHeaders ? { extraHeaders: lk.extraHeaders } : {}),
                   supportsTools: lk.supportsTools ?? 'unknown',
                   supportsVision: lk.supportsVision ?? 'unknown',
                 })
@@ -445,11 +446,12 @@ export default function App() {
       setUser(u);
       userRef.current = u;
       const [tplRes] = await Promise.all([
-        api.listTemplates(),
+        api.listTemplates().catch(() => ({ templates: [] })),
         loadKeysAndModels(false, u),
         loadProjects(),
         loadActivity(),
       ]);
+      if (userRef.current?.id !== u.id) return;
       setTemplates(tplRes.templates);
     },
     [loadKeysAndModels, loadProjects, loadActivity]

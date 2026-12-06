@@ -3934,6 +3934,64 @@ test('Group 2 regression: auth register preserves locale/theme, skills/projects 
   assert.equal(badApprove.status, 400);
 });
 
+test('Group 5 regression: /api/projects/:id/chat rejects forbidden or CRLF localProviderConfig.extraHeaders with HTTP 400', async () => {
+  resetRateLimitsForTest();
+  const reg = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: {
+      email: `local-headers-${Date.now()}@carmen.test`,
+      password: 'Password123!',
+      name: 'Local Headers Tester',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.cookieToken;
+
+  const projRes = await apiJson('/api/projects', {
+    method: 'POST',
+    token,
+    body: { name: 'Local Extra Headers Validation App', type: 'web' },
+  });
+  assert.equal(projRes.status, 201);
+  const projectId = String((projRes.json.project as { id: string }).id);
+
+  const forbiddenHeader = await apiJson(`/api/projects/${projectId}/chat`, {
+    method: 'POST',
+    token,
+    body: {
+      prompt: 'Check forbidden header',
+      mode: 'discuss',
+      modelId: 'gpt-4o-mini',
+      localProviderConfig: {
+        provider: 'openai',
+        label: 'Local',
+        apiKey: 'sk-local-header-test',
+        tierDeclared: 'paid',
+        extraHeaders: { Host: 'internal.local' },
+      },
+    },
+  });
+  assert.equal(forbiddenHeader.status, 400);
+
+  const crlfHeader = await apiJson(`/api/projects/${projectId}/chat`, {
+    method: 'POST',
+    token,
+    body: {
+      prompt: 'Check CRLF header',
+      mode: 'discuss',
+      modelId: 'gpt-4o-mini',
+      localProviderConfig: {
+        provider: 'openai',
+        label: 'Local',
+        apiKey: 'sk-local-header-test',
+        tierDeclared: 'paid',
+        extraHeaders: { 'X-Org-Id': 'bad\r\nheader' },
+      },
+    },
+  });
+  assert.equal(crlfHeader.status, 400);
+});
+
 
 
 

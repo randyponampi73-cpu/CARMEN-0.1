@@ -211,8 +211,8 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
     setBusyId(deleteTarget.id);
     try {
       await api.deleteProject(deleteTarget.id);
-      setDeleteTarget(null);
       await onRefresh();
+      setDeleteTarget(null);
     } catch (err) {
       setDeleteError(err instanceof Error ? err.message : t.deleteProjectFail);
     } finally {

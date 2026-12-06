@@ -290,10 +290,13 @@ export function ChatPanel({
 
   // Refocus textarea automatically once streaming finishes
   useEffect(() => {
-    if (wasStreamingRef.current && !streaming) {
-      requestAnimationFrame(() => textareaRef.current?.focus());
-    }
+    const justFinished = wasStreamingRef.current && !streaming;
     wasStreamingRef.current = streaming;
+    if (!justFinished) return;
+    const rafId = requestAnimationFrame(() => textareaRef.current?.focus());
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
   }, [streaming]);
 
   // Auto-grow textarea cleanly up to ~8 rows
