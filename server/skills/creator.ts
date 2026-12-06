@@ -25,7 +25,8 @@ export interface CreateSkillDraftInput {
 }
 
 export function renderSkillMarkdownTemplate(input: Omit<CreateSkillDraftInput, 'userId' | 'references'>): string {
-  const cleanName = input.name.trim().toLowerCase();
+  const cleanYamlScalar = (s: string) => String(s || '').replace(/[\r\n\0]+/g, ' ').trim();
+  const cleanName = cleanYamlScalar(input.name).toLowerCase();
   const tools = input.tools && input.tools.length > 0 ? input.tools : ['list_files', 'read_file', 'validate_project'];
   const derivedPerms = getRequiredPermissionsForTools(tools);
   const perms = Array.from(
@@ -46,8 +47,8 @@ export function renderSkillMarkdownTemplate(input: Omit<CreateSkillDraftInput, '
       ? input.examples.map((ex) => `- ${ex}`).join('\n')
       : `- "/${cleanName} Terapkan pemeriksaan standar pada modul aktif"`;
 
-  const cleanYamlScalar = (s: string) => String(s || '').replace(/[\r\n]+/g, ' ').trim();
-  const cleanYamlItem = (s: string) => cleanYamlScalar(s).replace(/[[\],]/g, '');
+  const cleanYamlItem = (s: string) => cleanYamlScalar(s).replace(/[[\],"]/g, '');
+  const formatYamlScalar = (s: string) => `"${cleanYamlScalar(s).replace(/["\\]/g, ' ').trim()}"`;
   const safeTags = tags.map(cleanYamlItem).filter(Boolean);
   const safeTools = tools.map(cleanYamlItem).filter(Boolean);
   const safePerms = perms.map(cleanYamlItem).filter(Boolean);
@@ -55,13 +56,13 @@ export function renderSkillMarkdownTemplate(input: Omit<CreateSkillDraftInput, '
 
   return `---
 name: ${cleanName}
-description: ${cleanYamlScalar(input.description)}
+description: ${formatYamlScalar(input.description)}
 category: ${cleanYamlItem(input.category)}
 version: 1.0.0
-tags: [${safeTags.join(', ')}]
+tags: [${safeTags.map((t) => `"${t}"`).join(', ')}]
 tools: [${safeTools.join(', ')}]
 permissions: [${safePerms.join(', ')}]
-triggers: [${safeTriggers.join(', ')}]
+triggers: [${safeTriggers.map((t) => `"${t}"`).join(', ')}]
 dependencies: []
 conflicts: []
 execution_mode: ${input.executionMode === 'parallel-safe' ? 'parallel-safe' : 'sequential'}

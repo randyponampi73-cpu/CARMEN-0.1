@@ -136,12 +136,28 @@ export function extractMarkdownSections(body: string): SkillSections {
     buffer = [];
   };
 
+  let activeFence: { marker: '`' | '~'; length: number } | null = null;
+
   for (const line of lines) {
-    const hMatch = line.match(/^##\s+(.+?)\s*$/);
-    if (hMatch) {
-      flush();
-      currentHeading = hMatch[1].trim().toLowerCase();
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1][0] as '`' | '~';
+      const length = fenceMatch[1].length;
+      if (!activeFence) {
+        activeFence = { marker, length };
+      } else if (activeFence.marker === marker && length >= activeFence.length) {
+        activeFence = null;
+      }
+      if (currentHeading) buffer.push(line);
       continue;
+    }
+    if (!activeFence) {
+      const hMatch = line.match(/^##\s+(.+?)\s*$/);
+      if (hMatch) {
+        flush();
+        currentHeading = hMatch[1].trim().toLowerCase();
+        continue;
+      }
     }
     if (currentHeading) {
       buffer.push(line);

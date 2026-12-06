@@ -391,3 +391,31 @@ test('Pre-commit reviewProjectGitChangesAsync reports diff stats, conflict marke
   assert.equal(review.mergeConflictFiles.length, 0);
   assert.ok(review.suggestedCommitMessage.startsWith('feat'));
 });
+
+test('Group 1 regression: parseGitHubRepoUrl rejects owner/.git and git status/commit refuse symlinked .git directory', async () => {
+  assert.equal(parseGitHubRepoUrl('https://github.com/owner/.git'), null);
+
+  const { userId, projectId } = createUserAndProject('Symlink Git Guard');
+  seedFile(projectId, 'README.md', '# Hello\n');
+  const outsideGitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-git-symlink-out-'));
+  let workspaceDir = '';
+  try {
+    workspaceDir = await ensureProjectGitRepoAsync(projectId);
+    fs.rmSync(path.join(workspaceDir, '.git'), { recursive: true, force: true });
+    fs.symlinkSync(outsideGitDir, path.join(workspaceDir, '.git'));
+
+    await assert.rejects(() => getProjectGitStatusAsync(projectId), /symlink|\.git|AMAN|UNSAFE/i);
+    await assert.rejects(
+      () => commitProjectChangesAsync({ projectId, message: 'test symlink block' }),
+      /symlink|\.git|AMAN|UNSAFE/i
+    );
+  } finally {
+    fs.rmSync(outsideGitDir, { recursive: true, force: true });
+    if (workspaceDir) {
+      fs.rmSync(workspaceDir, { recursive: true, force: true });
+    }
+    db.prepare('DELETE FROM project_files WHERE project_id = ?').run(projectId);
+    db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
+    db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  }
+});

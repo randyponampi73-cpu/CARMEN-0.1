@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { asyncDb } from '../db';
+import { toIsoTimestamp } from '../db/dialect';
 import { projectRuntime, getWorkspacePaths } from '../runtime/sandbox';
 import {
   decryptSecret,
@@ -24,6 +25,27 @@ const MAX_IMPORT_FILE_BYTES = 512 * 1024;
 const MAX_IMPORT_TOTAL_BYTES = 15 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_NETWORK_TIMEOUT_MS = 60_000;
+
+const projectGitLocks = new Map<string, Promise<void>>();
+
+async function withProjectGitLock<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = projectGitLocks.get(projectId) ?? Promise.resolve();
+  let releaseCurrent!: () => void;
+  const next = new Promise<void>((resolve) => {
+    releaseCurrent = resolve;
+  });
+  const chained = prev.catch(() => {}).then(() => next);
+  projectGitLocks.set(projectId, chained);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    releaseCurrent();
+    if (projectGitLocks.get(projectId) === chained) {
+      projectGitLocks.delete(projectId);
+    }
+  }
+}
 
 export interface GitHubConnectionStatus {
   connected: boolean;
@@ -71,7 +93,7 @@ export function parseGitHubRepoUrl(rawUrl: string): { owner: string; repoName: s
   if (shorthand) {
     const owner = shorthand[1];
     const repoName = shorthand[2].replace(/\.git$/i, '');
-    if (owner === '.' || owner === '..' || repoName === '.' || repoName === '..') return null;
+    if (!repoName || owner === '.' || owner === '..' || repoName === '.' || repoName === '..') return null;
     return { owner, repoName, normalizedUrl: `https://github.com/${owner}/${repoName}.git` };
   }
   try {
@@ -83,7 +105,7 @@ export function parseGitHubRepoUrl(rawUrl: string): { owner: string; repoName: s
     const owner = parts[0];
     const repoName = parts[1].replace(/\.git$/i, '');
     if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(owner) || !/^[a-zA-Z0-9_.-]{1,100}$/.test(repoName)) return null;
-    if (owner === '.' || owner === '..' || repoName === '.' || repoName === '..') return null;
+    if (!repoName || owner === '.' || owner === '..' || repoName === '.' || repoName === '..') return null;
     return { owner, repoName, normalizedUrl: `https://github.com/${owner}/${repoName}.git` };
   } catch {
     return null;
@@ -138,33 +160,38 @@ function getAuthSecretsToScrub(token?: string | null): string[] {
 const DANGEROUS_GIT_CONFIG_RE =
   /^\s*(?:(?:fsmonitor|sshcommand|pager|editor|askpass|hooksPath|external|textconv|command|clean|smudge|driver|proxy|gitproxy|insteadof|pushinsteadof|helper|uploadpack|receivepack|include(?:\.path)?|gpgsign|program|worktree|attributesfile|excludesfile|cookiefile|sharedrepository|alternates)\s*=|bare\s*=\s*(?:true|yes|1)\b)/im;
 
+function lstatIfPresent(targetPath: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT') return null;
+    throw new Error(
+      `Gagal memeriksa metadata Git "${path.basename(targetPath)}" (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err }
+    );
+  }
+}
+
 function assertSafeWorkspaceGitConfig(workspaceDir: string): void {
   const gitDirPath = path.join(workspaceDir, '.git');
-  try {
-    if (fs.existsSync(gitDirPath)) {
-      const gitStat = fs.lstatSync(gitDirPath);
-      if (gitStat.isSymbolicLink() || !gitStat.isDirectory()) {
-        throw new Error('Direktori .git harus berupa direktori nyata (bukan symlink atau file gitdir pointer) demi keamanan host.');
-      }
-      const cfgPath = path.join(gitDirPath, 'config');
-      if (fs.existsSync(cfgPath)) {
-        const cfgStat = fs.lstatSync(cfgPath);
-        if (cfgStat.isSymbolicLink() || !cfgStat.isFile()) {
-          throw new Error('File .git/config tidak valid atau berupa symlink dan diblokir.');
-        }
-        const cfgText = fs.readFileSync(cfgPath, 'utf8');
-        if (
-          DANGEROUS_GIT_CONFIG_RE.test(cfgText) ||
-          /\[\s*(?:filter|diff|merge|gpg|credential|include|includeIf|url|alias|submodule|http|https|core\.fsmonitor)\b/i.test(cfgText)
-        ) {
-          throw new Error('Konfigurasi .git/config mengandung direktif eksekusi/proxy berbahaya dan diblokir.');
-        }
-      }
-    }
-  } catch (err) {
-    if (err instanceof Error && /diblokir|tidak diizinkan|berbahaya|harus berupa direktori nyata/.test(err.message)) {
-      throw err;
-    }
+  const gitStat = lstatIfPresent(gitDirPath);
+  if (!gitStat) return;
+  if (gitStat.isSymbolicLink() || !gitStat.isDirectory()) {
+    throw new Error('Direktori .git harus berupa direktori nyata (bukan symlink atau file gitdir pointer) demi keamanan host.');
+  }
+  const cfgPath = path.join(gitDirPath, 'config');
+  const cfgStat = lstatIfPresent(cfgPath);
+  if (!cfgStat) return;
+  if (cfgStat.isSymbolicLink() || !cfgStat.isFile()) {
+    throw new Error('File .git/config tidak valid atau berupa symlink dan diblokir.');
+  }
+  const cfgText = fs.readFileSync(cfgPath, 'utf8');
+  if (
+    DANGEROUS_GIT_CONFIG_RE.test(cfgText) ||
+    /\[\s*(?:filter|diff|merge|gpg|credential|include|includeIf|url|alias|submodule|http|https|core\.fsmonitor)\b/i.test(cfgText)
+  ) {
+    throw new Error('Konfigurasi .git/config mengandung direktif eksekusi/proxy berbahaya dan diblokir.');
   }
 }
 
@@ -182,6 +209,8 @@ async function execConfinedGit(
     'core.symlinks=false',
     '-c',
     'core.fsmonitor=false',
+    '-c',
+    'core.quotePath=false',
     '-c',
     'core.pager=cat',
     '-c',
@@ -489,7 +518,7 @@ export async function getUserGitHubConnectionAsync(userId: string): Promise<GitH
     connected: true,
     username: row.github_username ?? null,
     tokenLast4: row.token_last4,
-    updatedAt: String(row.updated_at),
+    updatedAt: toIsoTimestamp(row.updated_at),
   };
 }
 
@@ -552,35 +581,37 @@ export async function connectProjectGitHubRemoteAsync(
   }
   const cleanBranch = validateGitBranchName(defaultBranch) || 'main';
 
-  await asyncDb.run(
-    `INSERT INTO project_git_remotes (project_id, repo_url, owner, repo_name, default_branch, updated_at)
-     VALUES (?, ?, ?, ?, ?, datetime('now'))
-     ON CONFLICT(project_id) DO UPDATE SET
-       repo_url = excluded.repo_url,
-       owner = excluded.owner,
-       repo_name = excluded.repo_name,
-       default_branch = excluded.default_branch,
-       updated_at = datetime('now')`,
-    projectId,
-    parsed.normalizedUrl,
-    parsed.owner,
-    parsed.repoName,
-    cleanBranch
-  );
+  return await withProjectGitLock(projectId, async () => {
+    await asyncDb.run(
+      `INSERT INTO project_git_remotes (project_id, repo_url, owner, repo_name, default_branch, updated_at)
+       VALUES (?, ?, ?, ?, ?, datetime('now'))
+       ON CONFLICT(project_id) DO UPDATE SET
+         repo_url = excluded.repo_url,
+         owner = excluded.owner,
+         repo_name = excluded.repo_name,
+         default_branch = excluded.default_branch,
+         updated_at = datetime('now')`,
+      projectId,
+      parsed.normalizedUrl,
+      parsed.owner,
+      parsed.repoName,
+      cleanBranch
+    );
 
-  const workspaceDir = await ensureProjectGitRepoAsync(projectId);
-  try {
-    await execConfinedGit(workspaceDir, ['remote', 'set-url', 'origin', parsed.normalizedUrl]);
-  } catch {
-    await execConfinedGit(workspaceDir, ['remote', 'add', 'origin', parsed.normalizedUrl]);
-  }
+    const workspaceDir = await ensureProjectGitRepoAsync(projectId);
+    try {
+      await execConfinedGit(workspaceDir, ['remote', 'set-url', 'origin', parsed.normalizedUrl]);
+    } catch {
+      await execConfinedGit(workspaceDir, ['remote', 'add', 'origin', parsed.normalizedUrl]);
+    }
 
-  return {
-    repoUrl: parsed.normalizedUrl,
-    owner: parsed.owner,
-    repoName: parsed.repoName,
-    defaultBranch: cleanBranch,
-  };
+    return {
+      repoUrl: parsed.normalizedUrl,
+      owner: parsed.owner,
+      repoName: parsed.repoName,
+      defaultBranch: cleanBranch,
+    };
+  });
 }
 
 export async function ensureProjectGitRepoAsync(projectId: string): Promise<string> {
@@ -589,16 +620,17 @@ export async function ensureProjectGitRepoAsync(projectId: string): Promise<stri
   const workspaceDir = mergeInProgress
     ? existingWorkspaceDir
     : await projectRuntime.syncWorkspaceToDiskAsync(projectId);
+  const remote = await getProjectGitRemoteAsync(projectId);
+  const initBranch = validateGitBranchName(remote?.defaultBranch || 'main') || 'main';
   const gitDir = path.join(workspaceDir, '.git');
   if (!fs.existsSync(gitDir)) {
-    await execConfinedGit(workspaceDir, ['init', '-b', 'main']);
+    await execConfinedGit(workspaceDir, ['init', '-b', initBranch]);
     await execConfinedGit(workspaceDir, ['config', '--', 'user.name', 'CARMEN Developer']);
     await execConfinedGit(workspaceDir, ['config', '--', 'user.email', 'developer@carmen.local']);
     ensureSafeGitignore(workspaceDir);
   } else {
     ensureSafeGitignore(workspaceDir);
   }
-  const remote = await getProjectGitRemoteAsync(projectId);
   if (remote) {
     try {
       const existingOrigin = await execConfinedGit(workspaceDir, ['remote', 'get-url', 'origin']);
@@ -649,11 +681,16 @@ export async function getProjectGitStatusAsync(projectId: string): Promise<Proje
   const untracked: string[] = [];
   const conflicted: string[] = [];
 
-  const statusOut = await execConfinedGit(workspaceDir, ['status', '--porcelain=v1', '-uall']);
-  for (const rawLine of statusOut.stdout.split(/\r?\n/)) {
-    if (!rawLine || rawLine.length < 4) continue;
-    const xy = rawLine.slice(0, 2);
-    const filePath = rawLine.slice(3).trim();
+  const statusOut = await execConfinedGit(workspaceDir, ['status', '--porcelain=v1', '-uall', '-z']);
+  const statusParts = statusOut.stdout.split('\0');
+  for (let i = 0; i < statusParts.length; i += 1) {
+    const rawEntry = statusParts[i];
+    if (!rawEntry || rawEntry.length < 4) continue;
+    const xy = rawEntry.slice(0, 2);
+    const filePath = rawEntry.slice(3);
+    if (xy[0] === 'R' || xy[0] === 'C') {
+      i += 1; // Consume NUL-delimited original path
+    }
     if (!filePath || isSensitiveEnvFilename(filePath)) continue;
     if (xy === 'UU' || xy === 'AA' || xy === 'DD' || xy === 'AU' || xy === 'UA' || xy === 'DU' || xy === 'UD') {
       conflicted.push(filePath);
@@ -966,55 +1003,63 @@ export async function commitProjectChangesAsync(params: {
     throw new Error('Pesan commit wajib diisi minimal 2 karakter.');
   }
 
-  const workspaceDir = await ensureProjectGitRepoAsync(projectId);
-  const stripCtl = (v: string) =>
-    Array.from(v)
-      .map((ch) => (ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127 ? ' ' : ch))
-      .join('')
-      .trim();
-  const safeAuthorName = authorName ? stripCtl(authorName).slice(0, 80) : '';
-  const safeAuthorEmail = authorEmail ? stripCtl(authorEmail).slice(0, 120) : '';
-  if (safeAuthorName) {
-    await execConfinedGit(workspaceDir, ['config', '--', 'user.name', safeAuthorName]);
-  }
-  if (safeAuthorEmail) {
-    await execConfinedGit(workspaceDir, ['config', '--', 'user.email', safeAuthorEmail]);
-  }
-
-  // Stage workspace files while explicitly unstaging any .env secret files (works on both unborn HEAD and existing HEAD)
-  await execConfinedGit(workspaceDir, ['add', '-A']);
-  try {
-    const staged = await execConfinedGit(workspaceDir, ['diff', '--cached', '--name-only']);
-    for (const file of staged.stdout.split(/\r?\n/)) {
-      const f = file.trim();
-      if (f && isSensitiveEnvFilename(f)) {
-        await execConfinedGit(workspaceDir, ['rm', '--cached', '--ignore-unmatch', '--', f]).catch(() => {});
-      }
+  return await withProjectGitLock(projectId, async () => {
+    const workspaceDir = await ensureProjectGitRepoAsync(projectId);
+    const currentStatus = await getProjectGitStatusAsync(projectId);
+    if (currentStatus.conflicted.length > 0 || fs.existsSync(path.join(workspaceDir, '.git', 'MERGE_HEAD'))) {
+      throw new Error(
+        `Tidak dapat commit saat masih terdapat konflik merge yang belum diselesaikan (${currentStatus.conflicted.slice(0, 5).join(', ') || 'MERGE_HEAD'}).`
+      );
     }
-  } catch {
-    // Ignore
-  }
 
-  const stagedAfter = await execConfinedGit(workspaceDir, ['diff', '--cached', '--name-only']);
-  if (!stagedAfter.stdout.trim()) {
+    const stripCtl = (v: string) =>
+      Array.from(v)
+        .map((ch) => (ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127 ? ' ' : ch))
+        .join('')
+        .trim();
+    const safeAuthorName = authorName ? stripCtl(authorName).slice(0, 80) : '';
+    const safeAuthorEmail = authorEmail ? stripCtl(authorEmail).slice(0, 120) : '';
+    if (safeAuthorName) {
+      await execConfinedGit(workspaceDir, ['config', '--', 'user.name', safeAuthorName]);
+    }
+    if (safeAuthorEmail) {
+      await execConfinedGit(workspaceDir, ['config', '--', 'user.email', safeAuthorEmail]);
+    }
+
+    // Stage workspace files while explicitly unstaging any .env secret files (works on both unborn HEAD and existing HEAD)
+    await execConfinedGit(workspaceDir, ['add', '-A']);
+    try {
+      const staged = await execConfinedGit(workspaceDir, ['diff', '--cached', '--name-only', '-z']);
+      for (const file of staged.stdout.split('\0')) {
+        if (file && isSensitiveEnvFilename(file)) {
+          await execConfinedGit(workspaceDir, ['rm', '--cached', '--ignore-unmatch', '--', file]).catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore
+    }
+
+    const stagedAfter = await execConfinedGit(workspaceDir, ['diff', '--cached', '--name-only', '-z']);
+    if (!stagedAfter.stdout.split('\0').some(Boolean)) {
+      const st = await getProjectGitStatusAsync(projectId);
+      return {
+        committed: false,
+        commitHash: null,
+        branch: st.branch,
+        summary: 'Tidak ada perubahan baru untuk di-commit.',
+      };
+    }
+
+    await execConfinedGit(workspaceDir, ['commit', '-m', cleanMsg]);
+    const rev = await execConfinedGit(workspaceDir, ['rev-parse', 'HEAD']);
     const st = await getProjectGitStatusAsync(projectId);
     return {
-      committed: false,
-      commitHash: null,
+      committed: true,
+      commitHash: rev.stdout.trim(),
       branch: st.branch,
-      summary: 'Tidak ada perubahan baru untuk di-commit.',
+      summary: `Commit ${rev.stdout.trim().slice(0, 7)} berhasil dibuat pada branch ${st.branch}.`,
     };
-  }
-
-  await execConfinedGit(workspaceDir, ['commit', '-m', cleanMsg]);
-  const rev = await execConfinedGit(workspaceDir, ['rev-parse', 'HEAD']);
-  const st = await getProjectGitStatusAsync(projectId);
-  return {
-    committed: true,
-    commitHash: rev.stdout.trim(),
-    branch: st.branch,
-    summary: `Commit ${rev.stdout.trim().slice(0, 7)} berhasil dibuat pada branch ${st.branch}.`,
-  };
+  });
 }
 
 export async function createOrSwitchGitBranchAsync(params: {
@@ -1027,22 +1072,24 @@ export async function createOrSwitchGitBranchAsync(params: {
     throw new Error('Nama branch tidak valid. Gunakan huruf, angka, titik, strip, garis bawah, atau garis miring.');
   }
 
-  const workspaceDir = await ensureProjectGitRepoAsync(params.projectId);
-  const status = await getProjectGitStatusAsync(params.projectId);
+  return await withProjectGitLock(params.projectId, async () => {
+    const workspaceDir = await ensureProjectGitRepoAsync(params.projectId);
+    const status = await getProjectGitStatusAsync(params.projectId);
 
-  if (status.commitsCount === 0) {
-    await execConfinedGit(workspaceDir, ['checkout', '-B', cleanBranch]);
-    return { branch: cleanBranch, syncedFiles: 0 };
-  }
+    if (status.commitsCount === 0) {
+      await execConfinedGit(workspaceDir, ['checkout', '-B', cleanBranch]);
+      return { branch: cleanBranch, syncedFiles: 0 };
+    }
 
-  if (params.createNew) {
-    await execConfinedGit(workspaceDir, ['checkout', '-b', cleanBranch]);
-  } else {
-    await execConfinedGit(workspaceDir, ['checkout', cleanBranch]);
-  }
+    if (params.createNew) {
+      await execConfinedGit(workspaceDir, ['checkout', '-b', cleanBranch]);
+    } else {
+      await execConfinedGit(workspaceDir, ['checkout', cleanBranch]);
+    }
 
-  const syncedFiles = await syncDiskWorkspaceBackToDbAsync(params.projectId, workspaceDir);
-  return { branch: cleanBranch, syncedFiles };
+    const syncedFiles = await syncDiskWorkspaceBackToDbAsync(params.projectId, workspaceDir);
+    return { branch: cleanBranch, syncedFiles };
+  });
 }
 
 export async function rollbackProjectToCommitAsync(params: {
@@ -1054,23 +1101,25 @@ export async function rollbackProjectToCommitAsync(params: {
     throw new Error('Hash commit tidak valid.');
   }
 
-  const workspaceDir = await ensureProjectGitRepoAsync(params.projectId);
-  // Verify commit exists
-  await execConfinedGit(workspaceDir, ['cat-file', '-e', `${cleanHash}^{commit}`]);
-  // Restore exact working tree of target commit (including removing files added after cleanHash)
-  // while keeping branch HEAD intact so rollback is non-destructive and auditable.
-  await execConfinedGit(workspaceDir, ['read-tree', '--reset', '-u', cleanHash]);
-  await execConfinedGit(workspaceDir, ['reset', '--mixed', 'HEAD']);
-  await execConfinedGit(workspaceDir, [
-    'clean',
-    '-fd',
-    '--exclude=.env',
-    '--exclude=.env.*',
-    '--exclude=node_modules',
-    '--exclude=data',
-  ]).catch(() => {});
-  const restoredFiles = await syncDiskWorkspaceBackToDbAsync(params.projectId, workspaceDir);
-  return { commitHash: cleanHash, restoredFiles };
+  return await withProjectGitLock(params.projectId, async () => {
+    const workspaceDir = await ensureProjectGitRepoAsync(params.projectId);
+    // Verify commit exists
+    await execConfinedGit(workspaceDir, ['cat-file', '-e', `${cleanHash}^{commit}`]);
+    // Restore exact working tree of target commit (including removing files added after cleanHash)
+    // while keeping branch HEAD intact so rollback is non-destructive and auditable.
+    await execConfinedGit(workspaceDir, ['read-tree', '--reset', '-u', cleanHash]);
+    await execConfinedGit(workspaceDir, ['reset', '--mixed', 'HEAD']);
+    await execConfinedGit(workspaceDir, [
+      'clean',
+      '-fd',
+      '--exclude=.env',
+      '--exclude=.env.*',
+      '--exclude=node_modules',
+      '--exclude=data',
+    ]).catch(() => {});
+    const restoredFiles = await syncDiskWorkspaceBackToDbAsync(params.projectId, workspaceDir);
+    return { commitHash: cleanHash, restoredFiles };
+  });
 }
 
 export async function pullProjectFromGitHubAsync(params: {
@@ -1084,60 +1133,59 @@ export async function pullProjectFromGitHubAsync(params: {
   syncedFiles: number;
   message: string;
 }> {
-  const remote = await getProjectGitRemoteAsync(params.projectId);
-  if (!remote) {
-    throw new Error('Proyek belum terhubung ke repositori GitHub.');
-  }
-  const token = await getDecryptedUserGitHubTokenAsync(params.userId);
-  const workspaceDir = await ensureProjectGitRepoAsync(params.projectId);
-  const status = await getProjectGitStatusAsync(params.projectId);
-  let targetBranch: string;
-  if (params.branch !== undefined && params.branch.trim() !== '') {
-    const validated = validateGitBranchName(params.branch);
-    if (!validated) {
-      throw new Error(`Nama branch tidak valid: "${params.branch}".`);
+  return await withProjectGitLock(params.projectId, async () => {
+    const remote = await getProjectGitRemoteAsync(params.projectId);
+    if (!remote) {
+      throw new Error('Proyek belum terhubung ke repositori GitHub.');
     }
-    targetBranch = validated;
-  } else {
-    targetBranch = validateGitBranchName(status.branch) || validateGitBranchName(remote.defaultBranch) || 'main';
-  }
+    const token = await getDecryptedUserGitHubTokenAsync(params.userId);
+    const workspaceDir = await ensureProjectGitRepoAsync(params.projectId);
+    const status = await getProjectGitStatusAsync(params.projectId);
+    let targetBranch: string;
+    if (params.branch !== undefined && params.branch.trim() !== '') {
+      const validated = validateGitBranchName(params.branch);
+      if (!validated) {
+        throw new Error(`Nama branch tidak valid: "${params.branch}".`);
+      }
+      targetBranch = validated;
+    } else {
+      targetBranch = validateGitBranchName(status.branch) || validateGitBranchName(remote.defaultBranch) || 'main';
+    }
 
-  try {
-    await execConfinedGit(workspaceDir, ['pull', '--no-rebase', 'origin', targetBranch], {
-      timeoutMs: GIT_NETWORK_TIMEOUT_MS,
-      authToken: token,
-    });
-    const syncedFiles = await syncDiskWorkspaceBackToDbAsync(params.projectId, workspaceDir, token ? [token] : []);
-    return {
-      ok: true,
-      branch: targetBranch,
-      conflictedFiles: [],
-      syncedFiles,
-      message: `Berhasil pull dari origin/${targetBranch} (${syncedFiles} file tersinkronisasi).`,
-    };
-  } catch (err) {
-    // Check for real merge conflicts
-    let conflictedFiles: string[];
     try {
-      const conf = await execConfinedGit(workspaceDir, ['diff', '--name-only', '--diff-filter=U']);
-      conflictedFiles = conf.stdout
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-    } catch {
-      conflictedFiles = [];
-    }
-    if (conflictedFiles.length > 0) {
+      await execConfinedGit(workspaceDir, ['pull', '--no-rebase', 'origin', targetBranch], {
+        timeoutMs: GIT_NETWORK_TIMEOUT_MS,
+        authToken: token,
+      });
+      const syncedFiles = await syncDiskWorkspaceBackToDbAsync(params.projectId, workspaceDir, token ? [token] : []);
       return {
-        ok: false,
+        ok: true,
         branch: targetBranch,
-        conflictedFiles,
-        syncedFiles: 0,
-        message: `Konflik merge terdeteksi pada ${conflictedFiles.length} file: ${conflictedFiles.join(', ')}. Selesaikan konflik atau batalkan merge sebelum melanjutkan.`,
+        conflictedFiles: [],
+        syncedFiles,
+        message: `Berhasil pull dari origin/${targetBranch} (${syncedFiles} file tersinkronisasi).`,
       };
+    } catch (err) {
+      // Check for real merge conflicts
+      let conflictedFiles: string[];
+      try {
+        const conf = await execConfinedGit(workspaceDir, ['diff', '--name-only', '--diff-filter=U', '-z']);
+        conflictedFiles = conf.stdout.split('\0').filter(Boolean);
+      } catch {
+        conflictedFiles = [];
+      }
+      if (conflictedFiles.length > 0) {
+        return {
+          ok: false,
+          branch: targetBranch,
+          conflictedFiles,
+          syncedFiles: 0,
+          message: `Konflik merge terdeteksi pada ${conflictedFiles.length} file: ${conflictedFiles.join(', ')}. Selesaikan konflik atau batalkan merge sebelum melanjutkan.`,
+        };
+      }
+      throw err;
     }
-    throw err;
-  }
+  });
 }
 
 export async function pushProjectToGitHubAsync(params: {
@@ -1145,48 +1193,50 @@ export async function pushProjectToGitHubAsync(params: {
   userId: string;
   branch?: string;
 }): Promise<{ ok: boolean; branch: string; repoUrl: string; message: string }> {
-  const remote = await getProjectGitRemoteAsync(params.projectId);
-  if (!remote) {
-    throw new Error('Proyek belum terhubung ke repositori GitHub.');
-  }
-  const token = await getDecryptedUserGitHubTokenAsync(params.userId);
-  if (!token) {
-    throw new Error('Token GitHub belum terhubung. Simpan Personal Access Token GitHub terlebih dahulu.');
-  }
-  const workspaceDir = await ensureProjectGitRepoAsync(params.projectId);
-  const status = await getProjectGitStatusAsync(params.projectId);
-  if (status.commitsCount === 0) {
-    throw new Error('Belum ada commit untuk di-push. Buat commit terlebih dahulu.');
-  }
-  let targetBranch: string;
-  if (params.branch !== undefined && params.branch.trim() !== '') {
-    const validated = validateGitBranchName(params.branch);
-    if (!validated) {
-      throw new Error(`Nama branch tidak valid: "${params.branch}".`);
+  return await withProjectGitLock(params.projectId, async () => {
+    const remote = await getProjectGitRemoteAsync(params.projectId);
+    if (!remote) {
+      throw new Error('Proyek belum terhubung ke repositori GitHub.');
     }
-    targetBranch = validated;
-  } else {
-    if (status.branch.startsWith('detached@')) {
-      throw new Error('HEAD sedang dalam kondisi detached. Pindah ke branch aktif terlebih dahulu sebelum push.');
+    const token = await getDecryptedUserGitHubTokenAsync(params.userId);
+    if (!token) {
+      throw new Error('Token GitHub belum terhubung. Simpan Personal Access Token GitHub terlebih dahulu.');
     }
-    const validated = validateGitBranchName(status.branch);
-    if (!validated) {
-      throw new Error(`Branch aktif tidak valid untuk push: "${status.branch}".`);
+    const workspaceDir = await ensureProjectGitRepoAsync(params.projectId);
+    const status = await getProjectGitStatusAsync(params.projectId);
+    if (status.commitsCount === 0) {
+      throw new Error('Belum ada commit untuk di-push. Buat commit terlebih dahulu.');
     }
-    targetBranch = validated;
-  }
+    let targetBranch: string;
+    if (params.branch !== undefined && params.branch.trim() !== '') {
+      const validated = validateGitBranchName(params.branch);
+      if (!validated) {
+        throw new Error(`Nama branch tidak valid: "${params.branch}".`);
+      }
+      targetBranch = validated;
+    } else {
+      if (status.branch.startsWith('detached@')) {
+        throw new Error('HEAD sedang dalam kondisi detached. Pindah ke branch aktif terlebih dahulu sebelum push.');
+      }
+      const validated = validateGitBranchName(status.branch);
+      if (!validated) {
+        throw new Error(`Branch aktif tidak valid untuk push: "${status.branch}".`);
+      }
+      targetBranch = validated;
+    }
 
-  await execConfinedGit(workspaceDir, ['push', '-u', 'origin', targetBranch], {
-    timeoutMs: GIT_NETWORK_TIMEOUT_MS,
-    authToken: token,
+    await execConfinedGit(workspaceDir, ['push', '-u', 'origin', targetBranch], {
+      timeoutMs: GIT_NETWORK_TIMEOUT_MS,
+      authToken: token,
+    });
+
+    return {
+      ok: true,
+      branch: targetBranch,
+      repoUrl: remote.repoUrl,
+      message: `Berhasil push branch "${targetBranch}" ke ${remote.owner}/${remote.repoName}.`,
+    };
   });
-
-  return {
-    ok: true,
-    branch: targetBranch,
-    repoUrl: remote.repoUrl,
-    message: `Berhasil push branch "${targetBranch}" ke ${remote.owner}/${remote.repoName}.`,
-  };
 }
 
 export async function createGitHubPullRequestAsync(params: {

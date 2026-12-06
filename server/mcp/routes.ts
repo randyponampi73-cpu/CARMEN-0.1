@@ -83,13 +83,32 @@ export function registerMcpRoutes(app: Express, deps: McpRouteDeps): void {
     requireProjectOwner,
     asyncHandler(async (req, res) => {
       const projectId = String(req.params.id || '');
-      const result = await checkProjectMcpServerAsync(projectId, String(req.params.name || ''));
-      if (!result.ok) {
-        const status =
-          result.code === 'NOT_FOUND' ? 404 : result.code === 'MCP_APPROVAL_REQUIRED' ? 403 : 400;
-        return res.status(status).json({ error: result.error, code: result.code });
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          ac.abort();
+        }
+      };
+      res.on('close', onClose);
+      try {
+        const result = await checkProjectMcpServerAsync(projectId, String(req.params.name || ''), {
+          signal: ac.signal,
+        });
+        if (!result.ok) {
+          const status =
+            result.code === 'NOT_FOUND'
+              ? 404
+              : result.code === 'MCP_APPROVAL_REQUIRED'
+                ? 403
+                : result.code === 'CONNECTION_ERROR'
+                  ? 502
+                  : 400;
+          return res.status(status).json({ error: result.error, code: result.code });
+        }
+        return res.json({ ok: true, server: result.server, tools: result.tools });
+      } finally {
+        res.off('close', onClose);
       }
-      return res.json({ ok: true, server: result.server, tools: result.tools });
     })
   );
 }

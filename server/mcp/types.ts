@@ -1,4 +1,4 @@
-import { validateCustomBaseUrl, validateProviderExtraHeaders } from '../security';
+import { isSensitiveHostResourcePath, validateCustomBaseUrl, validateProviderExtraHeaders } from '../security';
 
 export const MAX_MCP_SERVERS_PER_PROJECT = 5;
 export const DEFAULT_MCP_TIMEOUT_MS = 15_000;
@@ -92,6 +92,7 @@ const FORBIDDEN_STDIO_ARG_FLAGS = new Set([
   '-c',
   '--package',
   '--shell',
+  '--run',
 ]);
 
 const FORBIDDEN_STDIO_ENV_PREFIXES = ['LD_', 'NODE_', 'NPM_CONFIG_', 'DYLD_', 'PYTHON', 'BASH_', 'ENV', 'SHELL', 'IFS'];
@@ -111,7 +112,7 @@ const FORBIDDEN_STDIO_ENV_KEYS = new Set([
 
 export function isValidMcpIdentifier(name: string): boolean {
   const clean = name.trim();
-  return MCP_IDENTIFIER_RE.test(clean) && !clean.includes('__');
+  return MCP_IDENTIFIER_RE.test(clean) && !clean.includes('__') && !clean.endsWith('_');
 }
 
 export function formatMcpToolName(serverName: string, toolName: string): string {
@@ -179,13 +180,21 @@ export function validateMcpStdioConfig(params: {
     if (FORBIDDEN_STDIO_SHELL_CHARS.test(arg)) {
       return { valid: false, error: `Argumen stdio MCP "${arg.slice(0, 40)}" mengandung karakter shell berbahaya.` };
     }
-    if (arg.includes('..') || /^\/(?:etc|proc|sys|dev|root|var\/run|home)\b/i.test(arg)) {
+    const normSlashArg = arg.replace(/^\/+/, '/');
+    const eqIdx = normSlashArg.indexOf('=');
+    const rhsArg = eqIdx >= 0 ? normSlashArg.slice(eqIdx + 1).replace(/^\/+/, '/') : '';
+    if (
+      arg.includes('..') ||
+      /^\/(?:etc|proc|sys|dev|root|var\/run|home)\b/i.test(normSlashArg) ||
+      isSensitiveHostResourcePath(normSlashArg) ||
+      (rhsArg ? isSensitiveHostResourcePath(rhsArg) : false)
+    ) {
       return { valid: false, error: `Argumen stdio MCP "${arg.slice(0, 40)}" ditolak karena mencoba mengakses path host sensitif.` };
     }
-    const flagHead = arg.split('=')[0].toLowerCase();
-    const isCombinedForbiddenShortFlag =
-      /^-[a-z]{2,}$/.test(flagHead) && /[eprc]/.test(flagHead.slice(1));
-    if (FORBIDDEN_STDIO_ARG_FLAGS.has(flagHead) || isCombinedForbiddenShortFlag) {
+    const rawFlagHead = arg.split('=')[0];
+    const flagHead = rawFlagHead.toLowerCase();
+    const isForbiddenShortCluster = /^-[a-zA-Z]*[eprcEPRC]/.test(rawFlagHead);
+    if (FORBIDDEN_STDIO_ARG_FLAGS.has(flagHead) || isForbiddenShortCluster) {
       return { valid: false, error: `Flag stdio MCP "${flagHead}" dilarang demi keamanan sandbox.` };
     }
     if (/^(?:https?|file|git|ssh|ftp):\/\//i.test(arg)) {

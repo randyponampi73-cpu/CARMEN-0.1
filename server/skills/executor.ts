@@ -189,10 +189,14 @@ export async function prepareSkillsForAgentTurn(
 
   const composition = composeSkillPlan(permittedMatches, availableSkills);
   // Load any transitive dependencies pulled in by composeSkillPlan after validating trust & integrity
+  const failedDepSlugs = new Set<string>();
   for (const depSlug of composition.resolvedDependencies || []) {
     if (loadedPackages.some((p) => p.slug === depSlug)) continue;
     const depMeta = availableSkills.find((s) => s.slug === depSlug);
-    if (!depMeta) continue;
+    if (!depMeta) {
+      failedDepSlugs.add(depSlug);
+      continue;
+    }
     const depPerm = checkSkillExecutionPermissions({
       skill: depMeta,
       approvedPermissions: approvedPermissionsOverride?.[depSlug] || [],
@@ -206,6 +210,7 @@ export async function prepareSkillsForAgentTurn(
         forbidden: depPerm.forbidden,
       });
       warnings.push(depPerm.reason);
+      failedDepSlugs.add(depSlug);
       continue;
     }
     try {
@@ -214,6 +219,7 @@ export async function prepareSkillsForAgentTurn(
         : await getSkillPackage(depMeta.id, { userId: ctx.userId, projectId: ctx.projectId });
       if (!depPkg || !verifySkillPackageIntegrity(depPkg).valid) {
         loadFailures.push({ skillName: depSlug, error: 'Dependensi skill gagal verifikasi integritas.' });
+        failedDepSlugs.add(depSlug);
         continue;
       }
       const depValidation = validateSkillPackage({
@@ -225,6 +231,7 @@ export async function prepareSkillsForAgentTurn(
       });
       if (!depValidation.valid) {
         loadFailures.push({ skillName: depSlug, error: depValidation.errors.join('; ') });
+        failedDepSlugs.add(depSlug);
         continue;
       }
       loadedPackages.push({ ...depPkg, integrityVerified: true });
@@ -237,6 +244,14 @@ export async function prepareSkillsForAgentTurn(
       });
     } catch {
       loadFailures.push({ skillName: depSlug, error: 'Gagal memuat dependensi skill.' });
+      failedDepSlugs.add(depSlug);
+    }
+  }
+
+  if (failedDepSlugs.size > 0) {
+    composition.steps = composition.steps.filter((s) => !failedDepSlugs.has(s.skillName));
+    if (composition.resolvedDependencies) {
+      composition.resolvedDependencies = composition.resolvedDependencies.filter((s) => !failedDepSlugs.has(s));
     }
   }
 
@@ -293,6 +308,9 @@ export async function runSkillSandboxScript(params: {
     timeoutMs = 15_000,
     requireOsIsolation = true,
   } = params;
+  const safeTimeoutMs = Number.isFinite(timeoutMs)
+    ? Math.max(1_000, Math.min(60_000, Math.floor(timeoutMs)))
+    : 15_000;
 
   const integrity = verifySkillPackageIntegrity(skill);
   if (!integrity.valid) {
@@ -382,7 +400,7 @@ export async function runSkillSandboxScript(params: {
         PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
         NODE_OPTIONS: '--max-old-space-size=256',
       },
-      timeoutMs,
+      timeoutMs: safeTimeoutMs,
       allowNetwork: false,
       label: `skill:${skill.slug}:${scriptPath}`,
     });
@@ -417,7 +435,7 @@ export async function runSkillSandboxScript(params: {
         const timer = setTimeout(() => {
           handle.terminate('Timeout script skill');
           resolve(-1);
-        }, timeoutMs);
+        }, safeTimeoutMs);
         handle.child.once('close', (code) => {
           clearTimeout(timer);
           resolve(typeof code === 'number' ? code : -1);
@@ -640,10 +658,23 @@ export async function executeComposedSkillWorkflow(params: {
   const runSingleStep = async (step: SkillWorkflowStep, batchId: number) => {
     const startMs = Date.now();
     if (step.precondition) {
-      const proceed = await step.precondition();
-      if (!proceed) {
-        skippedPreconditions.push(step.id);
-        return null;
+      try {
+        const proceed = await step.precondition();
+        if (!proceed) {
+          skippedPreconditions.push(step.id);
+          return null;
+        }
+      } catch (err) {
+        return {
+          id: step.id,
+          tool: step.tool,
+          ok: false,
+          attempts: 1,
+          durationMs: Date.now() - startMs,
+          parallelBatch: batchId,
+          errorClass: 'fatal' as const,
+          outputSummary: `Precondition gagal: ${err instanceof Error ? err.message : String(err)}`.slice(0, 500),
+        };
       }
     }
 
@@ -656,6 +687,11 @@ export async function executeComposedSkillWorkflow(params: {
         timeoutMs: step.timeoutMs,
         requireOsIsolation: true,
       });
+      const errorClass = scriptRes.ok
+        ? undefined
+        : scriptRes.isolated && scriptRes.exitCode !== 0
+          ? ('transient' as const)
+          : ('permission' as const);
       return {
         id: step.id,
         tool: `script:${step.scriptPath}`,
@@ -663,7 +699,7 @@ export async function executeComposedSkillWorkflow(params: {
         attempts: 1,
         durationMs: Date.now() - startMs,
         parallelBatch: batchId,
-        ...(scriptRes.ok ? {} : { errorClass: 'permission' as const }),
+        ...(errorClass ? { errorClass } : {}),
         outputSummary: scriptRes.output.slice(0, 500),
       };
     }

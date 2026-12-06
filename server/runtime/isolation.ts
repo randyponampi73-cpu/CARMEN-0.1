@@ -110,12 +110,16 @@ export function getDefaultSandboxImage(env: NodeJS.ProcessEnv = process.env): st
  * default 384 MB) while keeping `--read-only`, `--cap-drop=ALL`, and `--no-new-privileges` intact.
  */
 export function getSandboxTmpfsSizeMb(env: NodeJS.ProcessEnv = process.env, isInstall = false): number {
+  const rawNormal = Number(env.CARMEN_SANDBOX_TMPFS_SIZE_MB || 128);
+  const normal = Number.isFinite(rawNormal) && rawNormal >= 32 && rawNormal <= 1024 ? Math.floor(rawNormal) : 128;
   if (isInstall) {
-    const rawInstall = Number(env.CARMEN_SANDBOX_INSTALL_TMPFS_SIZE_MB || env.CARMEN_SANDBOX_TMPFS_SIZE_MB || 384);
-    return Number.isFinite(rawInstall) && rawInstall >= 128 && rawInstall <= 1024 ? Math.floor(rawInstall) : 384;
+    if (env.CARMEN_SANDBOX_INSTALL_TMPFS_SIZE_MB) {
+      const rawInstall = Number(env.CARMEN_SANDBOX_INSTALL_TMPFS_SIZE_MB);
+      return Number.isFinite(rawInstall) && rawInstall >= 128 && rawInstall <= 1024 ? Math.floor(rawInstall) : 384;
+    }
+    return Math.max(384, normal);
   }
-  const raw = Number(env.CARMEN_SANDBOX_TMPFS_SIZE_MB || 128);
-  return Number.isFinite(raw) && raw >= 32 && raw <= 1024 ? Math.floor(raw) : 128;
+  return normal;
 }
 
 /**
@@ -401,6 +405,7 @@ export function buildContainerRunArgs(opts: ContainerRunArgsOptions): string[] {
 
   for (const [k, v] of Object.entries(opts.env)) {
     if (v === undefined) continue;
+    if (!k || k.includes('=') || k.includes('\0')) continue;
     if (
       k === 'HOME' ||
       k === 'TMPDIR' ||
@@ -411,7 +416,7 @@ export function buildContainerRunArgs(opts: ContainerRunArgsOptions): string[] {
     ) {
       continue;
     }
-    containerArgs.push('-e', `${k}=${v}`);
+    containerArgs.push('-e', k);
   }
   containerArgs.push(
     '-e',
@@ -940,13 +945,12 @@ export function stopProjectContainers(projectId: string): number {
     projectId,
     'Container/sandbox dihentikan (idle sleep atau stop pengguna).'
   );
-  const safeProject = projectId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'proj';
   const caps = detectSandboxIsolation();
   if (caps.driver === 'docker' || caps.driver === 'podman') {
     try {
       const listed = spawnSync(
         caps.driver,
-        ['ps', '-aq', '--filter', `name=carmen-sbx-${safeProject}-`],
+        ['ps', '-aq', '--filter', `label=carmen.project=${projectId}`],
         { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }
       );
       const ids = (listed.stdout || '')
@@ -1033,121 +1037,142 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
     }
   };
 
-  if (caps.driver === 'docker' || caps.driver === 'podman') {
-    containerName = `carmen-sbx-${safeProject}-${runId}`;
-    const image = opts.containerImage || getDefaultSandboxImage();
-    const { userSpec, uid, gid } = resolveNonRootContainerUser();
-    sandboxUid = uid;
-    if (opts.hostBridgeDir) {
-      fs.mkdirSync(opts.hostBridgeDir, { recursive: true });
-    }
-    if (typeof process.getuid === 'function' && process.getuid() === 0 && typeof uid === 'number' && typeof gid === 'number') {
-      chownDirectorySafe(opts.workspaceDir, uid, gid);
+  try {
+    if (caps.driver === 'docker' || caps.driver === 'podman') {
+      containerName = `carmen-sbx-${safeProject}-${runId}`;
+      const image = opts.containerImage || getDefaultSandboxImage();
+      const { userSpec, uid, gid } = resolveNonRootContainerUser();
+      sandboxUid = uid;
       if (opts.hostBridgeDir) {
-        chownDirectorySafe(opts.hostBridgeDir, uid, gid);
+        fs.mkdirSync(opts.hostBridgeDir, { recursive: true });
       }
+      if (typeof process.getuid === 'function' && process.getuid() === 0 && typeof uid === 'number' && typeof gid === 'number') {
+        chownDirectorySafe(opts.workspaceDir, uid, gid);
+        if (opts.hostBridgeDir) {
+          chownDirectorySafe(opts.hostBridgeDir, uid, gid);
+        }
+      } else {
+        stripEscapingSymlinks(opts.workspaceDir);
+        if (opts.hostBridgeDir) {
+          stripEscapingSymlinks(opts.hostBridgeDir);
+        }
+      }
+      const containerArgs = buildContainerRunArgs({
+        containerName,
+        projectId: opts.projectId,
+        workspaceDir: opts.workspaceDir,
+        image,
+        bin: opts.bin,
+        args: opts.args,
+        env: opts.env,
+        allowNetwork: opts.allowNetwork,
+        hostBridgeDir: opts.hostBridgeDir,
+        cpuLimit: limits.cpuLimit,
+        memoryLimitMb,
+        maxProcs,
+        tmpfsSizeMb: opts.tmpfsSizeMb ?? getSandboxTmpfsSizeMb(),
+        stdinPipe: opts.stdinPipe,
+        user: userSpec,
+      });
+
+      const containerCliEnv: NodeJS.ProcessEnv = { ...process.env };
+      for (const [k, v] of Object.entries(opts.env)) {
+        if (
+          v === undefined ||
+          !k ||
+          k.includes('=') ||
+          k.includes('\0') ||
+          k === 'HOME' ||
+          k === 'TMPDIR' ||
+          k === 'TEMP' ||
+          k === 'TMP' ||
+          k === 'PATH' ||
+          k === 'npm_config_cache'
+        ) {
+          continue;
+        }
+        containerCliEnv[k] = v;
+      }
+
+      child = spawn(caps.driver, containerArgs, {
+        shell: false,
+        detached: true,
+        env: containerCliEnv,
+        stdio: [opts.stdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      });
     } else {
-      stripEscapingSymlinks(opts.workspaceDir);
-      if (opts.hostBridgeDir) {
-        stripEscapingSymlinks(opts.hostBridgeDir);
-      }
-    }
-    const containerArgs = buildContainerRunArgs({
-      containerName,
-      projectId: opts.projectId,
-      workspaceDir: opts.workspaceDir,
-      image,
-      bin: opts.bin,
-      args: opts.args,
-      env: opts.env,
-      allowNetwork: opts.allowNetwork,
-      hostBridgeDir: opts.hostBridgeDir,
-      cpuLimit: limits.cpuLimit,
-      memoryLimitMb,
-      maxProcs,
-      tmpfsSizeMb: opts.tmpfsSizeMb ?? getSandboxTmpfsSizeMb(),
-      stdinPipe: opts.stdinPipe,
-      user: userSpec,
-    });
+      jailDir = fs.mkdtempSync(path.join(os.tmpdir(), `carmen-jail-${safeProject}-`));
+      sandboxTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `carmen-tmp-${safeProject}-`));
+      const npmCacheSubdir = path.join(sandboxTmpDir, 'npm-cache');
+      fs.mkdirSync(npmCacheSubdir, { recursive: true });
 
-    child = spawn(caps.driver, containerArgs, {
-      shell: false,
-      detached: true,
-      stdio: [opts.stdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-    });
-  } else {
-    jailDir = fs.mkdtempSync(path.join(os.tmpdir(), `carmen-jail-${safeProject}-`));
-    sandboxTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `carmen-tmp-${safeProject}-`));
-    const npmCacheSubdir = path.join(sandboxTmpDir, 'npm-cache');
-    fs.mkdirSync(npmCacheSubdir, { recursive: true });
+      const resolvedWorkspace = path.resolve(opts.workspaceDir);
+      const resolvedDataDir = path.resolve(DATA_DIR);
+      const resolvedSandboxDir = path.resolve(SANDBOX_DIR);
+      const resolvedHostAppDir = path.resolve(process.cwd());
 
-    const resolvedWorkspace = path.resolve(opts.workspaceDir);
-    const resolvedDataDir = path.resolve(DATA_DIR);
-    const resolvedSandboxDir = path.resolve(SANDBOX_DIR);
-    const resolvedHostAppDir = path.resolve(process.cwd());
-
-    // Build list of sensitive host directories to overmount with empty read-only tmpfs inside the mount namespace.
-    // Never mask a path that contains jailDir, sandboxTmpDir, or /usr.
-    const rawMaskedCandidates = new Set<string>();
-    const candidateMasks = [
-      resolvedDataDir,
-      resolvedSandboxDir,
-      resolvedHostAppDir,
-      ...(opts.additionalMaskedPaths || []).map((p) => path.resolve(p)),
-    ];
-    for (const maskPath of candidateMasks) {
-      if (!maskPath || maskPath === '/' || maskPath === '/tmp' || maskPath === '/usr') continue;
-      if (jailDir === maskPath || jailDir.startsWith(maskPath + path.sep)) continue;
-      if (sandboxTmpDir === maskPath || sandboxTmpDir.startsWith(maskPath + path.sep)) continue;
-      if (fs.existsSync(maskPath)) {
-        rawMaskedCandidates.add(maskPath);
-      }
-    }
-
-    // Deduplicate nested paths (e.g. /app/data inside /app) so mounting the outer ancestor covers inner dirs
-    // without failing ENOENT on already-hidden child mountpoints.
-    const sortedCandidates = Array.from(rawMaskedCandidates).sort((a, b) => a.length - b.length);
-    const pathsToMask: string[] = [];
-    for (const candidate of sortedCandidates) {
-      if (pathsToMask.some((parent) => candidate === parent || candidate.startsWith(parent + path.sep))) {
-        continue;
-      }
-      pathsToMask.push(candidate);
-    }
-
-    // Ensure host canary files exist before spawn so the namespace setup script can verify masking succeeded.
-    const canaryChecks: Array<{ dir: string; canaryPath: string }> = [];
-    const dataCanaryPath = path.join(resolvedDataDir, '.carmen-mask-canary');
-    if (rawMaskedCandidates.has(resolvedDataDir)) {
-      try {
-        if (!fs.existsSync(dataCanaryPath)) {
-          fs.writeFileSync(dataCanaryPath, 'carmen-sandbox-mask-canary\n', { mode: 0o600 });
+      // Build list of sensitive host directories to overmount with empty read-only tmpfs inside the mount namespace.
+      // Never mask a path that contains jailDir, sandboxTmpDir, or /usr.
+      const rawMaskedCandidates = new Set<string>();
+      const candidateMasks = [
+        resolvedDataDir,
+        resolvedSandboxDir,
+        resolvedHostAppDir,
+        ...(opts.additionalMaskedPaths || []).map((p) => path.resolve(p)),
+      ];
+      for (const maskPath of candidateMasks) {
+        if (!maskPath || maskPath === '/' || maskPath === '/tmp' || maskPath === '/usr') continue;
+        if (jailDir === maskPath || jailDir.startsWith(maskPath + path.sep)) continue;
+        if (sandboxTmpDir === maskPath || sandboxTmpDir.startsWith(maskPath + path.sep)) continue;
+        if (fs.existsSync(maskPath)) {
+          rawMaskedCandidates.add(maskPath);
         }
-        canaryChecks.push({ dir: resolvedDataDir, canaryPath: dataCanaryPath });
-      } catch {
-        // Fallback: check any existing entry inside resolvedDataDir
+      }
+
+      // Deduplicate nested paths (e.g. /app/data inside /app) so mounting the outer ancestor covers inner dirs
+      // without failing ENOENT on already-hidden child mountpoints.
+      const sortedCandidates = Array.from(rawMaskedCandidates).sort((a, b) => a.length - b.length);
+      const pathsToMask: string[] = [];
+      for (const candidate of sortedCandidates) {
+        if (pathsToMask.some((parent) => candidate === parent || candidate.startsWith(parent + path.sep))) {
+          continue;
+        }
+        pathsToMask.push(candidate);
+      }
+
+      // Ensure host canary files exist before spawn so the namespace setup script can verify masking succeeded.
+      const canaryChecks: Array<{ dir: string; canaryPath: string }> = [];
+      const dataCanaryPath = path.join(resolvedDataDir, '.carmen-mask-canary');
+      if (rawMaskedCandidates.has(resolvedDataDir)) {
         try {
-          const firstEntry = fs.readdirSync(resolvedDataDir)[0];
-          if (firstEntry) {
-            canaryChecks.push({ dir: resolvedDataDir, canaryPath: path.join(resolvedDataDir, firstEntry) });
+          if (!fs.existsSync(dataCanaryPath)) {
+            fs.writeFileSync(dataCanaryPath, 'carmen-sandbox-mask-canary\n', { mode: 0o600 });
           }
+          canaryChecks.push({ dir: resolvedDataDir, canaryPath: dataCanaryPath });
         } catch {
-          // ignore unreadable dir
+          // Fallback: check any existing entry inside resolvedDataDir
+          try {
+            const firstEntry = fs.readdirSync(resolvedDataDir)[0];
+            if (firstEntry) {
+              canaryChecks.push({ dir: resolvedDataDir, canaryPath: path.join(resolvedDataDir, firstEntry) });
+            }
+          } catch {
+            // ignore unreadable dir
+          }
         }
       }
-    }
-    if (rawMaskedCandidates.has(resolvedHostAppDir)) {
-      const hostPkgCanary = path.join(resolvedHostAppDir, 'package.json');
-      if (fs.existsSync(hostPkgCanary)) {
-        canaryChecks.push({ dir: resolvedHostAppDir, canaryPath: hostPkgCanary });
+      if (rawMaskedCandidates.has(resolvedHostAppDir)) {
+        const hostPkgCanary = path.join(resolvedHostAppDir, 'package.json');
+        if (fs.existsSync(hostPkgCanary)) {
+          canaryChecks.push({ dir: resolvedHostAppDir, canaryPath: hostPkgCanary });
+        }
       }
-    }
 
-    const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-    // Strict masking (NO "|| true"): any failed mount aborts setupScript via `set -e`.
-    const maskCommands = pathsToMask
-      .map((p) => `mount -t tmpfs -o size=1m,ro tmpfs ${sq(p)}`)
-      .join('\n');
+      const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+      // Strict masking (NO "|| true"): any failed mount aborts setupScript via `set -e`.
+      const maskCommands = pathsToMask
+        .map((p) => `mount -t tmpfs -o size=1m,ro tmpfs ${sq(p)}`)
+        .join('\n');
     const canaryVerifyCommands = canaryChecks
       .map(
         ({ dir, canaryPath }) =>
@@ -1279,6 +1304,10 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         });
       }
     }
+    }
+  } catch (err) {
+    cleanup();
+    throw err;
   }
 
   const terminate = (_reason?: string) => {

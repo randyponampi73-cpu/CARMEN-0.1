@@ -1159,5 +1159,50 @@ test('Phase 3 & 4: Framework detection, multi-domain discovery, deterministic qu
   assert.ok(Array.isArray(histRows));
 });
 
+test('Group 1 regression: fenced headings stay intact, non-string buckets fail validation cleanly, YAML scalars escape, and ./ ZIP paths normalize', async () => {
+  const { extractMarkdownSections } = await import('./parser');
+  const { renderSkillMarkdownTemplate } = await import('./creator');
+
+  const sections = extractMarkdownSections(
+    '## Purpose\nRun demo:\n```markdown\n## Workflow\n1. Fake step inside fence\n```\nAfter fence.'
+  );
+  assert.ok(sections.purpose.includes('## Workflow'));
+  assert.equal(sections.workflow, '');
+
+  const skillMd = renderSkillMarkdownTemplate({
+    name: 'yaml-escape-skill',
+    category: 'development',
+    description: 'Safely handles YAML: colons and [brackets] without corrupting frontmatter fields.',
+  });
+  const validResult = validateSkillPackage({ skillMd });
+  assert.equal(validResult.valid, true, validResult.errors.join('; '));
+
+  const badBucketResult = validateSkillPackage({
+    skillMd,
+    references: { 'references/bad.md': 12345 as unknown as string },
+  });
+  assert.equal(badBucketResult.valid, false);
+
+  const zip = new JSZip();
+  zip.file('./SKILL.md', skillMd);
+  zip.file('./references/guide.md', '# Guide\nReference documentation.\n');
+  const zipBuffer = await zip.generateAsync({ type: 'nodebuffer' });
+
+  const regUserId = 'u_zip_reg_test';
+  db.prepare(
+    `INSERT OR IGNORE INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, 'ZipRegUser', 'h', 'en', 'dark')`
+  ).run(regUserId, 'zip-reg@example.com');
+
+  const imported = await inspectAndImportSkillZip({ userId: regUserId, zipBuffer });
+  assert.equal(imported.ok, true, imported.error);
+  assert.ok(imported.skill);
+  assert.equal(imported.skill.references['references/guide.md'], '# Guide\nReference documentation.\n');
+
+  const reExportedZip = await exportSkillPackageZip(imported.skill);
+  const parsedExport = await JSZip.loadAsync(reExportedZip);
+  assert.ok(parsedExport.files['references/guide.md']);
+  assert.equal(Boolean(parsedExport.files['references/references/guide.md']), false);
+});
+
 
 

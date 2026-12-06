@@ -523,4 +523,40 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.equal(timeoutRec.status, 'pending');
     assert.notEqual(timeoutRec.status, 'ready');
   });
+
+  it('Group 1 regression: Netlify rejects .. siteId, Strategy C omits package*.json without package.json, and Vercel poll retries after transient error', async () => {
+    const netlifyFailed = await deployMod.executeDeployment({
+      projectId,
+      target: 'netlify',
+      projectName: 'My Store App',
+      siteId: '..',
+      apiToken: 'nf_tok',
+    });
+    assert.equal(netlifyFailed.status, 'failed');
+
+    const artifacts = deployMod.generateSelfHostedArtifacts('Raw Node', false, {
+      hasCustomBackend: true,
+      backendEntry: 'server.mjs',
+    });
+    assert.equal(artifacts.Dockerfile.includes('COPY package*.json'), false);
+
+    let pollAttempt = 0;
+    const recoveredRec = await deployMod.executeDeployment(
+      { projectId, target: 'vercel', projectName: 'My Store App', apiToken: 'vc_retry_tok' },
+      async (_url, init) => {
+        if (init.method === 'POST') {
+          return new Response(JSON.stringify({ id: 'dpl_retry', url: 'ok.vercel.app', readyState: 'QUEUED' }), { status: 200 });
+        }
+        pollAttempt += 1;
+        if (pollAttempt === 1) {
+          throw new Error('transient ECONNRESET');
+        }
+        return new Response(JSON.stringify({ id: 'dpl_retry', url: 'ok.vercel.app', readyState: 'READY' }), { status: 200 });
+      },
+      { pollIntervalMs: 1, pollTimeoutMs: 500 }
+    );
+    assert.equal(pollAttempt, 2);
+    assert.equal(recoveredRec.status, 'ready');
+    assert.equal(recoveredRec.deploymentUrl, 'https://ok.vercel.app');
+  });
 });

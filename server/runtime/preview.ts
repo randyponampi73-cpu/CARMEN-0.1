@@ -426,10 +426,11 @@ function isSensitivePreviewPath(normPath: string): boolean {
   const lower = normPath.toLowerCase();
   const base = path.posix.basename(lower);
   if (SENSITIVE_PREVIEW_BASENAMES.has(base) || base.startsWith('.env.')) return true;
-  if (lower.startsWith('.git/') || lower === '.git') return true;
-  if (lower.startsWith('node_modules/') || lower === 'node_modules') return true;
-  if (lower.startsWith('.carmen-runtime/') || lower === '.carmen-runtime') return true;
-  if (lower.endsWith('.db') || lower.endsWith('.sqlite') || lower.endsWith('.sqlite3')) return true;
+  const segments = lower.split('/');
+  if (segments.some((seg) => seg === '.git' || seg === 'node_modules' || seg === '.carmen-runtime')) {
+    return true;
+  }
+  if (/\.(?:db|sqlite\d*)(?:-(?:wal|shm|journal))?$/.test(lower)) return true;
   return false;
 }
 
@@ -1268,7 +1269,8 @@ export async function bundlePreviewEntry(
       build.onLoad({ filter: /\.css$/i }, async (args) => {
         const real = fs.realpathSync(args.path);
         const insideWorkspace = real.startsWith(realWorkspaceDir + path.sep);
-        const insideHostNodeModules = real.includes(`${path.sep}node_modules${path.sep}`);
+        const insideHostNodeModules =
+          real.startsWith(HOST_NODE_MODULES_DIR + path.sep) || real === HOST_NODE_MODULES_DIR;
         if (!insideWorkspace && !insideHostNodeModules) {
           return { errors: [{ text: `Akses file CSS di luar workspace ditolak: ${path.basename(args.path)}` }] };
         }
@@ -1467,7 +1469,8 @@ async function bundleInlineModuleCode(
       build.onLoad({ filter: /\.css$/i }, async (args) => {
         const real = fs.realpathSync(args.path);
         const insideWorkspace = real.startsWith(realWorkspaceDir + path.sep);
-        const insideHostNodeModules = real.includes(`${path.sep}node_modules${path.sep}`);
+        const insideHostNodeModules =
+          real.startsWith(HOST_NODE_MODULES_DIR + path.sep) || real === HOST_NODE_MODULES_DIR;
         if (!insideWorkspace && !insideHostNodeModules) {
           return { errors: [{ text: `Akses file CSS ditolak: ${path.basename(args.path)}` }] };
         }
@@ -1758,9 +1761,11 @@ async function bundleDistModuleEntry(
           return { path: spec, external: true };
         }
         if (spec.startsWith('.') || spec.startsWith('/')) {
-          const base = spec.startsWith('/') ? realWorkspaceDir : args.resolveDir || distRootDir;
           const clean = (spec.startsWith('/') ? spec.slice(1) : spec).split(/[?#]/)[0];
-          const resolved = resolveInsideWorkspace(realWorkspaceDir, base, `./${clean}`);
+          const resolved = spec.startsWith('/')
+            ? resolveInsideWorkspace(realWorkspaceDir, distRootDir, `./${clean}`) ||
+              resolveInsideWorkspace(realWorkspaceDir, realWorkspaceDir, `./${clean}`)
+            : resolveInsideWorkspace(realWorkspaceDir, args.resolveDir || distRootDir, `./${clean}`);
           if (resolved) return { path: resolved };
           return { errors: [{ text: `Chunk dist "${spec}" tidak ditemukan di workspace.` }] };
         }
@@ -2153,12 +2158,21 @@ export async function servePreviewStaticAsset(opts: {
 }): Promise<PreviewStaticResult> {
   const {
     projectId,
-    cleanedSub,
+    cleanedSub: rawCleanedSub,
     previewBasePath,
     token,
     bridgeOptions,
     deferMissingDependencyInstall = false,
   } = opts;
+  const cleanedSub = normalizeProjectPath(rawCleanedSub);
+  if (!cleanedSub) {
+    return {
+      status: 400,
+      contentType: 'text/plain; charset=utf-8',
+      errorReason: 'INVALID_PATH',
+      body: 'Path pratinjau tidak valid.',
+    };
+  }
   const workspaceDir = getProjectWorkspaceDir(projectId);
   const useDist = isFreshDistAvailable(workspaceDir);
   const sourceHash = await computeProjectSourceHashAsync(projectId);

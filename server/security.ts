@@ -1113,28 +1113,36 @@ async function defaultPinnedTransport(ctx: PinnedRequestContext): Promise<Respon
     };
 
     const req = transportMod.request(reqOptions, (incoming) => {
-      const resHeaders = new Headers();
-      for (const [k, v] of Object.entries(incoming.headers)) {
-        if (v === undefined) continue;
-        if (Array.isArray(v)) {
-          for (const item of v) resHeaders.append(k, item);
-        } else {
-          resHeaders.set(k, v);
+      try {
+        const resHeaders = new Headers();
+        for (const [k, v] of Object.entries(incoming.headers)) {
+          if (v === undefined) continue;
+          if (Array.isArray(v)) {
+            for (const item of v) resHeaders.append(k, item);
+          } else {
+            resHeaders.set(k, v);
+          }
         }
+
+        const status = incoming.statusCode || 502;
+        const statusText = incoming.statusMessage || '';
+        const hasNullBody = status === 204 || status === 205 || status === 304 || ctx.method === 'HEAD';
+        if (hasNullBody) {
+          incoming.resume();
+        }
+        const webBody = hasNullBody ? null : (Readable.toWeb(incoming) as ReadableStream<Uint8Array>);
+
+        resolve(
+          new Response(webBody, {
+            status,
+            statusText,
+            headers: resHeaders,
+          })
+        );
+      } catch (err) {
+        incoming.destroy();
+        reject(err);
       }
-
-      const status = incoming.statusCode || 502;
-      const statusText = incoming.statusMessage || '';
-      const hasNullBody = status === 204 || status === 205 || status === 304 || ctx.method === 'HEAD';
-      const webBody = hasNullBody ? null : (Readable.toWeb(incoming) as ReadableStream<Uint8Array>);
-
-      resolve(
-        new Response(webBody, {
-          status,
-          statusText,
-          headers: resHeaders,
-        })
-      );
     });
 
     const onAbort = () => {
@@ -1626,8 +1634,9 @@ export function isSensitiveHostResourcePath(candidatePath: string): boolean {
   ) {
     return true;
   }
-  const configuredDb = (process.env.CARMEN_DB_PATH || '').trim().replace(/\\/g, '/').toLowerCase();
-  if (configuredDb) {
+  const rawConfiguredDb = (process.env.CARMEN_DB_PATH || '').trim();
+  if (rawConfiguredDb) {
+    const configuredDb = path.resolve(rawConfiguredDb).replace(/\\/g, '/').toLowerCase();
     const dbDir = path.posix.dirname(configuredDb);
     const sandboxPrefix = `${dbDir}/sandboxes/`;
     if (lower === configuredDb || (lower.startsWith(`${dbDir}/`) && !lower.startsWith(sandboxPrefix))) {
@@ -1860,13 +1869,13 @@ export function verifyPreviewToken(
   }
 }
 
-const RAW_PREVIEW_DANGEROUS_PERCENT_RE = /%(?:2e|2f|5c|00|25)/i;
+const RAW_PREVIEW_DANGEROUS_PERCENT_RE = /%(?:2e|2f|5c|00|25|0d|0a)/i;
 const RAW_PREVIEW_INVALID_PERCENT_RE = /%(?![0-9a-fA-F]{2})/;
 
 /**
  * Backend defense-in-depth validator inspecting raw `req.originalUrl` BEFORE Express route matching.
  * Rejects literal `..`, repeated slashes `//`, backslashes `\`, NUL/control characters,
- * malformed percent-encoding, and encoded traversal (`%2e`, `%2f`, `%5c`, `%00`, `%25`)
+ * malformed percent-encoding, and encoded traversal (`%2e`, `%2f`, `%5c`, `%00`, `%25`, `%0d`, `%0a`)
  * on any request targeting `/preview/` (or attempting to escape `/preview/`).
  */
 export function validateRawPreviewRequestUrl(rawOriginalUrl: string): { ok: true } | { ok: false; reason: string } {
@@ -1875,8 +1884,24 @@ export function validateRawPreviewRequestUrl(rawOriginalUrl: string): { ok: true
   const rawPath = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
   const lowerPath = rawPath.toLowerCase();
 
-  // Only inspect requests that touch the /preview namespace
-  if (!lowerPath.startsWith('/preview/') && lowerPath !== '/preview' && !lowerPath.includes('/preview/')) {
+  let probeDecoded = lowerPath;
+  try {
+    probeDecoded = decodeURIComponent(rawPath).toLowerCase();
+  } catch {
+    if (lowerPath.includes('preview') || /%70|%50/i.test(rawPath)) {
+      probeDecoded = '/preview/';
+    }
+  }
+
+  // Only inspect requests that touch the /preview namespace (including percent-encoded forms like /%70review/)
+  if (
+    !lowerPath.startsWith('/preview/') &&
+    lowerPath !== '/preview' &&
+    !lowerPath.includes('/preview/') &&
+    !probeDecoded.startsWith('/preview/') &&
+    probeDecoded !== '/preview' &&
+    !probeDecoded.includes('/preview/')
+  ) {
     return { ok: true };
   }
 
@@ -1911,6 +1936,12 @@ export function validateRawPreviewRequestUrl(rawOriginalUrl: string): { ok: true
     decoded = next;
   }
 
+  for (let i = 0; i < decoded.length; i++) {
+    const code = decoded.charCodeAt(i);
+    if (code < 32 || code === 127 || code === 92) {
+      return { ok: false, reason: 'decoded_control_char' };
+    }
+  }
   if (decoded.includes('..') || decoded.includes('\\') || decoded.includes('//')) {
     return { ok: false, reason: 'decoded_traversal' };
   }

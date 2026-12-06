@@ -160,3 +160,30 @@ test('Adversarial MCP output: caps size at 32 KB, scrubs secrets, and neutralize
   assert.equal((safeInjected.text.match(/<\/untrusted_mcp_output>/gi) || []).length, 1);
   assert.equal(parseStructuredActions(safeInjected.text).actions.length, 0);
 });
+
+test('Group 1 regression: blocks --run, combined short flags, leading slashes, trailing underscore IDs, RPC ID mismatch, and symlink escape', async () => {
+  const { isValidMcpIdentifier } = await import('./types');
+  const { parseRpcFromHttpBody, resolveSafeStdioScriptPath } = await import('./client');
+
+  assert.equal(validateMcpStdioConfig({ command: 'node', args: ['--run', 'x'] }).valid, false);
+  assert.equal(validateMcpStdioConfig({ command: 'node', args: ['-ve', '1+1'] }).valid, false);
+  assert.equal(validateMcpStdioConfig({ command: 'node', args: ['//etc/passwd'] }).valid, false);
+  assert.equal(isValidMcpIdentifier('foo_'), false);
+
+  assert.throws(
+    () => parseRpcFromHttpBody('{"jsonrpc":"2.0","id":99,"result":{}}', 'application/json', 1),
+    /id/i
+  );
+
+  const wsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-mcp-sym-ws-'));
+  const outsideRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-mcp-sym-out-'));
+  try {
+    const outsideFile = path.join(outsideRoot, 'secret.js');
+    fs.writeFileSync(outsideFile, 'console.log("outside");\n', 'utf8');
+    fs.symlinkSync(outsideFile, path.join(wsRoot, 'escape.js'));
+    assert.equal(resolveSafeStdioScriptPath(wsRoot, 'escape.js'), null);
+  } finally {
+    fs.rmSync(wsRoot, { recursive: true, force: true });
+    fs.rmSync(outsideRoot, { recursive: true, force: true });
+  }
+});

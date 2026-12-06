@@ -89,8 +89,12 @@ export function generateSelfHostedArtifacts(
     dockerfile = [
       'FROM node:22-alpine AS builder',
       'WORKDIR /app',
-      'COPY package*.json ./',
-      'RUN if [ -f package-lock.json ]; then npm ci --ignore-scripts; else npm install --ignore-scripts; fi',
+      ...(hasPackageJson
+        ? [
+            'COPY package*.json ./',
+            'RUN if [ -f package-lock.json ]; then npm ci --ignore-scripts; else npm install --ignore-scripts; fi',
+          ]
+        : []),
       'COPY . .',
       'RUN rm -f .env .env.local .env.*.local || true',
       hasBuildScript ? 'RUN npm run build' : 'RUN echo "No frontend build script; keeping static assets"',
@@ -101,8 +105,12 @@ export function generateSelfHostedArtifacts(
       'FROM node:22-alpine AS runtime',
       'ENV NODE_ENV=production PORT=8080',
       'WORKDIR /app',
-      'COPY package*.json ./',
-      'RUN if [ -f package-lock.json ]; then npm ci --omit=dev --ignore-scripts; else npm install --omit=dev --ignore-scripts; fi',
+      ...(hasPackageJson
+        ? [
+            'COPY package*.json ./',
+            'RUN if [ -f package-lock.json ]; then npm ci --omit=dev --ignore-scripts; else npm install --omit=dev --ignore-scripts; fi',
+          ]
+        : []),
       'COPY . .',
       'RUN rm -f .env .env.local .env.*.local || true',
       ...(isTsEntry ? [`COPY --from=builder /app/${compiledRel} ./${compiledRel}`] : []),
@@ -299,27 +307,38 @@ function collectBuiltOutputFiles(
   preferredOutDirs: string[],
   secretList: string[]
 ): { outDir: string; files: CollectedProjectFile[] } | null {
+  let realWorkspace: string;
+  try {
+    realWorkspace = fs.realpathSync(workspaceDir);
+  } catch {
+    realWorkspace = path.resolve(workspaceDir);
+  }
+
   for (const relDir of preferredOutDirs) {
-    const absDir = path.resolve(workspaceDir, relDir);
-    if (!absDir.startsWith(path.resolve(workspaceDir) + path.sep)) continue;
+    const absDir = path.resolve(realWorkspace, relDir);
+    if (!absDir.startsWith(realWorkspace + path.sep)) continue;
     let dirStat: fs.Stats;
+    let realDir: string;
     try {
       dirStat = fs.lstatSync(absDir);
+      realDir = fs.realpathSync(absDir);
     } catch {
       continue;
     }
     if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) continue;
+    if (realDir !== absDir && !realDir.startsWith(realWorkspace + path.sep)) continue;
 
     const files: CollectedProjectFile[] = [];
     let totalBytes = 0;
-    const walk = (curAbs: string, relPrefix: string) => {
+    const walk = (curAbs: string, relPrefix: string, depth = 0) => {
+      if (depth > 20) return;
       const entries = fs.readdirSync(curAbs, { withFileTypes: true });
       for (const entry of entries) {
         if (entry.isSymbolicLink()) continue;
         const entryRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
         const entryAbs = path.join(curAbs, entry.name);
         if (entry.isDirectory()) {
-          walk(entryAbs, entryRel);
+          walk(entryAbs, entryRel, depth + 1);
           continue;
         }
         if (!entry.isFile()) continue;
@@ -327,8 +346,13 @@ function collectBuiltOutputFiles(
         if (base === '.env' || base.startsWith('.env.') || /\.(pem|key|p12|pfx|jks|keystore)$/i.test(base)) {
           continue;
         }
-        const stat = fs.statSync(entryAbs);
-        if (stat.size > 10 * 1024 * 1024) continue;
+        let stat: fs.Stats;
+        try {
+          stat = fs.lstatSync(entryAbs);
+        } catch {
+          continue;
+        }
+        if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 10 * 1024 * 1024) continue;
         if (files.length >= 2000 || totalBytes + stat.size > 64 * 1024 * 1024) continue;
         const buf = fs.readFileSync(entryAbs);
         totalBytes += buf.byteLength;
@@ -349,7 +373,7 @@ function collectBuiltOutputFiles(
         }
       }
     };
-    walk(absDir, '');
+    walk(realDir, '', 0);
     if (files.length > 0) {
       return { outDir: relDir, files };
     }
@@ -401,151 +425,74 @@ export async function executeDeployment(
     return failed;
   }
 
-  const architecture = await detectProjectArchitectureAsync(req.projectId);
+  try {
+    const architecture = await detectProjectArchitectureAsync(req.projectId);
 
-  // 1. SELF-HOSTED DOCKER DEPLOYMENT CONFIG
-  if (req.target === 'self-hosted') {
-    const artifacts = generateSelfHostedArtifacts(slug, distribution.hasPackageJson, architecture, {
-      packageJsonContent: distribution.packageJsonContent,
-    });
-    const persistedFiles: string[] = [];
-    for (const [artifactPath, artifactContent] of Object.entries(artifacts)) {
-      const existing = await asyncDb.get<{ id: string }>(
-        'SELECT id FROM project_files WHERE project_id = ? AND path = ?',
-        req.projectId,
-        artifactPath
-      );
-      if (existing) {
-        await asyncDb.run(
-          'UPDATE project_files SET content = ?, hash = ?, updated_at = ? WHERE id = ?',
-          artifactContent,
-          sha256(artifactContent),
-          createdAt,
-          existing.id
-        );
-      } else {
-        await asyncDb.run(
-          'INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
-          crypto.randomUUID(),
-          req.projectId,
-          artifactPath,
-          artifactContent,
-          sha256(artifactContent),
-          createdAt
-        );
-      }
-      persistedFiles.push(artifactPath);
-    }
-    try {
-      await projectRuntime.ensureReadyAsync(req.projectId);
-    } catch {
-      // Non-fatal if sandbox workspace is not yet initialized
-    }
-    logs.push(
-      makeLog('info', `Memvalidasi ${collectedFiles.length} file proyek bersih (tanpa secret/env, arsitektur=${architecture.stackKind}).`),
-      makeLog('success', `Konfigurasi self-hosted (${persistedFiles.join(', ')}) siap dan disimpan ke proyek. Unduh ZIP proyek lalu jalankan: docker compose up --build -d`)
-    );
-    const record: DeploymentRecord = {
-      id: deployId,
-      projectId: req.projectId,
-      target: 'self-hosted',
-      status: 'ready',
-      deploymentUrl: null,
-      externalId: `self-hosted:${slug}`,
-      projectName: slug,
-      logs,
-      createdAt,
-    };
-    await saveDeploymentRecordAsync(record);
-    return record;
-  }
-
-  // Reject custom-backend projects on static targets (Vercel/Netlify/Cloudflare Pages)
-  if (architecture.hasCustomBackend) {
-    logs.push(
-      makeLog(
-        'error',
-        `Proyek ini memiliki backend Node.js kustom (${architecture.backendEntry || 'server'}) sehingga tidak dapat di-deploy ke target statis "${req.target}". Gunakan target "Self-Hosted (Docker)" agar backend dan database berjalan penuh.`
-      )
-    );
-    const failed: DeploymentRecord = {
-      id: deployId,
-      projectId: req.projectId,
-      target: req.target,
-      status: 'failed',
-      deploymentUrl: null,
-      externalId: null,
-      projectName: slug,
-      logs,
-      createdAt,
-    };
-    await saveDeploymentRecordAsync(failed);
-    return failed;
-  }
-
-  const token = (req.apiToken || '').trim();
-  if (!token) {
-    logs.push(makeLog('error', `Token API ${req.target} wajib diisi untuk deployment nyata.`));
-    const failed: DeploymentRecord = {
-      id: deployId,
-      projectId: req.projectId,
-      target: req.target,
-      status: 'failed',
-      deploymentUrl: null,
-      externalId: null,
-      projectName: slug,
-      logs,
-      createdAt,
-    };
-    await saveDeploymentRecordAsync(failed);
-    return failed;
-  }
-
-  // Build inside isolated sandbox when package.json declares a build script (e.g. Vite/React/TS)
-  let filesToUpload: CollectedProjectFile[] = collectedFiles;
-  if (distribution.hasPackageJson && projectRequiresBuild(distribution.packageJsonContent)) {
-    logs.push(makeLog('info', 'Proyek memerlukan tahap build (scripts.build ditemukan). Menjalankan build di sandbox terisolasi...'));
-    let buildResult: { ok: boolean; output: string; builtDir?: string };
-    if (options?.buildProjectFn) {
-      buildResult = await options.buildProjectFn(req.projectId);
-    } else {
-      await ensureProjectDependenciesInstalled(req.projectId).catch((depErr) => {
-        const msg = scrubSecrets(depErr instanceof Error ? depErr.message : String(depErr), secretList);
-        logs.push(makeLog('warn', `Peringatan pra-build instalasi dependensi: ${msg}`));
+    // 1. SELF-HOSTED DOCKER DEPLOYMENT CONFIG
+    if (req.target === 'self-hosted') {
+      const artifacts = generateSelfHostedArtifacts(slug, distribution.hasPackageJson, architecture, {
+        packageJsonContent: distribution.packageJsonContent,
       });
-      const cmdRes = await projectRuntime.runCommandAsync(req.projectId, 'npm run build');
-      buildResult = { ok: cmdRes.ok, output: cmdRes.output };
-    }
-    if (!buildResult.ok) {
-      const errOut = scrubSecrets(buildResult.output || 'Build gagal tanpa output.', secretList).slice(0, 800);
-      logs.push(makeLog('error', `Build proyek di sandbox gagal sebelum unggah: ${errOut}`));
-      const failed: DeploymentRecord = {
+      const persistedFiles: string[] = [];
+      await asyncDb.transaction(async (tx) => {
+        for (const [artifactPath, artifactContent] of Object.entries(artifacts)) {
+          const existing = await tx.get<{ id: string }>(
+            'SELECT id FROM project_files WHERE project_id = ? AND path = ?',
+            req.projectId,
+            artifactPath
+          );
+          if (existing) {
+            await tx.run(
+              'UPDATE project_files SET content = ?, hash = ?, updated_at = ? WHERE id = ?',
+              artifactContent,
+              sha256(artifactContent),
+              createdAt,
+              existing.id
+            );
+          } else {
+            await tx.run(
+              'INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+              crypto.randomUUID(),
+              req.projectId,
+              artifactPath,
+              artifactContent,
+              sha256(artifactContent),
+              createdAt
+            );
+          }
+          persistedFiles.push(artifactPath);
+        }
+      });
+      try {
+        await projectRuntime.ensureReadyAsync(req.projectId);
+      } catch {
+        // Non-fatal if sandbox workspace is not yet initialized
+      }
+      logs.push(
+        makeLog('info', `Memvalidasi ${collectedFiles.length} file proyek bersih (tanpa secret/env, arsitektur=${architecture.stackKind}).`),
+        makeLog('success', `Konfigurasi self-hosted (${persistedFiles.join(', ')}) siap dan disimpan ke proyek. Unduh ZIP proyek lalu jalankan: docker compose up --build -d`)
+      );
+      const record: DeploymentRecord = {
         id: deployId,
         projectId: req.projectId,
-        target: req.target,
-        status: 'failed',
+        target: 'self-hosted',
+        status: 'ready',
         deploymentUrl: null,
-        externalId: null,
+        externalId: `self-hosted:${slug}`,
         projectName: slug,
         logs,
         createdAt,
       };
-      await saveDeploymentRecordAsync(failed);
-      return failed;
+      await saveDeploymentRecordAsync(record);
+      return record;
     }
 
-    const { workspaceDir } = getWorkspacePaths(req.projectId);
-    const preferredOutDirs = buildResult.builtDir
-      ? [buildResult.builtDir]
-      : architecture.frontendEntry && architecture.frontendEntry.startsWith('client/')
-        ? ['client/dist', 'dist', 'build']
-        : ['dist', 'build', 'client/dist'];
-    const built = collectBuiltOutputFiles(workspaceDir, preferredOutDirs, secretList);
-    if (!built || built.files.length === 0) {
+    // Reject custom-backend projects on static targets (Vercel/Netlify/Cloudflare Pages)
+    if (architecture.hasCustomBackend) {
       logs.push(
         makeLog(
           'error',
-          `Build selesai tetapi direktori output (${preferredOutDirs.join(', ')}) kosong atau tidak ditemukan. Deployment dibatalkan agar tidak mengunggah source mentah.`
+          `Proyek ini memiliki backend Node.js kustom (${architecture.backendEntry || 'server'}) sehingga tidak dapat di-deploy ke target statis "${req.target}". Gunakan target "Self-Hosted (Docker)" agar backend dan database berjalan penuh.`
         )
       );
       const failed: DeploymentRecord = {
@@ -563,11 +510,89 @@ export async function executeDeployment(
       return failed;
     }
 
-    filesToUpload = built.files;
-    logs.push(makeLog('success', `Build sukses. Mengunggah ${filesToUpload.length} file hasil kompilasi dari "${built.outDir}/".`));
-  }
+    const token = (req.apiToken || '').trim();
+    if (!token) {
+      logs.push(makeLog('error', `Token API ${req.target} wajib diisi untuk deployment nyata.`));
+      const failed: DeploymentRecord = {
+        id: deployId,
+        projectId: req.projectId,
+        target: req.target,
+        status: 'failed',
+        deploymentUrl: null,
+        externalId: null,
+        projectName: slug,
+        logs,
+        createdAt,
+      };
+      await saveDeploymentRecordAsync(failed);
+      return failed;
+    }
 
-  try {
+    // Build inside isolated sandbox when package.json declares a build script (e.g. Vite/React/TS)
+    let filesToUpload: CollectedProjectFile[] = collectedFiles;
+    if (distribution.hasPackageJson && projectRequiresBuild(distribution.packageJsonContent)) {
+      logs.push(makeLog('info', 'Proyek memerlukan tahap build (scripts.build ditemukan). Menjalankan build di sandbox terisolasi...'));
+      let buildResult: { ok: boolean; output: string; builtDir?: string };
+      if (options?.buildProjectFn) {
+        buildResult = await options.buildProjectFn(req.projectId);
+      } else {
+        await ensureProjectDependenciesInstalled(req.projectId).catch((depErr) => {
+          const msg = scrubSecrets(depErr instanceof Error ? depErr.message : String(depErr), secretList);
+          logs.push(makeLog('warn', `Peringatan pra-build instalasi dependensi: ${msg}`));
+        });
+        const cmdRes = await projectRuntime.runCommandAsync(req.projectId, 'npm run build');
+        buildResult = { ok: cmdRes.ok, output: cmdRes.output };
+      }
+      if (!buildResult.ok) {
+        const errOut = scrubSecrets(buildResult.output || 'Build gagal tanpa output.', secretList).slice(0, 800);
+        logs.push(makeLog('error', `Build proyek di sandbox gagal sebelum unggah: ${errOut}`));
+        const failed: DeploymentRecord = {
+          id: deployId,
+          projectId: req.projectId,
+          target: req.target,
+          status: 'failed',
+          deploymentUrl: null,
+          externalId: null,
+          projectName: slug,
+          logs,
+          createdAt,
+        };
+        await saveDeploymentRecordAsync(failed);
+        return failed;
+      }
+
+      const { workspaceDir } = getWorkspacePaths(req.projectId);
+      const preferredOutDirs = buildResult.builtDir
+        ? [buildResult.builtDir]
+        : architecture.frontendEntry && architecture.frontendEntry.startsWith('client/')
+          ? ['client/dist', 'dist', 'build']
+          : ['dist', 'build', 'client/dist'];
+      const built = collectBuiltOutputFiles(workspaceDir, preferredOutDirs, secretList);
+      if (!built || built.files.length === 0) {
+        logs.push(
+          makeLog(
+            'error',
+            `Build selesai tetapi direktori output (${preferredOutDirs.join(', ')}) kosong atau tidak ditemukan. Deployment dibatalkan agar tidak mengunggah source mentah.`
+          )
+        );
+        const failed: DeploymentRecord = {
+          id: deployId,
+          projectId: req.projectId,
+          target: req.target,
+          status: 'failed',
+          deploymentUrl: null,
+          externalId: null,
+          projectName: slug,
+          logs,
+          createdAt,
+        };
+        await saveDeploymentRecordAsync(failed);
+        return failed;
+      }
+
+      filesToUpload = built.files;
+      logs.push(makeLog('success', `Build sukses. Mengunggah ${filesToUpload.length} file hasil kompilasi dari "${built.outDir}/".`));
+    }
     // 2. VERCEL REAL API (POST /v13/deployments + status polling until READY/ERROR)
     if (req.target === 'vercel') {
       const qs = req.teamId?.trim() ? `?teamId=${encodeURIComponent(req.teamId.trim())}` : '';
@@ -634,18 +659,18 @@ export async function executeDeployment(
         const deadline = Date.now() + pollTimeoutMs;
         while (Date.now() < deadline) {
           await sleep(pollIntervalMs);
-          const pollUrl = `https://api.vercel.com/v13/deployments/${encodeURIComponent(vercelDeployId)}${qs}`;
-          const pollRes = await fetchFn(
-            pollUrl,
-            { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
-            { timeoutMs: 15_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
-          );
-          if (!pollRes.ok) {
-            await pollRes.body?.cancel().catch(() => {});
-            continue;
-          }
-          const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
           try {
+            const pollUrl = `https://api.vercel.com/v13/deployments/${encodeURIComponent(vercelDeployId)}${qs}`;
+            const pollRes = await fetchFn(
+              pollUrl,
+              { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
+              { timeoutMs: 15_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
+            );
+            if (!pollRes.ok) {
+              await pollRes.body?.cancel().catch(() => {});
+              continue;
+            }
+            const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
             const pollJson = JSON.parse(pollText) as { url?: string; readyState?: string; errorMessage?: string };
             if (pollJson.url) {
               deployUrl = pollJson.url.startsWith('http') ? pollJson.url : `https://${pollJson.url}`;
@@ -700,7 +725,7 @@ export async function executeDeployment(
     // 3. NETLIFY REAL API (POST /api/v1/sites/{siteId}/deploys with application/zip + status polling)
     if (req.target === 'netlify') {
       const siteId = (req.siteId || '').trim();
-      if (!siteId || !/^[a-zA-Z0-9._-]+$/.test(siteId)) {
+      if (!siteId || siteId === '.' || siteId === '..' || siteId.includes('..') || !/^[a-zA-Z0-9._-]+$/.test(siteId)) {
         logs.push(makeLog('error', 'Netlify Site ID wajib diisi dengan format valid.'));
         const failed: DeploymentRecord = {
           id: deployId,
@@ -763,17 +788,17 @@ export async function executeDeployment(
         const deadline = Date.now() + pollTimeoutMs;
         while (Date.now() < deadline) {
           await sleep(pollIntervalMs);
-          const pollRes = await fetchFn(
-            `https://api.netlify.com/api/v1/sites/${encodeURIComponent(siteId)}/deploys/${encodeURIComponent(nfDeployId)}`,
-            { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
-            { timeoutMs: 15_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
-          );
-          if (!pollRes.ok) {
-            await pollRes.body?.cancel().catch(() => {});
-            continue;
-          }
-          const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
           try {
+            const pollRes = await fetchFn(
+              `https://api.netlify.com/api/v1/sites/${encodeURIComponent(siteId)}/deploys/${encodeURIComponent(nfDeployId)}`,
+              { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
+              { timeoutMs: 15_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
+            );
+            if (!pollRes.ok) {
+              await pollRes.body?.cancel().catch(() => {});
+              continue;
+            }
+            const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
             const pollJson = JSON.parse(pollText) as { state?: string; ssl_url?: string; deploy_ssl_url?: string; url?: string; error_message?: string };
             deployUrl = pollJson.ssl_url || pollJson.deploy_ssl_url || pollJson.url || deployUrl;
             if (pollJson.state) state = pollJson.state.toLowerCase();
@@ -931,17 +956,17 @@ export async function executeDeployment(
         const deadline = Date.now() + pollTimeoutMs;
         while (Date.now() < deadline) {
           await sleep(pollIntervalMs);
-          const pollRes = await fetchFn(
-            `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/pages/projects/${encodeURIComponent(slug)}/deployments/${encodeURIComponent(cfDeployId)}`,
-            { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
-            { timeoutMs: 15_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
-          );
-          if (!pollRes.ok) {
-            await pollRes.body?.cancel().catch(() => {});
-            continue;
-          }
-          const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
           try {
+            const pollRes = await fetchFn(
+              `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/pages/projects/${encodeURIComponent(slug)}/deployments/${encodeURIComponent(cfDeployId)}`,
+              { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
+              { timeoutMs: 15_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
+            );
+            if (!pollRes.ok) {
+              await pollRes.body?.cancel().catch(() => {});
+              continue;
+            }
+            const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
             const pollJson = JSON.parse(pollText) as {
               result?: { url?: string; latest_stage?: { name?: string; status?: string } };
             };

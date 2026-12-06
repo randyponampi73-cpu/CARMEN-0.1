@@ -1087,3 +1087,28 @@ test('Fase 1 Poin 7: backendRuntimeManager deduplicates in-flight dep installs, 
   }
 });
 
+test('Group 1 regression: getSandboxTmpfsSizeMb honors explicit env override and buildContainerRunArgs passes -e KEY without values', async () => {
+  const { getSandboxTmpfsSizeMb } = await import('./isolation');
+  assert.equal(getSandboxTmpfsSizeMb({ CARMEN_SANDBOX_TMPFS_SIZE_MB: '512' }, true), 512);
+
+  const secretValue = 'super-secret-value-123';
+  const args = buildContainerRunArgs({
+    containerName: 'carmen-sb-env-test-1',
+    projectId: 'prj_env_test',
+    workspaceDir: '/tmp/sandboxes/prj_env_test/workspace',
+    image: 'node:22-alpine',
+    bin: 'node',
+    args: ['-v'],
+    env: { MY_SECRET: secretValue },
+    allowNetwork: false,
+  });
+
+  const envFlagIdx = args.findIndex((arg, idx) => arg === '-e' && args[idx + 1] === 'MY_SECRET');
+  assert.ok(envFlagIdx !== -1, 'Expected -e MY_SECRET without inline secret value');
+  assert.equal(
+    args.some((arg) => arg.includes(secretValue)),
+    false,
+    'Secret value must never appear in container CLI arguments'
+  );
+});
+

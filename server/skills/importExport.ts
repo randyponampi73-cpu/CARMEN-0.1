@@ -166,15 +166,15 @@ export async function exportSkillPackageZip(skill: SkillPackageRecord): Promise<
   zip.file('SKILL.md', scrubSecrets(skill.skillMd));
 
   for (const [relPath, content] of Object.entries(skill.references)) {
-    const clean = normalizeSkillRelativePath(relPath);
+    const clean = normalizeSkillRelativePath(relPath.startsWith('references/') ? relPath : `references/${relPath}`);
     if (clean) zip.file(clean, scrubSecrets(content));
   }
   for (const [relPath, content] of Object.entries(skill.scripts)) {
-    const clean = normalizeSkillRelativePath(relPath);
+    const clean = normalizeSkillRelativePath(relPath.startsWith('scripts/') ? relPath : `scripts/${relPath}`);
     if (clean) zip.file(clean, scrubSecrets(content));
   }
   for (const [relPath, content] of Object.entries(skill.assets)) {
-    const clean = normalizeSkillRelativePath(relPath);
+    const clean = normalizeSkillRelativePath(relPath.startsWith('assets/') ? relPath : `assets/${relPath}`);
     if (clean) zip.file(clean, scrubSecrets(content));
   }
 
@@ -223,6 +223,11 @@ export async function inspectAndImportSkillZip(params: {
       return { ok: false, error: `Arsip ditolak: ${specialCheck.reason}.` };
     }
     const unsafeName = (entry as unknown as { unsafeOriginalName?: string }).unsafeOriginalName;
+    if (entry.dir && entry.name === '/' && !unsafeName) {
+      // JSZip resolves benign `./` folder entries (e.g., from `zip -r pkg.zip .`) into `entry.name === '/'`;
+      // directories are never written to disk, while real `/...` files or dirs like `/etc/` still fail below.
+      continue;
+    }
     const namesToCheck = unsafeName && unsafeName !== entry.name ? [unsafeName, entry.name] : [entry.name];
     for (const candidateName of namesToCheck) {
       if (candidateName.includes('\0') || candidateName.includes('..') || candidateName.includes('\\')) {
@@ -233,10 +238,11 @@ export async function inspectAndImportSkillZip(params: {
       }
     }
     if (!entry.dir) {
-      const normalizedEntry = entry.name.replace(/^\/+/, '');
+      const normalizedEntry = entry.name.replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
       const segments = normalizedEntry.split('/');
       const baseName = segments[segments.length - 1];
       if (
+        !normalizedEntry ||
         segments.includes('__MACOSX') ||
         baseName === '.DS_Store' ||
         baseName === 'Thumbs.db' ||
@@ -244,7 +250,7 @@ export async function inspectAndImportSkillZip(params: {
       ) {
         continue;
       }
-      rawFileEntries.push({ rawName: entry.name, entry });
+      rawFileEntries.push({ rawName: normalizedEntry, entry });
     }
   }
 

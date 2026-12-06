@@ -860,6 +860,24 @@ test('FIND-010: vault decryption supports both ENCRYPTION_SECRET_PREVIOUS and CA
   }
 });
 
+test('Group 1 regression: raw preview URL rejects CRLF/encoded bypass and relative CARMEN_DB_PATH is protected', async () => {
+  const { validateRawPreviewRequestUrl } = await import('./security');
+
+  assert.equal(validateRawPreviewRequestUrl('/preview/p1/%0d%0aSet-Cookie:x').ok, false);
+  assert.equal(validateRawPreviewRequestUrl('/%70review/p1/..%2fsecret').ok, false);
+  assert.equal(validateRawPreviewRequestUrl('/preview/p1/index.html').ok, true);
+
+  const prevDbPath = process.env.CARMEN_DB_PATH;
+  try {
+    process.env.CARMEN_DB_PATH = 'relative-audit-data/carmen.db';
+    const siblingDb = path.resolve(process.cwd(), 'relative-audit-data/other.sqlite');
+    assert.equal(isSensitiveHostResourcePath(siblingDb), true);
+  } finally {
+    if (prevDbPath === undefined) delete process.env.CARMEN_DB_PATH;
+    else process.env.CARMEN_DB_PATH = prevDbPath;
+  }
+});
+
 
 
 

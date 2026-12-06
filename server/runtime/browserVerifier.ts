@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { Browser, BrowserType } from 'playwright-core';
-import { scrubSecrets } from '../security';
+import { normalizeProjectPath, scrubSecrets } from '../security';
 import { backendRuntimeManager } from './backendRuntime';
 import { servePreviewStaticAsset } from './preview';
 import { AsyncSemaphore } from './resourceBudget';
@@ -118,7 +118,17 @@ export function buildIsolatedChromiumEnv(
  * Constructs hardened Chromium flags with OS-level network egress blackholing (proxy to dead
  * loopback port 1, bypassing ONLY 127.0.0.1) and native Chromium sandbox enabled by default (C-01).
  */
-export function buildHardenedChromiumArgs(options?: { disableSandbox?: boolean }): string[] {
+export function buildHardenedChromiumArgs(options?: {
+  disableSandbox?: boolean;
+  allowedLoopbackPort?: number;
+}): string[] {
+  const bypassTarget =
+    typeof options?.allowedLoopbackPort === 'number' &&
+    Number.isInteger(options.allowedLoopbackPort) &&
+    options.allowedLoopbackPort >= 1 &&
+    options.allowedLoopbackPort <= 65535
+      ? `127.0.0.1:${options.allowedLoopbackPort}`
+      : '127.0.0.1';
   const args = [
     '--disable-dev-shm-usage',
     '--disable-gpu',
@@ -133,7 +143,7 @@ export function buildHardenedChromiumArgs(options?: { disableSandbox?: boolean }
     // Belt-and-suspenders OS-level egress restriction backing Playwright's context.route():
     // any non-loopback connection attempt from Chromium fails closed at dead loopback port 1.
     '--proxy-server=http://127.0.0.1:1',
-    '--proxy-bypass-list=127.0.0.1',
+    `--proxy-bypass-list=${bypassTarget}`,
   ];
   if (options?.disableSandbox) {
     args.unshift('--no-sandbox');
@@ -430,7 +440,7 @@ async function startEphemeralPreviewServer(
         const apiRest = subPath.slice(4);
         const backendStatus = backendRuntimeManager.getStatus(projectId);
         const backendSocket = backendRuntimeManager.getRunningSocketPath(projectId);
-        if (backendStatus.status === 'running' && (backendSocket || backendStatus.port)) {
+        if (backendStatus.status === 'running' && backendSocket) {
           await proxyBackendApiRequestWithLimits({
             req,
             res,
@@ -466,7 +476,22 @@ async function startEphemeralPreviewServer(
         return;
       }
 
-      const cleanedSub = subPath || 'index.html';
+      let decodedSubPath = subPath;
+      if (decodedSubPath) {
+        try {
+          decodedSubPath = decodeURIComponent(decodedSubPath);
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Path pratinjau tidak valid.');
+          return;
+        }
+      }
+      const cleanedSub = decodedSubPath ? normalizeProjectPath(decodedSubPath) : 'index.html';
+      if (!cleanedSub) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Path pratinjau tidak valid.');
+        return;
+      }
       const served = await servePreviewStaticAsset({
         projectId,
         cleanedSub,
@@ -492,8 +517,12 @@ async function startEphemeralPreviewServer(
       });
       res.end(body);
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end(scrubSecrets(err instanceof Error ? err.message : 'Preview verification error', activeSecrets));
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(scrubSecrets(err instanceof Error ? err.message : 'Preview verification error', activeSecrets));
+      } else if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 
@@ -672,6 +701,13 @@ export async function verifyProjectInBrowserAsync(
     const ephemeral = await startEphemeralPreviewServer(projectId, activeSecrets);
     server = ephemeral.server;
     const { origin, previewBasePath } = ephemeral;
+    const parsedOrigin = new URL(origin);
+    const parsedPort = Number(parsedOrigin.port);
+    const allowedLoopbackPort =
+      Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
+        ? parsedPort
+        : undefined;
+    const launchTimeoutMs = Math.min(15_000, timeoutMs);
 
     isolatedProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-browser-'));
     const isolatedEnv = buildIsolatedChromiumEnv(isolatedProfileDir);
@@ -684,8 +720,9 @@ export async function verifyProjectInBrowserAsync(
         browser = await playwrightChromium.launch({
           executablePath,
           headless: true,
+          timeout: launchTimeoutMs,
           env: isolatedEnv,
-          args: buildHardenedChromiumArgs({ disableSandbox: true }),
+          args: buildHardenedChromiumArgs({ disableSandbox: true, allowedLoopbackPort }),
         });
       } else {
         try {
@@ -693,8 +730,9 @@ export async function verifyProjectInBrowserAsync(
           browser = await playwrightChromium.launch({
             executablePath,
             headless: true,
+            timeout: launchTimeoutMs,
             env: isolatedEnv,
-            args: buildHardenedChromiumArgs({ disableSandbox: false }),
+            args: buildHardenedChromiumArgs({ disableSandbox: false, allowedLoopbackPort }),
           });
         } catch (sandboxErr) {
           if (requireSandbox || !isChromiumSandboxUnsupportedError(sandboxErr)) {
@@ -704,8 +742,9 @@ export async function verifyProjectInBrowserAsync(
           browser = await playwrightChromium.launch({
             executablePath,
             headless: true,
+            timeout: launchTimeoutMs,
             env: isolatedEnv,
-            args: buildHardenedChromiumArgs({ disableSandbox: true }),
+            args: buildHardenedChromiumArgs({ disableSandbox: true, allowedLoopbackPort }),
           });
         }
       }
@@ -742,6 +781,10 @@ export async function verifyProjectInBrowserAsync(
       };
     }
 
+    if (options.signal?.aborted) {
+      throw new Error('Verifikasi browser dibatalkan.');
+    }
+
     const context = await browser.newContext({
       viewport: { width: 1280, height: 800 },
       ignoreHTTPSErrors: false,
@@ -770,6 +813,20 @@ export async function verifyProjectInBrowserAsync(
       }
       await route.abort('blockedbyclient');
     });
+
+    if (typeof context.routeWebSocket === 'function') {
+      await context.routeWebSocket(
+        (wsUrl) =>
+          !((wsUrl.protocol === 'ws:' || wsUrl.protocol === 'wss:') && wsUrl.host === parsedOrigin.host),
+        async (ws) => {
+          const wsUrl = ws.url();
+          if (blockedExternalRequests.length < MAX_COLLECTED_ITEMS) {
+            blockedExternalRequests.push(scrubSecrets(wsUrl.slice(0, 240), activeSecrets));
+          }
+          await ws.close({ code: 1008, reason: 'Blocked by browser isolation' });
+        }
+      );
+    }
 
     const page = await context.newPage();
     page.setDefaultTimeout(timeoutMs);

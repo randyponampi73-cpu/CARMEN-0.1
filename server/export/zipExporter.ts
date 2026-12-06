@@ -93,8 +93,11 @@ export async function collectProjectFilesForDistribution(
     const scrubbed = scrubSecrets(file.content, activeUserSecrets);
     const buf = Buffer.from(scrubbed, 'utf8');
     if (buf.byteLength > MAX_EXPORT_FILE_BYTES) continue;
-    if (collected.length >= MAX_EXPORT_FILE_COUNT || totalExportBytes + buf.byteLength > MAX_EXPORT_TOTAL_BYTES) {
+    if (collected.length >= MAX_EXPORT_FILE_COUNT) {
       break;
+    }
+    if (totalExportBytes + buf.byteLength > MAX_EXPORT_TOTAL_BYTES) {
+      continue;
     }
     totalExportBytes += buf.byteLength;
     if (norm === 'package.json') {
@@ -117,7 +120,8 @@ export async function collectProjectFilesForDistribution(
     try {
       const wsStat = fs.lstatSync(workspaceDir);
       if (wsStat.isDirectory() && !wsStat.isSymbolicLink()) {
-        const walkDisk = (dir: string, relPrefix: string) => {
+        const walkDisk = (dir: string, relPrefix: string, depth = 0) => {
+          if (depth > 16) return;
           let entries: fs.Dirent[];
           try {
             entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -137,7 +141,7 @@ export async function collectProjectFilesForDistribution(
             const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
             const full = path.join(dir, ent.name);
             if (ent.isDirectory()) {
-              walkDisk(full, rel);
+              walkDisk(full, rel, depth + 1);
               continue;
             }
             if (!ent.isFile()) continue;
@@ -149,9 +153,8 @@ export async function collectProjectFilesForDistribution(
             try {
               const stat = fs.statSync(tenantCheck.resolvedPath);
               if (!stat.isFile() || stat.size > MAX_EXPORT_FILE_BYTES) continue;
-              if (collected.length >= MAX_EXPORT_FILE_COUNT || totalExportBytes + stat.size > MAX_EXPORT_TOTAL_BYTES) {
-                continue;
-              }
+              if (collected.length >= MAX_EXPORT_FILE_COUNT) break;
+              if (totalExportBytes + stat.size > MAX_EXPORT_TOTAL_BYTES) continue;
               const buf = fs.readFileSync(tenantCheck.resolvedPath);
               totalExportBytes += buf.byteLength;
               addedPaths.add(norm);

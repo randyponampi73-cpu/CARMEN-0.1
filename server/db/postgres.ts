@@ -213,6 +213,12 @@ const BLOCKED_ALTER_DROP_OBJECTS = new Set([
   'TABLESPACE',
   'SUBSCRIPTION',
   'PUBLICATION',
+  'TRIGGER',
+  'EVENT',
+  'RULE',
+  'LANGUAGE',
+  'OPERATOR',
+  'AGGREGATE',
 ]);
 
 const BLOCKED_SYSTEM_FUNCTIONS = new Set([
@@ -359,6 +365,19 @@ export function validateTenantQuerySql(
     return null;
   };
 
+  const SUBQUERY_START_KEYWORDS = new Set(['SELECT', 'VALUES', 'WITH', 'TABLE']);
+
+  const checkTableExprAt = (pos: number): { safe: false; tenantSchema: string; reason: string } | null => {
+    let p = pos;
+    while (tokens[p]?.type === 'symbol' && tokens[p]?.value === '(') {
+      p += 1;
+    }
+    if (tokens[p]?.type === 'word' && SUBQUERY_START_KEYWORDS.has(tokens[p].upper)) {
+      return null;
+    }
+    return checkTargetAt(p);
+  };
+
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
 
@@ -413,7 +432,18 @@ export function validateTenantQuerySql(
       if (tokens[j]?.type === 'word' && tokens[j].upper === 'OR' && tokens[j + 1]?.type === 'word' && tokens[j + 1].upper === 'REPLACE') {
         j += 2;
       }
-      if (tokens[j]?.type === 'word' && (tokens[j].upper === 'TEMP' || tokens[j].upper === 'TEMPORARY' || tokens[j].upper === 'UNLOGGED' || tokens[j].upper === 'UNIQUE')) {
+      while (
+        tokens[j]?.type === 'word' &&
+        (tokens[j].upper === 'TEMP' ||
+          tokens[j].upper === 'TEMPORARY' ||
+          tokens[j].upper === 'UNLOGGED' ||
+          tokens[j].upper === 'UNIQUE' ||
+          tokens[j].upper === 'CONSTRAINT' ||
+          tokens[j].upper === 'TRUSTED' ||
+          tokens[j].upper === 'PROCEDURAL' ||
+          tokens[j].upper === 'GLOBAL' ||
+          tokens[j].upper === 'LOCAL')
+      ) {
         j += 1;
       }
       const obj = tokens[j];
@@ -447,7 +477,13 @@ export function validateTenantQuerySql(
 
     if (tok.type === 'word' && (tok.upper === 'ALTER' || tok.upper === 'DROP')) {
       const obj = tokens[i + 1];
-      if (obj?.type === 'word' && BLOCKED_ALTER_DROP_OBJECTS.has(obj.upper)) {
+      const obj2 = tokens[i + 2];
+      if (
+        obj?.type === 'word' &&
+        (BLOCKED_ALTER_DROP_OBJECTS.has(obj.upper) ||
+          (obj.upper === 'EVENT' && obj2?.type === 'word' && obj2.upper === 'TRIGGER') ||
+          (obj.upper === 'PROCEDURAL' && obj2?.type === 'word' && obj2.upper === 'LANGUAGE'))
+      ) {
         return {
           safe: false,
           tenantSchema,
@@ -515,21 +551,33 @@ export function validateTenantQuerySql(
           p += 1;
         }
       } else {
-        const targetErr = checkTargetAt(idx);
+        const targetErr =
+          tok.upper === 'FROM' || tok.upper === 'JOIN' || tok.upper === 'USING'
+            ? checkTableExprAt(idx)
+            : checkTargetAt(idx);
         if (targetErr) return targetErr;
       }
 
-      // Also inspect comma-separated tables in FROM/USING clause (e.g., `FROM (SELECT 1) a, users b`) at paren depth 0
+      // Also inspect comma-separated tables in FROM/USING clause (e.g., `FROM (SELECT 1) a, users b` or `FROM (items, users)`)
       if (tok.upper === 'FROM' || tok.upper === 'USING') {
-        let depth = 0;
-        // Start scanning AT `idx` (not `idx + 1`) so an opening `(` on a subquery increments depth properly!
+        const parenKindStack: Array<'table_expr' | 'other'> = [];
+        let expectTableExprOnOpenParen = true;
         let scan = idx;
         while (scan < tokens.length) {
           const st = tokens[scan];
-          if (st.type === 'symbol' && st.value === '(') depth += 1;
-          else if (st.type === 'symbol' && st.value === ')') {
+          const depth = parenKindStack.length;
+          if (st.type === 'symbol' && st.value === '(') {
+            const nextTok = tokens[scan + 1];
+            const isSubquery = nextTok?.type === 'word' && SUBQUERY_START_KEYWORDS.has(nextTok.upper);
+            const kind: 'table_expr' | 'other' =
+              expectTableExprOnOpenParen && !isSubquery ? 'table_expr' : 'other';
+            parenKindStack.push(kind);
+            // Inside a table_expr paren, another leading `(` can still wrap a table_expr
+            expectTableExprOnOpenParen = kind === 'table_expr';
+          } else if (st.type === 'symbol' && st.value === ')') {
             if (depth === 0) break;
-            depth -= 1;
+            parenKindStack.pop();
+            expectTableExprOnOpenParen = false;
           } else if (depth === 0 && st.type === 'symbol' && st.value === ';') {
             break;
           } else if (
@@ -547,13 +595,22 @@ export function validateTenantQuerySql(
               st.upper === 'RETURNING')
           ) {
             break;
-          } else if (depth === 0 && st.type === 'symbol' && st.value === ',') {
+          } else if (
+            st.type === 'symbol' &&
+            st.value === ',' &&
+            (depth === 0 || parenKindStack[depth - 1] === 'table_expr')
+          ) {
             let nextTargetPos = scan + 1;
             while (tokens[nextTargetPos]?.type === 'word' && (tokens[nextTargetPos].upper === 'ONLY' || tokens[nextTargetPos].upper === 'LATERAL')) {
               nextTargetPos += 1;
             }
-            const commaErr = checkTargetAt(nextTargetPos);
+            const commaErr = checkTableExprAt(nextTargetPos);
             if (commaErr) return commaErr;
+            expectTableExprOnOpenParen = true;
+          } else if (st.type === 'word' && st.upper === 'JOIN') {
+            expectTableExprOnOpenParen = true;
+          } else {
+            expectTableExprOnOpenParen = false;
           }
           scan += 1;
         }

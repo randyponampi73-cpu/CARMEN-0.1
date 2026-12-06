@@ -508,6 +508,13 @@ const PROTECTED_RUNTIME_ENV_EXACT = new Set([
   'NODE_ENV',
   'CI',
   'NO_COLOR',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'CURL_CA_BUNDLE',
 ]);
 
 const PROTECTED_RUNTIME_ENV_PREFIXES = [
@@ -560,11 +567,12 @@ export function buildSanitizedChildEnvFromRows(
   if (isMasterKeyConfigured()) {
     for (const row of rows) {
       try {
-        if (isProtectedRuntimeEnvKey(row.key)) {
+        const key = String(row.key || '').trim();
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || isProtectedRuntimeEnvKey(key)) {
           continue;
         }
         const val = decryptSecret(row.encrypted_value);
-        env[row.key] = val;
+        env[key] = val;
         secretValues.push(val);
       } catch {
         // Skip undecryptable env vars
@@ -747,8 +755,16 @@ export function validateParsedCommand(tokens: string[]): { allowed: boolean; bin
       };
     }
     for (const arg of args.slice(1)) {
+      const lower = arg.toLowerCase();
       const flagName = normalizeFlagName(arg);
-      if (DISALLOWED_NPM_FLAGS.has(flagName) || hasDisallowedPackageSource(arg)) {
+      if (
+        DISALLOWED_NPM_FLAGS.has(flagName) ||
+        flagName === '--config' ||
+        flagName === '-c' ||
+        lower === '--ignore-scripts=false' ||
+        lower === '--no-ignore-scripts' ||
+        hasDisallowedPackageSource(arg)
+      ) {
         return {
           allowed: false,
           reason: `Argumen bun "${arg}" ditolak oleh kebijakan keamanan sandbox.`,
@@ -1523,7 +1539,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
           egressProxy = await startRegistryEgressProxy(
             isContainerSandbox
               ? {
-                  bindHost: resolveContainerEgressBindHost(),
+                  bindHost: resolveContainerEgressBindHost(isolationDriver),
                   advertisedHost: 'host.docker.internal',
                   requireProxyAuth: true,
                 }
@@ -1532,6 +1548,12 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
         } catch (proxyErr) {
           activeProjectCommands.delete(projectId);
           throw proxyErr;
+        }
+        try {
+          const proxyPassword = new URL(egressProxy.url).password;
+          if (proxyPassword) secretValues.push(proxyPassword);
+        } catch {
+          // ignore malformed proxy URL
         }
         effectiveEnv.HTTP_PROXY = egressProxy.url;
         effectiveEnv.HTTPS_PROXY = egressProxy.url;

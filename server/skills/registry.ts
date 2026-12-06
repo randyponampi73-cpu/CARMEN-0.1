@@ -34,6 +34,14 @@ export const BUILTIN_SKILLS_ROOT = getBuiltinSkillsRoot();
 const CATEGORY_SET = new Set<string>(SKILL_CATEGORIES);
 const PERM_SET = new Set<string>(ALLOWED_SKILL_PERMISSIONS);
 
+export class SkillApprovalRequiredError extends Error {
+  readonly code = 'SKILL_APPROVAL_REQUIRED' as const;
+  constructor(message: string) {
+    super(message);
+    this.name = 'SkillApprovalRequiredError';
+  }
+}
+
 export interface ScannedBuiltinSkill {
   category: SkillCategory;
   slug: string;
@@ -110,9 +118,22 @@ function readSubtreeFiles(
   const files: Record<string, string> = {};
   const errors: string[] = [];
   const subPath = path.join(baseDir, subDirName);
-  if (!fs.existsSync(subPath)) return { files, errors };
+  let subStat: fs.Stats;
+  try {
+    subStat = fs.lstatSync(subPath);
+  } catch {
+    return { files, errors };
+  }
+  if (subStat.isSymbolicLink() || !subStat.isDirectory()) {
+    errors.push(`Direktori ${subDirName}/ tidak valid atau berupa symlink pada paket skill.`);
+    return { files, errors };
+  }
 
-  const walk = (dir: string, prefix: string) => {
+  const walk = (dir: string, prefix: string, depth: number) => {
+    if (depth > 4) {
+      errors.push(`Kedalaman direktori ${subDirName}/ melebihi batas aman.`);
+      return;
+    }
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const ent of entries) {
       const full = path.join(dir, ent.name);
@@ -122,7 +143,7 @@ function readSubtreeFiles(
         continue;
       }
       if (ent.isDirectory()) {
-        walk(full, rel);
+        walk(full, rel, depth + 1);
         continue;
       }
       const allowed = isAllowedSkillPackageFile(rel);
@@ -130,7 +151,11 @@ function readSubtreeFiles(
         errors.push(allowed.reason || `File tidak diizinkan: ${rel}`);
         continue;
       }
-      const stat = fs.statSync(full);
+      const stat = fs.lstatSync(full);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        errors.push(`Entri tidak valid atau symlink pada paket skill: ${rel}`);
+        continue;
+      }
       if (stat.size > MAX_SKILL_FILE_BYTES) {
         errors.push(`File ${rel} melebihi batas ukuran.`);
         continue;
@@ -139,7 +164,7 @@ function readSubtreeFiles(
     }
   };
 
-  walk(subPath, subDirName);
+  walk(subPath, subDirName, 1);
   return { files, errors };
 }
 
@@ -175,11 +200,30 @@ export function scanBuiltinSkillPackages(rootDir = getBuiltinSkillsRoot()): Buil
       const folderName = ent.name;
       const skillDir = path.join(catDir, folderName);
       const skillMdPath = path.join(skillDir, 'SKILL.md');
-      if (!fs.existsSync(skillMdPath)) {
+      let skillMdStat: fs.Stats;
+      try {
+        skillMdStat = fs.lstatSync(skillMdPath);
+      } catch {
         failures.push({
           slug: folderName,
           path: skillDir,
           error: 'SKILL.md tidak ditemukan di dalam direktori skill.',
+        });
+        continue;
+      }
+      if (skillMdStat.isSymbolicLink() || !skillMdStat.isFile()) {
+        failures.push({
+          slug: folderName,
+          path: skillMdPath,
+          error: 'SKILL.md tidak boleh berupa symlink atau non-file.',
+        });
+        continue;
+      }
+      if (skillMdStat.size > MAX_SKILL_FILE_BYTES) {
+        failures.push({
+          slug: folderName,
+          path: skillMdPath,
+          error: `SKILL.md melebihi batas ukuran ${MAX_SKILL_FILE_BYTES} byte.`,
         });
         continue;
       }
@@ -663,7 +707,7 @@ export async function setUserSkillEnabled(
   const pkg = await getSkillPackage(skillId, { userId });
   if (!pkg) return null;
   if (enabled && pkg.trustLevel !== 'BUILTIN' && pkg.trustLevel !== 'APPROVED' && pkg.trustLevel !== 'VERIFIED') {
-    throw new Error(
+    throw new SkillApprovalRequiredError(
       `Skill berstatus ${pkg.trustLevel} tidak dapat diaktifkan sebelum disetujui melalui alur persetujuan (approve).`
     );
   }
@@ -711,7 +755,7 @@ export async function setProjectSkillConfig(
 
   const isTrusted = pkg.trustLevel === 'BUILTIN' || pkg.trustLevel === 'APPROVED' || pkg.trustLevel === 'VERIFIED';
   if ((patch.enabled === true || patch.approvedPermissions !== undefined) && !isTrusted) {
-    throw new Error(
+    throw new SkillApprovalRequiredError(
       `Skill berstatus ${pkg.trustLevel} tidak dapat diaktifkan atau diberi izin pada proyek sebelum disetujui.`
     );
   }
@@ -788,33 +832,63 @@ export async function approveSkillPermissions(params: {
     if (!check.valid) {
       return { ok: false, error: `Validasi paket skill gagal: ${check.errors.join('; ')}` };
     }
-    await asyncDb.run(
-      `UPDATE skills SET trust_level = 'APPROVED', enabled = ?, updated_at = datetime('now') WHERE id = ? AND owner_user_id = ?`,
-      true,
-      pkg.id,
-      userId
-    );
   }
 
-  await asyncDb.run(
-    `INSERT INTO user_skill_preferences (user_id, skill_id, enabled, approved_permissions_json, updated_at)
-     VALUES (?, ?, ?, ?, datetime('now'))
-     ON CONFLICT(user_id, skill_id) DO UPDATE SET
-       enabled = ?,
-       approved_permissions_json = excluded.approved_permissions_json,
-       updated_at = datetime('now')`,
-    userId,
-    pkg.id,
-    true,
-    JSON.stringify(normalizedPerms),
-    true
-  );
+  const txResult = await asyncDb.transaction(async (tx) => {
+    if (pkg.ownerUserId === userId && promoteTrust && (pkg.trustLevel === 'DRAFT' || pkg.trustLevel === 'UNTRUSTED')) {
+      await tx.run(
+        `UPDATE skills SET trust_level = 'APPROVED', enabled = ?, updated_at = datetime('now') WHERE id = ? AND owner_user_id = ?`,
+        true,
+        pkg.id,
+        userId
+      );
+    }
 
-  if (projectId) {
-    await setProjectSkillConfig(projectId, pkg.id, userId, {
-      enabled: true,
-      approvedPermissions: normalizedPerms,
-    });
+    await tx.run(
+      `INSERT INTO user_skill_preferences (user_id, skill_id, enabled, approved_permissions_json, updated_at)
+       VALUES (?, ?, ?, ?, datetime('now'))
+       ON CONFLICT(user_id, skill_id) DO UPDATE SET
+         enabled = ?,
+         approved_permissions_json = excluded.approved_permissions_json,
+         updated_at = datetime('now')`,
+      userId,
+      pkg.id,
+      true,
+      JSON.stringify(normalizedPerms),
+      true
+    );
+
+    if (projectId) {
+      const ownedProject = await tx.get<{ id: string }>(
+        'SELECT id FROM projects WHERE id = ? AND user_id = ?',
+        projectId,
+        userId
+      );
+      if (!ownedProject) {
+        return { ok: false as const, error: 'Proyek tidak ditemukan atau tidak dimiliki pengguna.' };
+      }
+      await tx.run(
+        `INSERT INTO project_skill_configs (
+           project_id, skill_id, enabled, approved_permissions_json, approved_by_user_id, approved_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+         ON CONFLICT(project_id, skill_id) DO UPDATE SET
+           enabled = excluded.enabled,
+           approved_permissions_json = excluded.approved_permissions_json,
+           approved_by_user_id = excluded.approved_by_user_id,
+           approved_at = datetime('now'),
+           updated_at = datetime('now')`,
+        projectId,
+        pkg.id,
+        true,
+        JSON.stringify(normalizedPerms),
+        userId
+      );
+    }
+    return { ok: true as const };
+  });
+
+  if (!txResult.ok) {
+    return txResult;
   }
 
   const updated = await getSkillPackage(pkg.id, { userId, projectId });
@@ -857,6 +931,22 @@ export async function listSkillVersions(
   }));
 }
 
+function canonicalizeSkillBucket(
+  rawMap: Record<string, string> | undefined,
+  prefix: 'references/' | 'scripts/' | 'assets/'
+): Record<string, string> {
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawMap)) {
+    if (typeof v !== 'string') continue;
+    const norm = normalizeSkillRelativePath(k.startsWith(prefix) ? k : `${prefix}${k}`);
+    if (norm && norm.startsWith(prefix)) {
+      out[norm] = v;
+    }
+  }
+  return out;
+}
+
 export async function saveUserSkillPackage(params: {
   userId: string;
   skillId?: string;
@@ -869,19 +959,19 @@ export async function saveUserSkillPackage(params: {
   enabled: boolean;
   changelog?: string;
 }): Promise<{ ok: boolean; error?: string; skill?: SkillPackageRecord }> {
-  const references = params.references || {};
-  const scripts = params.scripts || {};
-  const assets = params.assets || {};
-
   const validation = validateSkillPackage({
     skillMd: params.skillMd,
-    references,
-    scripts,
-    assets,
+    references: params.references || {},
+    scripts: params.scripts || {},
+    assets: params.assets || {},
   });
   if (!validation.valid || !validation.parsed) {
     return { ok: false, error: validation.errors.join('; ') };
   }
+
+  const references = canonicalizeSkillBucket(params.references, 'references/');
+  const scripts = canonicalizeSkillBucket(params.scripts, 'scripts/');
+  const assets = canonicalizeSkillBucket(params.assets, 'assets/');
 
   const parsed = validation.parsed;
   if (params.source !== 'builtin' && parsed.manifest.provenance?.origin === 'carmen-builtin') {
@@ -916,6 +1006,21 @@ export async function saveUserSkillPackage(params: {
     }
     if (existing.scope_key === 'system' || existing.owner_user_id !== params.userId) {
       return { ok: false, error: 'Skill bawaan atau milik pengguna lain tidak dapat dimodifikasi.' };
+    }
+    if (existing.trust_level === 'REVOKED') {
+      return { ok: false, error: 'Skill berstatus REVOKED tidak dapat diperbarui.' };
+    }
+    const slugCollision = await asyncDb.get<{ id: string }>(
+      'SELECT id FROM skills WHERE scope_key = ? AND slug = ? AND id != ?',
+      params.userId,
+      parsed.name,
+      existing.id
+    );
+    if (slugCollision) {
+      return {
+        ok: false,
+        error: `Kamu sudah memiliki skill bernama "${parsed.name}". Gunakan nama lain agar tidak bentrok.`,
+      };
     }
 
     // Security: if an APPROVED skill has ANY content modification (SKILL.md instructions, references,

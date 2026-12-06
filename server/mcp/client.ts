@@ -1,10 +1,11 @@
 import fs from 'node:fs';
-import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import {
   readResponseTextWithLimit,
   safeOutboundFetch,
   scrubSecrets,
   validateCustomBaseUrl,
+  validateTenantWorkspacePath,
   type DnsLookupFn,
   type PinnedTransportFn,
 } from '../security';
@@ -141,6 +142,10 @@ function extractMcpToolCallContent(result: unknown): string {
   return JSON.stringify(result);
 }
 
+function isPlainRpcObject(val: unknown): val is McpJsonRpcResponse {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
 export function parseRpcFromHttpBody(bodyText: string, contentType: string, expectedId?: number): McpJsonRpcResponse {
   if (contentType.includes('text/event-stream')) {
     const blocks = bodyText.split(/\r?\n\r?\n/);
@@ -155,7 +160,10 @@ export function parseRpcFromHttpBody(bodyText: string, contentType: string, expe
       const payload = dataParts.join('\n').trim();
       if (!payload || payload === '[DONE]') continue;
       try {
-        parsedEvents.push(JSON.parse(payload) as McpJsonRpcResponse);
+        const parsed = JSON.parse(payload);
+        if (isPlainRpcObject(parsed)) {
+          parsedEvents.push(parsed);
+        }
       } catch {
         // Skip non-JSON SSE keepalive/comment frames
       }
@@ -163,6 +171,9 @@ export function parseRpcFromHttpBody(bodyText: string, contentType: string, expe
     if (expectedId !== undefined) {
       const exact = parsedEvents.find((evt) => evt.id === expectedId);
       if (exact) return exact;
+      if (parsedEvents.some((evt) => evt.id !== undefined && evt.id !== null && evt.id !== expectedId)) {
+        throw new Error('Respons SSE MCP mengembalikan ID JSON-RPC tidak cocok.');
+      }
     }
     for (let i = parsedEvents.length - 1; i >= 0; i -= 1) {
       const evt = parsedEvents[i];
@@ -172,7 +183,19 @@ export function parseRpcFromHttpBody(bodyText: string, contentType: string, expe
     }
     throw new Error('Respons SSE MCP tidak memuat payload JSON-RPC yang valid.');
   }
-  return JSON.parse(bodyText) as McpJsonRpcResponse;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    throw new Error('Respons JSON MCP tidak valid.');
+  }
+  if (!isPlainRpcObject(parsed)) {
+    throw new Error('Respons JSON-RPC MCP harus berupa objek.');
+  }
+  if (expectedId !== undefined && parsed.id !== undefined && parsed.id !== null && parsed.id !== expectedId) {
+    throw new Error('Respons MCP mengembalikan ID JSON-RPC tidak cocok.');
+  }
+  return parsed;
 }
 
 /**
@@ -188,6 +211,7 @@ export class HttpMcpClient implements McpClientSession {
   private readonly deps: McpHttpTransportDeps;
   private rpcId = 1;
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(params: {
     serverName: string;
@@ -296,17 +320,24 @@ export class HttpMcpClient implements McpClientSession {
 
   private async ensureInitialized(signal?: AbortSignal): Promise<void> {
     if (this.initialized) return;
-    await this.rpc(
-      'initialize',
-      {
-        protocolVersion: '2024-11-05',
-        capabilities: {},
-        clientInfo: { name: 'carmen-mcp-client', version: '1.0.0' },
-      },
-      signal
-    );
-    await this.sendNotificationBestEffort('notifications/initialized', signal);
-    this.initialized = true;
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        await this.rpc(
+          'initialize',
+          {
+            protocolVersion: '2024-11-05',
+            capabilities: {},
+            clientInfo: { name: 'carmen-mcp-client', version: '1.0.0' },
+          },
+          signal
+        );
+        await this.sendNotificationBestEffort('notifications/initialized', signal);
+        this.initialized = true;
+      })().finally(() => {
+        this.initPromise = null;
+      });
+    }
+    await this.initPromise;
   }
 
   async listTools(signal?: AbortSignal): Promise<McpDiscoveredTool[]> {
@@ -323,6 +354,7 @@ export class HttpMcpClient implements McpClientSession {
 
   async close(): Promise<void> {
     this.initialized = false;
+    this.initPromise = null;
     this.sessionId = null;
   }
 }
@@ -346,7 +378,9 @@ export class StdioSandboxMcpClient implements McpClientSession {
   private handle: IsolatedSpawnHandle | null = null;
   private rpcId = 1;
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
   private stdoutBuffer = '';
+  private stdoutDecoder = new StringDecoder('utf8');
   private readonly pending = new Map<
     number,
     { resolve: (val: unknown) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
@@ -430,7 +464,7 @@ export class StdioSandboxMcpClient implements McpClientSession {
     });
 
     handle.child.stdout?.on('data', (chunk: Buffer) => {
-      this.stdoutBuffer += chunk.toString('utf8');
+      this.stdoutBuffer += this.stdoutDecoder.write(chunk);
       if (this.stdoutBuffer.length > MAX_MCP_OUTPUT_BYTES * 8) {
         this.rejectAll(new Error(`Output stdout server MCP "${this.serverName}" melebihi batas aman.`));
         void this.close();
@@ -466,13 +500,19 @@ export class StdioSandboxMcpClient implements McpClientSession {
     });
 
     handle.child.once('error', (err) => {
+      this.handle = null;
+      this.initialized = false;
+      this.initPromise = null;
+      this.stdoutDecoder = new StringDecoder('utf8');
       this.rejectAll(new Error(scrubSecrets(`Gagal menjalankan server MCP stdio: ${err.message}`, this.activeSecrets)));
     });
 
     handle.child.once('close', (code) => {
       this.handle = null;
       this.initialized = false;
+      this.initPromise = null;
       this.stdoutBuffer = '';
+      this.stdoutDecoder = new StringDecoder('utf8');
       this.rejectAll(new Error(`Proses sandbox MCP "${this.serverName}" berhenti (exit=${String(code ?? 'null')}).`));
     });
   }
@@ -538,25 +578,32 @@ export class StdioSandboxMcpClient implements McpClientSession {
 
   private async ensureInitialized(signal?: AbortSignal): Promise<void> {
     if (this.initialized) return;
-    await this.rpc(
-      'initialize',
-      {
-        protocolVersion: '2024-11-05',
-        capabilities: {},
-        clientInfo: { name: 'carmen-mcp-sandbox-client', version: '1.0.0' },
-      },
-      signal
-    );
-    // MCP spec: send notifications/initialized after successful initialize handshake
-    const handle = this.handle;
-    if (handle?.child.stdin && !handle.child.stdin.destroyed) {
-      try {
-        handle.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
-      } catch {
-        // Best-effort notification
-      }
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        await this.rpc(
+          'initialize',
+          {
+            protocolVersion: '2024-11-05',
+            capabilities: {},
+            clientInfo: { name: 'carmen-mcp-sandbox-client', version: '1.0.0' },
+          },
+          signal
+        );
+        // MCP spec: send notifications/initialized after successful initialize handshake
+        const handle = this.handle;
+        if (handle?.child.stdin && !handle.child.stdin.destroyed) {
+          try {
+            handle.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
+          } catch {
+            // Best-effort notification
+          }
+        }
+        this.initialized = true;
+      })().finally(() => {
+        this.initPromise = null;
+      });
     }
-    this.initialized = true;
+    await this.initPromise;
   }
 
   async listTools(signal?: AbortSignal): Promise<McpDiscoveredTool[]> {
@@ -575,7 +622,9 @@ export class StdioSandboxMcpClient implements McpClientSession {
     const h = this.handle;
     this.handle = null;
     this.initialized = false;
+    this.initPromise = null;
     this.stdoutBuffer = '';
+    this.stdoutDecoder = new StringDecoder('utf8');
     this.rejectAll(new Error('Koneksi MCP ditutup.'));
     if (h) {
       try {
@@ -593,8 +642,6 @@ export class StdioSandboxMcpClient implements McpClientSession {
 }
 
 export function resolveSafeStdioScriptPath(workspaceDir: string, scriptRel: string): string | null {
-  const resolved = path.resolve(workspaceDir, scriptRel);
-  const realWorkspace = fs.existsSync(workspaceDir) ? fs.realpathSync(workspaceDir) : path.resolve(workspaceDir);
-  if (!resolved.startsWith(realWorkspace + path.sep)) return null;
-  return resolved;
+  const check = validateTenantWorkspacePath(workspaceDir, scriptRel);
+  return check.valid && check.resolvedPath ? check.resolvedPath : null;
 }

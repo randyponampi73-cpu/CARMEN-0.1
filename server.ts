@@ -198,6 +198,7 @@ import {
   setProjectSkillConfig,
   setUserSkillEnabled,
   SKILL_CATEGORIES,
+  SkillApprovalRequiredError,
   syncBuiltinSkillsAsync,
   validateSkillPackage,
   type SkillCategory,
@@ -5143,10 +5144,13 @@ app.post('/api/skills/:id/toggle', requireAuth, asyncHandler(async (req: AuthedR
     }
     return res.json({ skill: updated });
   } catch (err) {
-    return res.status(403).json({
-      error: err instanceof Error ? err.message : 'Skill belum disetujui untuk diaktifkan.',
-      code: 'SKILL_APPROVAL_REQUIRED',
-    });
+    if (err instanceof SkillApprovalRequiredError) {
+      return res.status(403).json({
+        error: err.message,
+        code: 'SKILL_APPROVAL_REQUIRED',
+      });
+    }
+    throw err;
   }
 }));
 
@@ -5161,14 +5165,24 @@ app.post('/api/projects/:id/skills/:skillId/toggle', requireAuth, requireProject
   ) {
     return res.status(400).json({ error: 'Izin ADMIN dilarang mutlak untuk seluruh Skill.' });
   }
-  const updated = await setProjectSkillConfig(req.params.id, req.params.skillId, req.user!.id, {
-    enabled: typeof enabled === 'boolean' ? enabled : undefined,
-    approvedPermissions: Array.isArray(approvedPermissions) ? approvedPermissions : undefined,
-  });
-  if (!updated) {
-    return res.status(404).json({ error: 'Skill atau proyek tidak ditemukan.' });
+  try {
+    const updated = await setProjectSkillConfig(req.params.id, req.params.skillId, req.user!.id, {
+      enabled: typeof enabled === 'boolean' ? enabled : undefined,
+      approvedPermissions: Array.isArray(approvedPermissions) ? approvedPermissions : undefined,
+    });
+    if (!updated) {
+      return res.status(404).json({ error: 'Skill atau proyek tidak ditemukan.' });
+    }
+    return res.json({ skill: updated });
+  } catch (err) {
+    if (err instanceof SkillApprovalRequiredError) {
+      return res.status(403).json({
+        error: err.message,
+        code: 'SKILL_APPROVAL_REQUIRED',
+      });
+    }
+    throw err;
   }
-  return res.json({ skill: updated });
 }));
 
 app.post('/api/skills/:id/approve', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
@@ -5594,6 +5608,17 @@ function previewCsrfOriginCheck(req: Request, res: Response, next: NextFunction)
 
 app.use('/preview', previewRateLimiter);
 app.use('/preview', previewCsrfOriginCheck);
+
+const SAFE_PREVIEW_PROJECT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+app.use('/preview/:projectId', (req, res, next) => {
+  const projectId = String(req.params.projectId || '');
+  if (!SAFE_PREVIEW_PROJECT_ID_RE.test(projectId)) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(400).json({ error: 'ID proyek preview tidak valid.', code: 'INVALID_PREVIEW_PROJECT_ID' });
+    return;
+  }
+  next();
+});
 
 app.options(['/preview/:projectId/session', '/preview/:projectId/api/*', '/preview/:projectId/api'], (req, res) => {
   setPreviewCorsHeaders(req, res, true);

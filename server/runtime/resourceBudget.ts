@@ -229,7 +229,7 @@ export class AsyncSemaphore {
     }
 
     const cap = Math.max(1, this.getMaxConcurrency());
-    if (this.active < cap) {
+    if (this.active < cap && this.waiters.length === 0) {
       this.active += 1;
       return this.createRelease();
     }

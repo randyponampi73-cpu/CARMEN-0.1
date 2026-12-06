@@ -6,25 +6,29 @@ import JSZip from 'jszip';
 const ROOT_DIR = process.cwd();
 const OUT_FILE = process.argv[2] ? path.resolve(process.argv[2]) : path.join(ROOT_DIR, 'carmen-source-release.zip');
 
-const EXCLUDED_DIRS = new Set([
-  'node_modules',
-  'dist',
+const EXCLUDED_ROOT_DIRS = new Set([
   'data',
   'docs',
   'artifacts',
   'build',
+  'coverage',
+  'dist',
+]);
+
+const EXCLUDED_ANYWHERE_DIRS = new Set([
+  'node_modules',
   '.git',
   '.playwright-cli',
   '.aistudio',
   '.cache',
-  'coverage',
 ]);
 
 function isExcludedRelPath(relPath: string): boolean {
   const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
   if (norm === 'public/assets/aistudio' || norm.startsWith('public/assets/aistudio/')) return true;
   const parts = norm.split('/');
-  if (parts.some((p) => EXCLUDED_DIRS.has(p))) return true;
+  if (EXCLUDED_ROOT_DIRS.has(parts[0] || '')) return true;
+  if (parts.some((p) => EXCLUDED_ANYWHERE_DIRS.has(p))) return true;
   const base = parts[parts.length - 1] || '';
   if (base === 'bun.lock' || base === 'bun.lockb' || base === '.DS_Store' || base === 'Thumbs.db') return true;
   if (base === '.env' || (base.startsWith('.env.') && base !== '.env.example')) return true;

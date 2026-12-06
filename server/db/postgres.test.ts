@@ -844,5 +844,19 @@ describe('PostgreSQL Compatibility Layer & Dual-Mode Repositories', () => {
       else process.env.CARMEN_PG_TENANT_ROLE = prevRole;
     }
   });
+
+  it('Group 1 regression: blocks CREATE CONSTRAINT TRIGGER, ALTER EVENT TRIGGER, DROP PROCEDURAL LANGUAGE, and parenthesized pg_catalog comma-joins', () => {
+    const pid = 'prj_sec_audit_reg';
+    const blockedQueries = [
+      'CREATE CONSTRAINT TRIGGER trg AFTER INSERT ON todos FOR EACH ROW EXECUTE FUNCTION f()',
+      'ALTER EVENT TRIGGER evt DISABLE',
+      'DROP PROCEDURAL LANGUAGE plpgsql',
+      'SELECT * FROM (todos, pg_catalog.pg_class)',
+    ];
+    for (const sql of blockedQueries) {
+      assert.equal(validateTenantQuerySql(sql, pid).safe, false, `Expected blocked SQL: ${sql}`);
+    }
+    assert.equal(validateTenantQuerySql('SELECT id FROM todos', pid).safe, true);
+  });
 });
 

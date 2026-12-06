@@ -69,6 +69,7 @@ export const POSTGRES_MIGRATIONS: DbMigration[] = [
         END IF;
         v_schema := 'tenant_' || v_safe;
         EXECUTE format('CREATE SCHEMA IF NOT EXISTS %I', v_schema);
+        EXECUTE format('REVOKE ALL ON SCHEMA %I FROM PUBLIC', v_schema);
         EXECUTE format('COMMENT ON SCHEMA %I IS %L', v_schema, 'Isolated tenant application schema for CARMEN project ' || p_project_id);
         RETURN v_schema;
       END;

@@ -24,6 +24,7 @@ function hasControlOrBidiChars(value: string): boolean {
       code === 0x000c ||
       (code >= 0x000e && code <= 0x001f) ||
       code === 0x007f ||
+      code === 0x061c ||
       (code >= 0x200b && code <= 0x200f) ||
       code === 0x2060 ||
       code === 0xfeff ||
@@ -250,9 +251,12 @@ export function validateSkillPackage(input: {
     }
   }
 
+  const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+    Boolean(v && typeof v === 'object' && !Array.isArray(v));
+
   const parsed = parseSkillMarkdown(input.skillMd, {
-    hasReferences: Object.keys(input.references || {}).length > 0,
-    hasScripts: Object.keys(input.scripts || {}).length > 0,
+    hasReferences: isPlainRecord(input.references) ? Object.keys(input.references).length > 0 : false,
+    hasScripts: isPlainRecord(input.scripts) ? Object.keys(input.scripts).length > 0 : false,
   });
 
   if (!parsed.name) {
@@ -322,14 +326,22 @@ export function validateSkillPackage(input: {
   let totalBytes = Buffer.byteLength(input.skillMd, 'utf8');
   let totalFiles = 1;
 
-  const inspectBucket = (map: Record<string, string> | undefined, prefix: 'references/' | 'scripts/' | 'assets/') => {
-    if (!map) return;
+  const inspectBucket = (map: unknown, prefix: 'references/' | 'scripts/' | 'assets/') => {
+    if (map === undefined) return;
+    if (!isPlainRecord(map)) {
+      errors.push(`Bucket ${prefix.slice(0, -1)} pada paket skill harus berupa objek peta key-value.`);
+      return;
+    }
     for (const [rawKey, content] of Object.entries(map)) {
       totalFiles += 1;
       const candidatePath = rawKey.startsWith(prefix) ? rawKey : `${prefix}${rawKey}`;
       const allowed = isAllowedSkillPackageFile(candidatePath);
       if (!allowed.ok) {
         errors.push(allowed.reason || `File tidak diizinkan: ${candidatePath}`);
+        continue;
+      }
+      if (typeof content !== 'string') {
+        errors.push(`Isi file ${candidatePath} harus berupa string.`);
         continue;
       }
       const size = Buffer.byteLength(content, 'utf8');

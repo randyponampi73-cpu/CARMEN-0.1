@@ -167,7 +167,8 @@ function scoreAutoSkill(
   let frameworkHits = 0;
   for (const fw of skillFrameworks) {
     const f = fw.toLowerCase();
-    if (tokens.has(f) || promptLower.includes(f)) {
+    const isMultiToken = f.includes('-') || f.includes('.') || f.includes(' ');
+    if (tokens.has(f) || (isMultiToken && promptLower.includes(f))) {
       frameworkHits += 1;
     } else if (workspaceFrameworks.has(f) && score > 0.15) {
       score += 0.08;

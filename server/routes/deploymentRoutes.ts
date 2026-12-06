@@ -62,17 +62,26 @@ export function registerDeploymentRoutes(app: Express, deps: DeploymentRoutesDep
       production: Boolean(production),
     });
 
-    const pkgRow = await asyncDb.get<{ content: string }>(
-      'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
-      req.params.id,
-      'package.json'
-    );
-    const selfHostedArtifacts =
-      target === 'self-hosted'
-        ? generateSelfHostedArtifacts(resolvedName, Boolean(pkgRow), await detectProjectArchitectureAsync(req.params.id), {
-            packageJsonContent: pkgRow?.content ?? null,
-          })
-        : undefined;
+    let selfHostedArtifacts: Record<string, string> | undefined;
+    if (target === 'self-hosted' && deployment.status !== 'failed') {
+      const pkgRow = await asyncDb.get<{ content: string }>(
+        'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
+        req.params.id,
+        'package.json'
+      );
+      try {
+        selfHostedArtifacts = generateSelfHostedArtifacts(
+          resolvedName,
+          Boolean(pkgRow),
+          await detectProjectArchitectureAsync(req.params.id),
+          { packageJsonContent: pkgRow?.content ?? null }
+        );
+      } catch (err) {
+        return res.status(400).json({
+          error: err instanceof Error ? err.message : 'Konfigurasi backend deployment tidak valid.',
+        });
+      }
+    }
 
     return res.status(deployment.status === 'failed' ? 400 : 201).json({
       deployment,

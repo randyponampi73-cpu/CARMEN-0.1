@@ -339,3 +339,11 @@ test(
     assert.ok(report.checks.some((c) => c.name === 'dom_render' && c.status === 'FAIL'));
   }
 );
+
+test('Group 1 regression: buildHardenedChromiumArgs scopes --proxy-bypass-list when allowedLoopbackPort is given', () => {
+  const scoped = buildHardenedChromiumArgs({ disableSandbox: false, allowedLoopbackPort: 45123 });
+  assert.ok(scoped.includes('--proxy-bypass-list=127.0.0.1:45123'));
+
+  const unscoped = buildHardenedChromiumArgs({ disableSandbox: false });
+  assert.ok(unscoped.includes('--proxy-bypass-list=127.0.0.1'));
+});

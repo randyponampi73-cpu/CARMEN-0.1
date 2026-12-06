@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { ACTIVE_DB_DRIVER, asyncDb } from '../db';
-import { dbBool, parseJsonColumn } from '../db/dialect';
+import { dbBool, parseJsonColumn, toIsoTimestamp } from '../db/dialect';
 import { decryptSecret, encryptSecret, scrubSecrets } from '../security';
 import type { RegisteredToolSpec } from '../agent/toolRegistry';
 import {
@@ -113,12 +113,12 @@ function toPublicRecord(row: ProjectMcpRow): PublicMcpServerRecord {
     envKeys: Object.keys(secrets.env),
     timeoutMs: Number(row.timeout_ms) || 15_000,
     approved: Boolean(row.approved),
-    approvedAt: row.approved_at || null,
+    approvedAt: row.approved_at ? toIsoTimestamp(row.approved_at) : null,
     approvedTools: parseJsonColumn<string[]>(row.approved_tools_json, []),
     discoveredTools: parseJsonColumn<McpDiscoveredTool[]>(row.discovered_tools_json, []),
     lastStatus: (row.last_status as PublicMcpServerRecord['lastStatus']) || 'untested',
     lastError: row.last_error || null,
-    updatedAt: String(row.updated_at || ''),
+    updatedAt: toIsoTimestamp(row.updated_at),
   };
 }
 
@@ -148,8 +148,8 @@ export async function upsertProjectMcpServerAsync(
 
   const cfg = validation.normalized;
   const rawInputObj = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
-  const hasExplicitHeaders = rawInputObj.headers !== undefined;
-  const hasExplicitEnv = rawInputObj.env !== undefined;
+  const hasExplicitSecretsForTransport =
+    cfg.transport === 'stdio' ? rawInputObj.env !== undefined : rawInputObj.headers !== undefined;
   const hasSecrets = Object.keys(cfg.headers).length > 0 || Object.keys(cfg.env).length > 0;
   let encryptedSecrets: string | null = null;
   if (hasSecrets) {
@@ -209,7 +209,7 @@ export async function upsertProjectMcpServerAsync(
 
     const transportChanged = existing.transport !== cfg.transport;
     const nextEncryptedSecrets =
-      hasSecrets || hasExplicitHeaders || hasExplicitEnv
+      hasSecrets || hasExplicitSecretsForTransport
         ? encryptedSecrets
         : transportChanged
           ? null
@@ -280,10 +280,24 @@ export async function approveProjectMcpServerAsync(
 
   const existingApproved = new Set(parseJsonColumn<string[]>(row.approved_tools_json, []));
   if (Array.isArray(approvedTools)) {
+    if (approvedTools.length > 100) {
+      return { ok: false, status: 400, error: 'Jumlah tool MCP yang disetujui sekaligus melebihi batas 100.' };
+    }
     for (const tool of approvedTools) {
-      if (typeof tool === 'string' && tool.trim()) {
-        existingApproved.add(tool.trim());
+      if (typeof tool !== 'string') continue;
+      const clean = tool.trim();
+      if (!clean) continue;
+      if (clean.length > 128 || !/^(?:\*|[a-zA-Z0-9_.-]{1,128})$/.test(clean)) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Nama tool MCP tidak valid untuk persetujuan: "${clean.slice(0, 40)}".`,
+        };
       }
+      if (existingApproved.size >= 100 && !existingApproved.has(clean)) {
+        return { ok: false, status: 400, error: 'Batas maksimal 100 approved tool per server MCP tercapai.' };
+      }
+      existingApproved.add(clean);
     }
   }
 
@@ -511,7 +525,14 @@ export async function callApprovedMcpToolAsync(params: {
       t.name === parsed.toolName ||
       formatMcpToolName(row.name, t.name) === params.fullToolName
   );
-  const actualToolName = matchedDiscovered?.name || parsed.toolName;
+  if (!matchedDiscovered) {
+    return {
+      ok: false,
+      result: `[MCP_TOOL_NOT_DISCOVERED] Tool MCP "${params.fullToolName}" belum ditemukan dalam daftar tool tervalidasi server "${row.name}". Jalankan check server terlebih dahulu.`,
+      errorClass: 'permission',
+    };
+  }
+  const actualToolName = matchedDiscovered.name;
 
   const approvedTools = new Set(parseJsonColumn<string[]>(row.approved_tools_json, []));
   if (!approvedTools.has(actualToolName) && !approvedTools.has(parsed.toolName) && !approvedTools.has('*')) {

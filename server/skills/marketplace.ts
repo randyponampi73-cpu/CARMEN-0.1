@@ -1,6 +1,13 @@
 import { safeOutboundFetch, readResponseTextWithLimit } from '../security';
 import { listSkillsForContext } from './registry';
-import type { SkillCategory, SkillPermission, SkillProvenance, SkillQualitySummary } from './types';
+import {
+  ALLOWED_SKILL_PERMISSIONS,
+  SKILL_CATEGORIES,
+  type SkillCategory,
+  type SkillPermission,
+  type SkillProvenance,
+  type SkillQualitySummary,
+} from './types';
 
 export interface MarketplaceSkillListing {
   slug: string;
@@ -85,6 +92,7 @@ export async function getSkillMarketplaceCatalog(params: {
   try {
     const res = await safeOutboundFetch(remoteUrl, { method: 'GET' }, { timeoutMs: 8000 });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       const facets = buildFacets(curatedItems);
       return {
         items: curatedItems,
@@ -101,20 +109,36 @@ export async function getSkillMarketplaceCatalog(params: {
     const merged = [...curatedItems];
     const seen = new Set(merged.map((i) => i.slug));
     for (const r of remoteItems) {
-      if (!r?.slug || seen.has(r.slug)) continue;
+      const cleanSlug = typeof r?.slug === 'string' ? r.slug.trim() : '';
+      if (!cleanSlug || seen.has(cleanSlug)) continue;
+      seen.add(cleanSlug);
+      const rawCat = typeof r.category === 'string' ? r.category.trim().toLowerCase() : '';
+      const safeCategory: SkillCategory = (SKILL_CATEGORIES as readonly string[]).includes(rawCat)
+        ? (rawCat as SkillCategory)
+        : 'development';
+      const safePermissions: SkillPermission[] = Array.isArray(r.permissions)
+        ? Array.from(
+            new Set(
+              r.permissions
+                .map((p) => String(p).trim().toUpperCase())
+                .filter(
+                  (p): p is SkillPermission =>
+                    p !== 'ADMIN' && (ALLOWED_SKILL_PERMISSIONS as readonly string[]).includes(p)
+                )
+            )
+          )
+        : [];
       merged.push({
-        slug: String(r.slug),
-        name: String(r.name || r.slug),
-        category: (r.category as SkillCategory) || 'development',
+        slug: cleanSlug,
+        name: String(r.name || cleanSlug),
+        category: safeCategory,
         description: String(r.description || ''),
         version: String(r.version || '1.0.0'),
         sourceType: 'remote',
         installed: false,
         enabled: false,
         trustBadge: 'UNTRUSTED',
-        permissions: Array.isArray(r.permissions)
-          ? r.permissions.filter((p) => String(p).toUpperCase() !== 'ADMIN')
-          : [],
+        permissions: safePermissions,
         tags: Array.isArray(r.tags) ? r.tags.map(String).slice(0, 16) : [],
         frameworks: Array.isArray(r.frameworks) ? r.frameworks.map(String).slice(0, 16) : [],
         dependencies: Array.isArray(r.dependencies) ? r.dependencies.map(String).slice(0, 16) : [],

@@ -77,9 +77,11 @@ export interface RegistryEgressProxyHandle {
  * Resolves a container-reachable bind host (preferring a local docker0/podman0 bridge IPv4
  * when present, otherwise `0.0.0.0` paired with a mandatory per-run Proxy-Authorization secret).
  */
-export function resolveContainerEgressBindHost(): string {
+export function resolveContainerEgressBindHost(driver?: 'docker' | 'podman'): string {
   const interfaces = os.networkInterfaces();
-  for (const name of ['docker0', 'podman0', 'cni-podman0']) {
+  const candidates =
+    driver === 'podman' ? ['podman0', 'cni-podman0', 'docker0'] : ['docker0', 'podman0', 'cni-podman0'];
+  for (const name of candidates) {
     const entries = interfaces[name];
     const ipv4 = entries?.find((e) => e.family === 'IPv4' && !e.internal);
     if (ipv4?.address) return ipv4.address;
@@ -166,6 +168,7 @@ export async function startRegistryEgressProxy(options?: {
       }
 
       const upstream = net.connect({ host: check.ip, port, family: check.family });
+      upstream.setTimeout(30_000, () => upstream.destroy());
       openSockets.add(upstream);
       upstream.once('close', () => {
         openSockets.delete(upstream);
@@ -234,6 +237,7 @@ export async function startRegistryEgressProxy(options?: {
           }
         }
         openSockets.clear();
+        server.closeAllConnections?.();
         server.close(() => resolve());
       }),
   };
