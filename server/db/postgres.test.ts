@@ -858,5 +858,48 @@ describe('PostgreSQL Compatibility Layer & Dual-Mode Repositories', () => {
     }
     assert.equal(validateTenantQuerySql('SELECT id FROM todos', pid).safe, true);
   });
+
+  it('Group 2 regression: translateSqliteToPostgres handles E-adjacent SQL words and literals with RETURNING/ON CONFLICT, and validator blocks multi-table DDL & REASSIGN', () => {
+    const translated = translateSqliteToPostgres(
+      String.raw`SELECT CASE WHEN x = 1 THEN ? ELSE'b\' END FROM items WHERE y = ? AND archived != 0 AND enabled <> 1`
+    );
+    assert.ok(translated.includes('$1') && translated.includes('$2'), `Expected $1/$2 in: ${translated}`);
+    assert.ok(translated.includes('archived != FALSE') && translated.includes('enabled <> TRUE'), `Got: ${translated}`);
+
+    const insRetLiteral = translateSqliteToPostgres(`INSERT OR IGNORE INTO t (a) VALUES ('RETURNING home');`);
+    assert.equal(insRetLiteral, `INSERT INTO t (a) VALUES ('RETURNING home') ON CONFLICT DO NOTHING;`);
+
+    const insConflictLiteral = translateSqliteToPostgres(`INSERT OR IGNORE INTO t (a) VALUES ('ON CONFLICT');`);
+    assert.equal(insConflictLiteral, `INSERT INTO t (a) VALUES ('ON CONFLICT') ON CONFLICT DO NOTHING;`);
+
+    const pid = 'prj_sec_audit_reg2';
+    for (const sql of [
+      'DROP TABLE todos, users',
+      'DROP TABLE IF EXISTS todos, users CASCADE',
+      'TRUNCATE todos, users',
+      'TRUNCATE TABLE todos, users RESTART IDENTITY',
+      'ANALYZE todos, users',
+      'REASSIGN OWNED BY current_user TO postgres',
+    ]) {
+      assert.equal(validateTenantQuerySql(sql, pid).safe, false, `Expected blocked SQL: ${sql}`);
+    }
+
+    const pgStatusHigh = getDatabaseDriverStatus({
+      CARMEN_DB_DRIVER: 'sqlite',
+      PG_POOL_MAX: '999999',
+      PG_IDLE_TIMEOUT_MS: '-5',
+    });
+    assert.equal(pgStatusHigh.poolMax, 200);
+    assert.equal(pgStatusHigh.idleTimeoutMs, 1000);
+
+    const parsedCfg = parsePostgresConfig({
+      DATABASE_URL: 'postgresql://user:pass@localhost:5432/carmen',
+      PGSSLMODE: 'disable',
+      PG_POOL_MAX: '-10',
+      PG_IDLE_TIMEOUT_MS: '9999999',
+    });
+    assert.equal(parsedCfg?.maxConnections, 1);
+    assert.equal(parsedCfg?.idleTimeoutMs, 600_000);
+  });
 });
 

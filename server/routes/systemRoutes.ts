@@ -1,6 +1,5 @@
 import type { Express, NextFunction, Request, RequestHandler, Response } from 'express';
-import { ACTIVE_DB_DRIVER, asyncDb, db, repositories } from '../db';
-import { checkSqliteIntegrity } from '../db/migrations';
+import { asyncDb, repositories } from '../db';
 import { getDatabaseDriverStatus } from '../db/postgres';
 import { validateEnvironmentConfig } from '../config/envConfig';
 import { getActiveSessionCount } from '../agent/orchestrator';
@@ -44,7 +43,7 @@ export function registerSystemRoutes(app: Express, deps: SystemRoutesDeps): void
     if (isShuttingDown()) {
       return res.status(503).json({ ok: false, shuttingDown: true });
     }
-    const integrity = ACTIVE_DB_DRIVER === 'sqlite' ? checkSqliteIntegrity(db) : await asyncDb.healthCheck();
+    const integrity = await asyncDb.healthCheck();
     const ok = integrity.ok;
     // S2: Unauthenticated /api/health returns only minimal liveness boolean
     const authedUser = await getAuthenticatedUserFromRequest(req);
@@ -55,7 +54,7 @@ export function registerSystemRoutes(app: Express, deps: SystemRoutesDeps): void
     const sandboxCaps = projectRuntime.getIsolationCapabilities();
     const activeAgentSessions = getActiveSessionCount();
     const resources = inspectRuntimeCapacitySnapshot(activeAgentSessions);
-    const envSummary = validateEnvironmentConfig(process.env);
+    const envSummary = validateEnvironmentConfig(process.env, { isolationCapabilities: sandboxCaps });
     return res.status(ok ? 200 : 503).json({
       ok,
       service: 'carmen',

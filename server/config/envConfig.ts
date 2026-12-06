@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getDatabaseDriverStatus, type CarmenDbDriver } from '../db/postgres';
+import { getDatabaseDriverStatus, getRequestedDbDriver, type CarmenDbDriver } from '../db/postgres';
 import { detectSandboxIsolation, type SandboxIsolationCapabilities, type SandboxIsolationDriver } from '../runtime/isolation';
 import { validateRedisConfiguration } from '../runtime/redisConfig';
 import { computeRuntimeResourceBudget } from '../runtime/resourceBudget';
-import { getMasterKeyConfigurationError, MIN_MASTER_KEY_LENGTH } from '../security';
+import { getMasterKeyConfigurationError, MIN_MASTER_KEY_LENGTH, parseLocalProviderAllowlist } from '../security';
 import { getBuiltinSkillsRoot } from '../skills/registry';
 
 export type CarmenRuntimeProfile = 'development' | 'preview' | 'self-hosted' | 'production';
@@ -187,7 +187,7 @@ export function validateEnvironmentConfig(
     directUrlConfigured = dbStatus.directUrlConfigured;
     pgBouncerEnabled = dbStatus.pgBouncerEnabled;
     sslMode = dbStatus.sslMode;
-    const requested = (env.CARMEN_DB_DRIVER || 'sqlite').trim().toLowerCase();
+    const requested = getRequestedDbDriver(env);
     if (requested === 'postgres' && dbStatus.activeDriver !== 'postgres') {
       fatalErrors.push({
         level: 'error',
@@ -240,8 +240,13 @@ export function validateEnvironmentConfig(
   }
 
   // 3. Secrets & Vault (never print values; never auto-rotate)
-  const encRaw = (env.ENCRYPTION_SECRET || env.CARMEN_MASTER_KEY || '').trim();
-  const prevEncRaw = (env.ENCRYPTION_SECRET_PREVIOUS || env.CARMEN_MASTER_KEY_PREVIOUS || '').trim();
+  const encRaw = env.ENCRYPTION_SECRET?.trim() || env.CARMEN_MASTER_KEY?.trim() || '';
+  const prevEncSecrets = [
+    ...(env.ENCRYPTION_SECRET_PREVIOUS || '').split(','),
+    ...(env.CARMEN_MASTER_KEY_PREVIOUS || '').split(','),
+  ]
+    .map((s) => s.trim())
+    .filter(Boolean);
   const masterKeyErr =
     env === process.env
       ? getMasterKeyConfigurationError()
@@ -251,10 +256,7 @@ export function validateEnvironmentConfig(
           ? 'ENCRYPTION_SECRET atau CARMEN_MASTER_KEY terlalu pendek (minimal 32 karakter).'
           : null;
   const masterKeyConfigured = masterKeyErr === null;
-  const rotationConfigured = prevEncRaw
-    .split(',')
-    .map((s) => s.trim())
-    .some((s) => s.length >= MIN_MASTER_KEY_LENGTH);
+  const rotationConfigured = prevEncSecrets.some((s) => s.length >= MIN_MASTER_KEY_LENGTH);
 
   if (!masterKeyConfigured) {
     if (profile === 'production' || profile === 'self-hosted') {
@@ -281,15 +283,24 @@ export function validateEnvironmentConfig(
     });
   }
 
-  const previewSigningRaw = (env.PREVIEW_TOKEN_SECRET || env.SESSION_SECRET || '').trim();
+  const previewSigningRaw = env.PREVIEW_TOKEN_SECRET?.trim() || env.SESSION_SECRET?.trim() || '';
   const previewSigningSecretConfigured = previewSigningRaw.length >= 16;
   if (!previewSigningSecretConfigured && (profile === 'production' || profile === 'self-hosted')) {
-    warnings.push({
-      level: 'warn',
-      code: 'PREVIEW_SIGNING_SECRET_EPHEMERAL',
-      variable: 'SESSION_SECRET',
-      message: 'PREVIEW_TOKEN_SECRET/SESSION_SECRET belum diatur (min 16+ karakter acak): token pratinjau bertanda tangan menggunakan kunci acak sementara per restart.',
-    });
+    warnings.push(
+      previewSigningRaw.length > 0
+        ? {
+            level: 'warn',
+            code: 'PREVIEW_SIGNING_SECRET_TOO_SHORT',
+            variable: 'SESSION_SECRET',
+            message: 'PREVIEW_TOKEN_SECRET/SESSION_SECRET lebih pendek dari 16 karakter; gunakan minimal 16+ karakter acak.',
+          }
+        : {
+            level: 'warn',
+            code: 'PREVIEW_SIGNING_SECRET_EPHEMERAL',
+            variable: 'SESSION_SECRET',
+            message: 'PREVIEW_TOKEN_SECRET/SESSION_SECRET belum diatur (min 16+ karakter acak): token pratinjau bertanda tangan menggunakan kunci acak sementara per restart.',
+          }
+    );
   } else if (previewSigningRaw && isLikelyPlaceholderSecret(previewSigningRaw)) {
     warnings.push({
       level: 'warn',
@@ -320,7 +331,7 @@ export function validateEnvironmentConfig(
 
   // 4. Sandbox & Isolation Capabilities (verified from actual host, never assumed)
   const iso = options.isolationCapabilities ?? detectSandboxIsolation();
-  const osIsolationAvailable = iso.osLevelIsolation || iso.dockerAvailable || iso.podmanAvailable || iso.linuxNamespacesAvailable;
+  const osIsolationAvailable = iso.osLevelIsolation;
   const budget = computeRuntimeResourceBudget(env);
   const offlineOnly = env.CARMEN_SANDBOX_OFFLINE_ONLY === '1';
   const allowNpmScripts = env.CARMEN_SANDBOX_ALLOW_NPM_SCRIPTS === '1';
@@ -380,7 +391,7 @@ export function validateEnvironmentConfig(
   }
 
   // 7. Local providers
-  const serverAllowlistEnabled = Boolean((env.CARMEN_LOCAL_PROVIDER_ALLOWLIST || '').trim());
+  const serverAllowlistEnabled = parseLocalProviderAllowlist(env).size > 0;
   if (serverAllowlistEnabled && profile === 'production') {
     warnings.push({
       level: 'warn',

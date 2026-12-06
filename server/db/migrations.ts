@@ -92,9 +92,17 @@ export const SQLITE_MIGRATIONS: DbMigration[] = [
         PRIMARY KEY (user_id, usage_date),
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
       );
-      ALTER TABLE shared_key_usage ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0;
-      ALTER TABLE shared_key_usage ADD COLUMN estimated_cost_usd REAL NOT NULL DEFAULT 0;
     `,
+    upFn: (database) => {
+      if (sqliteTableExists(database, 'shared_key_usage')) {
+        if (!sqliteColumnExists(database, 'shared_key_usage', 'tokens_used')) {
+          database.exec(`ALTER TABLE shared_key_usage ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0`);
+        }
+        if (!sqliteColumnExists(database, 'shared_key_usage', 'estimated_cost_usd')) {
+          database.exec(`ALTER TABLE shared_key_usage ADD COLUMN estimated_cost_usd REAL NOT NULL DEFAULT 0`);
+        }
+      }
+    },
     downSql: `
       ALTER TABLE shared_key_usage DROP COLUMN estimated_cost_usd;
       ALTER TABLE shared_key_usage DROP COLUMN tokens_used;
@@ -381,6 +389,11 @@ export const SQLITE_MIGRATIONS: DbMigration[] = [
       DROP TABLE IF EXISTS project_git_remotes;
       DROP TABLE IF EXISTS user_github_tokens;
     `,
+    downFn: (database) => {
+      if (sqliteColumnExists(database, 'projects', 'locked_paths_json')) {
+        database.exec(`ALTER TABLE projects DROP COLUMN locked_paths_json`);
+      }
+    },
   },
   {
     version: '012_project_mcp_servers',

@@ -151,3 +151,34 @@ test('resolveStreamIdleTimeoutMs honors CARMEN_STREAM_IDLE_TIMEOUT_MS across bou
   assert.equal(resolveStreamIdleTimeoutMs(90_000, { CARMEN_STREAM_IDLE_TIMEOUT_MS: '9999999' }), 90_000);
   assert.equal(resolveStreamIdleTimeoutMs(90_000, { CARMEN_STREAM_IDLE_TIMEOUT_MS: 'invalid' }), 90_000);
 });
+
+test('Group 2 regression: whitespace ENCRYPTION_SECRET falls back, restricted-host emits isolation warning, and invalid-only allowlist disables serverAllowlistEnabled', () => {
+  const strongKey = '9f3c7e1a5b8d2046c4e8a1f7d3b95206a7c1e4f8b2d60935';
+  const summary = validateEnvironmentConfig(
+    {
+      NODE_ENV: 'production',
+      CARMEN_DOMAIN: 'carmen.example.com',
+      ENCRYPTION_SECRET: '   ',
+      CARMEN_MASTER_KEY: strongKey,
+      CARMEN_SANDBOX_DRIVER: 'restricted-host',
+      CARMEN_LOCAL_PROVIDER_ALLOWLIST: 'not-a-valid-url-entry,,,   ',
+      SESSION_SECRET: 'short-secret',
+    },
+    {
+      isolationCapabilities: {
+        ...MOCK_DOCKER_ISO,
+        driver: 'restricted-host',
+        osLevelIsolation: false,
+      },
+      isContainerEnv: () => false,
+      builtinSkillsDirExists: true,
+    }
+  );
+
+  assert.equal(summary.secrets.masterKeyConfigured, true);
+  assert.equal(summary.sandbox.osIsolationAvailable, false);
+  assert.ok(summary.warnings.some((w) => w.code === 'SANDBOX_OS_ISOLATION_UNAVAILABLE'));
+  assert.ok(summary.warnings.some((w) => w.code === 'PREVIEW_SIGNING_SECRET_TOO_SHORT'));
+  assert.equal(summary.localProviders.serverAllowlistEnabled, false);
+});
+

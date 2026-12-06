@@ -157,6 +157,7 @@ import {
   maskSecretLast4,
   MASTER_KEY_MISSING_ERROR,
   normalizeHostHeader,
+  normalizeHttpOrigin,
   normalizeProjectPath,
   parseForwardedHeader,
   passwordNeedsRehash,
@@ -274,7 +275,7 @@ const skillImportJsonParser = express.json({ limit: '4mb' });
 const importZipJsonParser = express.json({ limit: '75mb' });
 
 function normalizeJsonBody(req: Request, _res: Response, next: NextFunction): void {
-  if (req.body === null || (req.body !== undefined && typeof req.body !== 'object')) {
+  if (req.body === null || (req.body !== undefined && (typeof req.body !== 'object' || Array.isArray(req.body)))) {
     req.body = {};
   }
   next();
@@ -282,8 +283,9 @@ function normalizeJsonBody(req: Request, _res: Response, next: NextFunction): vo
 
 function isDeferredLargeBodyRoute(req: Request): boolean {
   if (req.method !== 'POST') return false;
-  if (req.path === '/api/projects/import-zip' || req.path === '/api/skills/import') return true;
-  return /^\/api\/projects\/[^/]+\/chat$/.test(req.path);
+  const p = req.path.replace(/\/+$/, '').toLowerCase();
+  if (p === '/api/projects/import-zip' || p === '/api/skills/import') return true;
+  return /^\/api\/projects\/[^/]+\/chat$/.test(p);
 }
 
 app.use((req, res, next) => {
@@ -311,6 +313,7 @@ let rateLimitRedisUrl = '';
 let rateLimitRedisCooldownUntil = 0;
 let rateLimitRedisDegraded = false;
 let rateLimitRedisLastError: string | null = null;
+let rateLimitRedisConnectPromise: Promise<void> | null = null;
 
 const RATE_LIMIT_INCR_LUA = `
 local c = redis.call('INCR', KEYS[1])
@@ -398,6 +401,7 @@ export function resetRateLimitsForTest(): void {
 }
 
 async function closeRateLimiterRedis(): Promise<void> {
+  rateLimitRedisConnectPromise = null;
   if (!rateLimitRedisConn) return;
   try {
     await rateLimitRedisConn.quit();
@@ -405,6 +409,7 @@ async function closeRateLimiterRedis(): Promise<void> {
     rateLimitRedisConn.disconnect();
   }
   rateLimitRedisConn = null;
+  rateLimitRedisConnectPromise = null;
   rateLimitRedisUrl = '';
   rateLimitRedisCooldownUntil = 0;
   rateLimitRedisDegraded = false;
@@ -427,8 +432,15 @@ async function tryIncrementRedisRateLimit(
     return { checked: false, degraded: true };
   }
   try {
-    if (!rateLimitRedisConn || rateLimitRedisUrl !== redisCfg.url) {
-      if (rateLimitRedisConn) rateLimitRedisConn.disconnect();
+    if (!rateLimitRedisConn || rateLimitRedisUrl !== redisCfg.url || rateLimitRedisConn.status === 'end') {
+      if (rateLimitRedisConn) {
+        try {
+          rateLimitRedisConn.disconnect();
+        } catch {
+          // ignore disconnect cleanup failure
+        }
+      }
+      rateLimitRedisConnectPromise = null;
       rateLimitRedisUrl = redisCfg.url;
       const conn = new IORedis(redisCfg.url, {
         maxRetriesPerRequest: 1,
@@ -444,7 +456,17 @@ async function tryIncrementRedisRateLimit(
       rateLimitRedisConn = conn;
     }
     if (rateLimitRedisConn.status === 'wait') {
-      await rateLimitRedisConn.connect();
+      if (!rateLimitRedisConnectPromise) {
+        const connectPromise = rateLimitRedisConn.connect().finally(() => {
+          if (rateLimitRedisConnectPromise === connectPromise) {
+            rateLimitRedisConnectPromise = null;
+          }
+        });
+        rateLimitRedisConnectPromise = connectPromise;
+      }
+      await rateLimitRedisConnectPromise;
+    } else if (rateLimitRedisConn.status === 'connecting' && rateLimitRedisConnectPromise) {
+      await rateLimitRedisConnectPromise;
     }
     const windowSlot = Math.floor(Date.now() / windowMs);
     const key = `carmen:rl:${category}:${windowSlot}:${subjectKey}`;
@@ -657,7 +679,7 @@ function mapUserRow(row: Record<string, unknown>): UserProfile {
     defaultModelId: (row.default_model_id as string | null) ?? null,
     fallbackProviderKeyId: (row.fallback_provider_key_id as string | null) ?? null,
     fallbackModelId: (row.fallback_model_id as string | null) ?? null,
-    createdAt: String(row.created_at),
+    createdAt: toIsoTimestamp(row.created_at),
   };
 }
 
@@ -688,7 +710,7 @@ function isSocketFromTrustedProxy(req: Request): boolean {
   if (!remoteAddr) return false;
 
   // When a specific IP/CIDR/subnet list is configured on Express, honor its compiled trust proxy fn
-  if (typeof setting === 'string' && process.env.CARMEN_TRUST_PROXY === undefined) {
+  if (typeof setting === 'string' && setting === app.get('trust proxy')) {
     const fn = app.get('trust proxy fn') as ((addr: string, i: number) => boolean) | undefined;
     if (typeof fn === 'function') {
       try {
@@ -875,11 +897,16 @@ async function deleteSessionByRawToken(rawToken: string): Promise<void> {
   }
 }
 
+function isSessionExpired(expiresAt: unknown): boolean {
+  const ms = new Date(toIsoTimestamp(expiresAt)).getTime();
+  return !Number.isFinite(ms) || ms < Date.now();
+}
+
 async function getAuthenticatedUserFromRequest(req: Request): Promise<UserProfile | null> {
   const token = extractSessionToken(req);
   if (!token) return null;
   const session = await findSessionByRawToken(token);
-  if (!session || new Date(session.expires_at).getTime() < Date.now()) {
+  if (!session || isSessionExpired(session.expires_at)) {
     return null;
   }
   const userRow = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', session.user_id);
@@ -981,7 +1008,7 @@ const requireAuth = asyncHandler(async (req: AuthedRequest, res: Response, next:
   }
   const session = await findSessionByRawToken(token);
 
-  if (!session || new Date(session.expires_at).getTime() < Date.now()) {
+  if (!session || isSessionExpired(session.expires_at)) {
     res.status(401).json({ error: 'Sesi kedaluwarsa. Silakan masuk kembali.' });
     return;
   }
@@ -1151,7 +1178,7 @@ async function getAllUserSecrets(userId: string): Promise<string[]> {
 }
 
 function normalizeAuthEmail(rawEmail: unknown): string {
-  return String(rawEmail || '').trim().toLowerCase();
+  return typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
 }
 
 function canonicalEmailKey(cleanEmail: string): string {
@@ -1191,7 +1218,13 @@ async function findUserByAuthEmail(cleanEmail: string): Promise<Record<string, u
 // AUTH ROUTES (AUTH-1 .. AUTH-4)
 // ============================================================
 app.post('/api/auth/register', registerRateLimiter, authRateLimiter, asyncHandler(async (req, res) => {
-  const { email, password, name } = req.body as { email?: unknown; password?: unknown; name?: unknown };
+  const { email, password, name, locale, theme } = req.body as {
+    email?: unknown;
+    password?: unknown;
+    name?: unknown;
+    locale?: unknown;
+    theme?: unknown;
+  };
   const cleanEmail = normalizeAuthEmail(email);
   if (!cleanEmail || cleanEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
     return res.status(400).json({ error: 'Alamat email tidak valid.' });
@@ -1199,6 +1232,14 @@ app.post('/api/auth/register', registerRateLimiter, authRateLimiter, asyncHandle
   if (typeof password !== 'string' || password.length < 8 || password.length > 256) {
     return res.status(400).json({ error: 'Kata sandi harus terdiri dari 8 hingga 256 karakter.' });
   }
+  if (locale !== undefined && locale !== 'id' && locale !== 'en') {
+    return res.status(400).json({ error: 'Bahasa (locale) harus "id" atau "en".' });
+  }
+  if (theme !== undefined && theme !== 'dark' && theme !== 'light') {
+    return res.status(400).json({ error: 'Tema (theme) harus "dark" atau "light".' });
+  }
+  const safeLocale = locale === 'en' ? 'en' : 'id';
+  const safeTheme = theme === 'light' ? 'light' : 'dark';
   const existing = await findUserByAuthEmail(cleanEmail);
   if (existing) {
     return res.status(409).json({
@@ -1212,12 +1253,14 @@ app.post('/api/auth/register', registerRateLimiter, authRateLimiter, asyncHandle
   const passwordHash = await hashPasswordAsync(password);
   try {
     await asyncDb.run(
-      `INSERT INTO users (id, email, email_canonical, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, ?, 'id', 'dark')`,
+      `INSERT INTO users (id, email, email_canonical, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       userId,
       cleanEmail,
       emailCanonical,
       passwordHash,
-      displayName
+      displayName,
+      safeLocale,
+      safeTheme
     );
   } catch (err) {
     if (isUniqueConstraintError(err)) {
@@ -1344,7 +1387,7 @@ app.get('/api/auth/session', asyncHandler(async (req, res) => {
     return res.json(embedded ? { user: null, sessionToken: null, demoEnabled, emailEnabled } : { user: null, demoEnabled, emailEnabled });
   }
   const session = await findSessionByRawToken(token);
-  if (!session || new Date(session.expires_at).getTime() < Date.now()) {
+  if (!session || isSessionExpired(session.expires_at)) {
     return res.json(embedded ? { user: null, sessionToken: null, demoEnabled, emailEnabled } : { user: null, demoEnabled, emailEnabled });
   }
   const userRow = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', session.user_id);
@@ -1365,9 +1408,25 @@ app.patch('/api/auth/profile', requireAuth, asyncHandler(async (req: AuthedReque
     req.body as Partial<UserProfile>;
   const u = req.user!;
 
+  const safeDefaultKeyId =
+    defaultProviderKeyId === undefined
+      ? u.defaultProviderKeyId
+      : typeof defaultProviderKeyId === 'string' && defaultProviderKeyId.trim()
+        ? defaultProviderKeyId.trim()
+        : null;
+  const safeFallbackKeyId =
+    fallbackProviderKeyId === undefined
+      ? u.fallbackProviderKeyId
+      : typeof fallbackProviderKeyId === 'string' && fallbackProviderKeyId.trim()
+        ? fallbackProviderKeyId.trim()
+        : null;
+
   // Verify ownership of referenced provider key IDs (or valid virtual platform fallback IDs)
-  for (const candidateKeyId of [defaultProviderKeyId, fallbackProviderKeyId]) {
-    if (candidateKeyId && typeof candidateKeyId === 'string') {
+  for (const candidateKeyId of [
+    defaultProviderKeyId !== undefined ? safeDefaultKeyId : undefined,
+    fallbackProviderKeyId !== undefined ? safeFallbackKeyId : undefined,
+  ]) {
+    if (candidateKeyId) {
       if (candidateKeyId.startsWith('key_platform_')) {
         const platId = candidateKeyId.slice('key_platform_'.length) as import('./src/types').BuiltInProviderId;
         if (!buildPlatformFallbackAdapterConfig(platId)) {
@@ -1387,29 +1446,17 @@ app.patch('/api/auth/profile', requireAuth, asyncHandler(async (req: AuthedReque
   }
 
   const safeName = typeof name === 'string' ? name.trim().slice(0, 80) || u.name : u.name;
-  const safeDefaultKeyId =
-    defaultProviderKeyId === undefined
-      ? u.defaultProviderKeyId
-      : typeof defaultProviderKeyId === 'string'
-        ? defaultProviderKeyId
-        : null;
   const safeDefaultModelId =
     defaultModelId === undefined
       ? u.defaultModelId
-      : typeof defaultModelId === 'string'
-        ? defaultModelId.slice(0, 200)
-        : null;
-  const safeFallbackKeyId =
-    fallbackProviderKeyId === undefined
-      ? u.fallbackProviderKeyId
-      : typeof fallbackProviderKeyId === 'string'
-        ? fallbackProviderKeyId
+      : typeof defaultModelId === 'string' && defaultModelId.trim()
+        ? defaultModelId.trim().slice(0, 200)
         : null;
   const safeFallbackModelId =
     fallbackModelId === undefined
       ? u.fallbackModelId
-      : typeof fallbackModelId === 'string'
-        ? fallbackModelId.slice(0, 200)
+      : typeof fallbackModelId === 'string' && fallbackModelId.trim()
+        ? fallbackModelId.trim().slice(0, 200)
         : null;
 
   await asyncDb.run(
@@ -1825,7 +1872,13 @@ app.patch('/api/providers/keys/:id', requireAuth, asyncHandler(async (req: Authe
     }
   }
 
+  if (apiKey !== undefined && typeof apiKey !== 'string') {
+    return res.status(400).json({ error: 'API key harus berupa teks.' });
+  }
   const trimmedApiKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (trimmedApiKey.length > 0 && trimmedApiKey.length < 4) {
+    return res.status(400).json({ error: 'API key minimal 4 karakter.' });
+  }
   if (trimmedApiKey.length >= 4) {
     const keyConfigErr = getMasterKeyConfigurationError();
     if (keyConfigErr) {
@@ -1928,23 +1981,45 @@ app.post('/api/providers/keys/:id/test', requireAuth, asyncHandler(async (req: A
 }));
 
 app.post('/api/providers/test-ephemeral', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
-  const { provider, label, apiKey, baseUrl, authHeader, chatPath, customModels, extraHeaders, tierDeclared = 'unknown' } =
-    req.body as {
-      provider?: ProviderType;
-      label?: string;
-      apiKey?: string;
-      baseUrl?: string;
-      authHeader?: string;
-      chatPath?: string;
-      customModels?: string[];
-      extraHeaders?: Record<string, string>;
-      tierDeclared?: ModelTier;
-    };
+  const {
+    provider,
+    label,
+    apiKey,
+    baseUrl,
+    authHeader,
+    chatPath,
+    customModels,
+    extraHeaders,
+    tierDeclared = 'unknown',
+    supportsTools = 'unknown',
+    supportsVision = 'unknown',
+  } = req.body as {
+    provider?: ProviderType;
+    label?: string;
+    apiKey?: string;
+    baseUrl?: string;
+    authHeader?: string;
+    chatPath?: string;
+    customModels?: string[];
+    extraHeaders?: Record<string, string>;
+    tierDeclared?: ModelTier;
+    supportsTools?: TriState;
+    supportsVision?: TriState;
+  };
   if (
     !provider ||
     !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'ollama', 'lmstudio', 'custom'].includes(provider)
   ) {
     return res.status(400).json({ ok: false, message: 'Provider tidak valid.' });
+  }
+  if (!['free', 'paid', 'unknown'].includes(tierDeclared)) {
+    return res.status(400).json({ ok: false, message: 'Tier provider tidak valid (harus free, paid, atau unknown).' });
+  }
+  if (!['yes', 'no', 'unknown'].includes(supportsTools)) {
+    return res.status(400).json({ ok: false, message: 'Nilai supportsTools tidak valid (harus yes, no, atau unknown).' });
+  }
+  if (!['yes', 'no', 'unknown'].includes(supportsVision)) {
+    return res.status(400).json({ ok: false, message: 'Nilai supportsVision tidak valid (harus yes, no, atau unknown).' });
   }
   const effectiveTestApiKey =
     isLocalProviderId(provider) && (typeof apiKey !== 'string' || !apiKey.trim())
@@ -2043,6 +2118,15 @@ app.post('/api/providers/models/ephemeral', requireAuth, asyncHandler(async (req
     !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'ollama', 'lmstudio', 'custom'].includes(provider)
   ) {
     return res.status(400).json({ error: 'Provider tidak valid.' });
+  }
+  if (!['free', 'paid', 'unknown'].includes(tierDeclared)) {
+    return res.status(400).json({ error: 'Tier provider tidak valid (harus free, paid, atau unknown).' });
+  }
+  if (!['yes', 'no', 'unknown'].includes(supportsTools)) {
+    return res.status(400).json({ error: 'Nilai supportsTools tidak valid (harus yes, no, atau unknown).' });
+  }
+  if (!['yes', 'no', 'unknown'].includes(supportsVision)) {
+    return res.status(400).json({ error: 'Nilai supportsVision tidak valid (harus yes, no, atau unknown).' });
   }
   const effectiveEphApiKey =
     isLocalProviderId(provider) && (typeof apiKey !== 'string' || !apiKey.trim())
@@ -2985,10 +3069,16 @@ app.patch('/api/projects/:id', requireAuth, requireProjectOwner, asyncHandler(as
   const existing = req.project!;
   const { name, archived, rules, lockedPaths } = req.body as {
     name?: string;
-    archived?: boolean;
-    rules?: string;
+    archived?: unknown;
+    rules?: unknown;
     lockedPaths?: unknown;
   };
+  if (archived !== undefined && typeof archived !== 'boolean') {
+    return res.status(400).json({ error: 'Field archived wajib berupa boolean (true/false).' });
+  }
+  if (rules !== undefined && typeof rules !== 'string') {
+    return res.status(400).json({ error: 'Field rules wajib berupa teks.' });
+  }
 
   let nextLockedJson = String(existing.locked_paths_json || '[]');
   if (Array.isArray(lockedPaths)) {
@@ -3012,8 +3102,8 @@ app.patch('/api/projects/:id', requireAuth, requireProjectOwner, asyncHandler(as
       updated_at = datetime('now')
      WHERE id = ? AND user_id = ?`,
     typeof name === 'string' ? name.trim().slice(0, 80) || String(existing.name) : String(existing.name),
-    dbBool(asyncDb.dialect, archived !== undefined ? Boolean(archived) : toBooleanFlag(existing.archived)),
-    rules !== undefined ? String(rules).slice(0, 10_000) : String(existing.rules || ''),
+    dbBool(asyncDb.dialect, archived !== undefined ? archived : toBooleanFlag(existing.archived)),
+    rules !== undefined ? rules.slice(0, 10_000) : String(existing.rules || ''),
     nextLockedJson,
     req.params.id,
     req.user!.id
@@ -3271,7 +3361,10 @@ app.put('/api/projects/:id/files', requireAuth, requireProjectOwner, asyncHandle
     });
   }
 
-  const rawContent = String(content ?? '');
+  if (content !== undefined && typeof content !== 'string') {
+    return res.status(400).json({ error: 'Konten file harus berupa teks.' });
+  }
+  const rawContent = content ?? '';
   if (Buffer.byteLength(rawContent, 'utf8') > MAX_PROJECT_FILE_BYTES) {
     return res.status(400).json({
       error: `Ukuran file melebihi batas maksimal ${formatByteLimitLabel(MAX_PROJECT_FILE_BYTES)}.`,
@@ -3371,8 +3464,7 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
   }
   const chatAdmissionProjectId = req.params.id;
   chatAdmittingProjects.add(chatAdmissionProjectId);
-  res.once('close', () => chatAdmittingProjects.delete(chatAdmissionProjectId));
-  res.once('finish', () => chatAdmittingProjects.delete(chatAdmissionProjectId));
+  try {
 
   const {
     prompt,
@@ -3671,9 +3763,16 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
   }
 
   const runtimeBudget = computeRuntimeResourceBudget();
-  if (!hasActiveSession(req.params.id) && getActiveSessionCount() >= runtimeBudget.maxConcurrentAgentSessions) {
+  let pendingAdmittingOnly = 0;
+  for (const pid of chatAdmittingProjects) {
+    if (pid !== chatAdmissionProjectId && !hasActiveSession(pid)) {
+      pendingAdmittingOnly += 1;
+    }
+  }
+  const effectiveConcurrent = getActiveSessionCount() + pendingAdmittingOnly;
+  if (!hasActiveSession(req.params.id) && effectiveConcurrent >= runtimeBudget.maxConcurrentAgentSessions) {
     return res.status(429).json({
-      error: `Kapasitas sesi AI bersamaan penuh (${getActiveSessionCount()}/${runtimeBudget.maxConcurrentAgentSessions}). Tunggu salah satu giliran selesai.`,
+      error: `Kapasitas sesi AI bersamaan penuh (${effectiveConcurrent}/${runtimeBudget.maxConcurrentAgentSessions}). Tunggu salah satu giliran selesai.`,
       code: 'AGENT_CAPACITY_EXCEEDED',
     });
   }
@@ -3780,6 +3879,9 @@ app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLim
     clearInterval(heartbeat);
     if (!res.writableEnded) res.end();
   }
+  } finally {
+    chatAdmittingProjects.delete(chatAdmissionProjectId);
+  }
 }));
 
 app.post('/api/projects/:id/chat/stop', requireAuth, requireProjectOwner, (req: AuthedRequest, res) => {
@@ -3788,6 +3890,12 @@ app.post('/api/projects/:id/chat/stop', requireAuth, requireProjectOwner, (req: 
 });
 
 app.post('/api/projects/:id/versions/:vid/restore', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+  if (hasActiveSession(req.params.id) || chatAdmittingProjects.has(req.params.id)) {
+    return res.status(409).json({
+      error: 'Sesi AI sedang berjalan untuk proyek ini. Hentikan sesi terlebih dahulu sebelum memulihkan versi.',
+      code: 'AGENT_SESSION_ACTIVE',
+    });
+  }
   const ver = await asyncDb.get<{ id: string; label: string; snapshot_json: unknown }>(
     'SELECT id, label, snapshot_json FROM project_versions WHERE id = ? AND project_id = ?',
     req.params.vid,
@@ -3983,8 +4091,11 @@ app.post('/api/projects/:id/backend/stop', requireAuth, requireProjectOwner, (re
 });
 
 app.post('/api/projects/:id/preview-error', requireAuth, requireProjectOwner, (req: AuthedRequest, res) => {
-  const { message } = req.body as { message?: string };
-  const cleanMsg = String(message || '').trim().slice(0, 1000);
+  const { message } = req.body as { message?: unknown };
+  if (typeof message !== 'string') {
+    return res.status(400).json({ error: 'Pesan error preview harus berupa teks.' });
+  }
+  const cleanMsg = message.trim().slice(0, 1000);
   if (!cleanMsg) {
     return res.status(400).json({ error: 'Pesan error preview wajib diisi.' });
   }
@@ -4129,7 +4240,10 @@ app.get('/api/projects/:id/database', requireAuth, requireProjectOwner, asyncHan
           };
     return res.json({ tables, isolation });
   } catch (err) {
-    return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal membaca SQLite.' });
+    const userSecrets = await getAllUserSecrets(req.user!.id).catch(() => []);
+    return res.status(500).json({
+      error: scrubSecrets(err instanceof Error ? err.message : 'Gagal membaca database proyek.', userSecrets),
+    });
   }
 }));
 
@@ -4215,17 +4329,6 @@ app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, require
     });
   }
 
-  if (adapterConfig.providerKeyId.startsWith('key_platform_')) {
-    const quotaCheck = await checkAndReserveSharedKeyQuota(req.user!.id);
-    if (!quotaCheck.ok) {
-      return res.status(429).json({
-        error: quotaCheck.error || 'Kuota harian key platform tercapai.',
-        code: 'SHARED_KEY_QUOTA_EXCEEDED',
-        quota: quotaCheck.summary,
-      });
-    }
-  }
-
   const defaultModelForProvider =
     (getCachedModels(adapterConfig.providerKeyId) || []).find((m) => !m.isNonChat)?.id ||
     adapterConfig.customModels?.[0] ||
@@ -4236,6 +4339,17 @@ app.post('/api/projects/:id/workflows/:workflowId/execute', requireAuth, require
     return res.status(400).json({
       error: 'Model AI belum dipilih untuk menjalankan workflow.',
     });
+  }
+
+  if (adapterConfig.providerKeyId.startsWith('key_platform_')) {
+    const quotaCheck = await checkAndReserveSharedKeyQuota(req.user!.id);
+    if (!quotaCheck.ok) {
+      return res.status(429).json({
+        error: quotaCheck.error || 'Kuota harian key platform tercapai.',
+        code: 'SHARED_KEY_QUOTA_EXCEEDED',
+        quota: quotaCheck.summary,
+      });
+    }
   }
 
   const projRow = await asyncDb.get<{ locked_paths_json?: unknown }>(
@@ -4516,6 +4630,10 @@ app.put('/api/github/connection', requireAuth, gitNetworkRateLimiter, asyncHandl
   if (typeof body.token !== 'string' || !body.token.trim()) {
     return res.status(400).json({ error: 'Personal Access Token GitHub wajib diisi.' });
   }
+  const keyConfigErr = getMasterKeyConfigurationError();
+  if (keyConfigErr) {
+    return res.status(503).json({ error: keyConfigErr });
+  }
   try {
     const allowSkipVerify = process.env.NODE_ENV === 'test' && body.skipVerify === true;
     const connection = await saveUserGitHubTokenAsync(req.user!.id, body.token, {
@@ -4609,7 +4727,10 @@ app.get('/api/projects/:id/git/status', requireAuth, requireProjectOwner, asyncH
     const status = await getProjectGitStatusAsync(req.params.id);
     return res.json({ status });
   } catch (err) {
-    return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal membaca status Git.' });
+    const userSecrets = await getAllUserSecrets(req.user!.id).catch(() => []);
+    return res.status(500).json({
+      error: scrubSecrets(err instanceof Error ? err.message : 'Gagal membaca status Git.', userSecrets),
+    });
   }
 }));
 
@@ -4628,7 +4749,10 @@ app.get('/api/projects/:id/git/review', requireAuth, requireProjectOwner, asyncH
     const summary = await reviewProjectGitChangesAsync(req.params.id);
     return res.json(summary);
   } catch (err) {
-    return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal membuat ringkasan tinjauan perubahan Git.' });
+    const userSecrets = await getAllUserSecrets(req.user!.id).catch(() => []);
+    return res.status(500).json({
+      error: scrubSecrets(err instanceof Error ? err.message : 'Gagal membuat ringkasan tinjauan perubahan Git.', userSecrets),
+    });
   }
 }));
 
@@ -4638,7 +4762,10 @@ app.get('/api/projects/:id/git/log', requireAuth, requireProjectOwner, asyncHand
     const commits = await getProjectGitLogAsync(req.params.id, Number.isFinite(limit) ? limit : 30);
     return res.json({ commits });
   } catch (err) {
-    return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal membaca riwayat commit.' });
+    const userSecrets = await getAllUserSecrets(req.user!.id).catch(() => []);
+    return res.status(500).json({
+      error: scrubSecrets(err instanceof Error ? err.message : 'Gagal membaca riwayat commit.', userSecrets),
+    });
   }
 }));
 
@@ -4980,11 +5107,18 @@ app.post('/api/skills', requireAuth, skillWriteRateLimiter, asyncHandler(async (
     return res.status(400).json({ error: 'Izin ADMIN dilarang mutlak untuk seluruh Skill.' });
   }
 
+  if (body.references !== undefined && (!body.references || typeof body.references !== 'object' || Array.isArray(body.references))) {
+    return res.status(400).json({ error: 'Field references harus berupa objek key-value path dan konten.' });
+  }
+
   if (typeof body.skillMd === 'string' && body.skillMd.trim()) {
     const saved = await saveUserSkillPackage({
       userId: req.user!.id,
       skillMd: body.skillMd,
-      references: body.references && typeof body.references === 'object' ? body.references : {},
+      references:
+        body.references && typeof body.references === 'object' && !Array.isArray(body.references)
+          ? body.references
+          : {},
       source: 'created',
       trustLevel: 'DRAFT',
       enabled: false,
@@ -4996,11 +5130,28 @@ app.post('/api/skills', requireAuth, skillWriteRateLimiter, asyncHandler(async (
     return res.status(201).json({ skill: saved.skill });
   }
 
-  if (!body.name || !body.category || !body.description) {
+  if (
+    typeof body.name !== 'string' ||
+    !body.name.trim() ||
+    typeof body.category !== 'string' ||
+    typeof body.description !== 'string' ||
+    !body.description.trim()
+  ) {
     return res.status(400).json({ error: 'Nama (kebab-case), kategori, dan deskripsi skill wajib diisi.' });
   }
   if (!(SKILL_CATEGORIES as readonly string[]).includes(body.category)) {
     return res.status(400).json({ error: 'Kategori skill tidak valid.' });
+  }
+  for (const optText of [
+    body.purpose,
+    body.whenToUse,
+    body.requiredContext,
+    body.failureHandling,
+    body.safetyConstraints,
+  ]) {
+    if (optText !== undefined && typeof optText !== 'string') {
+      return res.status(400).json({ error: 'Field teks opsional skill harus berupa string.' });
+    }
   }
 
   const created = await createSkillDraft({
@@ -5021,7 +5172,10 @@ app.post('/api/skills', requireAuth, skillWriteRateLimiter, asyncHandler(async (
     failureHandling: body.failureHandling,
     safetyConstraints: body.safetyConstraints,
     examples: Array.isArray(body.examples) ? body.examples.map(String) : undefined,
-    references: body.references && typeof body.references === 'object' ? body.references : undefined,
+    references:
+      body.references && typeof body.references === 'object' && !Array.isArray(body.references)
+        ? body.references
+        : undefined,
   });
 
   if (!created.ok || !created.skill) {
@@ -5069,6 +5223,9 @@ app.put('/api/skills/:id', requireAuth, skillWriteRateLimiter, asyncHandler(asyn
   if (typeof skillMd !== 'string' || !skillMd.trim()) {
     return res.status(400).json({ error: 'Konten SKILL.md wajib diisi.' });
   }
+  if (references !== undefined && (!references || typeof references !== 'object' || Array.isArray(references))) {
+    return res.status(400).json({ error: 'Field references harus berupa objek key-value path dan konten.' });
+  }
   const existing = await getSkillPackage(req.params.id, { userId: req.user!.id });
   if (!existing) {
     return res.status(404).json({ error: 'Skill tidak ditemukan.' });
@@ -5080,7 +5237,10 @@ app.put('/api/skills/:id', requireAuth, skillWriteRateLimiter, asyncHandler(asyn
     userId: req.user!.id,
     skillId: existing.id,
     skillMd,
-    references: references && typeof references === 'object' ? references : existing.references,
+    references:
+      references && typeof references === 'object' && !Array.isArray(references)
+        ? references
+        : existing.references,
     scripts: existing.scripts,
     assets: existing.assets,
     source: existing.source,
@@ -5136,9 +5296,12 @@ app.delete('/api/skills/:id', requireAuth, skillWriteRateLimiter, asyncHandler(a
 }));
 
 app.post('/api/skills/:id/toggle', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
-  const { enabled } = req.body as { enabled?: boolean };
+  const { enabled } = req.body as { enabled?: unknown };
+  if (typeof enabled !== 'boolean') {
+    return res.status(400).json({ error: 'Status enabled wajib berupa boolean (true atau false).' });
+  }
   try {
-    const updated = await setUserSkillEnabled(req.params.id, req.user!.id, Boolean(enabled));
+    const updated = await setUserSkillEnabled(req.params.id, req.user!.id, enabled);
     if (!updated) {
       return res.status(404).json({ error: 'Skill tidak ditemukan.' });
     }
@@ -5191,6 +5354,9 @@ app.post('/api/skills/:id/approve', requireAuth, asyncHandler(async (req: Authed
     projectId?: string;
     promoteTrust?: boolean;
   };
+  if (permissions !== undefined && !Array.isArray(permissions)) {
+    return res.status(400).json({ error: 'Daftar permissions harus berupa array.' });
+  }
   const projectId = await assertOptionalOwnedProjectId(req.user!.id, rawProjectId);
   if (projectId === null) {
     return res.status(404).json({ error: 'Proyek tidak ditemukan.' });
@@ -5310,7 +5476,8 @@ function getTrustedPreviewOrigins(req: Request): Set<string> {
 function setPreviewCorsHeaders(req: Request, res: Response, allowCredentials = false): void {
   res.setHeader('Vary', 'Origin');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const reqOriginRaw = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const reqOrigin = normalizeHttpOrigin(reqOriginRaw);
   const trusted = getTrustedPreviewOrigins(req);
   if (reqOrigin && trusted.has(reqOrigin)) {
     res.setHeader('Access-Control-Allow-Origin', reqOrigin);
@@ -5872,7 +6039,7 @@ app.all('/api/*', (_req, res) => {
 });
 
 // Global error handler — preserve 4xx client/parser statuses, attach requestId, and never expose internal stack traces, DB errors, or secrets
-app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+const globalErrorHandler: express.ErrorRequestHandler = (err: unknown, req: Request, res: Response, _next: NextFunction) => {
   const errObj =
     err && typeof err === 'object'
       ? (err as { status?: unknown; statusCode?: unknown; type?: unknown; code?: unknown })
@@ -5898,12 +6065,13 @@ app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     const code = status < 500 && typeof errObj?.code === 'string' ? errObj.code : undefined;
     res.status(status).json({ error: clientMessage, ...(code ? { code } : {}), requestId });
   }
-});
+};
+app.use(globalErrorHandler);
 
 // ============================================================
 // VITE DEV MIDDLEWARE / PRODUCTION STATIC & GRACEFUL SHUTDOWN
 // ============================================================
-function resolveServerListenOptions(
+export function resolveServerListenOptions(
   argv: string[] = process.argv.slice(2),
   env: NodeJS.ProcessEnv = process.env,
 ): { port: number; host: string } {
@@ -5941,11 +6109,12 @@ function resolveServerListenOptions(
       nginxPort > 0 &&
       envPort === nginxPort &&
       Number.isInteger(defaultAppPort) &&
-      defaultAppPort > 0
+      defaultAppPort > 0 &&
+      defaultAppPort <= 65535
     ) {
       port = defaultAppPort;
     } else {
-      port = Number.isInteger(envPort) && envPort > 0 ? envPort : 3000;
+      port = Number.isInteger(envPort) && envPort > 0 && envPort <= 65535 ? envPort : 3000;
     }
   }
 
@@ -6025,6 +6194,7 @@ export function removeStyle(id) {
     }
     app.use(vite.middlewares);
   }
+  app.use(globalErrorHandler);
 
   httpServer.keepAliveTimeout = 65_000;
   httpServer.headersTimeout = 66_000;
@@ -6101,5 +6271,8 @@ export function removeStyle(id) {
 }
 
 if (process.env.CARMEN_DISABLE_AUTO_START !== '1') {
-  void startServer();
+  startServer().catch((err) => {
+    console.error('[CARMEN] Fatal startup error:', scrubSecrets(err instanceof Error ? err.message : String(err)));
+    process.exit(1);
+  });
 }

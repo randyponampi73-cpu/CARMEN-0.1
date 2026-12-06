@@ -97,7 +97,8 @@ export const POSTGRES_MIGRATIONS: DbMigration[] = [
       ALTER TABLE shared_key_usage ADD COLUMN IF NOT EXISTS estimated_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0;
     `,
     downSql: `
-      SELECT 1;
+      ALTER TABLE shared_key_usage DROP COLUMN IF EXISTS estimated_cost_usd;
+      ALTER TABLE shared_key_usage DROP COLUMN IF EXISTS tokens_used;
     `,
   },
   {
@@ -501,16 +502,16 @@ export async function bootstrapPostgresDatabase(
       // Graceful fallback for lightweight mock clients without pg_advisory_xact_lock (rolled back to SAVEPOINT cleanly)
     }
 
-    // Only apply fresh baseline postgres-schema.sql when neither `users` nor `schema_migrations` exists yet.
-    // On existing databases, running postgres-schema.sql first would fail on newer indexes (e.g. email_canonical)
-    // and prematurely stamp schema_migrations, skipping ALTER TABLE upgrade migrations!
+    // Only apply fresh baseline postgres-schema.sql when `users` does not exist yet
+    // (respecting the connection's search_path). If `schema_migrations` exists from a partial init
+    // without `users`, we still need postgres-schema.sql so core tables exist before migrations run.
     let hasExistingSchema: boolean;
     try {
       hasExistingSchema = await client.transaction(async (spTx) => {
-        const probe = await spTx.get<{ has_users?: unknown; has_migs?: unknown }>(
-          `SELECT to_regclass('public.users') AS has_users, to_regclass('public.schema_migrations') AS has_migs`
+        const probe = await spTx.get<{ has_users?: unknown; has_public_users?: unknown }>(
+          `SELECT to_regclass('users') AS has_users, CASE WHEN current_schema() = 'public' THEN to_regclass('public.users') ELSE NULL END AS has_public_users`
         );
-        return Boolean(probe?.has_users || probe?.has_migs);
+        return Boolean(probe?.has_users || probe?.has_public_users);
       });
     } catch {
       hasExistingSchema = false;

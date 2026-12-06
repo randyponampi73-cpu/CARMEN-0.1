@@ -155,6 +155,7 @@ const BLOCKED_TENANT_COMMANDS = new Set([
   'IMPORT',
   'CHECKPOINT',
   'LOCK',
+  'REASSIGN',
   // Transaction control must be blocked so multi-statement tenant SQL cannot end
   // the enclosing transaction and revert `SET LOCAL search_path` / `SET LOCAL ROLE`.
   'COMMIT',
@@ -527,8 +528,15 @@ export function validateTenantQuerySql(
 
     // 7. Inspect table targets after FROM / JOIN / INTO / UPDATE / TABLE / TRUNCATE / REFERENCES / ANALYZE (and comma-joins after FROM)
     if (tok.type === 'word' && TABLE_TARGET_KEYWORDS.has(tok.upper)) {
+      const prevWord = tokens[i - 1]?.type === 'word' ? tokens[i - 1].upper : '';
       let idx = i + 1;
-      while (tokens[idx]?.type === 'word' && (tokens[idx].upper === 'ONLY' || tokens[idx].upper === 'LATERAL' || (tok.upper === 'ANALYZE' && tokens[idx].upper === 'VERBOSE'))) {
+      while (
+        tokens[idx]?.type === 'word' &&
+        (tokens[idx].upper === 'ONLY' ||
+          tokens[idx].upper === 'LATERAL' ||
+          (tok.upper === 'ANALYZE' && tokens[idx].upper === 'VERBOSE') ||
+          (tok.upper === 'TRUNCATE' && tokens[idx].upper === 'TABLE'))
+      ) {
         idx += 1;
       }
       // Allow CREATE TABLE IF NOT EXISTS <target> / DROP TABLE IF EXISTS <target>
@@ -558,8 +566,14 @@ export function validateTenantQuerySql(
         if (targetErr) return targetErr;
       }
 
-      // Also inspect comma-separated tables in FROM/USING clause (e.g., `FROM (SELECT 1) a, users b` or `FROM (items, users)`)
-      if (tok.upper === 'FROM' || tok.upper === 'USING') {
+      const isFromUsing = tok.upper === 'FROM' || tok.upper === 'USING';
+      const isMultiTableDdl =
+        tok.upper === 'TRUNCATE' ||
+        tok.upper === 'ANALYZE' ||
+        (tok.upper === 'TABLE' && (prevWord === 'DROP' || prevWord === 'TRUNCATE'));
+
+      // Also inspect comma-separated tables in FROM/USING/DROP TABLE/TRUNCATE/ANALYZE clauses
+      if (isFromUsing || isMultiTableDdl) {
         const parenKindStack: Array<'table_expr' | 'other'> = [];
         let expectTableExprOnOpenParen = true;
         let scan = idx;
@@ -567,6 +581,7 @@ export function validateTenantQuerySql(
           const st = tokens[scan];
           const depth = parenKindStack.length;
           if (st.type === 'symbol' && st.value === '(') {
+            if (isMultiTableDdl && depth === 0) break;
             const nextTok = tokens[scan + 1];
             const isSubquery = nextTok?.type === 'word' && SUBQUERY_START_KEYWORDS.has(nextTok.upper);
             const kind: 'table_expr' | 'other' =
@@ -592,19 +607,25 @@ export function validateTenantQuerySql(
               st.upper === 'UNION' ||
               st.upper === 'INTERSECT' ||
               st.upper === 'EXCEPT' ||
-              st.upper === 'RETURNING')
+              st.upper === 'RETURNING' ||
+              st.upper === 'CASCADE' ||
+              st.upper === 'RESTRICT' ||
+              st.upper === 'RESTART' ||
+              st.upper === 'CONTINUE' ||
+              st.upper === 'IDENTITY' ||
+              (isMultiTableDdl && st.upper === 'WITH'))
           ) {
             break;
           } else if (
             st.type === 'symbol' &&
             st.value === ',' &&
-            (depth === 0 || parenKindStack[depth - 1] === 'table_expr')
+            (depth === 0 || (!isMultiTableDdl && parenKindStack[depth - 1] === 'table_expr'))
           ) {
             let nextTargetPos = scan + 1;
             while (tokens[nextTargetPos]?.type === 'word' && (tokens[nextTargetPos].upper === 'ONLY' || tokens[nextTargetPos].upper === 'LATERAL')) {
               nextTargetPos += 1;
             }
-            const commaErr = checkTableExprAt(nextTargetPos);
+            const commaErr = isFromUsing ? checkTableExprAt(nextTargetPos) : checkTargetAt(nextTargetPos);
             if (commaErr) return commaErr;
             expectTableExprOnOpenParen = true;
           } else if (st.type === 'word' && st.upper === 'JOIN') {
@@ -652,6 +673,14 @@ function loadCustomPostgresRootCert(env: NodeJS.ProcessEnv): string | undefined 
  * PG_IDLE_TIMEOUT_MS, PGSSLMODE (`disable|require|verify-ca|verify-full`), PGSSLROOTCERT / PGSSLROOTCERT_PEM,
  * PGSSL_ALLOW_INSECURE_IN_PROD, and PGBOUNCER_ENABLED / PGBOUNCER_POOL_MODE.
  */
+function parseBoundedInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(parsed)));
+}
+
 export function parsePostgresConfig(env: NodeJS.ProcessEnv = process.env): PostgresPoolConfig | null {
   const url = (env.DATABASE_URL || '').trim();
   if (!url) return null;
@@ -664,10 +693,8 @@ export function parsePostgresConfig(env: NodeJS.ProcessEnv = process.env): Postg
     throw new Error('DIRECT_URL harus menggunakan skema postgresql:// atau postgres://.');
   }
 
-  const maxRaw = Number(env.PG_POOL_MAX || env.PGPOOL_MAX || 20);
-  const maxConnections = Number.isFinite(maxRaw) && maxRaw >= 1 && maxRaw <= 200 ? Math.floor(maxRaw) : 20;
-  const idleRaw = Number(env.PG_IDLE_TIMEOUT_MS || 30_000);
-  const idleTimeoutMs = Number.isFinite(idleRaw) && idleRaw >= 1000 && idleRaw <= 600_000 ? Math.floor(idleRaw) : 30_000;
+  const maxConnections = parseBoundedInt(env.PG_POOL_MAX?.trim() || env.PGPOOL_MAX?.trim(), 20, 1, 200);
+  const idleTimeoutMs = parseBoundedInt(env.PG_IDLE_TIMEOUT_MS, 30_000, 1000, 600_000);
 
   const parsedUrl = (() => {
     try {
@@ -760,9 +787,11 @@ export function getDatabaseDriverStatus(env: NodeJS.ProcessEnv = process.env): D
     configError = err instanceof Error ? err.message : String(err);
   }
 
-  const poolMax = parsedPool?.maxConnections ?? (Number(env.PG_POOL_MAX || env.PGPOOL_MAX || 20) || 20);
-  const idleTimeoutMs = parsedPool?.idleTimeoutMs ?? (Number(env.PG_IDLE_TIMEOUT_MS || 30_000) || 30_000);
-  const pgBouncerEnabled = parsedPool?.pgBouncer ?? (env.PGBOUNCER_ENABLED === '1' || env.PGBOUNCER_ENABLED === 'true');
+  const poolMax =
+    parsedPool?.maxConnections ?? parseBoundedInt(env.PG_POOL_MAX?.trim() || env.PGPOOL_MAX?.trim(), 20, 1, 200);
+  const idleTimeoutMs = parsedPool?.idleTimeoutMs ?? parseBoundedInt(env.PG_IDLE_TIMEOUT_MS, 30_000, 1000, 600_000);
+  const pgBouncerEnvNorm = (env.PGBOUNCER_ENABLED || '').trim().toLowerCase();
+  const pgBouncerEnabled = parsedPool?.pgBouncer ?? (pgBouncerEnvNorm === '1' || pgBouncerEnvNorm === 'true');
 
   const pgPackageInstalled = fs.existsSync(path.resolve(process.cwd(), 'node_modules/pg/package.json'));
   const compatibilityLayerReady = schemaReady && pgPackageInstalled;
@@ -776,6 +805,13 @@ export function getDatabaseDriverStatus(env: NodeJS.ProcessEnv = process.env): D
 
   if (requested === 'postgres') {
     const validPostgres = Boolean(postgresConfigured && parsedPool && pgPackageInstalled);
+    const missingReason =
+      configError ||
+      (!postgresConfigured
+        ? 'DATABASE_URL belum dikonfigurasi'
+        : !pgPackageInstalled
+          ? 'paket driver "pg" belum terpasang'
+          : 'konfigurasi PostgreSQL tidak valid');
     return {
       activeDriver: validPostgres ? 'postgres' : 'sqlite',
       postgresConfigured,
@@ -793,7 +829,7 @@ export function getDatabaseDriverStatus(env: NodeJS.ProcessEnv = process.env): D
       tenantRoleRequired,
       notes: validPostgres
         ? `Driver runtime PostgreSQL aktif (${pgBouncerEnabled ? 'PgBouncer transaction pooling' : 'direct pool'}, ssl=${parsedPool?.sslMode}, verified=${parsedPool?.sslRejectUnauthorized}, tenantRole=${tenantRoleConfigured ? 'configured' : 'unset'}, max=${poolMax}, idle=${idleTimeoutMs}ms${directUrlConfigured ? ', DIRECT_URL migrasi aktif' : ''}). Skema dikelola oleh bootstrapPostgresDatabase & server/db/postgres-schema.sql.`
-        : `CARMEN_DB_DRIVER=postgres diatur tetapi ${configError || 'DATABASE_URL belum dikonfigurasi'}.`,
+        : `CARMEN_DB_DRIVER=postgres diatur tetapi ${missingReason}.`,
     };
   }
 

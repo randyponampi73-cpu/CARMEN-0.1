@@ -438,14 +438,15 @@ export async function seedDemoWorkspaceAsync(): Promise<void> {
     const inside = await tx.get<{ id: string }>('SELECT id FROM users WHERE email = ?', 'dev@carmen.app');
     if (inside) return;
 
-    await tx.run(
-      `INSERT INTO users (id, email, email_canonical, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, ?, 'id', 'dark')`,
+    const ins = await tx.run(
+      `INSERT INTO users (id, email, email_canonical, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, ?, 'id', 'dark') ON CONFLICT DO NOTHING`,
       userId,
       'dev@carmen.app',
       'dev@carmen.app',
       passwordHash,
       'Raka Pratama'
     );
+    if (ins.changes === 0) return;
 
     ensureServerGeminiKey(userId);
 

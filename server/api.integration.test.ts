@@ -3852,6 +3852,88 @@ test('C-03: storage quota counts disk binary assets, enforces UTF-8 OCTET_LENGTH
   }
 });
 
+test('Group 2 regression: auth register preserves locale/theme, skills/projects reject type confusion & array bodies, and resolveServerListenOptions clamps PORT > 65535', async () => {
+  resetRateLimitsForTest();
+  const { resolveServerListenOptions } = await import('../server');
+  assert.equal(resolveServerListenOptions([], { PORT: '99999' }).port, 3000);
+  assert.equal(resolveServerListenOptions([], { PORT: '8080' }).port, 8080);
+
+  const badLocale = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: {
+      email: `reg-bad-loc-${Date.now()}@carmen.test`,
+      password: 'Password123!',
+      name: 'Bad Locale',
+      locale: 'fr',
+    },
+  });
+  assert.equal(badLocale.status, 400);
+
+  const goodReg = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: {
+      email: `reg-en-light-${Date.now()}@carmen.test`,
+      password: 'Password123!',
+      name: 'English Light User',
+      locale: 'en',
+      theme: 'light',
+    },
+  });
+  assert.equal(goodReg.status, 201);
+  const regUser = goodReg.json.user as { locale: string; theme: string };
+  assert.equal(regUser.locale, 'en');
+  assert.equal(regUser.theme, 'light');
+  const token = goodReg.cookieToken;
+
+  // JSON array body should be normalized to {} -> 400 validation error (never 500 TypeError)
+  const arrBody = await apiJson('/api/skills', {
+    method: 'POST',
+    token,
+    body: [],
+  });
+  assert.equal(arrBody.status, 400);
+
+  const badDesc = await apiJson('/api/skills', {
+    method: 'POST',
+    token,
+    body: { name: 'bad-type-skill', category: 'development', description: 123 },
+  });
+  assert.equal(badDesc.status, 400);
+
+  const badPurpose = await apiJson('/api/skills', {
+    method: 'POST',
+    token,
+    body: { name: 'bad-purpose-skill', category: 'development', description: 'Valid long description here.', purpose: {} },
+  });
+  assert.equal(badPurpose.status, 400);
+
+  const created = await apiJson('/api/skills', {
+    method: 'POST',
+    token,
+    body: {
+      name: `reg-skill-${Date.now()}`,
+      category: 'development',
+      description: 'Valid skill package description for Group 2 integration regression testing.',
+    },
+  });
+  assert.equal(created.status, 201);
+  const skillId = String((created.json.skill as { id: string }).id);
+
+  const badToggle = await apiJson(`/api/skills/${skillId}/toggle`, {
+    method: 'POST',
+    token,
+    body: {},
+  });
+  assert.equal(badToggle.status, 400);
+
+  const badApprove = await apiJson(`/api/skills/${skillId}/approve`, {
+    method: 'POST',
+    token,
+    body: { permissions: 'READ' },
+  });
+  assert.equal(badApprove.status, 400);
+});
+
 
 
 

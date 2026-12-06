@@ -78,9 +78,13 @@ export function createRepositories(client: AsyncDbClient) {
         email: string;
         passwordHash: string;
         name: string;
+        locale?: 'id' | 'en';
+        theme?: 'dark' | 'light';
       }): Promise<{ user?: UserProfile; duplicate?: boolean }> {
         const id = input.id || `usr_${crypto.randomUUID().slice(0, 12)}`;
         const cleanEmail = input.email.trim().toLowerCase();
+        const safeLocale = input.locale === 'en' ? 'en' : 'id';
+        const safeTheme = input.theme === 'light' ? 'light' : 'dark';
         const atIdx = cleanEmail.lastIndexOf('@');
         const emailCanonical =
           atIdx > 0 && (cleanEmail.slice(atIdx + 1) === 'gmail.com' || cleanEmail.slice(atIdx + 1) === 'googlemail.com')
@@ -88,12 +92,14 @@ export function createRepositories(client: AsyncDbClient) {
             : cleanEmail;
         try {
           await client.run(
-            `INSERT INTO users (id, email, email_canonical, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, ?, 'id', 'dark')`,
+            `INSERT INTO users (id, email, email_canonical, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, ?, ?, ?)`,
             id,
             cleanEmail,
             emailCanonical,
             input.passwordHash,
-            input.name.trim().slice(0, 80) || cleanEmail.split('@')[0]
+            input.name.trim().slice(0, 80) || cleanEmail.split('@')[0],
+            safeLocale,
+            safeTheme
           );
           const created = await client.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', id);
           return { user: created ? mapUser(created) : undefined };
@@ -137,7 +143,8 @@ export function createRepositories(client: AsyncDbClient) {
           );
         }
         if (!sess) return null;
-        if (new Date(toIsoTimestamp(sess.expires_at)).getTime() < Date.now()) return null;
+        const expiresMs = new Date(toIsoTimestamp(sess.expires_at)).getTime();
+        if (!Number.isFinite(expiresMs) || expiresMs < Date.now()) return null;
         const userRow = await client.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', sess.user_id);
         return userRow ? mapUser(userRow) : null;
       },
