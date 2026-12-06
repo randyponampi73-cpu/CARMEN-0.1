@@ -488,6 +488,13 @@ export function validateToolArguments(
         };
       }
     } else if (propSchema.type === 'number') {
+      if (typeof val === 'boolean' || (typeof val === 'string' && val.trim() === '')) {
+        return {
+          valid: false,
+          error: `Argumen "${key}" untuk tool "${name}" harus berupa angka valid.`,
+          normalizedArgs: safeArgs,
+        };
+      }
       const num = typeof val === 'number' ? val : Number(val);
       if (!Number.isFinite(num)) {
         return {
@@ -497,6 +504,18 @@ export function validateToolArguments(
         };
       }
       safeArgs[key] = num;
+    } else if (propSchema.type === 'boolean') {
+      if (typeof val === 'boolean') {
+        safeArgs[key] = val;
+      } else if (typeof val === 'string' && /^(true|false)$/i.test(val.trim())) {
+        safeArgs[key] = val.trim().toLowerCase() === 'true';
+      } else {
+        return {
+          valid: false,
+          error: `Argumen "${key}" untuk tool "${name}" harus bertipe boolean (true/false).`,
+          normalizedArgs: safeArgs,
+        };
+      }
     }
   }
 

@@ -275,3 +275,39 @@ test('planner and parser support full-stack client/server/shared architecture an
   assert.match(prompt, /client\/index\.html/);
   assert.match(prompt, /server\/\*/);
 });
+
+test('Group 3 regression: parseStructuredActions handles > inside quoted attributes & single quotes, and validateToolArguments rejects invalid numbers/booleans', async () => {
+  const { validateToolArguments, registerDynamicMcpTool, unregisterDynamicMcpToolsForServer } = await import('./toolRegistry');
+  const parsed = parseStructuredActions(
+    `<carmen_action tool='search_files' query='a > b' dir="src" />\n<carmen_action tool="write_file" path='notes.txt'>ok</carmen_action>`
+  );
+  assert.equal(parsed.actions.length, 2);
+  assert.deepEqual(parsed.actions[0], { tool: 'search_files', args: { query: 'a > b', dir: 'src' } });
+  assert.deepEqual(parsed.actions[1], { tool: 'write_file', args: { path: 'notes.txt', content: 'ok' } });
+
+  assert.equal(validateToolArguments('read_file', { path: 'index.html', start_line: '' }).valid, false);
+  assert.equal(validateToolArguments('read_file', { path: 'index.html', start_line: '   ' }).valid, false);
+  assert.equal(validateToolArguments('read_file', { path: 'index.html', start_line: false }).valid, false);
+
+  registerDynamicMcpTool({
+    name: 'mcp__regtest__flag',
+    requiredPermission: 'NETWORK',
+    definition: {
+      name: 'mcp__regtest__flag',
+      description: 'Regression boolean validator check',
+      parameters: {
+        type: 'object',
+        properties: { dryRun: { type: 'boolean', description: 'flag' } },
+        required: ['dryRun'],
+      },
+    },
+  });
+  try {
+    assert.equal(validateToolArguments('mcp__regtest__flag', { dryRun: 'not_a_bool' }).valid, false);
+    const okBool = validateToolArguments('mcp__regtest__flag', { dryRun: 'true' });
+    assert.equal(okBool.valid, true);
+    assert.equal(okBool.normalizedArgs.dryRun, true);
+  } finally {
+    unregisterDynamicMcpToolsForServer('regtest');
+  }
+});

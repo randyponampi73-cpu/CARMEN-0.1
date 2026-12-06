@@ -255,8 +255,10 @@ function startWorkflowLeaseHeartbeat(params: {
   leaseId: string;
   ttlMs: number;
   controller: AbortController;
+  onLeaseLost?: () => void;
 }): () => void {
   const intervalMs = Math.max(250, Math.min(10_000, Math.floor(params.ttlMs / 3)));
+  let lastConfirmedAt = Date.now();
   const timer = setInterval(() => {
     void heartbeatWorkflowExecutionLeaseAsync({
       workflowId: params.workflowId,
@@ -264,12 +266,24 @@ function startWorkflowLeaseHeartbeat(params: {
       ttlMs: params.ttlMs,
     })
       .then((stillOwned) => {
-        if (!stillOwned && !params.controller.signal.aborted) {
+        if (stillOwned) {
+          lastConfirmedAt = Date.now();
+          return;
+        }
+        if (!params.controller.signal.aborted) {
+          params.onLeaseLost?.();
           params.controller.abort(new Error('Workflow execution lease expired or reclaimed by another worker'));
         }
       })
-      .catch(() => {
-        // Transient DB hiccup: retry on next interval before TTL expires
+      .catch((err) => {
+        console.warn(
+          `[CARMEN][WORKFLOW] lease heartbeat failed (${params.workflowId}):`,
+          err instanceof Error ? err.message : String(err)
+        );
+        if (Date.now() - lastConfirmedAt >= params.ttlMs && !params.controller.signal.aborted) {
+          params.onLeaseLost?.();
+          params.controller.abort(new Error('Workflow execution lease heartbeat failed past TTL'));
+        }
       });
   }, intervalMs);
   timer.unref();
@@ -448,15 +462,31 @@ type StoredMetricsEnvelope = Partial<WorkflowMetrics> & {
   __stateMachine?: PersistedStateMachineSnapshot;
 };
 
+function scrubUnknownDeep(value: unknown, activeSecrets: string[]): unknown {
+  if (!activeSecrets || activeSecrets.length === 0) return value;
+  if (typeof value === 'string') return scrubSecrets(value, activeSecrets);
+  if (Array.isArray(value)) return value.map((item) => scrubUnknownDeep(item, activeSecrets));
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = scrubUnknownDeep(v, activeSecrets);
+    }
+    return out;
+  }
+  return value;
+}
+
 function serializeWorkflowMetricsJson(
   metrics: WorkflowMetrics,
   revision: number,
-  stateMachine?: PersistedStateMachineSnapshot
+  stateMachine?: PersistedStateMachineSnapshot,
+  activeSecrets: string[] = []
 ): string {
   const payload: StoredMetricsEnvelope = stateMachine
     ? { ...metrics, __revision: revision, __stateMachine: { ...stateMachine, revision } }
     : { ...metrics, __revision: revision };
-  return JSON.stringify(payload);
+  const scrubbedPayload = scrubUnknownDeep(payload, activeSecrets);
+  return scrubSecrets(JSON.stringify(scrubbedPayload), activeSecrets);
 }
 
 function mapStateMachineToLegacyStage(state: EngineeringWorkflowState): WorkflowStage {
@@ -832,8 +862,10 @@ export async function updateWorkflowStateAsync(params: {
         ? { ...__stateMachine, revision: nextRevision }
         : undefined;
 
-    const nextMetricsJson = scrubSecrets(
-      serializeWorkflowMetricsJson(nextMetrics, nextRevision, nextStateMachine),
+    const nextMetricsJson = serializeWorkflowMetricsJson(
+      nextMetrics,
+      nextRevision,
+      nextStateMachine,
       params.activeSecrets ?? []
     );
 
@@ -986,12 +1018,6 @@ export async function cancelEngineeringWorkflowAsync(
 ): Promise<PersistedWorkflow | null> {
   const cleanReason = scrubSecrets(reason || 'Cancelled by user', activeSecrets).slice(0, 300);
 
-  // Immediately abort any actively running in-process execution & child sandbox processes
-  const activeEntry = activeWorkflowExecutions.get(workflowExecutionKey(projectId, workflowId));
-  if (activeEntry && !activeEntry.controller.signal.aborted) {
-    activeEntry.controller.abort(new Error(cleanReason));
-  }
-
   const found = await asyncDb.transaction(async (tx) => {
     const row = await tx.get<Record<string, unknown>>(
       'SELECT * FROM project_workflows WHERE id = ? AND project_id = ?',
@@ -1051,10 +1077,7 @@ export async function cancelEngineeringWorkflowAsync(
       ...createInitialWorkflowMetrics(),
       ...metricFields,
     };
-    const nextMetricsJson = scrubSecrets(
-      serializeWorkflowMetricsJson(nextMetrics, nextRevision, nextStateMachine),
-      activeSecrets
-    );
+    const nextMetricsJson = serializeWorkflowMetricsJson(nextMetrics, nextRevision, nextStateMachine, activeSecrets);
 
     const res = await tx.run(
       `UPDATE project_workflows
@@ -1077,6 +1100,13 @@ export async function cancelEngineeringWorkflowAsync(
   });
 
   if (!found) return null;
+
+  // Abort any actively running in-process execution & child sandbox processes AFTER DB commit
+  const activeEntry = activeWorkflowExecutions.get(workflowExecutionKey(projectId, workflowId));
+  if (activeEntry && !activeEntry.controller.signal.aborted) {
+    activeEntry.controller.abort(new Error(cleanReason));
+  }
+
   return await getEngineeringWorkflowAsync(projectId, workflowId);
 }
 
@@ -1166,11 +1196,38 @@ export async function rollbackEngineeringWorkflowAsync(params: {
       throw new Error('Gagal memulihkan isi snapshot checkpoint.');
     }
 
+    if (rollbackController.signal.aborted) {
+      throw new WorkflowConcurrencyError(
+        `Rollback workflow "${workflowId}" dibatalkan karena lease eksekusi hilang.`
+      );
+    }
+    const activeLease = await getActiveWorkflowExecutionLeaseAsync(projectId, workflowId);
+    if (!activeLease || activeLease.leaseId !== leaseId) {
+      throw new WorkflowConcurrencyError(
+        `Lease rollback untuk workflow "${workflowId}" tidak lagi aktif sebelum pemulihan file.`
+      );
+    }
+
     await restoreSnapshot(snapshot);
     const restoredFiles = Object.keys(snapshot).length;
     const rolledBackAt = new Date().toISOString();
 
     await asyncDb.transaction(async (tx) => {
+      if (rollbackController.signal.aborted) {
+        throw new WorkflowConcurrencyError(
+          `Rollback workflow "${workflowId}" dibatalkan sebelum menyimpan status ke database.`
+        );
+      }
+      const leaseRow = await tx.get<{ lease_id?: string; expires_at_ms?: number | string }>(
+        'SELECT lease_id, expires_at_ms FROM workflow_execution_leases WHERE workflow_id = ?',
+        workflowId
+      );
+      if (!leaseRow || String(leaseRow.lease_id || '') !== leaseId || Number(leaseRow.expires_at_ms || 0) <= Date.now()) {
+        throw new WorkflowConcurrencyError(
+          `Lease rollback untuk workflow "${workflowId}" tidak lagi dimiliki worker ini.`
+        );
+      }
+
       await tx.run(
         `UPDATE project_workflow_tasks
          SET status = 'cancelled', error_message = ?, updated_at = datetime('now')
@@ -1188,6 +1245,8 @@ export async function rollbackEngineeringWorkflowAsync(params: {
       if (!row) {
         throw new Error(`Workflow "${workflowId}" tidak ditemukan saat menyimpan status rollback.`);
       }
+      const currentStatus = String(row.status || '');
+      const rawMetricsStr = typeof row.metrics_json === 'string' ? row.metrics_json : JSON.stringify(row.metrics_json ?? {});
       const rawMetrics = parseJsonColumn<StoredMetricsEnvelope & { __rollback?: unknown }>(row.metrics_json, {});
       const { __stateMachine, __revision, ...metricFields } = rawMetrics;
       const currentRevision =
@@ -1199,26 +1258,36 @@ export async function rollbackEngineeringWorkflowAsync(params: {
         ...createInitialWorkflowMetrics(),
         ...metricFields,
       };
-      const payload = {
-        ...nextMetrics,
-        __revision: nextRevision,
-        ...(__stateMachine
-          ? { __stateMachine: { ...__stateMachine, status: 'rolled_back' as const, revision: nextRevision } }
-          : {}),
-        __rollback: {
-          checkpointVersionId: wf.checkpointVersionId,
-          restoredFiles,
-          rolledBackAt,
+      const payload = scrubUnknownDeep(
+        {
+          ...nextMetrics,
+          __revision: nextRevision,
+          ...(__stateMachine
+            ? { __stateMachine: { ...__stateMachine, status: 'rolled_back' as const, revision: nextRevision } }
+            : {}),
+          __rollback: {
+            checkpointVersionId: wf.checkpointVersionId,
+            restoredFiles,
+            rolledBackAt,
+          },
         },
-      };
-      await tx.run(
+        activeSecrets
+      );
+      const res = await tx.run(
         `UPDATE project_workflows
          SET status = 'rolled_back', metrics_json = ?, updated_at = datetime('now')
-         WHERE id = ? AND project_id = ?`,
+         WHERE id = ? AND project_id = ? AND status = ? AND metrics_json = ?`,
         scrubSecrets(JSON.stringify(payload), activeSecrets),
         workflowId,
-        projectId
+        projectId,
+        currentStatus,
+        rawMetricsStr
       );
+      if (res.changes !== 1) {
+        throw new WorkflowConcurrencyError(
+          `Atomic rollback status update failed for workflow "${workflowId}" due to concurrent modification.`
+        );
+      }
     });
 
     await refreshProjectCodeIndexAsync(projectId, activeSecrets).catch(() => {});
@@ -1840,9 +1909,11 @@ export async function executeEngineeringWorkflowAsync(params: {
 
   const startedAt = Date.now();
   const execController = new AbortController();
-  let abortedByExternalPauseSignal = false;
+  const abortReasonState: { kind: 'none' | 'external_pause' | 'lease_lost' | 'cancel' } = { kind: 'none' };
   const onExternalAbort = () => {
-    abortedByExternalPauseSignal = true;
+    if (abortReasonState.kind === 'none') {
+      abortReasonState.kind = 'external_pause';
+    }
     if (!execController.signal.aborted) {
       execController.abort(signal?.reason || new Error('Workflow execution paused via external AbortSignal'));
     }
@@ -1889,6 +1960,11 @@ export async function executeEngineeringWorkflowAsync(params: {
       leaseId,
       ttlMs: leaseTtlMs,
       controller: execController,
+      onLeaseLost: () => {
+        if (abortReasonState.kind === 'none') {
+          abortReasonState.kind = 'lease_lost';
+        }
+      },
     });
   } catch (preErr) {
     if (stopHeartbeat) stopHeartbeat();
@@ -1965,10 +2041,13 @@ export async function executeEngineeringWorkflowAsync(params: {
         if (await isWorkflowCancelledInDbAsync()) {
           return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
         }
+        if (abortReasonState.kind === 'lease_lost') {
+          return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+        }
         metrics.durationMs += Date.now() - startedAt;
         metrics.peakRssMb = Math.max(metrics.peakRssMb, Math.round(process.memoryUsage().rss / (1024 * 1024)));
         const pauseRes = await safeUpdateWorkflowAsync({
-          status: abortedByExternalPauseSignal ? 'paused' : 'cancelled',
+          status: abortReasonState.kind === 'external_pause' ? 'paused' : 'cancelled',
           metrics,
         });
         if (pauseRes.cancelled) {
@@ -2127,6 +2206,9 @@ export async function executeEngineeringWorkflowAsync(params: {
           );
           return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
         }
+        if (abortReasonState.kind === 'lease_lost') {
+          return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+        }
         // External pause signal (not cancel): revert interrupted running tasks cleanly back to pending
         await asyncDb.run(
           `UPDATE project_workflow_tasks
@@ -2146,14 +2228,30 @@ export async function executeEngineeringWorkflowAsync(params: {
 
       for (const { task, outcome, wasAborted } of batchResults) {
         if (wasAborted || execController.signal.aborted || (await isWorkflowCancelledInDbAsync())) {
+          if (await isWorkflowCancelledInDbAsync()) {
+            await asyncDb.run(
+              `UPDATE project_workflow_tasks
+               SET status = 'cancelled', error_message = COALESCE(error_message, ?), updated_at = datetime('now')
+               WHERE workflow_id = ? AND project_id = ? AND status IN ('running', 'pending')`,
+              'Dibatalkan saat eksekusi berlangsung.',
+              workflowId,
+              projectId
+            );
+            return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+          }
+          if (abortReasonState.kind === 'lease_lost') {
+            return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
+          }
           await asyncDb.run(
             `UPDATE project_workflow_tasks
-             SET status = 'cancelled', error_message = COALESCE(error_message, ?), updated_at = datetime('now')
-             WHERE workflow_id = ? AND project_id = ? AND status IN ('running', 'pending')`,
-            'Dibatalkan saat eksekusi berlangsung.',
+             SET status = 'pending', updated_at = datetime('now')
+             WHERE workflow_id = ? AND project_id = ? AND status = 'running'`,
             workflowId,
             projectId
           );
+          metrics.durationMs += Date.now() - startedAt;
+          metrics.peakRssMb = Math.max(metrics.peakRssMb, Math.round(process.memoryUsage().rss / (1024 * 1024)));
+          await safeUpdateWorkflowAsync({ status: 'paused', metrics });
           return (await getEngineeringWorkflowAsync(projectId, workflowId))!;
         }
 

@@ -83,7 +83,9 @@ export function classifyFailureCategory(errorOutput: string): FailureCategory {
     return 'import_resolution';
   }
   if (/Cannot find (?:module|package)|Could not resolve|ERESOLVE|peer dep/i.test(text)) return 'dependency';
-  if (/\beslint\b|@\w+\/[\w-]+|no-unused-vars|preserve-caught-error/i.test(text)) return 'lint';
+  if (/\beslint\b|@typescript-eslint\/[\w-]+|@next\/[\w-]+|react-hooks\/[\w-]+|eslint-plugin-[\w-]+|no-unused-vars|preserve-caught-error/i.test(text)) {
+    return 'lint';
+  }
   if (/\bHTTP\s+[45]\d\d\b|status\s+(?:400|401|403|404|422|500|502|503)|ECONNREFUSED/i.test(text) && !/\bAssertionError\b/i.test(text)) {
     return 'http_contract';
   }
@@ -265,6 +267,17 @@ export async function executeSelfHealingCycle(params: {
 
   const preFixSnapshot = await captureSnapshot();
   const diagnosis = diagnoseFailure(errorOutput, preFixSnapshot);
+  if (diagnosis.category === 'infrastructure') {
+    return {
+      healed: false,
+      rolledBack: false,
+      regressionFailed: false,
+      diagnosis,
+      fixSummary: 'Kegagalan infrastruktur/lingkungan terdeteksi — perbaikan kode otomatis dilewati.',
+      targetedOutput: '',
+      regressionOutput: '',
+    };
+  }
   const sigKey = `${diagnosis.category}::${diagnosis.failingFile || 'unknown'}::${diagnosis.errorSignature}`;
   if (attemptedSignatures?.has(sigKey)) {
     return {
@@ -322,7 +335,35 @@ export async function executeSelfHealingCycle(params: {
     };
   }
 
-  const targeted = await runTargetedVerification();
+  let targeted: { ok: boolean; output: string };
+  try {
+    targeted = await runTargetedVerification();
+  } catch (err) {
+    await restoreSnapshot(preFixSnapshot);
+    const msg = scrubSecrets(err instanceof Error ? err.message : String(err), activeSecrets);
+    await recordErrorFixAsync(
+      projectId,
+      {
+        errorSignature: diagnosis.errorSignature,
+        category: diagnosis.category,
+        failingFile: diagnosis.failingFile,
+        rootCause: fixResult.rootCause || diagnosis.rootCauseHint,
+        fixSummary: `${fixResult.fixSummary} (ditolak: uji target gagal dijalankan — ${msg}, rollback diterapkan)`,
+        verified: false,
+      },
+      activeSecrets
+    );
+    return {
+      healed: false,
+      rolledBack: true,
+      regressionFailed: false,
+      diagnosis,
+      fixSummary: fixResult.fixSummary,
+      targetedOutput: msg,
+      regressionOutput: '',
+    };
+  }
+
   const delta = compareVerificationDelta(errorOutput, targeted.output);
   if (!targeted.ok) {
     await restoreSnapshot(preFixSnapshot);
@@ -350,7 +391,36 @@ export async function executeSelfHealingCycle(params: {
     };
   }
 
-  const regression = await runRegressionVerification();
+  let regression: { ok: boolean; output: string };
+  try {
+    regression = await runRegressionVerification();
+  } catch (err) {
+    await restoreSnapshot(preFixSnapshot);
+    const msg = scrubSecrets(err instanceof Error ? err.message : String(err), activeSecrets);
+    await recordErrorFixAsync(
+      projectId,
+      {
+        errorSignature: diagnosis.errorSignature,
+        category: diagnosis.category,
+        failingFile: diagnosis.failingFile,
+        rootCause: fixResult.rootCause || diagnosis.rootCauseHint,
+        fixSummary: `${fixResult.fixSummary} (ditolak: uji regresi gagal dijalankan — ${msg}, rollback diterapkan)`,
+        verified: false,
+      },
+      activeSecrets
+    );
+    return {
+      healed: false,
+      rolledBack: true,
+      regressionFailed: true,
+      diagnosis,
+      delta,
+      fixSummary: fixResult.fixSummary,
+      targetedOutput: scrubSecrets(targeted.output, activeSecrets),
+      regressionOutput: msg,
+    };
+  }
+
   if (!regression.ok) {
     await restoreSnapshot(preFixSnapshot);
     await recordErrorFixAsync(

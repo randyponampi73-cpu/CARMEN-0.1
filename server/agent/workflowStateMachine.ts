@@ -1800,10 +1800,20 @@ export async function runWorkflowStateMachineAsync(params: {
       return snapshot;
     }
 
+    const latestActive = snapshot.classification.activeStates;
+    const latestIdx = latestActive.indexOf(currentState);
+    if (latestIdx === -1) {
+      snapshot.status = 'failed';
+      snapshot.lastError = `Active state "${currentState}" no longer present after workflow reclassification`;
+      snapshot.revision += 1;
+      await persist();
+      return snapshot;
+    }
+
     // Controlled pause point (e.g., simulating interruption or human review breakpoint)
     if (stopAfterState && currentState === stopAfterState) {
-      if (currentIdx + 1 < active.length) {
-        const nextState = active[currentIdx + 1];
+      if (latestIdx + 1 < latestActive.length) {
+        const nextState = latestActive[latestIdx + 1];
         const nextRole = resolveRoleForWorkflowState(
           nextState,
           snapshot.classification,
@@ -1845,7 +1855,7 @@ export async function runWorkflowStateMachineAsync(params: {
     }
 
     // Final state reached -> complete workflow
-    if (currentIdx + 1 >= active.length) {
+    if (latestIdx + 1 >= latestActive.length) {
       snapshot.status = 'completed';
       snapshot.lastError = null;
       snapshot.revision += 1;
@@ -1854,7 +1864,7 @@ export async function runWorkflowStateMachineAsync(params: {
     }
 
     // Advance to next active state with strict transition validation & structured role handoff
-    const nextState = active[currentIdx + 1];
+    const nextState = latestActive[latestIdx + 1];
     const nextRole = resolveRoleForWorkflowState(
       nextState,
       snapshot.classification,

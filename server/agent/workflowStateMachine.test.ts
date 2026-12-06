@@ -1275,3 +1275,126 @@ test('P1 Role Authorization & Cancellation End-to-End inside runAgentTurn', asyn
   assert.equal(streamSawAbort, true, 'External AbortSignal MUST propagate directly to active model stream inside runAgentTurn');
 });
 
+test('Group 3 regression: selfHealing infra short-circuit & verifier throw rollback, state-machine reclassification, and lease-loss fencing', async () => {
+  const { classifyFailureCategory, executeSelfHealingCycle } = await import('./selfHealing');
+  const { executeEngineeringWorkflowAsync } = await import('./workflowEngine');
+
+  // 1) Scoped npm package is NOT classified as lint, whereas ESLint plugin rules are
+  assert.notEqual(classifyFailureCategory('Cannot resolve declaration for @types/node export'), 'lint');
+  assert.equal(classifyFailureCategory('error @typescript-eslint/no-unused-vars in App.tsx'), 'lint');
+
+  // 2) Infrastructure failure short-circuits before applyMinimalFix
+  let fixCalled = false;
+  const infraRes = await executeSelfHealingCycle({
+    projectId,
+    errorOutput: 'SANDBOX_IMAGE_PULL_FAILED: dial tcp 127.0.0.1:2375: ECONNREFUSED',
+    captureSnapshot: async () => ({ 'index.html': '<h1>ok</h1>' }),
+    restoreSnapshot: async () => {},
+    applyMinimalFix: async () => {
+      fixCalled = true;
+      return { applied: true, rootCause: 'x', fixSummary: 'y' };
+    },
+    runTargetedVerification: async () => ({ ok: true, output: '' }),
+    runRegressionVerification: async () => ({ ok: true, output: '' }),
+  });
+  assert.equal(fixCalled, false);
+  assert.equal(infraRes.healed, false);
+  assert.equal(infraRes.diagnosis.category, 'infrastructure');
+
+  // 3) Throwing verifier restores preFixSnapshot
+  let restoredSnap: Record<string, string> | null = null;
+  const throwVerifyRes = await executeSelfHealingCycle({
+    projectId,
+    errorOutput: 'ReferenceError: foo is not defined at src/app.ts:1',
+    captureSnapshot: async () => ({ 'src/app.ts': 'const original = 1;' }),
+    restoreSnapshot: async (snap) => {
+      restoredSnap = snap;
+    },
+    applyMinimalFix: async () => ({ applied: true, rootCause: 'missing import', fixSummary: 'added foo' }),
+    runTargetedVerification: async () => {
+      throw new Error('Test runner crashed unexpectedly');
+    },
+    runRegressionVerification: async () => ({ ok: true, output: '' }),
+  });
+  assert.equal(throwVerifyRes.rolledBack, true);
+  assert.deepEqual(restoredSnap, { 'src/app.ts': 'const original = 1;' });
+
+  // 4) State machine reclassification during active execution must not crash or fail transition
+  const reclassSnap = createWorkflowStateMachineSnapshot({
+    workflowId: 'wf_reclass_reg',
+    prompt: 'Update CSS button color',
+    targetFiles: ['src/styles.css'],
+    projectFiles: ['index.html', 'src/styles.css'],
+  });
+  let promotedOnce = false;
+  const settledSnap = await runWorkflowStateMachineAsync({
+    snapshot: reclassSnap,
+    defaultHandler: async ({ state, role }) => {
+      if (state === 'PROJECT_INSPECTION' && !promotedOnce) {
+        promotedOnce = true;
+        reclassifyWorkflowSnapshot(reclassSnap, {
+          prompt: 'Update CSS button color and add auth check',
+          discoveredTargetFiles: ['src/auth.ts', 'server/db/schema.sql'],
+          projectFiles: ['index.html', 'src/styles.css', 'src/auth.ts', 'server/db/schema.sql'],
+        });
+      }
+      const verified = await executeVerifiedToolForWorkflowStateAsync({
+        workflowId: reclassSnap.workflowId,
+        state,
+        executedByRole: role,
+        toolName: 'validate_project',
+        runTool: async () => ({ ok: true, exitCode: 0, output: `Verified ${state}` }),
+      });
+      return {
+        ok: true,
+        summary: `Done ${state}`,
+        evidence: verified.evidence,
+      };
+    },
+  });
+  assert.equal(settledSnap.status, 'completed');
+  assert.ok(settledSnap.classification.activeStates.includes('SECURITY_REVIEW'));
+
+  // 5) Lease loss aborts worker without reverting task to pending or overwriting workflow status to paused
+  const prevTtl = process.env.CARMEN_WORKFLOW_LEASE_TTL_MS;
+  process.env.CARMEN_WORKFLOW_LEASE_TTL_MS = '1000';
+  const wf = await createEngineeringWorkflowAsync({
+    projectId,
+    prompt: 'Build small module with API route and tests',
+    targetFiles: ['index.html'],
+  });
+  let reclaimed = false;
+  try {
+    const outWf = await executeEngineeringWorkflowAsync({
+      projectId,
+      workflowId: wf.id,
+      maxParallel: 1,
+      taskExecutor: async ({ signal }) => {
+        if (!reclaimed) {
+          reclaimed = true;
+          await asyncDb.run(
+            'UPDATE workflow_execution_leases SET lease_id = ? WHERE workflow_id = ?',
+            'other_worker_lease',
+            wf.id
+          );
+        }
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) {
+            resolve();
+            return;
+          }
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return { ok: false, summary: '', error: 'lease lost' };
+      },
+    });
+    assert.notEqual(outWf.status, 'paused', 'Evicted lease worker must NOT force workflow to paused');
+    assert.notEqual(outWf.status, 'cancelled', 'Evicted lease worker must NOT mark workflow cancelled');
+    assert.equal(outWf.tasks.some((t) => t.status === 'running'), true, 'Evicted worker must not clobber task status');
+  } finally {
+    await asyncDb.run('DELETE FROM workflow_execution_leases WHERE workflow_id = ?', wf.id).catch(() => {});
+    if (prevTtl === undefined) delete process.env.CARMEN_WORKFLOW_LEASE_TTL_MS;
+    else process.env.CARMEN_WORKFLOW_LEASE_TTL_MS = prevTtl;
+  }
+});
+

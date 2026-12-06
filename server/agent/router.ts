@@ -303,7 +303,7 @@ export function buildOrderedFallbackChain(params: {
     let score = 0;
 
     // Respect user's explicitly selected primary model first
-    if (cid === primaryId) score += 1000;
+    if (cid === primaryId) score += 2000;
     if (typeof c.priority === 'number') score += c.priority;
 
     // Tool-calling requirement for build tasks
@@ -351,7 +351,7 @@ export function buildOrderedFallbackChain(params: {
       ?? health.getEntry(c.adapterConfig.provider, c.modelId);
     if (entry) {
       if (entry.cooldownUntilMs > nowMs) {
-        score -= cid === primaryId ? 1500 : 800;
+        score -= cid === primaryId ? 2500 : 800;
       }
       score -= Math.min(200, entry.consecutiveFailures * 40);
       if (entry.avgLatencyMs > 0 && entry.avgLatencyMs < 4000) {
@@ -393,9 +393,20 @@ export function selectOptimalRouteForTask(params: {
   const primaryId = `${params.primary.adapterConfig.providerKeyId}::${params.primary.modelId}`;
   const selectedId = `${selected.adapterConfig.providerKeyId}::${selected.modelId}`;
   const usedPrimary = selectedId === primaryId;
+  const health = params.health ?? providerHealthMonitor;
+  const nowMs = params.nowMs ?? Date.now();
+  const primaryFp = makeCredentialFingerprint(params.primary.adapterConfig);
+  const primaryInCooldown = health.isInCooldown(
+    params.primary.adapterConfig.provider,
+    params.primary.modelId,
+    nowMs,
+    primaryFp
+  ) || health.isInCooldown(params.primary.adapterConfig.provider, params.primary.modelId, nowMs);
   const reason = usedPrimary
     ? `Menggunakan model utama pilihan pengguna (${selected.adapterConfig.provider}/${selected.modelId}) untuk tugas ${params.taskIntent}.`
-    : `Model utama (${params.primary.adapterConfig.provider}/${params.primary.modelId}) sedang cooldown; beralih ke ${selected.adapterConfig.provider}/${selected.modelId} untuk tugas ${params.taskIntent}.`;
+    : primaryInCooldown
+      ? `Model utama (${params.primary.adapterConfig.provider}/${params.primary.modelId}) sedang cooldown; beralih ke ${selected.adapterConfig.provider}/${selected.modelId} untuk tugas ${params.taskIntent}.`
+      : `Memilih kandidat lebih sesuai (${selected.adapterConfig.provider}/${selected.modelId}) untuk tugas ${params.taskIntent}.`;
   return { selected, orderedChain, usedPrimary, reason };
 }
 

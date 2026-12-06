@@ -41,12 +41,14 @@ export interface AdapterMessage {
   toolCallId?: string;
   toolName?: string;
   toolProvider?: ProviderType;
+  toolModel?: string;
   toolCalls?: Array<{
     id: string;
     name: string;
     arguments: Record<string, unknown>;
     thoughtSignature?: string;
     provider?: ProviderType;
+    model?: string;
   }>;
 }
 

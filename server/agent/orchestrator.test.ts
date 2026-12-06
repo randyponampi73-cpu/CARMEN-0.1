@@ -2323,6 +2323,79 @@ test('Fase 1 Poin 8: proactive modular/edit_file prompt rules and soft write_fil
   assert.equal(overwriteAllowed.ok, true, 'Explicit full-rewrite permission must allow overwrite');
 });
 
+test('Group 3 regression: normalizeMessagesForRoute flattens model-switched / partial tool batches & deduplicates IDs, and compactLoopMessages preserves atomicity', () => {
+  const switched = normalizeMessagesForRoute({
+    targetProvider: 'gemini',
+    targetModel: 'gemini-2.5-pro',
+    supportsTools: true,
+    messages: [
+      { role: 'user', content: 'Build app' },
+      {
+        role: 'assistant',
+        content: 'Calling read_file',
+        toolCalls: [{ id: 'tc1', name: 'read_file', arguments: { path: 'a.ts' }, provider: 'gemini', model: 'gemini-2.5-flash' }],
+      },
+      { role: 'tool', toolCallId: 'tc1', toolName: 'read_file', toolProvider: 'gemini', toolModel: 'gemini-2.5-flash', content: 'code' },
+    ],
+  });
+  assert.equal(switched.some((m) => Boolean(m.toolCalls?.length)), false, 'Same-provider model switch must flatten incompatible toolCalls');
+  assert.equal(switched.some((m) => m.role === 'tool'), false, 'Same-provider model switch must flatten matching tool results');
+
+  const partial = normalizeMessagesForRoute({
+    targetProvider: 'openai',
+    targetModel: 'gpt-4o',
+    supportsTools: true,
+    messages: [
+      { role: 'user', content: 'Run checks' },
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [
+          { id: 'c1', name: 'list_files', arguments: {}, provider: 'openai', model: 'gpt-4o' },
+          { id: 'c2', name: 'read_file', arguments: { path: 'x.ts' }, provider: 'openai', model: 'gpt-4o' },
+        ],
+      },
+      { role: 'tool', toolCallId: 'c1', toolName: 'list_files', toolProvider: 'openai', toolModel: 'gpt-4o', content: '["x.ts"]' },
+    ],
+  });
+  assert.equal(partial.some((m) => Boolean(m.toolCalls?.length)), false, 'Partial tool response batch must flatten assistant toolCalls');
+  assert.equal(partial.some((m) => m.role === 'tool'), false, 'Partial trailing tool response must be flattened to user text');
+
+  const deduped = normalizeMessagesForRoute({
+    targetProvider: 'openai',
+    targetModel: 'gpt-4o',
+    supportsTools: true,
+    messages: [
+      { role: 'user', content: 'Step 1' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'dup_id', name: 'list_files', arguments: {}, provider: 'openai', model: 'gpt-4o' }] },
+      { role: 'tool', toolCallId: 'dup_id', toolName: 'list_files', toolProvider: 'openai', toolModel: 'gpt-4o', content: 'ok1' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'dup_id', name: 'list_files', arguments: {}, provider: 'openai', model: 'gpt-4o' }] },
+      { role: 'tool', toolCallId: 'dup_id', toolName: 'list_files', toolProvider: 'openai', toolModel: 'gpt-4o', content: 'ok2' },
+    ],
+  });
+  const nativeIds = deduped.flatMap((m) => (m.toolCalls ? m.toolCalls.map((tc) => tc.id) : []));
+  assert.equal(nativeIds.length, 2);
+  assert.notEqual(nativeIds[0], nativeIds[1], 'Sanitized toolCall IDs across turns must remain unique');
+
+  const compacted = compactLoopMessages(
+    [
+      { role: 'user', content: 'Goal' },
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [
+          { id: 'k1', name: 'read_file', arguments: { path: 'huge1.ts' } },
+          { id: 'k2', name: 'read_file', arguments: { path: 'huge2.ts' } },
+        ],
+      },
+      { role: 'tool', toolCallId: 'k1', toolName: 'read_file', content: 'x'.repeat(3000) },
+      { role: 'tool', toolCallId: 'k2', toolName: 'read_file', content: 'y'.repeat(3000) },
+    ],
+    500
+  );
+  assert.notEqual(compacted[1]?.role, 'tool', 'Compaction must never leave an orphan tool message at index 1');
+});
+
 
 
 

@@ -378,6 +378,7 @@ export class DuckDuckGoHtmlSearchProvider implements SearchProvider {
         },
         {
           timeoutMs: options.timeoutMs ?? WEB_REQUEST_TIMEOUT_MS,
+          streamIdleTimeoutMs: options.timeoutMs ?? WEB_REQUEST_TIMEOUT_MS,
           maxRedirects: options.maxRedirects ?? WEB_MAX_REDIRECTS,
           urlPolicy: 'public_web',
           lookupFn: options.lookupFn,
@@ -431,7 +432,7 @@ export class DuckDuckGoHtmlSearchProvider implements SearchProvider {
 
     const html = await readResponseWithinByteLimit(response, MAX_WEB_FETCH_BYTES);
 
-    if (/captcha|anomaly-modal|challenge-form/i.test(html)) {
+    if (/id=["']anomaly-modal["']|class=["'][^"']*anomaly-modal|challenge-form/i.test(html)) {
       throw new WebToolError(
         'SEARCH_CHALLENGE',
         'DuckDuckGo menampilkan tantangan anti-bot/CAPTCHA. Coba lagi nanti atau ganti SearchProvider.',
@@ -466,6 +467,14 @@ export class DuckDuckGoHtmlSearchProvider implements SearchProvider {
       });
 
       if (results.length >= safeLimit) break;
+    }
+
+    if (results.length === 0 && /captcha|anomaly-modal|challenge-form/i.test(html)) {
+      throw new WebToolError(
+        'SEARCH_CHALLENGE',
+        'DuckDuckGo menampilkan tantangan anti-bot/CAPTCHA. Coba lagi nanti atau ganti SearchProvider.',
+        'transient'
+      );
     }
 
     if (results.length === 0 && /no-results|no result/i.test(html)) {
@@ -592,6 +601,7 @@ export async function webFetch(
       },
       {
         timeoutMs: options.timeoutMs ?? WEB_REQUEST_TIMEOUT_MS,
+        streamIdleTimeoutMs: options.timeoutMs ?? WEB_REQUEST_TIMEOUT_MS,
         maxRedirects: options.maxRedirects ?? WEB_MAX_REDIRECTS,
         urlPolicy: 'public_web',
         lookupFn: options.lookupFn,

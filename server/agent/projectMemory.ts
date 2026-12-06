@@ -182,8 +182,11 @@ export async function setProjectHandoffAsync(
       projectId,
       bounded
     );
-  } catch {
-    // Ignore if project was concurrently deleted or table unavailable
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/FOREIGN KEY constraint|no such table|violates foreign key|does not exist/i.test(msg)) {
+      console.warn(`[CARMEN][MEMORY] setProjectHandoffAsync failed (${projectId}):`, msg);
+    }
   }
 }
 

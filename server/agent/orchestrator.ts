@@ -254,6 +254,7 @@ interface ActiveSessionRecord {
   sessionId: string;
   controller: AbortController;
   startedAt: number;
+  settled: Promise<void>;
 }
 
 interface PreTurnCheckpointEntry {
@@ -1518,6 +1519,9 @@ export async function createVersionSnapshotAsync(
     for (const r of fileRows) snapshot[r.path] = r.content;
     const manifest = buildSnapshotManifest(snapshot);
     let serialized: string;
+    if (tx.dialect === 'postgres') {
+      await tx.exec('SAVEPOINT sp_version_blobs');
+    }
     try {
       const seenHashes = new Set<string>();
       for (const [filePath, content] of Object.entries(snapshot)) {
@@ -1530,8 +1534,15 @@ export async function createVersionSnapshotAsync(
           content
         );
       }
+      if (tx.dialect === 'postgres') {
+        await tx.exec('RELEASE SAVEPOINT sp_version_blobs');
+      }
       serialized = JSON.stringify(manifest);
     } catch {
+      if (tx.dialect === 'postgres') {
+        await tx.exec('ROLLBACK TO SAVEPOINT sp_version_blobs').catch(() => {});
+        await tx.exec('RELEASE SAVEPOINT sp_version_blobs').catch(() => {});
+      }
       // Fallback for minimal test schemas without project_version_blobs
       serialized = JSON.stringify(snapshot);
     }
@@ -1779,11 +1790,13 @@ function flattenAssistantToolCallsText(m: AdapterMessage): string {
 export function normalizeMessagesForRoute(params: {
   messages: AdapterMessage[];
   targetProvider: ProviderType;
+  targetModel?: string;
   supportsTools: boolean;
 }): AdapterMessage[] {
-  const { messages, targetProvider, supportsTools } = params;
+  const { messages, targetProvider, targetModel, supportsTools } = params;
   const intermediate: AdapterMessage[] = [];
   let activeToolIdMap = new Map<string, string>();
+  const usedCleanIds = new Set<string>();
   let fallbackCounter = 0;
 
   for (const m of messages) {
@@ -1792,14 +1805,20 @@ export function normalizeMessagesForRoute(params: {
     if (m.role === 'assistant') {
       if (m.toolCalls && m.toolCalls.length > 0) {
         const providerMatches = m.toolCalls.every((tc) => !tc.provider || tc.provider === targetProvider);
-        const canKeepNative = supportsTools && providerMatches;
+        const modelMatches = !targetModel || m.toolCalls.every((tc) => !tc.model || tc.model === targetModel);
+        const canKeepNative = supportsTools && providerMatches && modelMatches;
 
         if (canKeepNative) {
           activeToolIdMap = new Map<string, string>();
           const sanitizedCalls = m.toolCalls.map((tc) => {
             fallbackCounter += 1;
             const origKey = tc.id || `__idx_${fallbackCounter}`;
-            const cleanId = sanitizeToolCallId(tc.id, fallbackCounter);
+            let cleanId = sanitizeToolCallId(tc.id, fallbackCounter);
+            if (usedCleanIds.has(cleanId)) {
+              const suffix = `_${fallbackCounter}`;
+              cleanId = `${cleanId.slice(0, Math.max(1, 64 - suffix.length))}${suffix}`;
+            }
+            usedCleanIds.add(cleanId);
             activeToolIdMap.set(origKey, cleanId);
             return {
               ...tc,
@@ -1829,13 +1848,15 @@ export function normalizeMessagesForRoute(params: {
 
     if (m.role === 'tool') {
       const providerMatches = !m.toolProvider || m.toolProvider === targetProvider;
+      const modelMatches = !targetModel || !m.toolModel || m.toolModel === targetModel;
       const mappedId = m.toolCallId ? activeToolIdMap.get(m.toolCallId) : undefined;
-      if (supportsTools && providerMatches && mappedId) {
+      if (supportsTools && providerMatches && modelMatches && mappedId) {
         intermediate.push({
           role: 'tool',
           toolCallId: mappedId,
           toolName: m.toolName,
           toolProvider: m.toolProvider,
+          toolModel: m.toolModel,
           content: m.content || '(kosong)',
         });
       } else {
@@ -1859,17 +1880,34 @@ export function normalizeMessagesForRoute(params: {
     }
   }
 
-  // Ensure every kept assistant toolCalls block actually has matching tool response(s) directly after it;
-  // otherwise flatten its toolCalls into plain text so strict APIs never reject dangling tool_use blocks.
+  // Ensure every kept assistant toolCalls block has matching tool responses for EVERY tool call ID directly after it;
+  // otherwise flatten its toolCalls into plain text and convert trailing partial tool messages into text blocks.
   for (let i = 0; i < intermediate.length; i += 1) {
     const cur = intermediate[i];
     if (cur.role === 'assistant' && cur.toolCalls && cur.toolCalls.length > 0) {
-      const nextMsg = intermediate[i + 1];
-      if (!nextMsg || nextMsg.role !== 'tool') {
+      const expectedIds = new Set(cur.toolCalls.map((tc) => tc.id));
+      const matchedIds = new Set<string>();
+      let j = i + 1;
+      while (j < intermediate.length && intermediate[j].role === 'tool') {
+        const tid = intermediate[j].toolCallId;
+        if (tid && expectedIds.has(tid)) {
+          matchedIds.add(tid);
+        }
+        j += 1;
+      }
+      if (matchedIds.size < expectedIds.size) {
         intermediate[i] = {
           role: 'assistant',
           content: flattenAssistantToolCallsText(cur),
         };
+        for (let k = i + 1; k < j; k += 1) {
+          const tm = intermediate[k];
+          const label = tm.toolName || 'tool';
+          intermediate[k] = {
+            role: 'user',
+            content: `[Hasil tool ${label}: ${tm.content || '(kosong)'}]`,
+          };
+        }
       }
     }
   }
@@ -1950,7 +1988,7 @@ export function optimizeLoopMessagesForTokens(messages: AdapterMessage[]): Adapt
     } else if (
       m.role === 'tool' &&
       (m.toolName === 'validate_project' || m.toolName === 'build_project' || m.toolName === 'run_tests') &&
-      !/gagal|failed|error/i.test((m.content || '').slice(0, 160))
+      !/gagal|failed|error|\bnot ok \d+\b|\bFAIL\b|exit code [1-9]/i.test(m.content || '')
     ) {
       latestPassByVerifyTool.set(m.toolName, i);
     }
@@ -2071,14 +2109,13 @@ export function compactLoopMessages(messages: AdapterMessage[], maxContentChars 
     const head = cloned[1];
     let removeCount = 1;
     if (head.role === 'assistant' && head.toolCalls && head.toolCalls.length > 0) {
-      // Drop the assistant tool-call message together with all its matching tool results
+      // Drop the assistant tool-call message together with all its matching tool results atomically
       while (cloned[1 + removeCount] && cloned[1 + removeCount].role === 'tool') removeCount += 1;
     }
-    removeCount = Math.min(removeCount, cloned.length - 3);
-    if (removeCount < 1) break;
+    if (removeCount < 1 || cloned.length - removeCount < 2) break;
     cloned.splice(1, removeCount);
     droppedCount += removeCount;
-    // Never leave an orphan tool result at index 1 even when cloned.length hits 3
+    // Never leave an orphan tool result at index 1
     while (cloned.length > 2 && cloned[1]?.role === 'tool') {
       cloned.splice(1, 1);
       droppedCount += 1;
@@ -2137,7 +2174,23 @@ class StructuredActionStreamFilter {
       }
 
       if (this.state === 'in_open_tag') {
-        const gtIdx = this.buffer.indexOf('>');
+        let quoteChar: '"' | "'" | null = null;
+        let gtIdx = -1;
+        for (let k = 0; k < this.buffer.length; k += 1) {
+          const ch = this.buffer[k];
+          if (quoteChar) {
+            if (ch === quoteChar) quoteChar = null;
+            continue;
+          }
+          if (ch === '"' || ch === "'") {
+            quoteChar = ch;
+            continue;
+          }
+          if (ch === '>') {
+            gtIdx = k;
+            break;
+          }
+        }
         if (gtIdx === -1) break;
         const isSelfClosing = gtIdx > 0 && this.buffer[gtIdx - 1] === '/';
         this.buffer = this.buffer.slice(gtIdx + 1);
@@ -2446,10 +2499,18 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     }
   }
 
-  // Race-free session registration: abort any previous session and bind a unique sessionId
+  // Race-free session registration: abort any previous session, wait briefly for teardown, and bind a unique sessionId
+  const previousSession = activeSessions.get(projectId);
   stopAgentSession(projectId);
+  if (previousSession) {
+    await Promise.race([previousSession.settled, new Promise<void>((r) => setTimeout(r, 1500))]);
+  }
   const turnStartedAtMs = Date.now();
   const abortController = new AbortController();
+  let resolveSettled!: () => void;
+  const settled = new Promise<void>((r) => {
+    resolveSettled = r;
+  });
   const onExternalAbort = () => {
     if (!abortController.signal.aborted) {
       abortController.abort(externalSignal?.reason || new Error('Sesi agen dibatalkan.'));
@@ -2464,17 +2525,18 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     sessionId,
     controller: abortController,
     startedAt: turnStartedAtMs,
+    settled,
   });
 
   // Capture pre-turn workspace checkpoint for safe rollback in build mode (bounded LRU + TTL)
   let turnCheckpointEntry: PreTurnCheckpointEntry | null = null;
   let turnCheckpoint: Record<string, string> | null = null;
-  if (mode === 'build') {
-    turnCheckpoint = await captureWorkspaceSnapshotMapAsync(projectId);
-    turnCheckpointEntry = setPreTurnCheckpoint(projectId, turnCheckpoint);
-  }
 
   try {
+    if (mode === 'build') {
+      turnCheckpoint = await captureWorkspaceSnapshotMapAsync(projectId);
+      turnCheckpointEntry = setPreTurnCheckpoint(projectId, turnCheckpoint);
+    }
 
   const fileRows = await asyncDb.all<{ path: string; content: string }>(
     'SELECT path, content FROM project_files WHERE project_id = ? ORDER BY path',
@@ -2692,14 +2754,22 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     const adp = resolveAdapter(route.adapterConfig.provider);
     const routePolicy = resolveProviderAgentPolicy(route.adapterConfig.provider, explicitPolicyOverrides);
     const caps = adp.capabilities(route.modelId, route.adapterConfig);
+    const effectiveToolCalling: 'yes' | 'no' | 'unknown' =
+      route.supportsTools === false
+        ? 'no'
+        : route.supportsTools === true && caps.toolCalling === 'no'
+          ? 'yes'
+          : caps.toolCalling;
+    const effectiveMaxContext: number | 'unknown' =
+      typeof route.maxContext === 'number' && route.maxContext > 0 ? route.maxContext : caps.maxContext;
     const routeKey = `${route.adapterConfig.providerKeyId}::${route.modelId}`;
     const useStructuredFallback =
-      mode === 'build' && (caps.toolCalling === 'no' || forcedStructuredRoutes.has(routeKey));
+      mode === 'build' && (effectiveToolCalling === 'no' || forcedStructuredRoutes.has(routeKey));
     const currentLastError = projectRuntime.getLastError(projectId);
     const planStepsSig = executionPlan.requiresHeavyPlanning
       ? executionPlan.steps.map((s) => `${s.id}:${s.status}`).join('|')
       : '';
-    const promptCacheSig = `${routeKey}::${useStructuredFallback ? 1 : 0}::${lastMutationEventIdx}::${currentLastError || ''}::${planStepsSig}`;
+    const promptCacheSig = `${routeKey}::${effectiveToolCalling}::${effectiveMaxContext}::${useStructuredFallback ? 1 : 0}::${lastMutationEventIdx}::${currentLastError || ''}::${planStepsSig}`;
     if (cachedSystemPromptResult && cachedSystemPromptSig === promptCacheSig) {
       return cachedSystemPromptResult;
     }
@@ -2742,8 +2812,8 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     cachedSystemPromptResult = {
       systemPrompt: `${basePrompt}${memoryAppendix}${planAppendix}`,
       useStructuredFallback,
-      toolCallingCapability: caps.toolCalling,
-      maxContext: caps.maxContext,
+      toolCallingCapability: effectiveToolCalling,
+      maxContext: effectiveMaxContext,
     };
     return cachedSystemPromptResult;
   };
@@ -2778,6 +2848,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   const failedCallCounts = new Map<string, number>();
   let loopBrokenReason: string | null = null;
   let lastStepHadToolCalls = false;
+  let lastStepRequestedRetry = false;
   let truncationContinuations = 0;
   let lastStepTruncated = false;
   let lastMutationEventIdx = -1;
@@ -2787,6 +2858,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   let cacheCreationTokensTotal = 0;
   let modelCallCount = 0;
   let toolCallCount = 0;
+  let currentStateWebCalls = 0;
   let readCacheHits = 0;
   // Per-turn read cache for pure read-only workspace tools. A hit is only honoured while no mutation happened
   // since the cached call and the earlier result is still recent in the loop context.
@@ -2946,8 +3018,12 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         ? {
             ...roleContext,
             currentStateToolCalls: Math.max(0, toolCallCount - 1),
+            currentStateWebCalls,
           }
         : undefined;
+      if (tc.name === 'web_search' || tc.name === 'web_fetch' || tc.name === 'fetch_url') {
+        currentStateWebCalls += 1;
+      }
       execRes = await executeTool(
         projectId,
         tc.name,
@@ -3008,6 +3084,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         toolCallId: tc.id,
         toolName: tc.name,
         toolProvider: activeRoute.adapterConfig.provider,
+        toolModel: activeRoute.modelId,
         content: execRes.result,
       });
     }
@@ -3156,6 +3233,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       preRepairSnapshot
     ) {
       await restoreWorkspaceSnapshotMapAsync(projectId, preRepairSnapshot);
+      readCache.clear();
       regressionNotice =
         `[ROLLBACK_ON_REGRESSION] Perbaikan terakhir meningkatkan jumlah kegagalan (${lastVerificationFailureCount} -> ${failedReports.length}); ` +
         `workspace dipulihkan ke checkpoint pra-perbaikan agar tidak menimbulkan regresi.\n\n`;
@@ -3211,6 +3289,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
     stepCount += 1;
     lastStepHadToolCalls = false;
+    lastStepRequestedRetry = false;
     const routeKey = `${activeRoute.adapterConfig.providerKeyId}::${activeRoute.modelId}`;
     const currentAdapter = resolveAdapter(activeRoute.adapterConfig.provider);
     const { systemPrompt, useStructuredFallback, toolCallingCapability, maxContext } = await getActiveSystemPrompt(activeRoute);
@@ -3234,9 +3313,13 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       estimateMessagesChars(systemPrompt, optimizedLoopMessages) > systemPrompt.length + routeMaxContentChars
         ? compactLoopMessages(optimizedLoopMessages, routeMaxContentChars)
         : optimizedLoopMessages;
+    if (compactedForBudget.length < optimizedLoopMessages.length) {
+      readCache.clear();
+    }
     const preparedMessages = normalizeMessagesForRoute({
       messages: compactedForBudget,
       targetProvider: activeRoute.adapterConfig.provider,
+      targetModel: activeRoute.modelId,
       supportsTools: mode === 'build' && !useStructuredFallback,
     });
 
@@ -3249,14 +3332,15 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       arguments: Record<string, unknown>;
       thoughtSignature?: string;
       provider?: ProviderType;
+      model?: string;
     }> = [];
     let streamError: { code: ProviderErrorCode; message: string } | null = null;
     let stepTruncated = false;
 
-    // Per-step idle watchdog (resets on stream progress) plus hard upper ceiling.
-    // Disabled when stepPolicy.requestTimeoutMs <= 0 (unrestricted local Ollama).
+    // Per-step idle watchdog (resets on stream progress) plus hard upper ceiling & independent turn duration ceiling.
     const stepAbort = new AbortController();
-    let stepTimedOut = false;
+    let stepIdleTimedOut = false;
+    let turnDurationExceeded = false;
     const onParentAbort = () => stepAbort.abort();
     abortController.signal.addEventListener('abort', onParentAbort, { once: true });
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
@@ -3266,21 +3350,26 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       if (!hasStepTimeout) return;
       if (timeoutHandle) clearTimeout(timeoutHandle);
       timeoutHandle = setTimeout(() => {
-        stepTimedOut = true;
+        stepIdleTimedOut = true;
         stepAbort.abort();
       }, effectiveStepTimeoutMs);
     };
     let hardCeilingHandle: ReturnType<typeof setTimeout> | null = null;
     if (hasStepTimeout) {
-      const remainingTurnMs = Number.isFinite(stepPolicy.maxTurnDurationMs)
-        ? Math.max(1_000, stepPolicy.maxTurnDurationMs - (Date.now() - turnStartedAtMs))
-        : Math.max(effectiveStepTimeoutMs * 4, 600_000);
-      const hardCeilingMs = Math.min(Math.max(effectiveStepTimeoutMs * 4, 600_000), remainingTurnMs + 5_000);
+      const hardCeilingMs = Math.max(effectiveStepTimeoutMs * 4, 600_000);
       hardCeilingHandle = setTimeout(() => {
-        stepTimedOut = true;
+        stepIdleTimedOut = true;
         stepAbort.abort();
       }, hardCeilingMs);
       armIdleWatchdog();
+    }
+    let turnDurationHandle: ReturnType<typeof setTimeout> | null = null;
+    if (Number.isFinite(stepPolicy.maxTurnDurationMs)) {
+      const remainingTurnMs = Math.max(50, stepPolicy.maxTurnDurationMs - (Date.now() - turnStartedAtMs));
+      turnDurationHandle = setTimeout(() => {
+        turnDurationExceeded = true;
+        stepAbort.abort();
+      }, remainingTurnMs);
     }
     const stepStartMs = Date.now();
     modelCallCount += 1;
@@ -3295,7 +3384,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         ollamaOptions: activeRoute.adapterConfig.ollamaOptions,
         signal: stepAbort.signal,
       })) {
-        if (abortController.signal.aborted || stepTimedOut) break;
+        if (abortController.signal.aborted || stepIdleTimedOut || turnDurationExceeded) break;
         armIdleWatchdog();
         if (evt.type === 'thinking_delta') {
           emit('thinking_delta', { text: evt.text });
@@ -3317,6 +3406,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
             name: evt.name,
             arguments: evt.arguments,
             provider: activeRoute.adapterConfig.provider,
+            model: activeRoute.modelId,
             ...(evt.thoughtSignature ? { thoughtSignature: evt.thoughtSignature } : {}),
           });
         } else if (evt.type === 'usage') {
@@ -3348,7 +3438,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
           break;
         }
       }
-      if (structuredFilter && !streamError && !abortController.signal.aborted && !stepTimedOut) {
+      if (structuredFilter && !streamError && !abortController.signal.aborted && !stepIdleTimedOut && !turnDurationExceeded) {
         const tailVisible = structuredFilter.flush();
         if (tailVisible) {
           fullAssistantText += tailVisible;
@@ -3356,7 +3446,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         }
       }
     } catch (err) {
-      if (!stepTimedOut && !abortController.signal.aborted) {
+      if (!stepIdleTimedOut && !turnDurationExceeded && !abortController.signal.aborted) {
         const msg = err instanceof Error ? err.message : 'Gagal membaca stream dari model AI.';
         streamError = { code: 'PROVIDER_DOWN', message: msg };
         lastStreamError = streamError;
@@ -3364,10 +3454,20 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
       if (hardCeilingHandle) clearTimeout(hardCeilingHandle);
+      if (turnDurationHandle) clearTimeout(turnDurationHandle);
       abortController.signal.removeEventListener('abort', onParentAbort);
     }
 
-    if (stepTimedOut) {
+    if (turnDurationExceeded && !abortController.signal.aborted) {
+      const secs = Math.max(1, Math.round(stepPolicy.maxTurnDurationMs / 1000));
+      fullAssistantText = assistantTextBeforeStep || fullAssistantText;
+      emit('text_reset', { reason: 'turn_duration_limit', text: fullAssistantText });
+      loopBrokenReason = `Batas durasi maksimal per giliran (${secs} detik) tercapai. Kirim "lanjutkan" untuk meneruskan dari checkpoint ini.`;
+      emit('status', { warning: loopBrokenReason });
+      break;
+    }
+
+    if (stepIdleTimedOut) {
       timedOut = true;
       const secs = Math.max(1, Math.round(effectiveStepTimeoutMs / 1000));
       streamError = {
@@ -3410,6 +3510,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       fullAssistantText = assistantTextBeforeStep;
       emit('text_reset', { reason: 'context_compaction', text: assistantTextBeforeStep });
       loopMessages = compactLoopMessages(loopMessages, 24_000);
+      readCache.clear();
       lastStreamError = null;
       stepCount = Math.max(0, stepCount - 1);
       emit('status', {
@@ -3439,6 +3540,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       emit('status', {
         warning: `Argumen tool terpotong; meminta model memecah perubahan menjadi bagian lebih kecil (percobaan ${toolArgsTruncatedRetries}/${MAX_TOOL_ARGS_TRUNCATED_RETRIES}).`,
       });
+      lastStepRequestedRetry = true;
       continue;
     }
 
@@ -3447,7 +3549,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     if (streamError && !abortController.signal.aborted) {
       const suppressSlowLocalFallback =
         !stepPolicy.allowSlowFallback &&
-        (stepTimedOut || /\b(timeout|batas waktu|timed out|aborted)\b/i.test(streamError.message));
+        (stepIdleTimedOut || /\b(timeout|batas waktu|timed out|aborted)\b/i.test(streamError.message));
       healthMonitor.recordFailure(
         activeRoute.adapterConfig.provider,
         activeRoute.modelId,
@@ -3587,6 +3689,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         retriedNoWrite = true;
         emit('status', { warning: 'AI belum menulis file. Mencoba ulang otomatis...' });
         loopMessages.push({ role: 'user', content: NO_WRITE_RETRY_PROMPT });
+        lastStepRequestedRetry = true;
         continue;
       }
       lastStepTruncated = stepTruncated;
@@ -3635,6 +3738,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         retriedNoWrite = true;
         emit('status', { warning: 'AI belum menulis file. Mencoba ulang otomatis...' });
         loopMessages.push({ role: 'user', content: NO_WRITE_RETRY_PROMPT });
+        lastStepRequestedRetry = true;
         continue;
       }
       lastStepTruncated = stepTruncated;
@@ -3669,7 +3773,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
           readBatch.map((tc) => prepareAndExecuteToolCall(tc, secretList))
         );
         for (const out of batchOutcomes) {
-          if (!recordUnifiedToolOutcome(out, { appendNativeToolMessage: true })) break;
+          recordUnifiedToolOutcome(out, { appendNativeToolMessage: true });
         }
         if (loopBrokenReason) break;
         continue;
@@ -3688,13 +3792,19 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   // The loop ended only because the per-turn step budget ran out while the model was still calling tools:
   // tell the user the work may be unfinished instead of reporting a false "done".
   const finalMaxSteps = getActivePolicy().maxSteps;
-  const hitStepLimit = !loopBrokenReason && !abortController.signal.aborted && stepCount >= finalMaxSteps && lastStepHadToolCalls;
+  const hitStepLimit =
+    !loopBrokenReason &&
+    !abortController.signal.aborted &&
+    stepCount >= finalMaxSteps &&
+    (lastStepHadToolCalls || lastStepRequestedRetry);
   if (hitStepLimit) {
     loopBrokenReason = `Batas ${finalMaxSteps} langkah per giliran tercapai, jadi pekerjaan mungkin belum selesai. Kirim "lanjutkan" untuk meneruskan dari titik ini.`;
     emit('status', { warning: loopBrokenReason });
   }
 
-  if (filesMutated) {
+  const isStillSessionOwner = () => activeSessions.get(projectId)?.sessionId === sessionId;
+
+  if (filesMutated && isStillSessionOwner()) {
     backendRuntimeManager.stopBackend(projectId);
     projectRuntime.clearError(projectId);
     await projectRuntime.ensureReadyAsync(projectId);
@@ -3732,7 +3842,8 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   if (
     verificationGateStatus === 'verified_fail' &&
     process.env.CARMEN_ROLLBACK_ON_VERIFY_FAIL === '1' &&
-    turnCheckpoint
+    turnCheckpoint &&
+    isStillSessionOwner()
   ) {
     await restoreWorkspaceSnapshotMapAsync(projectId, turnCheckpoint);
     backendRuntimeManager.stopBackend(projectId);
@@ -3746,7 +3857,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
   // A2: Compute previewRunning from real preview entry health + backend health (not just !getLastError)
   let previewRunning = false;
-  if (filesMutated) {
+  if (filesMutated && isStillSessionOwner()) {
     try {
       const entryHealth = await inspectPreviewEntryHealth(projectId);
       const hasBackend = await backendRuntimeManager.hasRunnableBackend(projectId);
@@ -3781,7 +3892,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
   const assistantMessageId = `msg_${crypto.randomUUID().slice(0, 10)}`;
   let versionId: string | null = null;
-  if (filesMutated && !rolledBackOnVerifyFail) {
+  if (filesMutated && !rolledBackOnVerifyFail && isStillSessionOwner()) {
     const versionLabel =
       verificationGateStatus === 'verified_fail' ? `[VERIFY FAILED] ${prompt}` : prompt;
     versionId = await createVersionSnapshotIfChangedAsync(projectId, assistantMessageId, versionLabel);
@@ -3855,7 +3966,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   const scrubbedFinalText = scrubSecrets(finalText, secretListForScrub);
 
   // Deterministic cross-provider handoff saved on EVERY build turn (success, error, abort, step-limit, failover)
-  if (mode === 'build') {
+  if (mode === 'build' && isStillSessionOwner()) {
     const handoffStatus: HandoffTurnStatus = abortController.signal.aborted
       ? 'aborted'
       : lastStreamError
@@ -4044,5 +4155,6 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     if (turnCheckpointEntry && preTurnCheckpoints.get(projectId) === turnCheckpointEntry) {
       preTurnCheckpoints.delete(projectId);
     }
+    resolveSettled();
   }
 }

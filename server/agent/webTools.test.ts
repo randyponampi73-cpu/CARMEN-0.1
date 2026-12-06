@@ -522,3 +522,26 @@ test('Regression: validateCustomBaseUrl, default safeOutboundFetch, and Custom P
     assert.equal(testRes.ok, false, `Custom provider must reject ${badBaseUrl}`);
   }
 });
+
+test('Group 3 regression: DuckDuckGoHtmlSearchProvider does not misclassify results mentioning captcha as SEARCH_CHALLENGE', async () => {
+  const htmlWithCaptchaTopic = `
+    <html><body>
+      <div class="result">
+        <a class="result__a" href="https://example.org/captcha-docs">Understanding CAPTCHA Verification Flows</a>
+        <div class="result__snippet">How to integrate CAPTCHA challenges without blocking legitimate users.</div>
+      </div>
+    </body></html>
+  `;
+  const provider = new DuckDuckGoHtmlSearchProvider();
+  const res = await provider.search('captcha integration docs', {
+    maxResults: 3,
+    lookupFn: PUBLIC_DNS,
+    transportFn: async () =>
+      new Response(htmlWithCaptchaTopic, {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      }),
+  });
+  assert.equal(res.length, 1);
+  assert.equal(res[0].url, 'https://example.org/captcha-docs');
+});

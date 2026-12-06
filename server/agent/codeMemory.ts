@@ -1068,7 +1068,11 @@ export async function getEngineeringMemoryAsync(projectId: string): Promise<Proj
       codeIndex: parseJsonColumn<ProjectCodeIndex>(row.code_index_json, empty.codeIndex),
       updatedAt: String(row.updated_at || empty.updatedAt),
     };
-  } catch {
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/no such table|does not exist/i.test(msg)) {
+      console.warn(`[CARMEN][MEMORY] getEngineeringMemoryAsync failed (${projectId}):`, msg);
+    }
     return empty;
   }
 }
@@ -1257,13 +1261,29 @@ export async function refreshProjectCodeIndexAsync(
   return stagedIndex;
 }
 
+function scrubUnknownDeep(value: unknown, activeSecrets: string[]): unknown {
+  if (!activeSecrets || activeSecrets.length === 0) return value;
+  if (typeof value === 'string') return scrubSecrets(value, activeSecrets);
+  if (Array.isArray(value)) return value.map((item) => scrubUnknownDeep(item, activeSecrets));
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = scrubUnknownDeep(v, activeSecrets);
+    }
+    return out;
+  }
+  return value;
+}
+
 async function updateEngineeringMemoryColumnAsync(
   projectId: string,
   column: 'architecture_json' | 'decisions_json' | 'error_fixes_json' | 'code_index_json',
   value: unknown,
-  activeSecrets: string[] = []
+  activeSecrets: string[] = [],
+  executor: Pick<typeof asyncDb, 'run'> = asyncDb
 ): Promise<void> {
-  const serialized = scrubSecrets(JSON.stringify(value), activeSecrets);
+  const scrubbedValue = scrubUnknownDeep(value, activeSecrets);
+  const serialized = scrubSecrets(JSON.stringify(scrubbedValue), activeSecrets);
   const defaults = {
     architecture_json: '{}',
     decisions_json: '[]',
@@ -1271,7 +1291,7 @@ async function updateEngineeringMemoryColumnAsync(
     code_index_json: JSON.stringify({ indexedAt: new Date(0).toISOString(), fileCount: 0, files: {} }),
     [column]: serialized,
   };
-  await asyncDb.run(
+  await executor.run(
     `INSERT INTO project_architecture_memory (project_id, architecture_json, decisions_json, error_fixes_json, code_index_json, updated_at)
      VALUES (?, ?, ?, ?, ?, datetime('now'))
      ON CONFLICT(project_id) DO UPDATE SET
@@ -1298,8 +1318,12 @@ export async function recordArchitectureDecisionAsync(
   input: { title: string; decision: string; rationale: string },
   activeSecrets: string[] = []
 ): Promise<ArchitectureDecisionRecord> {
-  return await asyncDb.transaction(async () => {
-    const mem = await getEngineeringMemoryAsync(projectId);
+  return await asyncDb.transaction(async (tx) => {
+    const row = await tx.get<Record<string, unknown>>(
+      'SELECT * FROM project_architecture_memory WHERE project_id = ?',
+      projectId
+    );
+    const existingDecisions = row ? parseJsonColumn<ArchitectureDecisionRecord[]>(row.decisions_json, []) : [];
     const rec: ArchitectureDecisionRecord = {
       id: `adr_${crypto.randomUUID().slice(0, 8)}`,
       title: scrubSecrets(input.title.trim().slice(0, 120), activeSecrets),
@@ -1308,10 +1332,10 @@ export async function recordArchitectureDecisionAsync(
       createdAt: new Date().toISOString(),
     };
     const nextDecisions = [
-      ...mem.decisions.filter((d) => d.title.toLowerCase() !== rec.title.toLowerCase()),
+      ...existingDecisions.filter((d) => d.title.toLowerCase() !== rec.title.toLowerCase()),
       rec,
     ].slice(-MAX_DECISIONS);
-    await updateEngineeringMemoryColumnAsync(projectId, 'decisions_json', nextDecisions, activeSecrets);
+    await updateEngineeringMemoryColumnAsync(projectId, 'decisions_json', nextDecisions, activeSecrets, tx);
     return rec;
   });
 }
@@ -1321,8 +1345,12 @@ export async function recordErrorFixAsync(
   input: Omit<ErrorFixRecord, 'id' | 'createdAt'>,
   activeSecrets: string[] = []
 ): Promise<ErrorFixRecord> {
-  return await asyncDb.transaction(async () => {
-    const mem = await getEngineeringMemoryAsync(projectId);
+  return await asyncDb.transaction(async (tx) => {
+    const row = await tx.get<Record<string, unknown>>(
+      'SELECT * FROM project_architecture_memory WHERE project_id = ?',
+      projectId
+    );
+    const existingFixes = row ? parseJsonColumn<ErrorFixRecord[]>(row.error_fixes_json, []) : [];
     const rec: ErrorFixRecord = {
       id: `fix_${crypto.randomUUID().slice(0, 8)}`,
       errorSignature: scrubSecrets(input.errorSignature.trim().slice(0, 240), activeSecrets),
@@ -1333,8 +1361,8 @@ export async function recordErrorFixAsync(
       verified: Boolean(input.verified),
       createdAt: new Date().toISOString(),
     };
-    const nextFixes = [...mem.errorFixes, rec].slice(-MAX_ERROR_FIXES);
-    await updateEngineeringMemoryColumnAsync(projectId, 'error_fixes_json', nextFixes, activeSecrets);
+    const nextFixes = [...existingFixes, rec].slice(-MAX_ERROR_FIXES);
+    await updateEngineeringMemoryColumnAsync(projectId, 'error_fixes_json', nextFixes, activeSecrets, tx);
     return rec;
   });
 }

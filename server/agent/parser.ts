@@ -31,16 +31,16 @@ export function parseStructuredActions(text: string): {
   actions: ParsedStructuredAction[];
 } {
   const actions: ParsedStructuredAction[] = [];
-  const regex = /<carmen_action\s+([^>]+?)(?:\/>|>([\s\S]*?)<\/carmen_action>)/gi;
+  const regex = /<carmen_action\s+((?:[^>"']|"[^"]*"|'[^']*')+?)(?:\/>|>([\s\S]*?)<\/carmen_action>)/gi;
 
   const cleanText = text
     .replace(regex, (_match, rawAttrs: string, rawInner?: string) => {
       const innerContent = rawInner ?? '';
       const attrs: Record<string, string> = {};
-      const attrRegex = /([a-zA-Z0-9_]+)="([^"]*)"/g;
+      const attrRegex = /([a-zA-Z0-9_]+)=(?:"([^"]*)"|'([^']*)')/g;
       let m: RegExpExecArray | null;
       while ((m = attrRegex.exec(rawAttrs)) !== null) {
-        attrs[m[1]] = m[2];
+        attrs[m[1]] = m[2] ?? m[3] ?? '';
       }
       const tool = attrs.tool;
       if (tool === 'write_file' && attrs.path) {
