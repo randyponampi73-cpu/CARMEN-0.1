@@ -547,12 +547,106 @@ export class CoarenaAdapter implements ProviderAdapter {
       return;
     }
 
+    const respContentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (respContentType.includes('application/json')) {
+      const jsonText = await readResponseTextWithLimit(res, 2 * 1024 * 1024).catch(() => '');
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(jsonText) as Record<string, unknown>;
+      } catch (parseErr) {
+        const msg = scrubSecrets(parseErr instanceof Error ? parseErr.message : String(parseErr), getSecretsToScrub(config));
+        yield { type: 'error', code: 'PROVIDER_DOWN', message: `Respons JSON tidak valid dari provider: ${msg}` };
+        return;
+      }
+      const choices = Array.isArray(parsed.choices) ? (parsed.choices as Array<Record<string, unknown>>) : [];
+      const firstChoice = choices[0];
+      const topErr = parsed.error || firstChoice?.error;
+      if (topErr || firstChoice?.finish_reason === 'error') {
+        const errObj = (topErr ?? { message: 'Provider error response' }) as Record<string, unknown> | string;
+        const errStatus =
+          typeof errObj === 'object' && typeof errObj.code === 'number' && errObj.code >= 400 && errObj.code <= 599
+            ? errObj.code
+            : typeof errObj === 'object' && typeof errObj.status === 'number' && errObj.status >= 400 && errObj.status <= 599
+              ? errObj.status
+              : 0;
+        const errMsgRaw =
+          typeof errObj === 'string'
+            ? errObj
+            : String(errObj.message || errObj.code || JSON.stringify(errObj));
+        const norm = normalizeProviderError(errStatus, scrubSecrets(errMsgRaw, getSecretsToScrub(config)));
+        yield { type: 'error', code: norm.code, message: norm.message };
+        return;
+      }
+      const message = (firstChoice?.message as Record<string, unknown> | undefined) ?? undefined;
+      if (typeof message?.content === 'string' && message.content.length > 0) {
+        yield { type: 'text_delta', text: message.content };
+      }
+      if (firstChoice?.finish_reason === 'length') {
+        yield { type: 'truncated', reason: 'length' };
+      }
+      const usage = parsed.usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | undefined;
+      if (usage) {
+        yield {
+          type: 'usage',
+          tokensIn: Number(usage.prompt_tokens) || 0,
+          tokensOut: Number(usage.completion_tokens) || 0,
+        };
+      }
+      const rawToolCalls = Array.isArray(message?.tool_calls)
+        ? (message!.tool_calls as Array<{ id?: string; function?: { name?: string; arguments?: unknown } }>)
+        : [];
+      const validatedNonStreamTools: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
+      for (let idx = 0; idx < rawToolCalls.length; idx += 1) {
+        const tc = rawToolCalls[idx];
+        const toolName = typeof tc.function?.name === 'string' ? tc.function.name : '';
+        if (!toolName) continue;
+        const toolId = tc.id || `coa_call_${Date.now().toString(36)}_${idx}`;
+        const rawArgs = tc.function?.arguments;
+        let parsedArgs: Record<string, unknown> = {};
+        if (typeof rawArgs === 'string') {
+          const trimmedArgs = rawArgs.trim();
+          if (trimmedArgs) {
+            let argObj: unknown;
+            try {
+              argObj = JSON.parse(trimmedArgs);
+            } catch (parseErr) {
+              const errMsg = parseErr instanceof Error ? parseErr.message : 'JSON tidak valid';
+              yield {
+                type: 'error',
+                code: 'TOOL_ARGS_TRUNCATED',
+                message: `Argumen JSON untuk tool "${toolName}" rusak atau terpotong (${errMsg}).`,
+              };
+              return;
+            }
+            if (typeof argObj !== 'object' || argObj === null || Array.isArray(argObj)) {
+              yield {
+                type: 'error',
+                code: 'UNKNOWN',
+                message: `Argumen JSON untuk tool "${toolName}" harus berupa objek JSON yang valid.`,
+              };
+              return;
+            }
+            parsedArgs = argObj as Record<string, unknown>;
+          }
+        } else if (typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs)) {
+          parsedArgs = rawArgs as Record<string, unknown>;
+        }
+        validatedNonStreamTools.push({ id: toolId, name: toolName, arguments: parsedArgs });
+      }
+      for (const call of validatedNonStreamTools) {
+        yield { type: 'tool_call', id: call.id, name: call.name, arguments: call.arguments };
+      }
+      yield { type: 'done' };
+      return;
+    }
+
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
     const pendingTools = new Map<number, { id: string; name: string; args: string }>();
     const streamCallPrefix = `coa_call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    let streamDone = false;
+    let readerExhausted = false;
+    let receivedDoneSentinel = false;
     let hasUsage = false;
     let latestTokensIn = 0;
     let latestTokensOut = 0;
@@ -563,7 +657,7 @@ export class CoarenaAdapter implements ProviderAdapter {
         const { value, done } = await reader.read();
         let lines: string[];
         if (done) {
-          streamDone = true;
+          readerExhausted = true;
           buffer += decoder.decode();
           if (!buffer.trim()) break;
           lines = buffer.split('\n');
@@ -578,7 +672,11 @@ export class CoarenaAdapter implements ProviderAdapter {
           const line = rawLine.trim();
           if (!line.startsWith('data:')) continue;
           const dataStr = line.slice(5).trim();
-          if (!dataStr || dataStr === '[DONE]') continue;
+          if (!dataStr) continue;
+          if (dataStr === '[DONE]') {
+            receivedDoneSentinel = true;
+            break;
+          }
           try {
             const evt = JSON.parse(dataStr);
             const choice = evt.choices?.[0];
@@ -622,11 +720,22 @@ export class CoarenaAdapter implements ProviderAdapter {
                 }
                 const current = pendingTools.get(idx) ?? {
                   id: tc.id || `${streamCallPrefix}_${idx}`,
-                  name: tc.function?.name || '',
+                  name: '',
                   args: '',
                 };
                 if (tc.id) current.id = tc.id;
-                if (tc.function?.name) current.name = tc.function.name;
+                if (tc.function?.name) {
+                  const incoming = tc.function.name;
+                  if (!current.name) {
+                    current.name = incoming;
+                  } else if (incoming === current.name) {
+                    // Provider repeated full tool name on subsequent chunk
+                  } else if (incoming.startsWith(current.name)) {
+                    current.name = incoming;
+                  } else {
+                    current.name += incoming;
+                  }
+                }
                 if (tc.function?.arguments) current.args += tc.function.arguments;
                 pendingTools.set(idx, current);
               }
@@ -643,7 +752,7 @@ export class CoarenaAdapter implements ProviderAdapter {
             // Ignore partial SSE comment/keepalive lines
           }
         }
-        if (done) break;
+        if (done || receivedDoneSentinel) break;
       }
     } catch (err) {
       if (!signal?.aborted) {
@@ -652,7 +761,7 @@ export class CoarenaAdapter implements ProviderAdapter {
         return;
       }
     } finally {
-      if (!streamDone) {
+      if (!readerExhausted) {
         await reader.cancel().catch(() => {});
       }
       reader.releaseLock();

@@ -444,53 +444,53 @@ export function detectModelCreator(modelId: string, provider?: string, modelName
   }
 
   // 2. Model family pattern matching (works across direct & aggregated providers)
-  if (/(^|[/:_\s-])claude([-\s_.\d]|$)/.test(combined) || /\banthropic\b/.test(combined)) {
+  if (/(^|[/:_\s-])claude([-\s_.\d:]|$)/.test(combined) || /\banthropic\b/.test(combined)) {
     return 'anthropic';
   }
   if (
-    /(^|[/:_\s-])(gpt|chatgpt|text-embedding|whisper|dall-e|o1|o3|o4)([-\s_.\d]|$)/.test(id) ||
+    /(^|[/:_\s-])(gpt|chatgpt|text-embedding|whisper|dall-e|o1|o3|o4)([-\s_.\d:]|$)/.test(id) ||
     /\bopenai\b/.test(combined)
   ) {
     return 'openai';
   }
   if (
-    /(^|[/:_\s-])(gemini|gemma|palm|imagen|veo|learnlm)([-\s_.\d]|$)/.test(combined) ||
+    /(^|[/:_\s-])(gemini|gemma|palm|imagen|veo|learnlm)([-\s_.\d:]|$)/.test(combined) ||
     /\bgoogle\b/.test(combined)
   ) {
     return 'google';
   }
-  if (/(^|[/:_\s-])deepseek([-\s_.\d]|$)/.test(combined)) {
+  if (/(^|[/:_\s-])deepseek([-\s_.\d:]|$)/.test(combined)) {
     return 'deepseek';
   }
-  if (/(^|[/:_\s-])(nemotron|nvidia)([-\s_.\d]|$)/.test(combined)) {
+  if (/(^|[/:_\s-])(nemotron|nvidia)([-\s_.\d:]|$)/.test(combined)) {
     return 'nvidia';
   }
-  if (/(^|[/:_\s-])(llama|meta-llama|codellama)([-\s_.\d]|$)/.test(combined)) {
+  if (/(^|[/:_\s-])(llama|meta-llama|codellama)([-\s_.\d:]|$)/.test(combined)) {
     return 'meta';
   }
   if (
-    /(^|[/:_\s-])(mistral|mixtral|codestral|pixtral|ministral|devstral|magistral)([-\s_.\d]|$)/.test(
+    /(^|[/:_\s-])(mistral|mixtral|codestral|pixtral|ministral|devstral|magistral)([-\s_.\d:]|$)/.test(
       combined
     )
   ) {
     return 'mistral';
   }
-  if (/(^|[/:_\s-])(qwen|qwq|qvq)([-\s_.\d]|$)/.test(combined)) {
+  if (/(^|[/:_\s-])(qwen|qwq|qvq)([-\s_.\d:]|$)/.test(combined)) {
     return 'qwen';
   }
-  if (/(^|[/:_\s-])grok([-\s_.\d]|$)/.test(combined) || /\bxai\b/.test(combined)) {
+  if (/(^|[/:_\s-])grok([-\s_.\d:]|$)/.test(combined) || /\bxai\b/.test(combined)) {
     return 'xai';
   }
-  if (/(^|[/:_\s-])(command-r|command-a|c4ai-aya|cohere)([-\s_.\d]|$)/.test(combined)) {
+  if (/(^|[/:_\s-])(command-r|command-a|c4ai-aya|cohere)([-\s_.\d:]|$)/.test(combined)) {
     return 'cohere';
   }
-  if (/(^|[/:_\s-])(sonar|perplexity|pplx)([-\s_.\d]|$)/.test(combined)) {
+  if (/(^|[/:_\s-])(sonar|perplexity|pplx)([-\s_.\d:]|$)/.test(combined)) {
     return 'perplexity';
   }
-  if (/(^|[/:_\s-])(phi-[234]|wizardlm|mai-)([-\s_.\d]|$)/.test(combined)) {
+  if (/(^|[/:_\s-])(phi-?[234]|wizardlm|mai-)([-\s_.\d:]|$)/.test(combined)) {
     return 'microsoft';
   }
-  if (/(^|[/:_\s-])coarena([-\s_.\d]|$)/.test(combined)) {
+  if (/(^|[/:_\s-])coarena([-\s_.\d:]|$)/.test(combined)) {
     return 'coarena';
   }
 
@@ -509,6 +509,7 @@ export function detectModelFamily(modelId: string, creator: ModelCreatorId): str
   const id = (modelId || '').toLowerCase();
   if (id.includes('claude-opus-4') || id.includes('claude-4-opus')) return 'Claude 4 Opus';
   if (id.includes('claude-sonnet-4') || id.includes('claude-4-sonnet')) return 'Claude 4 Sonnet';
+  if (id.includes('claude-haiku-4') || id.includes('claude-4-haiku')) return 'Claude 4 Haiku';
   if (id.includes('claude-3-7') || id.includes('claude-3.7')) return 'Claude 3.7';
   if (id.includes('claude-3-5') || id.includes('claude-3.5')) return 'Claude 3.5';
   if (id.includes('claude')) return 'Claude';

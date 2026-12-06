@@ -235,17 +235,22 @@ export function parseRetryAfterMs(headers: Headers | Record<string, string | und
 
   const retryMs = get('retry-after-ms');
   if (retryMs) {
-    const parsed = Number(retryMs);
-    if (Number.isFinite(parsed) && parsed >= 0) return Math.round(parsed);
+    const trimmedMs = retryMs.trim();
+    if (trimmedMs) {
+      const parsed = Number(trimmedMs);
+      if (Number.isFinite(parsed) && parsed >= 0) return Math.round(parsed);
+    }
   }
 
   const retryAfter = get('retry-after');
   if (!retryAfter) return null;
-  const seconds = Number(retryAfter);
+  const trimmedAfter = retryAfter.trim();
+  if (!trimmedAfter) return null;
+  const seconds = Number(trimmedAfter);
   if (Number.isFinite(seconds) && seconds >= 0) {
     return Math.round(seconds * 1000);
   }
-  const dateMs = Date.parse(retryAfter);
+  const dateMs = Date.parse(trimmedAfter);
   if (Number.isFinite(dateMs)) {
     return Math.max(0, dateMs - Date.now());
   }
@@ -260,8 +265,9 @@ export function normalizeProviderError(
   code: ProviderErrorCode;
   message: string;
 } {
-  const cleanedRaw = String(rawMessage || '').replace(/\s+/g, ' ').trim().slice(0, 240);
-  const lower = cleanedRaw.toLowerCase();
+  const fullRaw = String(rawMessage || '').replace(/\s+/g, ' ').trim();
+  const lower = fullRaw.toLowerCase();
+  const cleanedRaw = fullRaw.slice(0, 240);
   const statusTag = status > 0 ? ` (HTTP ${status})` : '';
   const detailSuffix = cleanedRaw ? ` Detail: ${cleanedRaw}` : '';
   const retryHint =

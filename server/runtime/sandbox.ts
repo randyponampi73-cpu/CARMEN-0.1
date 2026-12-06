@@ -515,6 +515,16 @@ const PROTECTED_RUNTIME_ENV_EXACT = new Set([
   'SSL_CERT_FILE',
   'SSL_CERT_DIR',
   'CURL_CA_BUNDLE',
+  'DOCKER_HOST',
+  'DOCKER_CONFIG',
+  'DOCKER_CERT_PATH',
+  'DOCKER_TLS_VERIFY',
+  'DOCKER_CONTEXT',
+  'CONTAINER_HOST',
+  'PODMAN_USERNS',
+  'PODMAN_IGNORE_CGROUPSV1_WARNING',
+  'KUBECONFIG',
+  'XDG_RUNTIME_DIR',
 ]);
 
 const PROTECTED_RUNTIME_ENV_PREFIXES = [
@@ -528,6 +538,12 @@ const PROTECTED_RUNTIME_ENV_PREFIXES = [
   'PYTHON',
   'OPENSSL_',
   'CARMEN_',
+  'DOCKER_',
+  'PODMAN_',
+  'CONTAINER_',
+  'BUILDAH_',
+  'SKOPEO_',
+  'KUBE_',
 ];
 
 /**
@@ -1574,12 +1590,23 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
 
     const activeIsolation = detectSandboxIsolation();
     if (activeIsolation.driver === 'docker' || activeIsolation.driver === 'podman') {
-      const imageReady = await ensureContainerImageReadyAsync({
-        driver: activeIsolation.driver,
-        onPulling: (img) => {
-          this.appendLog(projectId, processName, 'info', `Menyiapkan sandbox (mengunduh image ${img})...`);
-        },
-      });
+      let imageReady: Awaited<ReturnType<typeof ensureContainerImageReadyAsync>>;
+      try {
+        imageReady = await ensureContainerImageReadyAsync({
+          driver: activeIsolation.driver,
+          onPulling: (img) => {
+            this.appendLog(projectId, processName, 'info', `Menyiapkan sandbox (mengunduh image ${img})...`);
+          },
+        });
+      } catch (imgErr) {
+        activeProjectCommands.delete(projectId);
+        if (egressProxy) {
+          const proxyToClose = egressProxy;
+          egressProxy = null;
+          void proxyToClose.close().catch(() => {});
+        }
+        throw imgErr;
+      }
       if (!imageReady.ready) {
         activeProjectCommands.delete(projectId);
         if (egressProxy) {

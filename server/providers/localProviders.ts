@@ -178,7 +178,7 @@ function buildNativeOllamaMessages(req: ChatStreamRequest): Array<Record<string,
     messages.push({ role: 'system', content: req.systemPrompt });
   }
   for (const msg of req.messages) {
-    if (msg.role === 'user' && msg.imageBase64) {
+    if (msg.role === 'user' && msg.imageBase64 && req.config.supportsVision !== 'no') {
       messages.push({
         role: 'user',
         content: msg.content,
@@ -217,7 +217,7 @@ function buildOpenAiCompatMessages(req: ChatStreamRequest): Array<Record<string,
     openAiMessages.push({ role: 'system', content: req.systemPrompt });
   }
   for (const msg of req.messages) {
-    if (msg.role === 'user' && msg.imageBase64) {
+    if (msg.role === 'user' && msg.imageBase64 && req.config.supportsVision !== 'no') {
       const mime = msg.imageMimeType || 'image/png';
       openAiMessages.push({
         role: 'user',
@@ -364,7 +364,10 @@ export class LocalProviderAdapter implements ProviderAdapter {
         },
         METADATA_TIMEOUT_MS
       );
-      if (!res.ok) return null;
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
       const rawText = await readResponseTextWithLimit(res, METADATA_MAX_BYTES);
       const parsed = JSON.parse(rawText) as {
         details?: { parameter_size?: string; family?: string; quantization_level?: string };
@@ -541,7 +544,7 @@ export class LocalProviderAdapter implements ProviderAdapter {
     if (typeof effectiveOpts?.think === 'boolean') payload.think = effectiveOpts.think;
     if (effectiveOpts?.format !== undefined) payload.format = effectiveOpts.format;
     if (effectiveOpts?.keep_alive !== undefined) payload.keep_alive = effectiveOpts.keep_alive;
-    if (req.tools && req.tools.length > 0) {
+    if (req.tools && req.tools.length > 0 && req.config.supportsTools !== 'no') {
       payload.tools = req.tools.map((t) => ({
         type: 'function',
         function: {
@@ -717,7 +720,7 @@ export class LocalProviderAdapter implements ProviderAdapter {
       if (effectiveOpts?.format === 'json') {
         payload.response_format = { type: 'json_object' };
       }
-      if (req.tools && req.tools.length > 0) {
+      if (req.tools && req.tools.length > 0 && req.config.supportsTools !== 'no') {
         payload.tools = req.tools.map((t) => ({
           type: 'function',
           function: {
@@ -756,7 +759,7 @@ export class LocalProviderAdapter implements ProviderAdapter {
         if (typeof effectiveOpts?.think === 'boolean') nativePayload.think = effectiveOpts.think;
         if (effectiveOpts?.format !== undefined) nativePayload.format = effectiveOpts.format;
         if (effectiveOpts?.keep_alive !== undefined) nativePayload.keep_alive = effectiveOpts.keep_alive;
-        if (req.tools && req.tools.length > 0) {
+        if (req.tools && req.tools.length > 0 && req.config.supportsTools !== 'no') {
           nativePayload.tools = req.tools.map((t) => ({
             type: 'function',
             function: {
@@ -1047,10 +1050,16 @@ export class LocalProviderAdapter implements ProviderAdapter {
 
     try {
       while (true) {
-        if (req.signal?.aborted) return;
+        if (req.signal?.aborted) {
+          yield { type: 'done' };
+          return;
+        }
         const { value, done } = await reader.read();
         if (done) break;
-        if (req.signal?.aborted) return;
+        if (req.signal?.aborted) {
+          yield { type: 'done' };
+          return;
+        }
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() || '';
@@ -1061,7 +1070,10 @@ export class LocalProviderAdapter implements ProviderAdapter {
           }
         }
       }
-      if (req.signal?.aborted) return;
+      if (req.signal?.aborted) {
+        yield { type: 'done' };
+        return;
+      }
       buffer += decoder.decode();
       if (buffer.trim()) {
         for (const rawLine of buffer.split(/\r?\n/)) {
@@ -1080,7 +1092,10 @@ export class LocalProviderAdapter implements ProviderAdapter {
         };
       }
 
-      if (req.signal?.aborted) return;
+      if (req.signal?.aborted) {
+        yield { type: 'done' };
+        return;
+      }
 
       // Emit native Ollama tool calls atomically
       for (const call of nativeToolCalls) {

@@ -215,6 +215,7 @@ export class AnthropicAdapter implements ProviderAdapter {
         { timeoutMs: METADATA_TIMEOUT_MS, maxRedirects: 3 }
       );
       if (res.ok) {
+        await res.body?.cancel().catch(() => {});
         return { ok: true, message: 'Koneksi ke Anthropic berhasil diverifikasi.' };
       }
       const retryMs = parseRetryAfterMs(res.headers);
@@ -307,7 +308,8 @@ export class AnthropicAdapter implements ProviderAdapter {
         const errBodyText = await readResponseTextWithLimit(res, 128 * 1024).catch(() => '');
         const maxMatch =
           errBodyText.match(/max_tokens\s*[:=]\s*\d+\s*>\s*(\d+)/i) ||
-          errBodyText.match(/maximum\s+(?:allowed\s+)?(?:number\s+of\s+output\s+tokens\s+(?:is|for)[^0-9]*)?(\d+)/i);
+          errBodyText.match(/maximum\s+(?:allowed\s+)?(?:number\s+of\s+)?output\s+tokens(?:\s+for\s+[\w.-]+)?\s+(?:is|of|=|:)\s*(\d{3,6})\b/i) ||
+          errBodyText.match(/(?:at\s+most|cannot\s+exceed|must\s+be\s*<=?)\s*(\d{3,6})\s*(?:output\s+)?tokens?\b/i);
         const serverLimit = maxMatch ? Number(maxMatch[1]) : 0;
         const currentMax = Number(payload.max_tokens);
         if (Number.isFinite(serverLimit) && serverLimit >= 1024 && serverLimit < currentMax) {
@@ -337,6 +339,84 @@ export class AnthropicAdapter implements ProviderAdapter {
       return;
     }
 
+    const respContentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (respContentType.includes('application/json')) {
+      const jsonText = await readResponseTextWithLimit(res, 2 * 1024 * 1024).catch(() => '');
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(jsonText) as Record<string, unknown>;
+      } catch (parseErr) {
+        const msg = scrubSecrets(parseErr instanceof Error ? parseErr.message : String(parseErr), getSecretsToScrub(config));
+        yield { type: 'error', code: 'PROVIDER_DOWN', message: `Respons JSON tidak valid dari Anthropic: ${msg}` };
+        return;
+      }
+      if (parsed.type === 'error' || parsed.error) {
+        const errObj = (parsed.error && typeof parsed.error === 'object' ? parsed.error : {}) as Record<string, unknown>;
+        const rawErrMsg = scrubSecrets(
+          String(errObj.message || parsed.message || 'Anthropic JSON error response'),
+          getSecretsToScrub(config)
+        );
+        const errType = typeof errObj.type === 'string' ? errObj.type : '';
+        const errStatus =
+          errType === 'rate_limit_error'
+            ? 429
+            : errType === 'overloaded_error'
+              ? 529
+              : errType === 'authentication_error'
+                ? 401
+                : errType === 'billing_error'
+                  ? 402
+                  : errType === 'invalid_request_error'
+                    ? 400
+                    : 0;
+        const norm = normalizeProviderError(errStatus, rawErrMsg);
+        yield { type: 'error', code: norm.code, message: norm.message };
+        return;
+      }
+      const blocks = Array.isArray(parsed.content) ? (parsed.content as Array<Record<string, unknown>>) : [];
+      const jsonTools: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
+      for (let i = 0; i < blocks.length; i += 1) {
+        const block = blocks[i];
+        if (block?.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
+          yield { type: 'text_delta', text: block.text };
+        } else if (block?.type === 'tool_use' && typeof block.name === 'string' && block.name) {
+          const inputObj =
+            block.input && typeof block.input === 'object' && !Array.isArray(block.input)
+              ? (block.input as Record<string, unknown>)
+              : {};
+          jsonTools.push({
+            id: typeof block.id === 'string' && block.id ? block.id : `toolu_${i}`,
+            name: block.name,
+            arguments: inputObj,
+          });
+        }
+      }
+      if (parsed.stop_reason === 'max_tokens') {
+        yield { type: 'truncated', reason: 'max_tokens' };
+      }
+      for (const call of jsonTools) {
+        yield { type: 'tool_call', id: call.id, name: call.name, arguments: call.arguments };
+      }
+      const usage = parsed.usage as Record<string, unknown> | undefined;
+      if (usage) {
+        const cacheRead = Number(usage.cache_read_input_tokens) || 0;
+        const cacheCreation = Number(usage.cache_creation_input_tokens) || 0;
+        const tIn = (Number(usage.input_tokens) || 0) + cacheRead + cacheCreation;
+        const tOut = Number(usage.output_tokens) || 0;
+        if (tIn || tOut) {
+          yield {
+            type: 'usage',
+            tokensIn: tIn,
+            tokensOut: tOut,
+            ...(cacheRead ? { cacheReadTokens: cacheRead } : {}),
+            ...(cacheCreation ? { cacheCreationTokens: cacheCreation } : {}),
+          };
+        }
+      }
+      yield { type: 'done' };
+      return;
+    }
+
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -348,7 +428,8 @@ export class AnthropicAdapter implements ProviderAdapter {
     let tokensOut = 0;
     let cacheReadTokens = 0;
     let cacheCreationTokens = 0;
-    let streamDone = false;
+    let readerExhausted = false;
+    let receivedMessageStop = false;
 
     try {
       while (true) {
@@ -356,7 +437,7 @@ export class AnthropicAdapter implements ProviderAdapter {
         const { value, done } = await reader.read();
         let lines: string[];
         if (done) {
-          streamDone = true;
+          readerExhausted = true;
           buffer += decoder.decode();
           if (!buffer.trim()) break;
           lines = buffer.split('\n');
@@ -371,7 +452,11 @@ export class AnthropicAdapter implements ProviderAdapter {
           const line = rawLine.trim();
           if (!line.startsWith('data:')) continue;
           const dataStr = line.slice(5).trim();
-          if (!dataStr || dataStr === '[DONE]') continue;
+          if (!dataStr) continue;
+          if (dataStr === '[DONE]') {
+            receivedMessageStop = true;
+            break;
+          }
           try {
             const evt = JSON.parse(dataStr);
             if (evt.type === 'message_start' && evt.message?.usage) {
@@ -446,12 +531,15 @@ export class AnthropicAdapter implements ProviderAdapter {
               if (evt.delta?.stop_reason === 'max_tokens') {
                 yield { type: 'truncated', reason: 'max_tokens' };
               }
+            } else if (evt.type === 'message_stop') {
+              receivedMessageStop = true;
+              break;
             }
           } catch {
             // Ignore malformed keepalive chunks
           }
         }
-        if (done) break;
+        if (done || receivedMessageStop) break;
       }
     } catch (err) {
       if (!signal?.aborted) {
@@ -460,7 +548,7 @@ export class AnthropicAdapter implements ProviderAdapter {
         return;
       }
     } finally {
-      if (!streamDone) {
+      if (!readerExhausted) {
         await reader.cancel().catch(() => {});
       }
       reader.releaseLock();

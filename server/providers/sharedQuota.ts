@@ -1,5 +1,5 @@
 import IORedis from 'ioredis';
-import { ACTIVE_DB_DRIVER, asyncDb, repositories } from '../db';
+import { asyncDb, repositories } from '../db';
 import { validateRedisConfiguration } from '../runtime/redisConfig';
 
 export interface SharedKeyQuotaConfig {
@@ -70,37 +70,61 @@ end
 return c
 `;
 
+const QUOTA_DECR_LUA = `
+local raw = redis.call('GET', KEYS[1])
+if not raw then return 0 end
+local cur = tonumber(raw)
+if not cur or cur <= 0 then
+  redis.call('SET', KEYS[1], '0', 'EX', tonumber(ARGV[1]))
+  return 0
+end
+return redis.call('DECR', KEYS[1])
+`;
+
+async function getReadyQuotaRedisConnection(
+  env: NodeJS.ProcessEnv = process.env
+): Promise<IORedis | null> {
+  const redisCfg = validateRedisConfiguration(env);
+  if (!redisCfg.configured || !redisCfg.url) return null;
+  if (Date.now() < quotaRedisCooldownUntil) return null;
+
+  if (!quotaRedisConn || quotaRedisUrl !== redisCfg.url || quotaRedisConn.status === 'end') {
+    if (quotaRedisConn) {
+      try {
+        quotaRedisConn.disconnect();
+      } catch {
+        // Best-effort disconnect on stale handle
+      }
+    }
+    quotaRedisUrl = redisCfg.url;
+    const conn = new IORedis(redisCfg.url, {
+      maxRetriesPerRequest: 1,
+      connectTimeout: 800,
+      enableOfflineQueue: false,
+      lazyConnect: true,
+    });
+    conn.on('error', () => {
+      quotaRedisCooldownUntil = Date.now() + 15_000;
+    });
+    quotaRedisConn = conn;
+  }
+  if (quotaRedisConn.status === 'wait') {
+    await quotaRedisConn.connect();
+  }
+  return quotaRedisConn;
+}
+
 async function tryIncrementRedisDailyCounter(
   userId: string,
   usageDate: string,
-  limits: SharedKeyQuotaConfig
+  limits: SharedKeyQuotaConfig,
+  env: NodeJS.ProcessEnv = process.env
 ): Promise<{ checked: boolean; exceeded?: string; count?: number }> {
-  const redisCfg = validateRedisConfiguration();
-  if (!redisCfg.configured || !redisCfg.url) return { checked: false };
-  if (Date.now() < quotaRedisCooldownUntil) return { checked: false };
-
   try {
-    if (!quotaRedisConn || quotaRedisUrl !== redisCfg.url) {
-      if (quotaRedisConn) {
-        quotaRedisConn.disconnect();
-      }
-      quotaRedisUrl = redisCfg.url;
-      const conn = new IORedis(redisCfg.url, {
-        maxRetriesPerRequest: 1,
-        connectTimeout: 800,
-        enableOfflineQueue: false,
-        lazyConnect: true,
-      });
-      conn.on('error', () => {
-        quotaRedisCooldownUntil = Date.now() + 15_000;
-      });
-      quotaRedisConn = conn;
-    }
-    if (quotaRedisConn.status === 'wait') {
-      await quotaRedisConn.connect();
-    }
+    const conn = await getReadyQuotaRedisConnection(env);
+    if (!conn) return { checked: false };
     const key = `carmen:shared_quota:${usageDate}:${userId}:req`;
-    const rawCount = await quotaRedisConn.eval(
+    const rawCount = await conn.eval(
       QUOTA_INCR_LUA,
       1,
       key,
@@ -150,7 +174,7 @@ export async function checkAndReserveSharedKeyQuota(
     // Serialize concurrent daily quota reservations under PostgreSQL READ COMMITTED (safe with PgBouncer transaction pooling).
     // Fail-closed: NEVER swallow lock failures, because an error aborts the PG transaction (SQLSTATE 25P02) and
     // ignoring lock acquisition would disable serialization across concurrent requests.
-    if (tx.dialect === 'postgres' || ACTIVE_DB_DRIVER === 'postgres') {
+    if (tx.dialect === 'postgres') {
       await tx.get(`SELECT pg_advisory_xact_lock(hashtext(?))`, `shared_quota:${usageDate}`);
     }
 
@@ -303,20 +327,62 @@ export async function checkAndReserveSharedKeyQuota(
     return txResult;
   }
 
-  const redisRes = await tryIncrementRedisDailyCounter(userId, usageDate, limits);
+  const redisRes = await tryIncrementRedisDailyCounter(userId, usageDate, limits, env);
   if (redisRes.checked && redisRes.exceeded) {
-    // Roll back DB request reservation if another node already exhausted Redis daily counter
-    await dbClient.run(
+    // Roll back DB request reservation atomically if another node already exhausted Redis daily counter
+    await dbClient.transaction(async (tx) => {
+      if (tx.dialect === 'postgres') {
+        await tx.get(`SELECT pg_advisory_xact_lock(hashtext(?))`, `shared_quota:${usageDate}`);
+      }
+      await tx.run(
+        `UPDATE shared_key_usage
+         SET request_count = CASE WHEN request_count > 0 THEN request_count - 1 ELSE 0 END
+         WHERE user_id = ? AND usage_date = ?`,
+        userId,
+        usageDate
+      );
+    });
+    const rolledBackSummary: SharedKeyUsageSummary = {
+      ...txResult.summary,
+      requestCount: Math.max(0, txResult.summary.requestCount - 1),
+      ...(txResult.summary.globalRequestCount !== undefined
+        ? { globalRequestCount: Math.max(0, txResult.summary.globalRequestCount - 1) }
+        : {}),
+    };
+    return { ok: false, error: redisRes.exceeded, summary: rolledBackSummary };
+  }
+
+  return txResult;
+}
+
+export async function releaseSharedKeyQuotaReservation(
+  userId: string,
+  now: Date = new Date(),
+  dbClient: Pick<typeof asyncDb, 'transaction' | 'run'> = asyncDb,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<void> {
+  const usageDate = getUtcUsageDate(now);
+  await dbClient.transaction(async (tx) => {
+    if (tx.dialect === 'postgres') {
+      await tx.get(`SELECT pg_advisory_xact_lock(hashtext(?))`, `shared_quota:${usageDate}`);
+    }
+    await tx.run(
       `UPDATE shared_key_usage
        SET request_count = CASE WHEN request_count > 0 THEN request_count - 1 ELSE 0 END
        WHERE user_id = ? AND usage_date = ?`,
       userId,
       usageDate
     );
-    return { ok: false, error: redisRes.exceeded, summary: txResult.summary };
-  }
+  });
 
-  return txResult;
+  try {
+    const conn = await getReadyQuotaRedisConnection(env);
+    if (!conn) return;
+    const key = `carmen:shared_quota:${usageDate}:${userId}:req`;
+    await conn.eval(QUOTA_DECR_LUA, 1, key, String(172_800));
+  } catch {
+    quotaRedisCooldownUntil = Date.now() + 15_000;
+  }
 }
 
 export async function recordSharedKeyCompletionUsage(

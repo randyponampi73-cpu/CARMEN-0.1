@@ -84,6 +84,7 @@ export interface InternalBackendRecord {
   handle: IsolatedSpawnHandle | null;
   secretValues: string[];
   stopping: boolean;
+  stopReason: 'user' | 'timeout' | null;
 }
 
 const activeBackends = new Map<string, InternalBackendRecord>();
@@ -404,8 +405,8 @@ const sockPath = process.argv[3];
 const entryRel = process.argv[4];
 const entryAbs = path.resolve(process.cwd(), entryRel);
 
-try { fs.unlinkSync(sockPath); } catch {}
-try { fs.mkdirSync(path.resolve(process.cwd(), 'data'), { recursive: true }); } catch {}
+try { fs.unlinkSync(sockPath); } catch (err) { if (err?.code !== 'ENOENT') console.error('[carmen-launcher] unlink stale socket failed:', err?.message || err); }
+try { fs.mkdirSync(path.resolve(process.cwd(), 'data'), { recursive: true }); } catch (err) { console.error('[carmen-launcher] mkdir data failed:', err?.message || err); }
 
 const bridge = net.createServer((client) => {
   const connectTcp = (host, canFallback) => {
@@ -423,16 +424,25 @@ const bridge = net.createServer((client) => {
       }
       client.destroy();
     });
+    upstream.on('close', () => {
+      if (connected) {
+        client.destroy();
+      }
+    });
     client.on('error', () => upstream.destroy());
+    client.on('close', () => upstream.destroy());
   };
   connectTcp('127.0.0.1', true);
+});
+bridge.on('error', (err) => {
+  console.error('[carmen-launcher] bridge error:', err?.message || err);
 });
 bridge.unref();
 bridge.listen(sockPath);
 
 const shutdown = () => {
-  try { bridge.close(); } catch {}
-  try { fs.unlinkSync(sockPath); } catch {}
+  try { bridge.close(); } catch (err) { console.error('[carmen-launcher] bridge close failed:', err?.message || err); }
+  try { fs.unlinkSync(sockPath); } catch (err) { if (err?.code !== 'ENOENT') console.error('[carmen-launcher] unlink socket failed:', err?.message || err); }
   process.exit(0);
 };
 process.once('SIGTERM', shutdown);
@@ -481,23 +491,30 @@ async function probeUnixHttp(
   });
 }
 
-async function probeBackendHttpHealth(socketPath: string): Promise<{ ok: boolean; statusCode?: number; error?: string }> {
+export async function probeBackendHttpHealth(socketPath: string): Promise<{ ok: boolean; statusCode?: number; error?: string }> {
+  let lastError: string | undefined;
+  let lastStatusCode: number | undefined;
   for (const candidatePath of ['/health', '/api/health', '/']) {
     const res = await probeUnixHttp(socketPath, candidatePath);
     if (res.reachable) {
-      if (candidatePath !== '/' && res.statusCode === 404) {
-        // Endpoint not registered at /health or /api/health; continue checking root
-        const rootCheck = await probeUnixHttp(socketPath, '/');
-        if (rootCheck.reachable) {
-          return { ok: true, statusCode: rootCheck.statusCode };
-        }
+      const code = res.statusCode ?? 500;
+      lastStatusCode = code;
+      if (candidatePath !== '/' && code === 404) {
+        continue;
       }
-      if ((res.statusCode ?? 500) < 500 || candidatePath === '/') {
-        return { ok: true, statusCode: res.statusCode };
+      if (code < 500) {
+        return { ok: true, statusCode: code };
       }
+      lastError = `Endpoint ${candidatePath} mengembalikan HTTP ${code}.`;
+    } else if (res.error) {
+      lastError = res.error;
     }
   }
-  return { ok: false, error: 'Server backend tidak merespons health check HTTP.' };
+  return {
+    ok: false,
+    ...(lastStatusCode !== undefined ? { statusCode: lastStatusCode } : {}),
+    error: lastError || 'Server backend tidak merespons health check HTTP.',
+  };
 }
 
 function cleanupBridgeDir(bridgeDir: string | null): void {
@@ -507,6 +524,14 @@ function cleanupBridgeDir(bridgeDir: string | null): void {
   } catch {
     // Ignore cleanup errors
   }
+}
+
+export function filterSafeBackendProxySetCookies(cookies: string[]): string[] {
+  return cookies.filter((cookieStr) => {
+    const rawName = cookieStr.split('=')[0]?.trim().toLowerCase() || '';
+    const normalizedName = rawName.replace(/^__(?:host|secure)-/, '');
+    return normalizedName !== 'carmen_session' && !normalizedName.startsWith('carmen_preview_');
+  });
 }
 
 export class BackendRuntimeManager {
@@ -586,18 +611,23 @@ export class BackendRuntimeManager {
 
     const wasRunning = rec.status === 'running' || rec.status === 'starting';
     rec.stopping = true;
+    rec.stopReason = 'user';
     if (rec.handle) {
       try {
         rec.handle.terminate('Backend stopped');
       } catch {
         // Best effort
       }
-      try {
-        rec.handle.cleanup();
-      } catch {
-        // Best effort
+      const exitedAlready =
+        rec.handle.child.exitCode !== null || rec.handle.child.signalCode !== null;
+      if (exitedAlready) {
+        try {
+          rec.handle.cleanup();
+        } catch {
+          // Best effort
+        }
+        rec.handle = null;
       }
-      rec.handle = null;
     }
     cleanupBridgeDir(rec.bridgeDir);
     rec.bridgeDir = null;
@@ -840,6 +870,7 @@ export class BackendRuntimeManager {
       handle: null,
       secretValues: [],
       stopping: false,
+      stopReason: null,
     };
     activeBackends.set(projectId, rec);
 
@@ -936,6 +967,13 @@ export class BackendRuntimeManager {
       secretValues = built.secretValues;
     } catch (envErr) {
       cleanupBridgeDir(bridgeDir);
+      rec.bridgeDir = null;
+      rec.socketPath = null;
+      rec.port = null;
+      rec.status = 'error';
+      rec.healthy = false;
+      rec.lastError = envErr instanceof Error ? envErr.message : String(envErr);
+      appendBackendLog(rec, 'error', rec.lastError);
       throw envErr;
     }
     rec.secretValues = secretValues;
@@ -1018,7 +1056,14 @@ export class BackendRuntimeManager {
     handle.child.once('close', (code, signal) => {
       exitedEarly = { code, signal };
       const quota = handle.getQuotaExceededReason();
-      handle.cleanup();
+      try {
+        handle.cleanup();
+      } catch {
+        // Best effort
+      }
+      if (rec.handle !== null && rec.handle !== handle) {
+        return;
+      }
       cleanupBridgeDir(rec.bridgeDir);
       rec.bridgeDir = null;
       rec.socketPath = null;
@@ -1028,7 +1073,7 @@ export class BackendRuntimeManager {
       rec.port = null;
       rec.healthy = false;
       if (rec.stopping) {
-        rec.status = 'stopped';
+        rec.status = rec.stopReason === 'timeout' ? 'error' : 'stopped';
         return;
       }
       rec.status = 'error';
@@ -1052,6 +1097,9 @@ export class BackendRuntimeManager {
       }
       if (fs.existsSync(hostSockPath)) {
         const health = await probeBackendHttpHealth(hostSockPath);
+        if (exitedEarly !== null || rec.stopping || activeBackends.get(projectId) !== rec) {
+          break;
+        }
         if (health.ok) {
           rec.status = 'running';
           rec.healthy = true;
@@ -1066,13 +1114,25 @@ export class BackendRuntimeManager {
 
     if (exitedEarly === null && !rec.stopping) {
       rec.lastError = `Timeout (${Math.round(BACKEND_STARTUP_TIMEOUT_MS / 1000)}s) menunggu backend mendengarkan HTTP di port ${port}.`;
+      rec.stopReason = 'timeout';
       rec.stopping = true;
-      handle.terminate('Startup health check timeout');
-      handle.cleanup();
+      try {
+        handle.terminate('Startup health check timeout');
+      } catch {
+        // Best effort
+      }
+      const exitedAlready = handle.child.exitCode !== null || handle.child.signalCode !== null;
+      if (exitedAlready) {
+        try {
+          handle.cleanup();
+        } catch {
+          // Best effort
+        }
+        rec.handle = null;
+      }
       cleanupBridgeDir(rec.bridgeDir);
       rec.bridgeDir = null;
       rec.socketPath = null;
-      rec.handle = null;
       rec.pid = null;
       rec.pgid = null;
       rec.port = null;
@@ -1118,8 +1178,9 @@ export class BackendRuntimeManager {
           .filter((c) => {
             if (!c) return false;
             const eqIdx = c.indexOf('=');
-            const name = (eqIdx >= 0 ? c.slice(0, eqIdx) : c).trim().toLowerCase();
-            if (name === 'carmen_session' || name.startsWith('carmen_preview_')) {
+            const rawName = (eqIdx >= 0 ? c.slice(0, eqIdx) : c).trim().toLowerCase();
+            const normalizedName = rawName.replace(/^__(?:host|secure)-/, '');
+            if (normalizedName === 'carmen_session' || normalizedName.startsWith('carmen_preview_')) {
               return false;
             }
             return true;
@@ -1230,11 +1291,7 @@ export class BackendRuntimeManager {
                 continue;
               }
               if (lower === 'set-cookie') {
-                const cookies = Array.isArray(hv) ? hv : [String(hv)];
-                const safeCookies = cookies.filter((cookieStr) => {
-                  const name = cookieStr.split('=')[0]?.trim().toLowerCase() || '';
-                  return name !== 'carmen_session' && !name.startsWith('carmen_preview_');
-                });
+                const safeCookies = filterSafeBackendProxySetCookies(Array.isArray(hv) ? hv : [String(hv)]);
                 if (safeCookies.length > 0) {
                   res.setHeader(hk, safeCookies);
                 }
@@ -1246,7 +1303,11 @@ export class BackendRuntimeManager {
           proxyRes.pipe(res);
           proxyRes.once('end', done);
           proxyRes.once('error', () => {
-            if (!res.headersSent) res.status(502).json({ error: 'Stream respons backend terputus.' });
+            if (!res.headersSent) {
+              res.status(502).json({ error: 'Stream respons backend terputus.' });
+            } else if (!res.writableEnded) {
+              res.destroy();
+            }
             done();
           });
         }
@@ -1264,6 +1325,8 @@ export class BackendRuntimeManager {
         proxyReq.destroy(new Error('Proxy request timeout'));
         if (!res.headersSent) {
           res.status(504).json({ error: 'Timeout menunggu respons backend proyek.' });
+        } else if (!res.writableEnded) {
+          res.destroy();
         }
         done();
       });
@@ -1273,6 +1336,8 @@ export class BackendRuntimeManager {
           res.status(502).json({
             error: `Gagal menghubungi backend proyek: ${scrubSecrets(err.message, rec.secretValues)}`,
           });
+        } else if (!res.writableEnded) {
+          res.destroy();
         }
         done();
       });

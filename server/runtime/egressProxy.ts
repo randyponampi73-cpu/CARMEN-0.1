@@ -63,7 +63,8 @@ export async function validateAndPinEgressTarget(
       };
     }
   }
-  return { ok: true, ip: resolved[0].address, family: resolved[0].family };
+  const preferred = resolved.find((entry) => entry.family === 4) ?? resolved[0];
+  return { ok: true, ip: preferred.address, family: preferred.family };
 }
 
 export interface RegistryEgressProxyHandle {
@@ -175,6 +176,7 @@ export async function startRegistryEgressProxy(options?: {
         if (!clientSocket.destroyed) clientSocket.destroy();
       });
 
+      let tunnelEstablished = false;
       upstream.once('connect', () => {
         if (clientSocket.destroyed) {
           upstream.destroy();
@@ -182,6 +184,7 @@ export async function startRegistryEgressProxy(options?: {
         }
         try {
           clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          tunnelEstablished = true;
           if (head && head.length > 0) upstream.write(head);
           upstream.pipe(clientSocket);
           clientSocket.pipe(upstream);
@@ -192,12 +195,14 @@ export async function startRegistryEgressProxy(options?: {
       });
 
       upstream.once('error', () => {
-        try {
-          if (!clientSocket.destroyed) {
-            clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+        if (!tunnelEstablished) {
+          try {
+            if (!clientSocket.destroyed) {
+              clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+            }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
         }
         clientSocket.destroy();
       });

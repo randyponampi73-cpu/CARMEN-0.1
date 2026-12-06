@@ -618,15 +618,21 @@ async function resolveFileBytesAsync(
 }
 
 function rewriteRootRelativeUrlsInHtml(html: string, previewBasePath: string): string {
-  // Rewrite root-relative src="/...", href="/...", poster="/...", action="/..." (skip //protocol-relative & /preview/)
+  // Rewrite root-relative src="/...", href="/...", poster="/...", action="/..." outside HTML comments (skip //protocol-relative & /preview/)
   const rewritten = html.replace(
-    /\b(src|href|poster|action)=(["'])\/(?!\/|preview\/)([^"']*)\2/gi,
-    (_m, attr: string, quote: string, rest: string) => `${attr}=${quote}${previewBasePath}${rest}${quote}`
+    /<!--[\s\S]*?-->|\b(src|href|poster|action)=(["'])\/(?!\/|preview\/)([^"']*)\2/gi,
+    (full, attr?: string, quote?: string, rest?: string) => {
+      if (!attr || !quote || rest === undefined) return full;
+      return `${attr}=${quote}${previewBasePath}${rest}${quote}`;
+    }
   );
-  // Also rewrite CSS url('/...') in inline <style> blocks
+  // Also rewrite CSS url('/...') in inline <style> blocks (skipping HTML comments)
   return rewritten.replace(
-    /url\(\s*(['"]?)\/(?!\/|preview\/)([^)'"]*)\1\s*\)/gi,
-    (_m, quote: string, rest: string) => `url(${quote}${previewBasePath}${rest}${quote})`
+    /<!--[\s\S]*?-->|url\(\s*(['"]?)\/(?!\/|preview\/)([^)'"]*)\1\s*\)/gi,
+    (full, quote?: string, rest?: string) => {
+      if (rest === undefined) return full;
+      return `url(${quote || ''}${previewBasePath}${rest}${quote || ''})`;
+    }
   );
 }
 
@@ -1803,7 +1809,7 @@ async function bundleDistModuleEntry(
   return out;
 }
 
-async function preparePreviewHtmlDocument(opts: {
+export async function preparePreviewHtmlDocument(opts: {
   projectId: string;
   rawHtml: string;
   workspaceDir: string;
@@ -1916,20 +1922,36 @@ async function preparePreviewHtmlDocument(opts: {
 
   let html = rawHtml;
 
-  // 0) Strip local <link rel="modulepreload" ...> tags so opaque-origin srcDoc iframes never fire credential-less CORS chunk preloads
-  html = html.replace(/<link\b([^>]*)>/gi, (fullTag, attrs: string) => {
-    if (!/\brel=(["'])modulepreload\1/i.test(attrs)) return fullTag;
-    const hrefMatch = /\bhref=(["'])([^"']+)\1/i.exec(attrs);
-    if (!hrefMatch) return fullTag;
-    const norm = extractLocalSubPath(hrefMatch[2], previewBasePath);
-    return norm ? '' : fullTag;
-  });
+  const maskHtmlCommentsForScan = (input: string): string =>
+    input.replace(
+      /<script\b[\s\S]*?<\/script\s*>|<style\b[\s\S]*?<\/style\s*>|(<!--[\s\S]*?-->)/gi,
+      (full, comment?: string) => (comment ? ' '.repeat(comment.length) : full)
+    );
 
-  // 1) Resolve & inline local <link rel="stylesheet" href="..."> (from dist/ or compiled CSS)
-  const linkMatches = Array.from(html.matchAll(/<link\b([^>]*)>/gi));
+  // 0) Strip local <link rel="modulepreload" ...> tags outside comments/scripts so opaque-origin srcDoc iframes never fire credential-less CORS chunk preloads
+  html = html.replace(
+    /<script\b[\s\S]*?<\/script\s*>|<style\b[\s\S]*?<\/style\s*>|<!--[\s\S]*?-->|<link\b([^>]*)>/gi,
+    (fullTag, attrs?: string) => {
+      if (attrs === undefined) return fullTag;
+      if (!/\brel=(["'])modulepreload\1/i.test(attrs)) return fullTag;
+      const hrefMatch = /\bhref=(["'])([^"']+)\1/i.exec(attrs);
+      if (!hrefMatch) return fullTag;
+      const norm = extractLocalSubPath(hrefMatch[2], previewBasePath);
+      return norm ? '' : fullTag;
+    }
+  );
+
+  // 1) Resolve & inline local <link rel="stylesheet" href="..."> (from dist/ or compiled CSS), ignoring comments
+  const maskedForLinks = html.replace(
+    /<script\b[\s\S]*?<\/script\s*>|<style\b[\s\S]*?<\/style\s*>|(<!--[\s\S]*?-->)/gi,
+    (full) => ' '.repeat(full.length)
+  );
+  const linkMatches = Array.from(maskedForLinks.matchAll(/<link\b([^>]*)>/gi));
+  let linkOffsetDelta = 0;
   for (const match of linkMatches) {
     const fullTag = match[0];
     const attrs = match[1] || '';
+    const matchIndex = (match.index ?? 0) + linkOffsetDelta;
     if (!/\brel=(["'])stylesheet\1/i.test(attrs)) continue;
     const hrefMatch = /\bhref=(["'])([^"']+)\1/i.exec(attrs);
     if (!hrefMatch) continue;
@@ -1992,15 +2014,19 @@ async function preparePreviewHtmlDocument(opts: {
     }
 
     const replacement = `<style data-carmen-asset="${escapeHtml(previewBasePath + norm)}">${escapeStyleBody(cssText)}</style>`;
-    html = html.replace(fullTag, () => replacement);
+    html = html.slice(0, matchIndex) + replacement + html.slice(matchIndex + fullTag.length);
+    linkOffsetDelta += replacement.length - fullTag.length;
   }
 
-  // 2) Resolve, compile, and inline local <script src="..."> (both module & classic) + inline module scripts
-  const scriptMatches = Array.from(html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi));
+  // 2) Resolve, compile, and inline local <script src="..."> (both module & classic) + inline module scripts, ignoring comments
+  const maskedForScripts = maskHtmlCommentsForScan(html);
+  const scriptMatches = Array.from(maskedForScripts.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi));
+  let scriptOffsetDelta = 0;
   for (const match of scriptMatches) {
     const fullTag = match[0];
     const attrs = match[1] || '';
     const innerCode = match[2] || '';
+    const scriptIndex = (match.index ?? 0) + scriptOffsetDelta;
     const isModule = /\btype=(["'])module\1/i.test(attrs);
     const srcMatch = /\bsrc=(["'])([^"']+)\1/i.exec(attrs);
 
@@ -2083,7 +2109,8 @@ async function preparePreviewHtmlDocument(opts: {
 
       const typeAttr = isModule ? ' type="module"' : '';
       const replacement = `<script${typeAttr} data-carmen-asset="${escapeHtml(previewBasePath + norm)}">${escapeScriptBody(finalJs)}</script>`;
-      html = html.replace(fullTag, () => replacement);
+      html = html.slice(0, scriptIndex) + replacement + html.slice(scriptIndex + fullTag.length);
+      scriptOffsetDelta += replacement.length - fullTag.length;
       continue;
     }
 
@@ -2112,7 +2139,8 @@ async function preparePreviewHtmlDocument(opts: {
         };
       }
       const replacement = `<script type="module">${escapeScriptBody(bundledInline.code || '')}</script>`;
-      html = html.replace(fullTag, () => replacement);
+      html = html.slice(0, scriptIndex) + replacement + html.slice(scriptIndex + fullTag.length);
+      scriptOffsetDelta += replacement.length - fullTag.length;
     }
   }
 

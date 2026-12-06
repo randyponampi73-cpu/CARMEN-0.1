@@ -37,6 +37,11 @@ function createGeminiClient(apiKey: string): GoogleGenAI {
       headers: {
         'User-Agent': 'aistudio-build',
       },
+      retryOptions: {
+        attempts: 3,
+        initialDelay: 0.5,
+        maxDelay: 4,
+      },
     },
   });
 }
@@ -103,7 +108,9 @@ export function buildGeminiContents(messages: ChatStreamRequest['messages']): Ar
     if (m.imageBase64 && m.imageMimeType) {
       parts.push({ inlineData: { mimeType: m.imageMimeType, data: m.imageBase64 } });
     }
-    parts.push({ text: m.content });
+    if (m.content.length > 0 || parts.length === 0) {
+      parts.push({ text: m.content });
+    }
     pushTurn(m.role === 'assistant' ? 'model' : 'user', parts);
   }
 
@@ -249,6 +256,7 @@ export class GeminiAdapter implements ProviderAdapter {
         { timeoutMs: METADATA_TIMEOUT_MS, maxRedirects: 3 }
       );
       if (res.ok) {
+        await res.body?.cancel().catch(() => {});
         return { ok: true, message: 'Koneksi ke Gemini berhasil diverifikasi.' };
       }
       const retryMs = parseRetryAfterMs(res.headers);
@@ -345,6 +353,16 @@ export class GeminiAdapter implements ProviderAdapter {
       let tokensIn = 0;
       let tokensOut = 0;
       let emittedTruncated = false;
+      let emittedOutput = false;
+      let emittedBlockedWarning = false;
+      const BLOCKED_FINISH_REASONS = new Set([
+        'SAFETY',
+        'RECITATION',
+        'PROHIBITED_CONTENT',
+        'SPII',
+        'BLOCKLIST',
+        'MALFORMED_FUNCTION_CALL',
+      ]);
 
       for await (const chunk of stream) {
         if (signal?.aborted) break;
@@ -353,6 +371,7 @@ export class GeminiAdapter implements ProviderAdapter {
         }
         armIdleTimer();
         if (chunk.text) {
+          emittedOutput = true;
           yield { type: 'text_delta', text: chunk.text };
         }
 
@@ -369,6 +388,7 @@ export class GeminiAdapter implements ProviderAdapter {
         if (rawParts && rawParts.length > 0) {
           for (const part of rawParts) {
             const fc = part.functionCall!;
+            emittedOutput = true;
             yield {
               type: 'tool_call',
               id: fc.id || `gem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -379,6 +399,7 @@ export class GeminiAdapter implements ProviderAdapter {
           }
         } else if (chunk.functionCalls && chunk.functionCalls.length > 0) {
           for (const fc of chunk.functionCalls) {
+            emittedOutput = true;
             yield {
               type: 'tool_call',
               id: fc.id || `gem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -392,6 +413,22 @@ export class GeminiAdapter implements ProviderAdapter {
         if (finishReason === 'MAX_TOKENS' && !emittedTruncated) {
           emittedTruncated = true;
           yield { type: 'truncated', reason: 'MAX_TOKENS' };
+        } else if (finishReason && BLOCKED_FINISH_REASONS.has(finishReason)) {
+          if (!emittedOutput) {
+            yield {
+              type: 'error',
+              code: finishReason === 'MALFORMED_FUNCTION_CALL' ? 'TOOL_ARGS_TRUNCATED' : 'UNKNOWN',
+              message: `Respons Gemini dihentikan oleh provider (finishReason: ${finishReason}).`,
+            };
+            return;
+          }
+          if (!emittedBlockedWarning) {
+            emittedBlockedWarning = true;
+            yield {
+              type: 'text_delta',
+              text: `\n\n[Peringatan Gemini: respons terhenti sebagian (${finishReason})]`,
+            };
+          }
         }
 
         if (chunk.usageMetadata) {

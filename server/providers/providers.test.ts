@@ -1517,3 +1517,369 @@ test('Local providers: Ollama & LM Studio registry, model discovery, streaming c
   assert.equal(monitor.getAllStatuses().length, 2);
 });
 
+
+test('Group 4 regression: types normalization, sharedQuota PG lock/release, Anthropic JSON/message_stop/max_tokens, Gemini image/SAFETY, OpenAI/Coarena JSON/[DONE]/chunked-name, and LocalProvider caps/abort', async () => {
+  const { parseRetryAfterMs, normalizeProviderError } = await import('./types');
+  const { checkAndReserveSharedKeyQuota, releaseSharedKeyQuotaReservation } = await import('./sharedQuota');
+  const { buildGeminiContents } = await import('./gemini');
+
+  // 1) parseRetryAfterMs whitespace guard & normalizeProviderError >240-char keyword classification
+  assert.equal(parseRetryAfterMs({ 'retry-after-ms': '   ', 'retry-after': '   ' }), null);
+  assert.equal(parseRetryAfterMs({ 'retry-after': ' 2 ' }), 2000);
+  const longQuotaErr = normalizeProviderError(400, `${'A'.repeat(260)} insufficient_quota`);
+  assert.equal(longQuotaErr.code, 'QUOTA_EXCEEDED');
+
+  // 2) sharedQuota: SQLite dialect skips pg_advisory_xact_lock & releaseSharedKeyQuotaReservation decrements transactionally clamped at 0
+  let mockReqCount = 1;
+  const seenSql: string[] = [];
+  const sqliteMockDb = {
+    async transaction<T>(
+      fn: (tx: {
+        dialect: 'sqlite';
+        get: <R = Record<string, unknown>>(sql: string, ...params: unknown[]) => Promise<R | undefined>;
+        all: <R = Record<string, unknown>>(sql: string, ...params: unknown[]) => Promise<R[]>;
+        run: (sql: string, ...params: unknown[]) => Promise<{ changes: number }>;
+        exec: (sql: string) => Promise<void>;
+      }) => Promise<T>
+    ): Promise<T> {
+      return await fn({
+        dialect: 'sqlite',
+        async get(sql) {
+          seenSql.push(sql);
+          if (sql.includes('SUM(request_count)')) {
+            return { total_requests: mockReqCount, total_tokens: 0, total_cost_usd: 0 } as never;
+          }
+          return { request_count: mockReqCount, tokens_used: 0, estimated_cost_usd: 0 } as never;
+        },
+        async all() {
+          return [];
+        },
+        async run(sql) {
+          seenSql.push(sql);
+          if (sql.includes('request_count = request_count + 1')) {
+            mockReqCount += 1;
+          } else if (sql.includes('request_count > 0 THEN request_count - 1 ELSE 0')) {
+            mockReqCount = mockReqCount > 0 ? mockReqCount - 1 : 0;
+          }
+          return { changes: 1 };
+        },
+        async exec() {},
+      });
+    },
+    async run(sql: string) {
+      seenSql.push(sql);
+      return { changes: 1 };
+    },
+  };
+
+  const reserved = await checkAndReserveSharedKeyQuota(
+    'usr_sq_sqlite',
+    { CARMEN_SHARED_KEY_MAX_REQUESTS_PER_DAY: '10', CARMEN_SHARED_KEY_GLOBAL_MAX_REQUESTS_PER_DAY: '20' },
+    new Date('2026-12-06T00:00:00Z'),
+    sqliteMockDb
+  );
+  assert.equal(reserved.ok, true);
+  assert.equal(mockReqCount, 2);
+  assert.equal(seenSql.some((s) => s.includes('pg_advisory_xact_lock')), false);
+
+  await releaseSharedKeyQuotaReservation('usr_sq_sqlite', new Date('2026-12-06T00:00:00Z'), sqliteMockDb, {});
+  assert.equal(mockReqCount, 1);
+  await releaseSharedKeyQuotaReservation('usr_sq_sqlite', new Date('2026-12-06T00:00:00Z'), sqliteMockDb, {});
+  assert.equal(mockReqCount, 0);
+  await releaseSharedKeyQuotaReservation('usr_sq_sqlite', new Date('2026-12-06T00:00:00Z'), sqliteMockDb, {});
+  assert.equal(mockReqCount, 0);
+
+  // 3) Anthropic: max_tokens regex avoids version digits & requested max, HTTP 200 JSON fallback, message_stop exit, and testConnection cancel
+  const anthropicPayloads: Array<Record<string, unknown>> = [];
+  let anthropicAttempt = 0;
+  let testConnCancelled = false;
+  let messageStopCancelled = false;
+  const anthropicCfg: ProviderAdapterConfig = {
+    providerKeyId: 'k_ant',
+    provider: 'anthropic',
+    label: 'Anthropic',
+    apiKey: 'sk-ant-test-key',
+    tierDeclared: 'paid',
+  };
+  const anthropicRetry = new AnthropicAdapter(async (_url, init) => {
+    if (_url.includes('/v1/models')) {
+      const okStream = new ReadableStream<Uint8Array>({
+        cancel() {
+          testConnCancelled = true;
+        },
+      });
+      return new Response(okStream, { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    anthropicAttempt += 1;
+    anthropicPayloads.push(JSON.parse(String(init.body || '{}')) as Record<string, unknown>);
+    if (anthropicAttempt === 1) {
+      return makeJsonResponse(
+        {
+          error: {
+            type: 'invalid_request_error',
+            message: 'max_tokens: 16384 > 8192, which is the maximum number of output tokens for claude-3-5-sonnet-20241022',
+          },
+        },
+        400
+      );
+    }
+    if (anthropicAttempt === 2) {
+      return makeJsonResponse({
+        id: 'msg_json_1',
+        type: 'message',
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'JSON hello' },
+          { type: 'tool_use', id: 'toolu_json_1', name: 'write_file', input: { path: 'a.txt', content: 'hi' } },
+        ],
+        stop_reason: 'tool_use',
+        usage: { input_tokens: 12, output_tokens: 8 },
+      });
+    }
+    const encoder = new TextEncoder();
+    const openStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'SSE OK' } })}\n\n` +
+              `data: ${JSON.stringify({ type: 'message_stop' })}\n\n`
+          )
+        );
+      },
+      cancel() {
+        messageStopCancelled = true;
+      },
+    });
+    return new Response(openStream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const connRes = await anthropicRetry.testConnection(anthropicCfg);
+  assert.equal(connRes.ok, true);
+  assert.equal(testConnCancelled, true);
+
+  const antJsonEvents = await collectEvents(
+    anthropicRetry.chatStream({
+      config: anthropicCfg,
+      modelId: 'claude-3-5-sonnet-20241022',
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: SAMPLE_TOOLS,
+    })
+  );
+  assert.equal(anthropicPayloads[1]?.max_tokens, 8192);
+  assert.ok(antJsonEvents.some((e) => e.type === 'text_delta' && e.text === 'JSON hello'));
+  assert.ok(antJsonEvents.some((e) => e.type === 'tool_call' && e.name === 'write_file'));
+  assert.equal(antJsonEvents[antJsonEvents.length - 1]?.type, 'done');
+
+  const antStopEvents = await collectEvents(
+    anthropicRetry.chatStream({
+      config: anthropicCfg,
+      modelId: 'claude-3-5-sonnet-20241022',
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'hi2' }],
+    })
+  );
+  assert.equal(messageStopCancelled, true);
+  assert.ok(antStopEvents.some((e) => e.type === 'text_delta' && e.text === 'SSE OK'));
+  assert.equal(antStopEvents[antStopEvents.length - 1]?.type, 'done');
+
+  // 4) Gemini: image-only turn omits empty text part, and SAFETY without output yields error instead of done
+  const gemContents = buildGeminiContents([
+    { role: 'user', content: '', imageBase64: 'YWJj', imageMimeType: 'image/png' },
+  ]);
+  assert.deepEqual(gemContents, [
+    { role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: 'YWJj' } }] },
+  ]);
+
+  const geminiAdapter = new GeminiAdapter({
+    clientFactory: () =>
+      ({
+        models: {
+          generateContentStream: async () =>
+            (async function* () {
+              yield { candidates: [{ finishReason: 'SAFETY' }] };
+            })(),
+        },
+      }) as never,
+  });
+  const gemSafetyEvents = await collectEvents(
+    geminiAdapter.chatStream({
+      config: {
+        providerKeyId: 'k_gem',
+        provider: 'gemini',
+        label: 'Gemini',
+        apiKey: 'AIzaTestKey123456',
+        tierDeclared: 'paid',
+      },
+      modelId: 'gemini-2.5-flash',
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'hello' }],
+    })
+  );
+  assert.equal(gemSafetyEvents[0]?.type, 'error');
+  if (gemSafetyEvents[0]?.type === 'error') {
+    assert.equal(gemSafetyEvents[0].code, 'UNKNOWN');
+  }
+  assert.equal(gemSafetyEvents.some((e) => e.type === 'done'), false);
+
+  // 5) OpenAICompatible & Coarena: HTTP 200 JSON fallback, [DONE] immediate exit, chunked & repeated tool names
+  for (const kind of ['openai', 'coarena'] as const) {
+    let mode: 'json' | 'sse' = 'json';
+    let sseCancelled = false;
+    const mockFetch = async () => {
+      if (mode === 'json') {
+        return makeJsonResponse({
+          choices: [
+            {
+              message: {
+                content: 'Non-stream text',
+                tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'write_file', arguments: '{"path":"p","content":"c"}' } }],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+          usage: { prompt_tokens: 5, completion_tokens: 7 },
+        });
+      }
+      const encoder = new TextEncoder();
+      const stalledAfterDone = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                choices: [
+                  {
+                    delta: {
+                      tool_calls: [
+                        { index: 0, id: 'c0', function: { name: 'write_', arguments: '{"path":"a.ts",' } },
+                        { index: 0, function: { name: 'file', arguments: '"content":"1"}' } },
+                        { index: 1, id: 'c1', function: { name: 'write_file', arguments: '{"path":"b.ts",' } },
+                        { index: 1, function: { name: 'write_file', arguments: '"content":"2"}' } },
+                      ],
+                    },
+                  },
+                ],
+              })}\n\n` + 'data: [DONE]\n\n'
+            )
+          );
+        },
+        cancel() {
+          sseCancelled = true;
+        },
+      });
+      return new Response(stalledAfterDone, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+
+    const adapter =
+      kind === 'openai' ? new OpenAICompatibleAdapter('openai', mockFetch) : new CoarenaAdapter(mockFetch);
+    const cfg: ProviderAdapterConfig = {
+      providerKeyId: `k_${kind}`,
+      provider: kind,
+      label: kind,
+      apiKey: 'sk-test-key',
+      tierDeclared: 'paid',
+    };
+
+    const jsonEvs = await collectEvents(
+      adapter.chatStream({ config: cfg, modelId: 'gpt-4o-mini', systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }] })
+    );
+    assert.ok(jsonEvs.some((e) => e.type === 'text_delta' && e.text === 'Non-stream text'));
+    assert.ok(jsonEvs.some((e) => e.type === 'tool_call' && e.name === 'write_file'));
+    assert.equal(jsonEvs[jsonEvs.length - 1]?.type, 'done');
+
+    mode = 'sse';
+    const sseEvs = await collectEvents(
+      adapter.chatStream({ config: cfg, modelId: 'gpt-4o-mini', systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }] })
+    );
+    assert.equal(sseCancelled, true);
+    const toolEvs = sseEvs.filter((e) => e.type === 'tool_call');
+    assert.equal(toolEvs.length, 2);
+    if (toolEvs[0]?.type === 'tool_call' && toolEvs[1]?.type === 'tool_call') {
+      assert.equal(toolEvs[0].name, 'write_file');
+      assert.equal(toolEvs[1].name, 'write_file');
+    }
+    assert.equal(sseEvs[sseEvs.length - 1]?.type, 'done');
+  }
+
+  // 6) LocalProviders (Ollama & LM Studio): supportsTools:'no', supportsVision:'no', and abort yields done
+  const localTestEnv: NodeJS.ProcessEnv = {
+    CARMEN_LOCAL_PROVIDER_ALLOWLIST: 'localhost:11434,localhost:1234',
+  };
+  const loopbackLookup = async () => [{ address: '127.0.0.1', family: 4 }];
+  const capturedBodies: Array<Record<string, unknown>> = [];
+  const abortCtrl = new AbortController();
+
+  const ollamaMock = new OllamaAdapter({
+    env: localTestEnv,
+    lookupFn: loopbackLookup,
+    transportFn: async (ctx) => {
+      capturedBodies.push(JSON.parse(ctx.body ? ctx.body.toString('utf8') : '{}') as Record<string, unknown>);
+      const encoder = new TextEncoder();
+      const slowStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(`${JSON.stringify({ message: { content: 'hi' }, done: false })}\n`));
+          abortCtrl.abort();
+        },
+      });
+      return new Response(slowStream, { status: 200, headers: { 'content-type': 'application/x-ndjson' } });
+    },
+  });
+
+  const ollamaAbortEvents = await collectEvents(
+    ollamaMock.chatStream({
+      config: {
+        providerKeyId: 'k_oll',
+        provider: 'ollama',
+        label: 'Ollama',
+        apiKey: '',
+        tierDeclared: 'free',
+        baseUrl: 'http://localhost:11434',
+        supportsTools: 'no',
+        supportsVision: 'no',
+      },
+      modelId: 'llama3.2',
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'look', imageBase64: 'YWJj', imageMimeType: 'image/png' }],
+      tools: SAMPLE_TOOLS,
+      signal: abortCtrl.signal,
+    })
+  );
+  assert.equal(capturedBodies[0]?.tools, undefined);
+  const firstUserMsg = (capturedBodies[0]?.messages as Array<Record<string, unknown>>)?.[1];
+  assert.equal(firstUserMsg?.images, undefined);
+  assert.equal(ollamaAbortEvents[ollamaAbortEvents.length - 1]?.type, 'done');
+
+  const lmBodies: Array<Record<string, unknown>> = [];
+  const lmMock = new LMStudioAdapter({
+    env: localTestEnv,
+    lookupFn: loopbackLookup,
+    transportFn: async (ctx) => {
+      lmBodies.push(JSON.parse(ctx.body ? ctx.body.toString('utf8') : '{}') as Record<string, unknown>);
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' } }] })}\n\n`,
+        'data: [DONE]\n\n',
+      ]);
+    },
+  });
+  await collectEvents(
+    lmMock.chatStream({
+      config: {
+        providerKeyId: 'k_lms',
+        provider: 'lmstudio',
+        label: 'LMStudio',
+        apiKey: '',
+        tierDeclared: 'free',
+        baseUrl: 'http://localhost:1234',
+        supportsTools: 'no',
+        supportsVision: 'no',
+      },
+      modelId: 'local-model',
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'look', imageBase64: 'YWJj', imageMimeType: 'image/png' }],
+      tools: SAMPLE_TOOLS,
+    })
+  );
+  assert.equal(lmBodies[0]?.tools, undefined);
+  const lmUserMsg = (lmBodies[0]?.messages as Array<Record<string, unknown>>)?.[1];
+  assert.equal(typeof lmUserMsg?.content, 'string');
+});

@@ -119,7 +119,15 @@ export function getModelCatalogMetadata(): { version: number; updatedAt: string 
 
 export function findCatalogEntry(provider: ProviderType, modelId: string): CatalogEntry | undefined {
   const catalog = loadModelCatalog();
-  return catalog.find((entry) => entry.provider === provider && entry.modelId === modelId);
+  const exact = catalog.find((entry) => entry.provider === provider && entry.modelId === modelId);
+  if (exact) return exact;
+  if (provider === 'anthropic') {
+    const undate = modelId.replace(/-20\d{6}$/, '');
+    if (undate && undate !== modelId) {
+      return catalog.find((entry) => entry.provider === provider && entry.modelId === undate);
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -138,6 +146,9 @@ export function estimateModelCostUsd(
 
   const entry = findCatalogEntry(provider, modelId);
   if (provider === 'ollama' || provider === 'lmstudio') {
+    return 0;
+  }
+  if (provider === 'openrouter' && modelId.trim().toLowerCase().endsWith(':free')) {
     return 0;
   }
 
@@ -250,7 +261,7 @@ export function invalidateCachedModels(providerKeyId: string): void {
 }
 
 const NON_CHAT_MODEL_RE =
-  /(?:^|[-_./:\s])(image|imagen|nano-banana|tts|transcribe|embedding|embed|aqa|veo|live|lyria|whisper|dall-e|moderation|sora|audio|speech|realtime|rerank|bge-|e5-)(?:$|[-_./:\s0-9])/i;
+  /(?:(?:^|[-_./:\s])(image|imagen|nano-banana|tts|transcribe|embedding|embed|aqa|veo|live|lyria|whisper|dall-e|moderation|sora|audio|speech|realtime|rerank)(?:$|[-_./:\s0-9])|(?:^|[-_./:\s])(?:bge|e5)-[a-z0-9])/i;
 
 /**
  * Returns true if a model ID or display name represents a non-chat modality

@@ -1264,7 +1264,8 @@ function wrapBodyWithIdleTimeout(
       cleanup();
       await reader.cancel(reason).catch(() => {});
     },
-  });
+  },
+  { highWaterMark: 0 });
 }
 
 /**

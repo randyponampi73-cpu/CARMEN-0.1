@@ -653,8 +653,8 @@ export function detectSandboxIsolation(forceRefresh = false): SandboxIsolationCa
   }
 
   const forcedDriver = (process.env.CARMEN_SANDBOX_DRIVER || '').trim().toLowerCase();
-  const dockerAvailable = testCommandOk('docker', ['info'], 2500);
-  const podmanAvailable = !dockerAvailable && testCommandOk('podman', ['info'], 2500);
+  const dockerAvailable = forcedDriver === 'podman' ? false : testCommandOk('docker', ['info'], 2500);
+  const podmanAvailable = (forcedDriver === 'podman' || !dockerAvailable) && testCommandOk('podman', ['info'], 2500);
 
   const isLinux = process.platform === 'linux';
   const runningAsRoot = isLinux && typeof process.getuid === 'function' && process.getuid() === 0;
@@ -1075,19 +1075,52 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         user: userSpec,
       });
 
+      const blockedExactCliEnv = new Set([
+        'HOME',
+        'TMPDIR',
+        'TEMP',
+        'TMP',
+        'PATH',
+        'NPM_CONFIG_CACHE',
+        'KUBECONFIG',
+        'XDG_RUNTIME_DIR',
+        'HTTP_PROXY',
+        'HTTPS_PROXY',
+        'NO_PROXY',
+        'ALL_PROXY',
+        'SSL_CERT_FILE',
+        'SSL_CERT_DIR',
+        'CURL_CA_BUNDLE',
+        'NODE_EXTRA_CA_CERTS',
+        'CONTAINER_HOST',
+        'DOCKER_HOST',
+        'DOCKER_CONFIG',
+        'DOCKER_CERT_PATH',
+        'DOCKER_TLS_VERIFY',
+        'DOCKER_CONTEXT',
+      ]);
+      const blockedCliEnvPrefixes = [
+        'DOCKER_',
+        'PODMAN_',
+        'CONTAINER_',
+        'BUILDAH_',
+        'SKOPEO_',
+        'KUBE_',
+        'LD_',
+        'DYLD_',
+        'NODE_',
+        'OPENSSL_',
+        'CARMEN_',
+      ];
       const containerCliEnv: NodeJS.ProcessEnv = { ...process.env };
       for (const [k, v] of Object.entries(opts.env)) {
+        if (v === undefined || !k || k.includes('=') || k.includes('\0')) {
+          continue;
+        }
+        const upperKey = k.toUpperCase();
         if (
-          v === undefined ||
-          !k ||
-          k.includes('=') ||
-          k.includes('\0') ||
-          k === 'HOME' ||
-          k === 'TMPDIR' ||
-          k === 'TEMP' ||
-          k === 'TMP' ||
-          k === 'PATH' ||
-          k === 'npm_config_cache'
+          blockedExactCliEnv.has(upperKey) ||
+          blockedCliEnvPrefixes.some((prefix) => upperKey.startsWith(prefix))
         ) {
           continue;
         }

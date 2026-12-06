@@ -152,3 +152,22 @@ test('Model Identity Security: validateSafeLogoUrl blocks XSS, SSRF, protocol-re
   assert.equal(validateSafeLogoUrl('data:image/svg+xml,<svg onload=alert(1)>'), null);
   assert.equal(validateSafeLogoUrl(''), null);
 });
+
+test('Group 4 regression: Anthropic dated fallback, OpenRouter :free cost, bge/e5 non-chat detection, Ollama colon tags, and Claude 4 Haiku family', async () => {
+  const { findCatalogEntry, estimateModelCostUsd, isNonChatModel } = await import('./catalog');
+
+  const datedSonnet = findCatalogEntry('anthropic', 'claude-sonnet-4-5-20250929');
+  assert.equal(datedSonnet?.modelId, 'claude-sonnet-4-5');
+
+  assert.equal(estimateModelCostUsd('openrouter', 'meta-llama/llama-3.3-70b-instruct:free', 10_000, 5_000), 0);
+  assert.equal(estimateModelCostUsd('openrouter', 'acme/some-unlisted-model:free', 10_000, 5_000), 0);
+
+  assert.equal(isNonChatModel('BAAI/bge-large-en-v1.5'), true);
+  assert.equal(isNonChatModel('bge-m3'), true);
+  assert.equal(isNonChatModel('intfloat/e5-large-v2'), true);
+  assert.equal(isNonChatModel('claude-sonnet-4-5'), false);
+
+  assert.equal(detectModelCreator('phi4:14b', 'ollama'), 'microsoft');
+  assert.equal(detectModelCreator('qwen2.5-coder:7b', 'ollama'), 'qwen');
+  assert.equal(detectModelFamily('claude-haiku-4-5', 'anthropic'), 'Claude 4 Haiku');
+});

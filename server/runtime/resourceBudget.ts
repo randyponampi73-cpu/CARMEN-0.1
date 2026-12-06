@@ -228,6 +228,9 @@ export class AsyncSemaphore {
       throw new Error('Eksekusi dibatalkan sebelum mendapatkan slot sandbox.');
     }
 
+    if (this.waiters.length > 0) {
+      this.drainNext();
+    }
     const cap = Math.max(1, this.getMaxConcurrency());
     if (this.active < cap && this.waiters.length === 0) {
       this.active += 1;

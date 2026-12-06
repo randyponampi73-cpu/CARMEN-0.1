@@ -1112,3 +1112,154 @@ test('Group 1 regression: getSandboxTmpfsSizeMb honors explicit env override and
   );
 });
 
+
+test('Group 4 regression: container env guard, forced podman probe, health probe, cookie prefix strip, egress IPv4, dynamic semaphore wake, and preview comment masking', async () => {
+  const http = await import('node:http');
+  const { isProtectedRuntimeEnvKey } = await import('./sandbox');
+  const { probeBackendHttpHealth, filterSafeBackendProxySetCookies } = await import('./backendRuntime');
+  const { validateAndPinEgressTarget } = await import('./egressProxy');
+  const { AsyncSemaphore } = await import('./resourceBudget');
+  const { preparePreviewHtmlDocument } = await import('./preview');
+
+  // 1) Container CLI env vars must be blocked from project env overrides
+  for (const key of ['DOCKER_HOST', 'DOCKER_CONFIG', 'PODMAN_USERNS', 'CONTAINER_HOST', 'KUBECONFIG', 'XDG_RUNTIME_DIR']) {
+    assert.equal(isProtectedRuntimeEnvKey(key), true, `Expected protected runtime key: ${key}`);
+  }
+  assert.equal(isProtectedRuntimeEnvKey('APP_PUBLIC_NAME'), false);
+
+  // 2) Forced podman driver must not be short-circuited by docker info
+  const tmpBin = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-podman-probe-'));
+  const origPath = process.env.PATH;
+  const origDriver = process.env.CARMEN_SANDBOX_DRIVER;
+  try {
+    const dockerStub = path.join(tmpBin, 'docker');
+    const podmanStub = path.join(tmpBin, 'podman');
+    fs.writeFileSync(dockerStub, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(podmanStub, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    process.env.PATH = `${tmpBin}:${origPath || ''}`;
+    process.env.CARMEN_SANDBOX_DRIVER = 'podman';
+    const caps = detectSandboxIsolation(true);
+    assert.equal(caps.driver, 'podman');
+    assert.equal(caps.podmanAvailable, true);
+    assert.equal(caps.dockerAvailable, false);
+  } finally {
+    if (origPath === undefined) delete process.env.PATH;
+    else process.env.PATH = origPath;
+    if (origDriver === undefined) delete process.env.CARMEN_SANDBOX_DRIVER;
+    else process.env.CARMEN_SANDBOX_DRIVER = origDriver;
+    detectSandboxIsolation(true);
+    fs.rmSync(tmpBin, { recursive: true, force: true });
+  }
+
+  // 3) probeBackendHttpHealth probes /api/health after /health 404 and rejects HTTP 500 on root
+  const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-health-probe-'));
+  const sockPath1 = path.join(sockDir, 'ok.sock');
+  const sockPath2 = path.join(sockDir, 'fail.sock');
+  const seenPaths1: string[] = [];
+  const srv1 = http.createServer((req, res) => {
+    seenPaths1.push(req.url || '');
+    if (req.url === '/health') {
+      res.statusCode = 404;
+      res.end('not found');
+      return;
+    }
+    if (req.url === '/api/health') {
+      res.statusCode = 200;
+      res.end('ok');
+      return;
+    }
+    res.statusCode = 200;
+    res.end('root');
+  });
+  const srv2 = http.createServer((req, res) => {
+    if (req.url === '/health' || req.url === '/api/health') {
+      res.statusCode = 404;
+      res.end('not found');
+      return;
+    }
+    res.statusCode = 500;
+    res.end('crash');
+  });
+  try {
+    await new Promise<void>((resolve) => srv1.listen(sockPath1, resolve));
+    const healthOk = await probeBackendHttpHealth(sockPath1);
+    assert.equal(healthOk.ok, true);
+    assert.equal(healthOk.statusCode, 200);
+    assert.deepEqual(seenPaths1, ['/health', '/api/health']);
+
+    await new Promise<void>((resolve) => srv2.listen(sockPath2, resolve));
+    const healthFail = await probeBackendHttpHealth(sockPath2);
+    assert.equal(healthFail.ok, false);
+    assert.equal(healthFail.statusCode, 500);
+  } finally {
+    await new Promise<void>((resolve) => srv1.close(() => resolve()));
+    await new Promise<void>((resolve) => srv2.close(() => resolve()));
+    fs.rmSync(sockDir, { recursive: true, force: true });
+  }
+
+  // 4) Backend proxy Set-Cookie strips __Host- and __Secure- prefixed Carmen cookies
+  const safeCookies = filterSafeBackendProxySetCookies([
+    'carmen_session=leak; Path=/',
+    '__Host-carmen_session=leak; Path=/; Secure',
+    '__Secure-carmen_preview_p1=leak; Path=/; Secure',
+    'app_session=keep; Path=/; HttpOnly',
+  ]);
+  assert.deepEqual(safeCookies, ['app_session=keep; Path=/; HttpOnly']);
+
+  // 5) Egress DNS resolution prefers IPv4 over IPv6 when both exist
+  const egressTarget = await validateAndPinEgressTarget(
+    'registry.npmjs.org',
+    443,
+    new Set(['registry.npmjs.org']),
+    async () => [
+      { address: '2606:4700::6810:1922', family: 6 },
+      { address: '104.16.25.34', family: 4 },
+    ]
+  );
+  assert.equal(egressTarget.ok, true);
+  if (egressTarget.ok) {
+    assert.equal(egressTarget.ip, '104.16.25.34');
+    assert.equal(egressTarget.family, 4);
+  }
+
+  // 6) AsyncSemaphore wakes queued waiters FIFO when maxConcurrency grows dynamically
+  let cap = 1;
+  const sem = new AsyncSemaphore(() => cap);
+  const rel1 = await sem.acquire();
+  let waiterWoken = false;
+  const pWaiter = sem.acquire().then((rel: () => void) => {
+    waiterWoken = true;
+    return rel;
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(waiterWoken, false);
+  cap = 3;
+  const rel3 = await sem.acquire();
+  const rel2 = await pWaiter;
+  assert.equal(waiterWoken, true);
+  rel3();
+  rel2();
+  rel1();
+
+  // 7) Commented-out <link> and <script> tags in HTML are ignored during preview bundling
+  const previewWs = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-preview-comments-'));
+  try {
+    const rawHtml =
+      '<!-- <link rel="stylesheet" href="/missing.css"><script src="/missing.js"></script> --><main>OK</main>';
+    const previewRes = await preparePreviewHtmlDocument({
+      projectId: `prj_comment_test_${Date.now()}`,
+      rawHtml,
+      workspaceDir: previewWs,
+      previewBasePath: '/preview/prj_comment_test/',
+      token: 'tok_test',
+      useDist: false,
+      sourceHash: 'hash_test',
+      deferMissingDependencyInstall: false,
+    });
+    assert.equal(previewRes.status, 200);
+    assert.equal(previewRes.body.includes('<!-- <link rel="stylesheet" href="/missing.css"><script src="/missing.js"></script> -->'), true);
+    assert.equal(previewRes.body.includes('<main>OK</main>'), true);
+  } finally {
+    fs.rmSync(previewWs, { recursive: true, force: true });
+  }
+});
