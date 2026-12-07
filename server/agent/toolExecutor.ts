@@ -2,6 +2,7 @@ import { asyncDb } from '../db';
 import { backendRuntimeManager } from '../runtime/backendRuntime';
 import { formatBrowserVerificationReportForAgent, verifyProjectInBrowserAsync } from '../runtime/browserVerifier';
 import { inspectPreviewEntryHealth } from '../runtime/preview';
+import { runtimeManager } from '../runtime/runtimeAdapter';
 import { projectRuntime } from '../runtime/sandbox';
 import { normalizeProjectPath, scrubSecrets, sha256, validateSqlSchemaSafe } from '../security';
 import {
@@ -532,7 +533,7 @@ export async function executeTool(
   if (name === 'run_command') {
     const cmd = String(safeArgs.cmd || safeArgs.command || '').trim();
     if (!cmd) return { ok: false, target: '(kosong)', result: 'Perintah tidak boleh kosong.', mutated: false };
-    const res = await projectRuntime.runCommandAsync(projectId, cmd, { signal });
+    const res = await runtimeManager.runCommandAsync(projectId, cmd, { signal, caller: 'agent' });
     const syncedNote =
       res.syncedFiles && res.syncedFiles.length > 0
         ? `\n[File disinkronkan ke proyek: ${res.syncedFiles.join(', ')}]`
@@ -556,7 +557,7 @@ export async function executeTool(
       return { ok: false, target: rawPkgs, result: 'Format nama paket npm tidak valid.', mutated: false };
     }
     const cmd = pkgTokens.length > 0 ? `npm install ${pkgTokens.join(' ')}` : 'npm install';
-    const res = await projectRuntime.runCommandAsync(projectId, cmd, { signal });
+    const res = await runtimeManager.runCommandAsync(projectId, cmd, { signal, caller: 'install' });
     const syncedNote =
       res.syncedFiles && res.syncedFiles.length > 0
         ? `\n[File disinkronkan ke proyek: ${res.syncedFiles.join(', ')}]`
@@ -572,7 +573,7 @@ export async function executeTool(
   }
 
   if (name === 'run_tests') {
-    const res = await projectRuntime.runCommandAsync(projectId, 'npm test', { signal });
+    const res = await runtimeManager.runCommandAsync(projectId, 'npm test', { signal, caller: 'agent' });
     const formatted = formatSandboxIsolationNotice('npm test', scrubSecrets(res.output, activeSecrets), res.isolationDriver);
     return {
       ok: res.ok,
@@ -584,7 +585,7 @@ export async function executeTool(
   }
 
   if (name === 'build_project') {
-    const res = await projectRuntime.runCommandAsync(projectId, 'npm run build', { signal });
+    const res = await runtimeManager.runCommandAsync(projectId, 'npm run build', { signal, caller: 'agent' });
     const formatted = formatSandboxIsolationNotice('npm run build', scrubSecrets(res.output, activeSecrets), res.isolationDriver);
     return {
       ok: res.ok,

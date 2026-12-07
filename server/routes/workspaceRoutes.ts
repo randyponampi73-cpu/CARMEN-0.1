@@ -11,9 +11,8 @@ import {
   MAX_PROJECT_FILE_BYTES,
   MAX_PROJECT_FILES,
 } from '../agent/orchestrator';
-import { ACTIVE_DB_DRIVER, asyncDb } from '../db';
+import { asyncDb } from '../db';
 import { parseJsonColumn, toBooleanFlag, toIsoTimestamp } from '../db/dialect';
-import { getSqliteTenantIsolationStatus } from '../db/migrations';
 import { getTenantSchemaName } from '../db/postgres';
 import { listProjectDeploymentsAsync } from '../deploy/adapters';
 import { registerMcpRoutes } from '../mcp/routes';
@@ -28,8 +27,10 @@ import {
   invalidatePreviewCache,
   previewLifecycleManager,
 } from '../runtime/preview';
+import { runtimeManager } from '../runtime/runtimeAdapter';
 import {
   getDependencyInstallState,
+  getSandboxDatabaseIsolationStatus,
   invalidateDependencyInstallState,
   isProtectedRuntimeEnvKey,
   projectRuntime,
@@ -415,13 +416,17 @@ export function registerWorkspaceRoutes(app: Express, deps: WorkspaceRoutesDeps)
     };
     res.once('close', onDisconnect);
     try {
-      const result = await projectRuntime.runCommandAsync(req.params.id, typeof cmd === 'string' ? cmd : '', {
+      const result = await runtimeManager.runCommandAsync(req.params.id, typeof cmd === 'string' ? cmd : '', {
         signal: controller.signal,
         caller: 'terminal',
       });
       res.off('close', onDisconnect);
       if (!res.writableEnded) {
-        return res.json({ ...result, logs: await projectRuntime.getLogsAsync(req.params.id) });
+        return res.json({
+          ...result,
+          runtimeAdapterId: runtimeManager.getActiveAdapter().id,
+          logs: await runtimeManager.getLogsAsync(req.params.id),
+        });
       }
     } catch (err) {
       res.off('close', onDisconnect);
@@ -433,8 +438,13 @@ export function registerWorkspaceRoutes(app: Express, deps: WorkspaceRoutesDeps)
   }));
 
   app.post('/api/projects/:id/terminal/stop', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
-    const stopped = projectRuntime.stopRunningProcess(req.params.id);
-    return res.json({ ok: true, stopped, logs: await projectRuntime.getLogsAsync(req.params.id) });
+    const stopped = await runtimeManager.stopRunningProcessAsync(req.params.id);
+    return res.json({
+      ok: true,
+      stopped,
+      runtimeAdapterId: runtimeManager.getActiveAdapter().id,
+      logs: await runtimeManager.getLogsAsync(req.params.id),
+    });
   }));
 
   app.get('/api/projects/:id/backend/status', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
@@ -614,15 +624,12 @@ export function registerWorkspaceRoutes(app: Express, deps: WorkspaceRoutesDeps)
   app.get('/api/projects/:id/database', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
     try {
       const tables = await projectRuntime.inspectDatabaseAsync(req.params.id);
-      const isolation =
-        ACTIVE_DB_DRIVER === 'sqlite'
-          ? getSqliteTenantIsolationStatus(req.params.id)
-          : {
-              engine: 'postgres-tenant-schema' as const,
-              tenantSchema: getTenantSchemaName(req.params.id),
-              isolated: true,
-              coreTablesSeparated: true,
-            };
+      const sandboxIsolation = getSandboxDatabaseIsolationStatus(req.params.id);
+      const isolation = {
+        ...sandboxIsolation,
+        platformDatabase: 'postgres' as const,
+        tenantSchemaReserved: getTenantSchemaName(req.params.id),
+      };
       return res.json({ tables, isolation });
     } catch (err) {
       const userSecrets = await getAllUserSecrets(req.user!.id).catch(() => []);

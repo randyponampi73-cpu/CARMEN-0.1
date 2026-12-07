@@ -17,7 +17,8 @@ export interface PostgresPoolConfig {
 }
 
 export interface DatabaseDriverStatus {
-  activeDriver: 'sqlite' | 'postgres';
+  activeDriver: 'postgres';
+  ready: boolean;
   postgresConfigured: boolean;
   directUrlConfigured: boolean;
   schemaFilePath: string;
@@ -762,17 +763,23 @@ export function parsePostgresConfig(env: NodeJS.ProcessEnv = process.env): Postg
   };
 }
 
-export type CarmenDbDriver = 'sqlite' | 'postgres';
+export type CarmenDbDriver = 'postgres';
 
 export function getRequestedDbDriver(env: NodeJS.ProcessEnv = process.env): CarmenDbDriver {
-  const raw = (env.CARMEN_DB_DRIVER || 'sqlite').trim().toLowerCase();
-  if (!raw || raw === 'sqlite') return 'sqlite';
-  if (raw === 'postgres') return 'postgres';
-  throw new Error(`Driver database CARMEN_DB_DRIVER="${raw}" tidak didukung. Gunakan "sqlite" atau "postgres".`);
+  const raw = (env.CARMEN_DB_DRIVER || 'postgres').trim().toLowerCase();
+  if (!raw || raw === 'postgres' || raw === 'postgresql') return 'postgres';
+  if (raw === 'sqlite') {
+    throw new Error(
+      'CARMEN_DB_DRIVER=sqlite tidak lagi didukung untuk database platform. PostgreSQL adalah satu-satunya database resmi CARMEN. ' +
+        'Konfigurasikan DATABASE_URL (postgresql://...) dan gunakan `npx tsx scripts/migrate-sqlite-to-postgres.ts` untuk memigrasikan data carmen.db lama.'
+    );
+  }
+  throw new Error(`Driver database CARMEN_DB_DRIVER="${raw}" tidak didukung. Gunakan "postgres".`);
 }
 
 export function getDatabaseDriverStatus(env: NodeJS.ProcessEnv = process.env): DatabaseDriverStatus {
-  const requested = getRequestedDbDriver(env);
+  // Validate requested driver first (rejects sqlite and unknown drivers)
+  getRequestedDbDriver(env);
   const schemaFilePath = path.resolve(process.cwd(), 'server/db/postgres-schema.sql');
   const schemaReady = fs.existsSync(schemaFilePath);
   const postgresConfigured = Boolean((env.DATABASE_URL || '').trim());
@@ -803,38 +810,18 @@ export function getDatabaseDriverStatus(env: NodeJS.ProcessEnv = process.env): D
   }
   const tenantRoleRequired = isTenantDbRoleRequired(env);
 
-  if (requested === 'postgres') {
-    const validPostgres = Boolean(postgresConfigured && parsedPool && pgPackageInstalled);
-    const missingReason =
-      configError ||
-      (!postgresConfigured
-        ? 'DATABASE_URL belum dikonfigurasi'
-        : !pgPackageInstalled
-          ? 'paket driver "pg" belum terpasang'
-          : 'konfigurasi PostgreSQL tidak valid');
-    return {
-      activeDriver: validPostgres ? 'postgres' : 'sqlite',
-      postgresConfigured,
-      directUrlConfigured,
-      schemaFilePath,
-      schemaReady,
-      compatibilityLayerReady,
-      pgPackageInstalled,
-      pgBouncerEnabled,
-      poolMax,
-      idleTimeoutMs,
-      sslMode: parsedPool?.sslMode,
-      sslVerified: parsedPool?.sslRejectUnauthorized,
-      tenantRoleConfigured,
-      tenantRoleRequired,
-      notes: validPostgres
-        ? `Driver runtime PostgreSQL aktif (${pgBouncerEnabled ? 'PgBouncer transaction pooling' : 'direct pool'}, ssl=${parsedPool?.sslMode}, verified=${parsedPool?.sslRejectUnauthorized}, tenantRole=${tenantRoleConfigured ? 'configured' : 'unset'}, max=${poolMax}, idle=${idleTimeoutMs}ms${directUrlConfigured ? ', DIRECT_URL migrasi aktif' : ''}). Skema dikelola oleh bootstrapPostgresDatabase & server/db/postgres-schema.sql.`
-        : `CARMEN_DB_DRIVER=postgres diatur tetapi ${missingReason}.`,
-    };
-  }
+  const validPostgres = Boolean(postgresConfigured && parsedPool && pgPackageInstalled);
+  const missingReason =
+    configError ||
+    (!postgresConfigured
+      ? 'DATABASE_URL belum dikonfigurasi'
+      : !pgPackageInstalled
+        ? 'paket driver "pg" belum terpasang'
+        : 'konfigurasi PostgreSQL tidak valid');
 
   return {
-    activeDriver: 'sqlite',
+    activeDriver: 'postgres',
+    ready: validPostgres,
     postgresConfigured,
     directUrlConfigured,
     schemaFilePath,
@@ -848,6 +835,8 @@ export function getDatabaseDriverStatus(env: NodeJS.ProcessEnv = process.env): D
     sslVerified: parsedPool?.sslRejectUnauthorized,
     tenantRoleConfigured,
     tenantRoleRequired,
-    notes: 'SQLite lokal (database terpisah per proyek + WAL + foreign keys + migrasi berversi) aktif sebagai mesin eksekusi runtime. Skema PostgreSQL multi-tenant tersedia di server/db/postgres-schema.sql.',
+    notes: validPostgres
+      ? `Driver runtime PostgreSQL aktif (${pgBouncerEnabled ? 'PgBouncer transaction pooling' : 'direct pool'}, ssl=${parsedPool?.sslMode}, verified=${parsedPool?.sslRejectUnauthorized}, tenantRole=${tenantRoleConfigured ? 'configured' : 'unset'}, max=${poolMax}, idle=${idleTimeoutMs}ms${directUrlConfigured ? ', DIRECT_URL migrasi aktif' : ''}). Skema dikelola oleh bootstrapPostgresDatabase & server/db/postgres-schema.sql.`
+      : `PostgreSQL wajib dikonfigurasi sebagai satu-satunya database platform CARMEN: ${missingReason}.`,
   };
 }

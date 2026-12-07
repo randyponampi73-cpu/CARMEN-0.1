@@ -6,30 +6,41 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ChatStreamRequest, ProviderAdapter, ProviderAdapterConfig, StreamEvent } from '../providers/types';
 
+import { setupPostgresTestEnv } from '../testing/postgresTestEnv';
+
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-bench-test-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'bench.db');
+const pgEnv = await setupPostgresTestEnv('benchmark');
+process.env.CARMEN_DATA_DIR = tempDir;
 process.env.CARMEN_MASTER_KEY = 'carmen-benchmark-master-key-32-bytes';
 
-const { db, initDatabase } = await import('../db');
+const { asyncDb, closeDatabaseAsync, initDatabaseAsync } = await import('../db');
 const { runAgentTurn } = await import('./orchestrator');
 const { projectRuntime } = await import('../runtime/sandbox');
 const { exportProjectZip } = await import('../export/zipExporter');
 
-initDatabase();
+await initDatabaseAsync();
 
-function createTestUserAndProject(name: string): { userId: string; projectId: string } {
+async function createTestUserAndProject(name: string): Promise<{ userId: string; projectId: string }> {
   const suffix = crypto.randomBytes(5).toString('hex');
   const userId = `usr_bench_${suffix}`;
   const projectId = `prj_bench_${suffix}`;
   const now = new Date().toISOString();
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO users (id, email, password_hash, name, locale, theme, created_at)
-     VALUES (?, ?, 'hash', 'Benchmark User', 'id', 'dark', ?)`
-  ).run(userId, `${userId}@example.com`, now);
-  db.prepare(
+     VALUES (?, ?, 'hash', 'Benchmark User', 'id', 'dark', ?)`,
+    userId,
+    `${userId}@example.com`,
+    now
+  );
+  await asyncDb.run(
     `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json, created_at, updated_at)
-     VALUES (?, ?, ?, 'web', 'React + SQLite', '', '{}', ?, ?)`
-  ).run(projectId, userId, name, now, now);
+     VALUES (?, ?, ?, 'web', 'React + SQLite', '', '{}', ?, ?)`,
+    projectId,
+    userId,
+    name,
+    now,
+    now
+  );
   return { userId, projectId };
 }
 
@@ -62,7 +73,7 @@ const benchAdapterConfig: ProviderAdapterConfig = {
 };
 
 test('Benchmark 1 & 2: Build full-stack app from scratch, verify SQLite & real npm test, then modify multi-file project', async () => {
-  const { projectId } = createTestUserAndProject('Benchmark Inventory');
+  const { projectId } = await createTestUserAndProject('Benchmark Inventory');
 
   const buildAdapter = makeScriptedAdapter([
     [
@@ -131,7 +142,7 @@ test('Benchmark 1 & 2: Build full-stack app from scratch, verify SQLite & real n
   });
 
   assert.ok(msg1.versionId, 'Initial build must create a version snapshot');
-  const tables = projectRuntime.inspectDatabase(projectId);
+  const tables = await projectRuntime.inspectDatabaseAsync(projectId);
   assert.ok(tables.some((t) => t.name === 'products' && t.rowCount >= 1), 'SQLite products table must be seeded');
   assert.ok(msg1.toolEvents.some((e) => e.tool === 'run_command' && e.status === 'success' && /APP_TEST_OK/.test(e.detail || '')));
 
@@ -194,15 +205,25 @@ test('Benchmark 1 & 2: Build full-stack app from scratch, verify SQLite & real n
 });
 
 test('Benchmark 3, 4 & 5: Diagnose intentional bugs, recover from failed command, and repair preview runtime error', async () => {
-  const { projectId } = createTestUserAndProject('Benchmark Recovery');
+  const { projectId } = await createTestUserAndProject('Benchmark Recovery');
   const now = new Date().toISOString();
 
-  db.prepare(
-    `INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, ?, ?, 'h1', ?)`
-  ).run('f_bad_html', projectId, 'index.html', '<!doctype html><html><body><script>nonExistentFn();</script></body></html>', now);
-  db.prepare(
-    `INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, ?, ?, 'h2', ?)`
-  ).run('f_bad_pkg', projectId, 'package.json', '{ broken_json ', now);
+  await asyncDb.run(
+    `INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, ?, ?, 'h1', ?)`,
+    'f_bad_html',
+    projectId,
+    'index.html',
+    '<!doctype html><html><body><script>nonExistentFn();</script></body></html>',
+    now
+  );
+  await asyncDb.run(
+    `INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, ?, ?, 'h2', ?)`,
+    'f_bad_pkg',
+    projectId,
+    'package.json',
+    '{ broken_json ',
+    now
+  );
   projectRuntime.recordPreviewError(projectId, 'ReferenceError: nonExistentFn is not defined');
 
   const repairAdapter = makeScriptedAdapter([
@@ -264,12 +285,9 @@ test('Benchmark 3, 4 & 5: Diagnose intentional bugs, recover from failed command
   assert.match(commands[1].detail || '', /REPAIRED_OK/);
 });
 
-test.after(() => {
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
+test.after(async () => {
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   try {
     fs.rmSync(tempDir, { recursive: true, force: true });
   } catch {

@@ -978,11 +978,13 @@ test('Fase 1 Poin 6: configurable tmpfs/install memory limits preserve container
 
 test('Fase 1 Poin 7: backendRuntimeManager deduplicates in-flight dep installs, applies backoff/retry cap, prevents log spam, and resets on package.json change', async () => {
   const crypto = await import('node:crypto');
-  const { db, initDatabase } = await import('../db');
+  const { setupPostgresTestEnv } = await import('../testing/postgresTestEnv');
+  const pgEnv = await setupPostgresTestEnv('isolation_p7');
+  const { asyncDb, closeDatabaseAsync, initDatabaseAsync } = await import('../db');
   const { sha256 } = await import('../security');
   const { backendRuntimeManager } = await import('./backendRuntime');
 
-  initDatabase();
+  await initDatabaseAsync();
   const suffix = crypto.randomBytes(5).toString('hex');
   const userId = `usr_br_p7_${suffix}`;
   const projectId = `prj_br_p7_${suffix}`;
@@ -990,20 +992,38 @@ test('Fase 1 Poin 7: backendRuntimeManager deduplicates in-flight dep installs, 
   const pkgContent = JSON.stringify({ name: 'p7-backend', dependencies: { express: '^4.19.0' } });
   const srvContent = "import http from 'node:http'; http.createServer((q,r)=>r.end('ok')).listen(process.env.PORT || 3001);";
 
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO users (id, email, email_canonical, password_hash, name, locale, theme, created_at)
-     VALUES (?, ?, ?, 'hash', 'P7 Tester', 'id', 'dark', ?)`
-  ).run(userId, `${userId}@example.com`, `${userId}@example.com`, now);
-  db.prepare(
+     VALUES (?, ?, ?, 'hash', 'P7 Tester', 'id', 'dark', ?)`,
+    userId,
+    `${userId}@example.com`,
+    `${userId}@example.com`,
+    now
+  );
+  await asyncDb.run(
     `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json, created_at, updated_at)
-     VALUES (?, ?, 'P7 Backend', 'web', 'Node', '', '{}', ?, ?)`
-  ).run(projectId, userId, now, now);
-  db.prepare(
-    `INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, 'package.json', ?, ?, ?)`
-  ).run(crypto.randomUUID(), projectId, pkgContent, sha256(pkgContent), now);
-  db.prepare(
-    `INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, 'server/index.ts', ?, ?, ?)`
-  ).run(crypto.randomUUID(), projectId, srvContent, sha256(srvContent), now);
+     VALUES (?, ?, 'P7 Backend', 'web', 'Node', '', '{}', ?, ?)`,
+    projectId,
+    userId,
+    now,
+    now
+  );
+  await asyncDb.run(
+    `INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, 'package.json', ?, ?, ?)`,
+    crypto.randomUUID(),
+    projectId,
+    pkgContent,
+    sha256(pkgContent),
+    now
+  );
+  await asyncDb.run(
+    `INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, 'server/index.ts', ?, ?, ?)`,
+    crypto.randomUUID(),
+    projectId,
+    srvContent,
+    sha256(srvContent),
+    now
+  );
 
   let installCalls = 0;
   const failingInstaller = async () => {
@@ -1082,8 +1102,10 @@ test('Fase 1 Poin 7: backendRuntimeManager deduplicates in-flight dep installs, 
     assert.equal(installCalls, 3, 'invalidateOnFilesChanged(package.json) must reset failure cap');
   } finally {
     backendRuntimeManager.removeProject(projectId);
-    db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
-    db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+    await asyncDb.run('DELETE FROM projects WHERE id = ?', projectId).catch(() => {});
+    await asyncDb.run('DELETE FROM users WHERE id = ?', userId).catch(() => {});
+    await closeDatabaseAsync().catch(() => {});
+    await pgEnv.drop().catch(() => {});
   }
 });
 

@@ -3,11 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
 import type { BuildLogEntry, DeploymentRecord, DeploymentTarget, ProjectArchitectureInfo } from '../../src/types';
-import { asyncDb, db } from '../db';
+import { asyncDb } from '../db';
 import { parseJsonColumn, toIsoTimestamp } from '../db/dialect';
 import { collectProjectFilesForDistribution, type CollectedProjectFile } from '../export/zipExporter';
 import { detectProjectArchitectureAsync } from '../runtime/preview';
-import { ensureProjectDependenciesInstalled, getWorkspacePaths, projectRuntime } from '../runtime/sandbox';
+import { runtimeManager } from '../runtime/runtimeAdapter';
+import { ensureProjectDependenciesInstalled, getWorkspacePaths } from '../runtime/sandbox';
 import { normalizeProjectPath, readResponseTextWithLimit, safeOutboundFetch, scrubSecrets, sha256 } from '../security';
 
 export interface DeployRequest {
@@ -214,20 +215,6 @@ function mapDeploymentRow(r: RawDeploymentRow): DeploymentRecord {
   };
 }
 
-export function listProjectDeployments(projectId: string): DeploymentRecord[] {
-  const rows = db
-    .prepare(
-      `SELECT id, project_id, target, status, deployment_url, external_id, project_name, logs_json, created_at
-       FROM deployments
-       WHERE project_id = ?
-       ORDER BY created_at DESC, id DESC
-       LIMIT 30`
-    )
-    .all(projectId) as RawDeploymentRow[];
-
-  return rows.map(mapDeploymentRow);
-}
-
 export async function listProjectDeploymentsAsync(projectId: string): Promise<DeploymentRecord[]> {
   const rows = await asyncDb.all<RawDeploymentRow>(
     `SELECT id, project_id, target, status, deployment_url, external_id, project_name, logs_json, created_at
@@ -238,17 +225,6 @@ export async function listProjectDeploymentsAsync(projectId: string): Promise<De
     projectId
   );
   return rows.map(mapDeploymentRow);
-}
-
-export function getDeploymentById(deployId: string): DeploymentRecord | null {
-  const row = db
-    .prepare(
-      `SELECT id, project_id, target, status, deployment_url, external_id, project_name, logs_json, created_at
-       FROM deployments WHERE id = ?`
-    )
-    .get(deployId) as RawDeploymentRow | undefined;
-
-  return row ? mapDeploymentRow(row) : null;
 }
 
 export async function getDeploymentByIdAsync(deployId: string): Promise<DeploymentRecord | null> {
@@ -464,7 +440,7 @@ export async function executeDeployment(
         }
       });
       try {
-        await projectRuntime.ensureReadyAsync(req.projectId);
+        await runtimeManager.ensureReadyAsync(req.projectId);
       } catch {
         // Non-fatal if sandbox workspace is not yet initialized
       }
@@ -540,7 +516,7 @@ export async function executeDeployment(
           const msg = scrubSecrets(depErr instanceof Error ? depErr.message : String(depErr), secretList);
           logs.push(makeLog('warn', `Peringatan pra-build instalasi dependensi: ${msg}`));
         });
-        const cmdRes = await projectRuntime.runCommandAsync(req.projectId, 'npm run build');
+        const cmdRes = await runtimeManager.runCommandAsync(req.projectId, 'npm run build', { caller: 'deploy' });
         buildResult = { ok: cmdRes.ok, output: cmdRes.output };
       }
       if (!buildResult.ok) {

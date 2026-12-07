@@ -174,36 +174,29 @@ export function validateEnvironmentConfig(
   const warnings: EnvironmentDiagnostic[] = [];
   const infos: EnvironmentDiagnostic[] = [];
 
-  // 1. Database (SQLite default; PostgreSQL optional and validated only when selected)
-  let dbDriver: CarmenDbDriver = 'sqlite';
+  // 1. Database (PostgreSQL ONLY — required platform database; fail-closed if missing or sqlite requested)
+  let dbDriver: CarmenDbDriver = 'postgres';
   let postgresConfigured = false;
   let directUrlConfigured = false;
   let pgBouncerEnabled = false;
   let sslMode: string | undefined;
   try {
+    getRequestedDbDriver(env);
     const dbStatus = getDatabaseDriverStatus(env);
     dbDriver = dbStatus.activeDriver;
     postgresConfigured = dbStatus.postgresConfigured;
     directUrlConfigured = dbStatus.directUrlConfigured;
     pgBouncerEnabled = dbStatus.pgBouncerEnabled;
     sslMode = dbStatus.sslMode;
-    const requested = getRequestedDbDriver(env);
-    if (requested === 'postgres' && dbStatus.activeDriver !== 'postgres') {
+    if (!dbStatus.ready) {
       fatalErrors.push({
         level: 'error',
         code: 'POSTGRES_CONFIG_INVALID',
         variable: 'DATABASE_URL',
         message: dbStatus.notes,
       });
-    } else if (requested === 'sqlite' && postgresConfigured) {
-      infos.push({
-        level: 'info',
-        code: 'SQLITE_ACTIVE_WITH_PG_URL',
-        variable: 'CARMEN_DB_DRIVER',
-        message: 'CARMEN_DB_DRIVER=sqlite aktif (default). DATABASE_URL diabaikan hingga CARMEN_DB_DRIVER=postgres diatur.',
-      });
     }
-    if (requested === 'postgres' && (env.PGSSL_ALLOW_INSECURE_IN_PROD || '').trim() === '1') {
+    if ((env.PGSSL_ALLOW_INSECURE_IN_PROD || '').trim() === '1') {
       warnings.push({
         level: 'warn',
         code: 'PGSSL_INSECURE_OVERRIDE',

@@ -4,12 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+import { setupPostgresTestEnv } from '../testing/postgresTestEnv';
+
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-mcp-adv-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'mcp-adv.db');
+const pgEnv = await setupPostgresTestEnv('mcp_adv');
+process.env.CARMEN_DATA_DIR = tempDir;
 process.env.CARMEN_DISABLE_AUTO_START = '1';
 process.env.CARMEN_MASTER_KEY = 'mcp-adv-test-master-key-1234567890';
 
-const { asyncDb, db, initDatabaseAsync } = await import('../db');
+const { asyncDb, closeDatabaseAsync, initDatabaseAsync } = await import('../db');
 const { parseStructuredActions } = await import('../agent/parser');
 const { formatUntrustedMcpOutput, HttpMcpClient } = await import('./client');
 const { resetMcpTableEnsuredForTest, upsertProjectMcpServerAsync } = await import('./manager');
@@ -39,12 +42,9 @@ test.before(async () => {
   );
 });
 
-test.after(() => {
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
+test.after(async () => {
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   try {
     fs.rmSync(tempDir, { recursive: true, force: true });
   } catch {

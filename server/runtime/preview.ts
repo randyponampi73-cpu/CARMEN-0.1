@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import * as esbuild from 'esbuild';
 import type { ProjectArchitectureInfo } from '../../src/types';
-import { asyncDb, db, SANDBOX_DIR } from '../db';
+import { asyncDb, SANDBOX_DIR } from '../db';
 import { normalizeProjectPath, scrubSecrets } from '../security';
 import {
   ensureProjectDependenciesInstalled,
@@ -219,13 +219,6 @@ function buildProjectArchitectureFromPaths(paths: string[]): ProjectArchitecture
   };
 }
 
-export function detectProjectArchitecture(projectId: string): ProjectArchitectureInfo {
-  const rows = db
-    .prepare('SELECT path FROM project_files WHERE project_id = ? ORDER BY path ASC')
-    .all(projectId) as Array<{ path: string }>;
-  return buildProjectArchitectureFromPaths(rows.map((r) => r.path));
-}
-
 export async function detectProjectArchitectureAsync(projectId: string): Promise<ProjectArchitectureInfo> {
   const rows = await asyncDb.all<{ path: string }>(
     'SELECT path FROM project_files WHERE project_id = ? ORDER BY path ASC',
@@ -405,13 +398,6 @@ function computeSourceHashFromRows(rows: Array<{ path: string; hash: string }>):
     hasher.update('\n');
   }
   return hasher.digest('hex').slice(0, 16);
-}
-
-export function computeProjectSourceHash(projectId: string): string {
-  const rows = db
-    .prepare('SELECT path, hash FROM project_files WHERE project_id = ? ORDER BY path')
-    .all(projectId) as Array<{ path: string; hash: string }>;
-  return computeSourceHashFromRows(rows);
 }
 
 export async function computeProjectSourceHashAsync(projectId: string): Promise<string> {

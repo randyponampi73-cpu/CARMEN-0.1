@@ -6,14 +6,17 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ChatStreamRequest, ProviderAdapter, ProviderAdapterConfig, StreamEvent } from './providers/types';
 
+import { setupPostgresTestEnv } from './testing/postgresTestEnv';
+
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-concurrency-test-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'concurrency.db');
+const pgEnv = await setupPostgresTestEnv('concurrency');
+process.env.CARMEN_DATA_DIR = tempDir;
 process.env.CARMEN_SANDBOX_ROOT = path.join(tempDir, 'sandboxes');
 process.env.CARMEN_DISABLE_AUTO_START = '1';
 process.env.CARMEN_MASTER_KEY = 'concurrency-test-master-key-32-bytes-min!';
 
 const { app, resetRateLimitsForTest } = await import('../server');
-const { asyncDb, db, repositories } = await import('./db');
+const { asyncDb, closeDatabaseAsync, initDatabaseAsync, repositories } = await import('./db');
 const { runAgentTurn } = await import('./agent/orchestrator');
 const { processRegistry } = await import('./runtime/isolation');
 const { AsyncSemaphore, computeRuntimeResourceBudget } = await import('./runtime/resourceBudget');
@@ -23,6 +26,7 @@ let server: http.Server;
 let baseUrl = '';
 
 test.before(async () => {
+  await initDatabaseAsync();
   await new Promise<void>((resolve) => {
     server = app.listen(0, '127.0.0.1', () => {
       const addr = server.address();
@@ -38,11 +42,8 @@ test.after(async () => {
   projectRuntime.stopAllProcesses();
   processRegistry.terminateAll();
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   try {
     fs.rmSync(tempDir, { recursive: true, force: true });
   } catch {

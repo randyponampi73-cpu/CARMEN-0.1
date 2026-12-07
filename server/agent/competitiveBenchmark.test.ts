@@ -18,11 +18,14 @@ import type { ChatStreamRequest, ProviderAdapter, ProviderAdapterConfig, StreamE
  *   natural-language AI generation parity with Bolt.new or v0.app.
  */
 
+import { setupPostgresTestEnv } from '../testing/postgresTestEnv';
+
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-comp-bench-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'competitive.db');
+const pgEnv = await setupPostgresTestEnv('comp_bench');
+process.env.CARMEN_DATA_DIR = tempDir;
 process.env.CARMEN_MASTER_KEY = 'carmen-competitive-bench-key-32b';
 
-const { db, initDatabase } = await import('../db');
+const { asyncDb, closeDatabaseAsync, initDatabaseAsync } = await import('../db');
 const { runAgentTurn } = await import('./orchestrator');
 const {
   refreshProjectCodeIndexAsync,
@@ -38,7 +41,17 @@ const {
 } = await import('../git/gitService');
 const { sha256 } = await import('../security');
 
-initDatabase();
+await initDatabaseAsync();
+
+test.after(async () => {
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
+  try {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  } catch {
+    // ignore
+  }
+});
 
 interface ScenarioMetric {
   id: number;
@@ -57,37 +70,54 @@ interface ScenarioMetric {
 
 const recordedMetrics: ScenarioMetric[] = [];
 
-function createProject(name: string, lockedPaths: string[] = []): { userId: string; projectId: string } {
+async function createProject(name: string, lockedPaths: string[] = []): Promise<{ userId: string; projectId: string }> {
   const suffix = crypto.randomBytes(5).toString('hex');
   const userId = `usr_cb_${suffix}`;
   const projectId = `prj_cb_${suffix}`;
   const now = new Date().toISOString();
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO users (id, email, password_hash, name, locale, theme, created_at)
-     VALUES (?, ?, 'hash', 'Competitive Bench', 'en', 'dark', ?)`
-  ).run(userId, `${userId}@example.com`, now);
-  db.prepare(
+     VALUES (?, ?, 'hash', 'Competitive Bench', 'en', 'dark', ?)`,
+    userId,
+    `${userId}@example.com`,
+    now
+  );
+  await asyncDb.run(
     `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json, locked_paths_json, created_at, updated_at)
-     VALUES (?, ?, ?, 'web', 'React + TypeScript + SQLite', '', '{}', ?, ?, ?)`
-  ).run(projectId, userId, name, JSON.stringify(lockedPaths), now, now);
+     VALUES (?, ?, ?, 'web', 'React + TypeScript + SQLite', '', '{}', ?, ?, ?)`,
+    projectId,
+    userId,
+    name,
+    JSON.stringify(lockedPaths),
+    now,
+    now
+  );
   return { userId, projectId };
 }
 
-function writeProjectFile(projectId: string, filePath: string, content: string): void {
-  db.prepare(
-    `INSERT OR REPLACE INTO project_files (id, project_id, path, content, hash)
-     VALUES (COALESCE((SELECT id FROM project_files WHERE project_id = ? AND path = ?), ?), ?, ?, ?, ?)`
-  ).run(projectId, filePath, crypto.randomUUID(), projectId, filePath, content, sha256(content));
+async function writeProjectFile(projectId: string, filePath: string, content: string): Promise<void> {
+  await asyncDb.run(
+    `INSERT INTO project_files (id, project_id, path, content, hash)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(project_id, path) DO UPDATE SET content = excluded.content, hash = excluded.hash, updated_at = NOW()`,
+    crypto.randomUUID(),
+    projectId,
+    filePath,
+    content,
+    sha256(content)
+  );
 }
 
 function countSymbols(filesMap: Record<string, { symbols?: unknown[] }>): number {
   return Object.values(filesMap).reduce((acc, entry) => acc + (entry.symbols?.length ?? 0), 0);
 }
 
-function verifyPreviewBridgeInjection(projectId: string, nonce: string): string {
-  const row = db
-    .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
-    .get(projectId, 'index.html') as { content: string } | undefined;
+async function verifyPreviewBridgeInjection(projectId: string, nonce: string): Promise<string> {
+  const row = await asyncDb.get<{ content: string }>(
+    'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
+    projectId,
+    'index.html'
+  );
   assert.ok(row?.content, 'Project must contain index.html for preview bridge injection');
   const html = injectPreviewRuntimeBridge(row.content, projectId, '', `/preview/${projectId}/`, {
     bridgeNonce: nonce,
@@ -144,7 +174,7 @@ async function measureScenario(
 
 test('Scenario 1: Landing Page (scripted agent write_file + preview bridge + Visual Inspector)', async () => {
   await measureScenario(1, 'Landing Page', async () => {
-    const { userId, projectId } = createProject('S1 Landing Page');
+    const { userId, projectId } = await createProject('S1 Landing Page');
     const adapter = makeScriptedAdapter([
       [
         {
@@ -185,7 +215,7 @@ test('Scenario 1: Landing Page (scripted agent write_file + preview bridge + Vis
       emit: () => {},
     });
 
-    const previewHtml = verifyPreviewBridgeInjection(projectId, 'nonce_s1');
+    const previewHtml = await verifyPreviewBridgeInjection(projectId, 'nonce_s1');
     assert.ok(previewHtml.includes('Acme Cloud'));
     assert.ok(previewHtml.includes('carmen-preview-inspect-mode'));
 
@@ -204,18 +234,18 @@ test('Scenario 1: Landing Page (scripted agent write_file + preview bridge + Vis
 
 test('Scenario 2: SaaS Dashboard (TypeScript AST symbol indexing + preview bridge)', async () => {
   await measureScenario(2, 'SaaS Dashboard', async () => {
-    const { projectId } = createProject('S2 SaaS Dashboard');
-    writeProjectFile(
+    const { projectId } = await createProject('S2 SaaS Dashboard');
+    await writeProjectFile(
       projectId,
       'index.html',
       '<!doctype html><html><body><div id="root"></div><script type="module" src="src/main.ts"></script></body></html>'
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'src/metrics.ts',
       'export interface KpiMetric { label: string; value: number; deltaPct: number; }\nexport function computeMrr(subscriptions: number[]): number { return subscriptions.reduce((a, b) => a + b, 0); }\n'
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'src/main.ts',
       'import { computeMrr } from "./metrics";\nconst mrr = computeMrr([99, 199, 499]);\nconst el = document.getElementById("root");\nif (el) el.innerHTML = `<h1>SaaS Dashboard</h1><p>MRR: $${mrr}</p>`;\n'
@@ -225,7 +255,7 @@ test('Scenario 2: SaaS Dashboard (TypeScript AST symbol indexing + preview bridg
     const symbols = countSymbols(idx.files);
     assert.ok(symbols >= 2, `Expected AST symbols >= 2, got ${symbols}`);
 
-    const previewHtml = verifyPreviewBridgeInjection(projectId, 'nonce_s2');
+    const previewHtml = await verifyPreviewBridgeInjection(projectId, 'nonce_s2');
     assert.ok(previewHtml.includes('src/main.ts'));
 
     return {
@@ -242,8 +272,8 @@ test('Scenario 2: SaaS Dashboard (TypeScript AST symbol indexing + preview bridg
 
 test('Scenario 3: CRUD App + SQLite Database (real tenant SQLite schema + table inspection + AST routes)', async () => {
   await measureScenario(3, 'CRUD App + SQLite DB', async () => {
-    const { projectId } = createProject('S3 CRUD Tasks');
-    writeProjectFile(
+    const { projectId } = await createProject('S3 CRUD Tasks');
+    await writeProjectFile(
       projectId,
       'schema.sql',
       `CREATE TABLE IF NOT EXISTS tasks (
@@ -254,8 +284,8 @@ test('Scenario 3: CRUD App + SQLite Database (real tenant SQLite schema + table 
       );
       INSERT INTO tasks (title, status) VALUES ('Setup CI', 'done'), ('Write Docs', 'todo');`
     );
-    writeProjectFile(projectId, 'index.html', '<!doctype html><html><body><h1>Task CRUD</h1></body></html>');
-    writeProjectFile(
+    await writeProjectFile(projectId, 'index.html', '<!doctype html><html><body><h1>Task CRUD</h1></body></html>');
+    await writeProjectFile(
       projectId,
       'server/routes.ts',
       `export function registerTaskRoutes(app: any) {
@@ -277,7 +307,7 @@ test('Scenario 3: CRUD App + SQLite Database (real tenant SQLite schema + table 
     assert.ok(allRoutes.length >= 3, 'Expected AST/route detection for CRUD routes');
     assert.ok(allSqlTables.some((t) => t.name === 'tasks'));
 
-    const previewHtml = verifyPreviewBridgeInjection(projectId, 'nonce_s3');
+    const previewHtml = await verifyPreviewBridgeInjection(projectId, 'nonce_s3');
     assert.ok(previewHtml.includes('Task CRUD'));
 
     return {
@@ -294,19 +324,19 @@ test('Scenario 3: CRUD App + SQLite Database (real tenant SQLite schema + table 
 
 test('Scenario 4: Auth + RBAC App (real tenant SQLite + real Docker sandbox npm test)', async () => {
   await measureScenario(4, 'Auth + RBAC App', async () => {
-    const { projectId } = createProject('S4 Auth RBAC');
-    writeProjectFile(
+    const { projectId } = await createProject('S4 Auth RBAC');
+    await writeProjectFile(
       projectId,
       'package.json',
       JSON.stringify({ name: 's4-auth', version: '1.0.0', type: 'module', scripts: { test: 'node --test rbac.test.mjs' } })
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'schema.sql',
       `CREATE TABLE IF NOT EXISTS app_users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT UNIQUE NOT NULL, role TEXT NOT NULL DEFAULT 'viewer');
        INSERT INTO app_users (email, role) VALUES ('admin@acme.test', 'admin'), ('viewer@acme.test', 'viewer');`
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'src/rbac.mjs',
       `export function canAccess(role, action) {
@@ -315,7 +345,7 @@ test('Scenario 4: Auth + RBAC App (real tenant SQLite + real Docker sandbox npm 
         return action === 'read';
       }\n`
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'rbac.test.mjs',
       `import test from 'node:test';
@@ -328,13 +358,13 @@ test('Scenario 4: Auth + RBAC App (real tenant SQLite + real Docker sandbox npm 
          assert.equal(canAccess('viewer', 'read'), true);
        });\n`
     );
-    writeProjectFile(projectId, 'index.html', '<!doctype html><html><body><h1>RBAC Portal</h1></body></html>');
+    await writeProjectFile(projectId, 'index.html', '<!doctype html><html><body><h1>RBAC Portal</h1></body></html>');
 
     await projectRuntime.ensureReadyAsync(projectId);
     const tables = await projectRuntime.inspectDatabaseAsync(projectId);
     const testRun = await projectRuntime.runCommandAsync(projectId, 'npm test');
     assert.equal(testRun.ok, true, `RBAC test suite must pass: ${testRun.output}`);
-    const previewHtml = verifyPreviewBridgeInjection(projectId, 'nonce_s4');
+    const previewHtml = await verifyPreviewBridgeInjection(projectId, 'nonce_s4');
     assert.ok(previewHtml.includes('RBAC Portal'));
     const idx = await refreshProjectCodeIndexAsync(projectId);
 
@@ -352,20 +382,20 @@ test('Scenario 4: Auth + RBAC App (real tenant SQLite + real Docker sandbox npm 
 
 test('Scenario 5: E-Commerce App + Backend (products/orders SQLite + real sandbox pricing test)', async () => {
   await measureScenario(5, 'E-Commerce + Backend', async () => {
-    const { projectId } = createProject('S5 E-Commerce');
-    writeProjectFile(
+    const { projectId } = await createProject('S5 E-Commerce');
+    await writeProjectFile(
       projectId,
       'package.json',
       JSON.stringify({ name: 's5-shop', version: '1.0.0', type: 'module', scripts: { test: 'node --test cart.test.mjs' } })
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'schema.sql',
       `CREATE TABLE IF NOT EXISTS products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, price_cents INTEGER NOT NULL);
        CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, total_cents INTEGER NOT NULL, status TEXT NOT NULL);
        INSERT INTO products (name, price_cents) VALUES ('Mechanical Keyboard', 12900), ('USB-C Hub', 4900);`
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'src/cart.mjs',
       `export function calculateOrderTotal(items, taxRate = 0.1) {
@@ -373,7 +403,7 @@ test('Scenario 5: E-Commerce App + Backend (products/orders SQLite + real sandbo
         return { subtotal, tax: Math.round(subtotal * taxRate), total: Math.round(subtotal * (1 + taxRate)) };
       }\n`
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'cart.test.mjs',
       `import test from 'node:test';
@@ -385,7 +415,7 @@ test('Scenario 5: E-Commerce App + Backend (products/orders SQLite + real sandbo
          assert.equal(res.total, 2200);
        });\n`
     );
-    writeProjectFile(projectId, 'index.html', '<!doctype html><html><body><h1>Storefront</h1></body></html>');
+    await writeProjectFile(projectId, 'index.html', '<!doctype html><html><body><h1>Storefront</h1></body></html>');
 
     await projectRuntime.ensureReadyAsync(projectId);
     const tables = await projectRuntime.inspectDatabaseAsync(projectId);
@@ -394,7 +424,7 @@ test('Scenario 5: E-Commerce App + Backend (products/orders SQLite + real sandbo
 
     const testRun = await projectRuntime.runCommandAsync(projectId, 'npm test');
     assert.equal(testRun.ok, true);
-    const previewHtml = verifyPreviewBridgeInjection(projectId, 'nonce_s5');
+    const previewHtml = await verifyPreviewBridgeInjection(projectId, 'nonce_s5');
     assert.ok(previewHtml.includes('Storefront'));
     const idx = await refreshProjectCodeIndexAsync(projectId);
 
@@ -412,19 +442,19 @@ test('Scenario 5: E-Commerce App + Backend (products/orders SQLite + real sandbo
 
 test('Scenario 6: Analytics App (event SQLite schema + real sandbox p95 test)', async () => {
   await measureScenario(6, 'Analytics App', async () => {
-    const { projectId } = createProject('S6 Analytics');
-    writeProjectFile(
+    const { projectId } = await createProject('S6 Analytics');
+    await writeProjectFile(
       projectId,
       'package.json',
       JSON.stringify({ name: 's6-analytics', version: '1.0.0', type: 'module', scripts: { test: 'node --test analytics.test.mjs' } })
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'schema.sql',
       `CREATE TABLE IF NOT EXISTS pageviews (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, latency_ms INTEGER NOT NULL);
        INSERT INTO pageviews (path, latency_ms) VALUES ('/', 120), ('/pricing', 95), ('/', 140);`
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'src/aggregate.mjs',
       `export function p95(values) {
@@ -433,7 +463,7 @@ test('Scenario 6: Analytics App (event SQLite schema + real sandbox p95 test)', 
         return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)];
       }\n`
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'analytics.test.mjs',
       `import test from 'node:test';
@@ -443,13 +473,13 @@ test('Scenario 6: Analytics App (event SQLite schema + real sandbox p95 test)', 
          assert.equal(p95([10, 20, 30, 40, 50, 60, 70, 80, 90, 100]), 100);
        });\n`
     );
-    writeProjectFile(projectId, 'index.html', '<!doctype html><html><body><h1>Analytics</h1></body></html>');
+    await writeProjectFile(projectId, 'index.html', '<!doctype html><html><body><h1>Analytics</h1></body></html>');
 
     await projectRuntime.ensureReadyAsync(projectId);
     const tables = await projectRuntime.inspectDatabaseAsync(projectId);
     const testRun = await projectRuntime.runCommandAsync(projectId, 'npm test');
     assert.equal(testRun.ok, true);
-    const previewHtml = verifyPreviewBridgeInjection(projectId, 'nonce_s6');
+    const previewHtml = await verifyPreviewBridgeInjection(projectId, 'nonce_s6');
     assert.ok(previewHtml.includes('Analytics'));
     const idx = await refreshProjectCodeIndexAsync(projectId);
 
@@ -467,19 +497,19 @@ test('Scenario 6: Analytics App (event SQLite schema + real sandbox p95 test)', 
 
 test('Scenario 7: Import & Understand Existing Project (real Git CLI + AST + Intelligent Context Retrieval)', async () => {
   await measureScenario(7, 'Import & Understand Existing Project', async () => {
-    const { projectId } = createProject('S7 Existing Monorepo');
-    writeProjectFile(projectId, 'index.html', '<!doctype html><html><body><h1>Legacy App</h1></body></html>');
-    writeProjectFile(
+    const { projectId } = await createProject('S7 Existing Monorepo');
+    await writeProjectFile(projectId, 'index.html', '<!doctype html><html><body><h1>Legacy App</h1></body></html>');
+    await writeProjectFile(
       projectId,
       'src/auth/jwtService.ts',
       'export function verifyJwtToken(token: string): boolean { return token.startsWith("jwt_"); }\n'
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'src/billing/invoiceService.ts',
       'import { verifyJwtToken } from "../auth/jwtService";\nexport function generateInvoice(token: string, amount: number) { if (!verifyJwtToken(token)) throw new Error("401"); return { amount }; }\n'
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'src/api/routes.ts',
       'import { generateInvoice } from "../billing/invoiceService";\nexport function registerBilling(app: any) { app.post("/api/invoices", () => generateInvoice("jwt_1", 50)); }\n'
@@ -500,7 +530,7 @@ test('Scenario 7: Import & Understand Existing Project (real Git CLI + AST + Int
     assert.ok(selectedPaths.includes('src/billing/invoiceService.ts'), 'AST context must rank invoiceService.ts');
     assert.ok(retrieved.text.includes('verifyJwtToken') || selectedPaths.includes('src/auth/jwtService.ts'));
 
-    const previewHtml = verifyPreviewBridgeInjection(projectId, 'nonce_s7');
+    const previewHtml = await verifyPreviewBridgeInjection(projectId, 'nonce_s7');
     assert.ok(previewHtml.includes('Legacy App'));
 
     return {
@@ -517,14 +547,14 @@ test('Scenario 7: Import & Understand Existing Project (real Git CLI + AST + Int
 
 test('Scenario 8: Debug Existing Project (real sandbox fail -> repair -> pass)', async () => {
   await measureScenario(8, 'Debug Existing Project', async () => {
-    const { projectId } = createProject('S8 Buggy Calculator');
-    writeProjectFile(
+    const { projectId } = await createProject('S8 Buggy Calculator');
+    await writeProjectFile(
       projectId,
       'package.json',
       JSON.stringify({ name: 's8-debug', version: '1.0.0', type: 'module', scripts: { test: 'node --test math.test.mjs' } })
     );
-    writeProjectFile(projectId, 'src/math.mjs', 'export function sumTotal(a, b) { return a - b; }\n');
-    writeProjectFile(
+    await writeProjectFile(projectId, 'src/math.mjs', 'export function sumTotal(a, b) { return a - b; }\n');
+    await writeProjectFile(
       projectId,
       'math.test.mjs',
       `import test from 'node:test';
@@ -532,16 +562,16 @@ test('Scenario 8: Debug Existing Project (real sandbox fail -> repair -> pass)',
        import { sumTotal } from './src/math.mjs';
        test('sumTotal adds correctly', () => { assert.equal(sumTotal(4, 6), 10); });\n`
     );
-    writeProjectFile(projectId, 'index.html', '<!doctype html><html><body><h1>Debug App</h1></body></html>');
+    await writeProjectFile(projectId, 'index.html', '<!doctype html><html><body><h1>Debug App</h1></body></html>');
 
     const beforeFix = await projectRuntime.runCommandAsync(projectId, 'npm test');
     assert.equal(beforeFix.ok, false, 'Must detect real failing test before repair');
 
-    writeProjectFile(projectId, 'src/math.mjs', 'export function sumTotal(a, b) { return a + b; }\n');
+    await writeProjectFile(projectId, 'src/math.mjs', 'export function sumTotal(a, b) { return a + b; }\n');
     const afterFix = await projectRuntime.runCommandAsync(projectId, 'npm test');
     assert.equal(afterFix.ok, true, 'Must pass after repair');
 
-    const previewHtml = verifyPreviewBridgeInjection(projectId, 'nonce_s8');
+    const previewHtml = await verifyPreviewBridgeInjection(projectId, 'nonce_s8');
     assert.ok(previewHtml.includes('Debug App'));
     const idx = await refreshProjectCodeIndexAsync(projectId);
     return {
@@ -558,14 +588,14 @@ test('Scenario 8: Debug Existing Project (real sandbox fail -> repair -> pass)',
 
 test('Scenario 9: Add Feature Without Regression (scripted agent + locked_paths guard + real sandbox npm test)', async () => {
   await measureScenario(9, 'Add Feature Without Regression', async () => {
-    const { userId, projectId } = createProject('S9 Safe Feature Add', ['src/core.mjs']);
-    writeProjectFile(
+    const { userId, projectId } = await createProject('S9 Safe Feature Add', ['src/core.mjs']);
+    await writeProjectFile(
       projectId,
       'package.json',
       JSON.stringify({ name: 's9-feat', version: '1.0.0', type: 'module', scripts: { test: 'node --test suite.test.mjs' } })
     );
-    writeProjectFile(projectId, 'src/core.mjs', 'export function formatCurrency(n) { return `$${n.toFixed(2)}`; }\n');
-    writeProjectFile(
+    await writeProjectFile(projectId, 'src/core.mjs', 'export function formatCurrency(n) { return `$${n.toFixed(2)}`; }\n');
+    await writeProjectFile(
       projectId,
       'suite.test.mjs',
       `import test from 'node:test';
@@ -573,7 +603,7 @@ test('Scenario 9: Add Feature Without Regression (scripted agent + locked_paths 
        import { formatCurrency } from './src/core.mjs';
        test('core currency format intact', () => { assert.equal(formatCurrency(12.5), '$12.50'); });\n`
     );
-    writeProjectFile(projectId, 'index.html', '<!doctype html><html><body><h1>Feature App</h1></body></html>');
+    await writeProjectFile(projectId, 'index.html', '<!doctype html><html><body><h1>Feature App</h1></body></html>');
 
     const adapter = makeScriptedAdapter([
       [
@@ -615,7 +645,7 @@ test('Scenario 9: Add Feature Without Regression (scripted agent + locked_paths 
 
     const testRun = await projectRuntime.runCommandAsync(projectId, 'npm test');
     assert.equal(testRun.ok, true, 'Existing core test must still pass with zero regression');
-    const previewHtml = verifyPreviewBridgeInjection(projectId, 'nonce_s9');
+    const previewHtml = await verifyPreviewBridgeInjection(projectId, 'nonce_s9');
     assert.ok(previewHtml.includes('Feature App'));
     const idx = await refreshProjectCodeIndexAsync(projectId);
 
@@ -633,28 +663,28 @@ test('Scenario 9: Add Feature Without Regression (scripted agent + locked_paths 
 
 test('Scenario 10: Multi-Page App with Interconnected Modules (TS AST cross-file import graph + preview bridge)', async () => {
   await measureScenario(10, 'Multi-Page Interconnected Modules', async () => {
-    const { projectId } = createProject('S10 Multi-Page App');
-    writeProjectFile(
+    const { projectId } = await createProject('S10 Multi-Page App');
+    await writeProjectFile(
       projectId,
       'index.html',
       '<!doctype html><html><body><nav><a href="#/">Home</a><a href="#/reports">Reports</a></nav><main id="app"></main></body></html>'
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'src/types/models.ts',
       'export interface ReportItem { id: string; title: string; score: number; }\nexport type PageRoute = "/" | "/reports" | "/settings";\n'
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'src/services/reportApi.ts',
       'import type { ReportItem } from "../types/models";\nexport function fetchReports(): ReportItem[] { return [{ id: "r1", title: "Q4", score: 98 }]; }\n'
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'src/pages/ReportsPage.ts',
       'import { fetchReports } from "../services/reportApi";\nexport function renderReportsPage(): string { return fetchReports().map((r) => r.title).join(", "); }\n'
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'src/router.ts',
       'import type { PageRoute } from "./types/models";\nimport { renderReportsPage } from "./pages/ReportsPage";\nexport function navigate(route: PageRoute): string { return route === "/reports" ? renderReportsPage() : "Home"; }\n'
@@ -666,7 +696,7 @@ test('Scenario 10: Multi-Page App with Interconnected Modules (TS AST cross-file
     assert.ok(routerFile, 'router.ts must be AST-indexed');
     assert.ok(routerFile.imports.length >= 2, 'AST must capture cross-module imports in router.ts');
 
-    const previewHtml = verifyPreviewBridgeInjection(projectId, 'nonce_s10');
+    const previewHtml = await verifyPreviewBridgeInjection(projectId, 'nonce_s10');
     assert.ok(previewHtml.includes('Reports'));
 
     return {
@@ -796,7 +826,7 @@ test('Scenario 12: 5-State Verification Gates (PASS/FAIL/BLOCKED/NOT_RUN/NOT_APP
 
 test('Scenario 13: Self-Healing Root-Cause Classification, Error Delta Comparison & Repeated-Signature Breaker', async () => {
   await measureScenario(13, 'Self-Healing Delta & Anti-Loop', async () => {
-    const { projectId } = createProject('S13 Self Healing');
+    const { projectId } = await createProject('S13 Self Healing');
     const { classifyFailureCategory, compareVerificationDelta, executeSelfHealingCycle } = await import('./selfHealing');
 
     assert.equal(classifyFailureCategory('server/app.ts(12,4): error TS2322: Type string is not assignable to number'), 'type');
@@ -858,16 +888,16 @@ test('Scenario 13: Self-Healing Root-Cause Classification, Error Delta Compariso
 
 test('Scenario 14: Pre-Commit Intelligent Git Change Review (Merge Conflict, Regression Impact & Security Diff Scan)', async () => {
   await measureScenario(14, 'Pre-Commit Git Change Review', async () => {
-    const { projectId } = createProject('S14 Git Review');
+    const { projectId } = await createProject('S14 Git Review');
     const { reviewProjectGitChangesAsync } = await import('../git/gitService');
-    writeProjectFile(projectId, 'src/math.ts', 'export function add(a: number, b: number) { return a + b; }\n');
-    writeProjectFile(projectId, 'src/app.ts', 'import { add } from "./math";\nconsole.log(add(1, 2));\n');
+    await writeProjectFile(projectId, 'src/math.ts', 'export function add(a: number, b: number) { return a + b; }\n');
+    await writeProjectFile(projectId, 'src/app.ts', 'import { add } from "./math";\nconsole.log(add(1, 2));\n');
     await ensureProjectGitRepoAsync(projectId);
     await commitProjectChangesAsync({ projectId, message: 'initial commit' });
 
     // Modify math.ts and introduce an unsafe file + merge conflict marker
-    writeProjectFile(projectId, 'src/math.ts', 'export function add(a: number, b: number) { return a + b + 0; }\n');
-    writeProjectFile(
+    await writeProjectFile(projectId, 'src/math.ts', 'export function add(a: number, b: number) { return a + b + 0; }\n');
+    await writeProjectFile(
       projectId,
       'src/conflict.ts',
       '<<<<<<< HEAD\nconst x = eval("1+1");\n=======\nconst x = 2;\n>>>>>>> branch\n'
@@ -970,23 +1000,23 @@ test('Scenario 15: Task-Intent Model Routing (Vision, Large Context, Debugging) 
 
 test('Scenario 16: Safe Refactoring Without Regression (AST Symbol Verification + Real Sandbox Unit Tests)', async () => {
   await measureScenario(16, 'Safe Refactor Without Regression', async () => {
-    const { projectId } = createProject('S16 Safe Refactor');
-    writeProjectFile(
+    const { projectId } = await createProject('S16 Safe Refactor');
+    await writeProjectFile(
       projectId,
       'package.json',
       JSON.stringify({ name: 's16-refactor', version: '1.0.0', type: 'module', scripts: { test: 'node --test test/pricing.test.mjs' } })
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'lib/discount.mjs',
       'export function applyDiscount(amount, pct) { return Math.round(amount * (1 - pct / 100)); }\n'
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'lib/pricing.mjs',
       'import { applyDiscount } from "./discount.mjs";\nexport function finalPrice(subtotal, pct) { return applyDiscount(subtotal, pct); }\n'
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'test/pricing.test.mjs',
       'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { finalPrice } from "../lib/pricing.mjs";\ntest("discount refactor keeps contract", () => { assert.equal(finalPrice(200, 15), 170); });\n'
@@ -1010,12 +1040,12 @@ test('Scenario 16: Safe Refactoring Without Regression (AST Symbol Verification 
 
 test('Scenario 17: Database Migration Idempotency & Schema Integrity Verification', async () => {
   await measureScenario(17, 'Idempotent Migration & Schema', async () => {
-    const { projectId } = createProject('S17 DB Migration');
+    const { projectId } = await createProject('S17 DB Migration');
     const schema = [
       'CREATE TABLE IF NOT EXISTS invoices (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, amount_cents INTEGER NOT NULL CHECK(amount_cents >= 0), status TEXT NOT NULL DEFAULT "draft");',
       'CREATE INDEX IF NOT EXISTS idx_invoices_status ON invoices(status);',
     ].join('\n');
-    writeProjectFile(projectId, 'schema.sql', schema);
+    await writeProjectFile(projectId, 'schema.sql', schema);
     // Apply twice via isolated tenant runtime to verify idempotency
     await projectRuntime.ensureReadyAsync(projectId);
     await projectRuntime.ensureReadyAsync(projectId);
@@ -1036,8 +1066,8 @@ test('Scenario 17: Database Migration Idempotency & Schema Integrity Verificatio
 
 test('Scenario 18: Interrupted Autonomous Workflow Checkpoint & Resume Without Losing Completed Work', async () => {
   await measureScenario(18, 'Interrupted Workflow Resume', async () => {
-    const { projectId } = createProject('S18 Workflow Resume');
-    writeProjectFile(projectId, 'package.json', JSON.stringify({ name: 's18-wf', version: '1.0.0' }));
+    const { projectId } = await createProject('S18 Workflow Resume');
+    await writeProjectFile(projectId, 'package.json', JSON.stringify({ name: 's18-wf', version: '1.0.0' }));
     const {
       createEngineeringWorkflowAsync,
       executeEngineeringWorkflowAsync,
@@ -1089,10 +1119,10 @@ test('Scenario 18: Interrupted Autonomous Workflow Checkpoint & Resume Without L
 
 test('Scenario 19: Large Multi-Module Project (200 Files) — Cold vs Incremental AST Re-Indexing Performance', async () => {
   await measureScenario(19, 'Large 200-File Incremental AST', async () => {
-    const { projectId } = createProject('S19 Large 200-File Repo');
-    writeProjectFile(projectId, 'src/shared/types.ts', 'export interface Entity { id: string; label: string; }\n');
+    const { projectId } = await createProject('S19 Large 200-File Repo');
+    await writeProjectFile(projectId, 'src/shared/types.ts', 'export interface Entity { id: string; label: string; }\n');
     for (let i = 0; i < 199; i += 1) {
-      writeProjectFile(
+      await writeProjectFile(
         projectId,
         `src/modules/mod_${i}.ts`,
         `import type { Entity } from "../shared/types";\nexport function buildEntity${i}(id: string): Entity { return { id, label: "M${i}" }; }\n`
@@ -1106,7 +1136,7 @@ test('Scenario 19: Large Multi-Module Project (200 Files) — Cold vs Incrementa
     assert.ok(countSymbols(coldIdx.files) >= 200);
 
     // Mutate only 1 file and verify incremental hash reuse re-indexes fast
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'src/modules/mod_42.ts',
       'import type { Entity } from "../shared/types";\nexport function buildEntity42(id: string): Entity { return { id, label: "Updated42" }; }\n'
@@ -1135,30 +1165,30 @@ test('Scenario 19: Large Multi-Module Project (200 Files) — Cold vs Incrementa
 
 test('Scenario 20: Real-Time SSE & Multi-Role Specialized Engineering Team Verification (12 Roles)', async () => {
   await measureScenario(20, 'Real-Time SSE & 12-Role Team', async () => {
-    const { projectId } = createProject('S20 SSE & 12-Role Team');
+    const { projectId } = await createProject('S20 SSE & 12-Role Team');
     const { listEngineeringRoles, authorizeRoleToolCall } = await import('./roles');
     const roles = listEngineeringRoles();
     assert.equal(roles.length, 12);
     assert.equal(authorizeRoleToolCall({ role: 'code_reviewer', toolName: 'write_file', state: 'REGRESSION_REVIEW', args: { path: 'index.html' } }).allowed, false);
     assert.equal(authorizeRoleToolCall({ role: 'integration_engineer', toolName: 'build_project', state: 'BUILD_VERIFICATION' }).allowed, true);
 
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'index.html',
       '<!doctype html><html><body><section id="live-feed" aria-live="polite">Connected</section></body></html>'
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'package.json',
       JSON.stringify({ name: 's20-sse', version: '1.0.0', type: 'module', scripts: { test: 'node --test test/sse.test.mjs' } })
     );
-    writeProjectFile(
+    await writeProjectFile(
       projectId,
       'test/sse.test.mjs',
       'import test from "node:test";\nimport assert from "node:assert/strict";\ntest("SSE event format", () => { const frame = `event: metric\\ndata: ${JSON.stringify({ rps: 42 })}\\n\\n`; assert.match(frame, /^event: metric/); });\n'
     );
     await projectRuntime.ensureReadyAsync(projectId);
-    const previewHtml = verifyPreviewBridgeInjection(projectId, 'nonce_s20');
+    const previewHtml = await verifyPreviewBridgeInjection(projectId, 'nonce_s20');
     assert.ok(previewHtml.includes('live-feed'));
     const testRes = await projectRuntime.runCommandAsync(projectId, 'npm test');
     assert.equal(testRes.ok, true, `SSE test must pass: ${testRes.output}`);

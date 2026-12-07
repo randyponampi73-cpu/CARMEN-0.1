@@ -1,9 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { Pool, type PoolConfig, type QueryResult } from 'pg';
 import { translateSqliteToPostgres } from './dialect';
 import {
   buildTenantSchemaProvisionSql,
+  getRequestedDbDriver,
   getTenantSchemaName,
   isTenantDbRoleRequired,
   parsePostgresConfig,
@@ -12,7 +12,7 @@ import {
   type PostgresPoolConfig,
 } from './postgres';
 
-export type DbDialect = 'sqlite' | 'postgres';
+export type DbDialect = 'postgres';
 
 export interface DbRunResult {
   changes: number;
@@ -50,194 +50,9 @@ export interface PgPoolClientLike {
   release(err?: Error | boolean): void;
 }
 
-function toSqliteParam(val: unknown): SQLInputValue {
-  if (val === undefined || val === null) return null;
-  if (typeof val === 'boolean') return val ? 1 : 0;
-  if (val instanceof Date) return val.toISOString();
-  if (typeof val === 'object' && !Buffer.isBuffer(val) && !(val instanceof Uint8Array)) {
-    return JSON.stringify(val);
-  }
-  return val as SQLInputValue;
-}
-
 function toPostgresParam(val: unknown): unknown {
   if (val === undefined) return null;
   return val;
-}
-
-class SqliteTxExecutor implements DbExecutor {
-  readonly dialect: DbDialect = 'sqlite';
-
-  constructor(private readonly database: DatabaseSync) {}
-
-  async get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined> {
-    const normalized = params.map(toSqliteParam);
-    return this.database.prepare(sql).get(...normalized) as T | undefined;
-  }
-
-  async all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]> {
-    const normalized = params.map(toSqliteParam);
-    return this.database.prepare(sql).all(...normalized) as T[];
-  }
-
-  async run(sql: string, ...params: unknown[]): Promise<DbRunResult> {
-    const normalized = params.map(toSqliteParam);
-    const info = this.database.prepare(sql).run(...normalized);
-    return {
-      changes: Number(info.changes || 0),
-      lastInsertRowid: info.lastInsertRowid,
-    };
-  }
-
-  async exec(sql: string): Promise<void> {
-    this.database.exec(sql);
-  }
-}
-
-export class SqliteAsyncDbClient implements AsyncDbClient {
-  readonly dialect: DbDialect = 'sqlite';
-  private opQueue: Promise<void> = Promise.resolve();
-  private readonly txStorage = new AsyncLocalStorage<{ executor: SqliteTxExecutor; depth: number }>();
-  private savepointSeq = 0;
-
-  constructor(private readonly database: DatabaseSync) {}
-
-  /**
-   * Serializes all top-level SQLite operations (queries and transactions) through a single FIFO queue
-   * so concurrent requests NEVER interleave queries inside an active uncommitted `BEGIN IMMEDIATE`
-   * transaction on the shared `DatabaseSync` handle. Re-entrant calls within the active transaction's
-   * AsyncLocalStorage context execute directly on the active `SqliteTxExecutor` without deadlocking.
-   */
-  private async runSerialized<T>(fn: () => Promise<T>): Promise<T> {
-    const prev = this.opQueue;
-    let releaseQueue!: () => void;
-    this.opQueue = new Promise<void>((resolve) => {
-      releaseQueue = resolve;
-    });
-
-    await prev;
-    try {
-      return await fn();
-    } finally {
-      releaseQueue();
-    }
-  }
-
-  async get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined> {
-    const activeTx = this.txStorage.getStore();
-    if (activeTx) {
-      return await activeTx.executor.get<T>(sql, ...params);
-    }
-    return await this.runSerialized(async () => {
-      const normalized = params.map(toSqliteParam);
-      return this.database.prepare(sql).get(...normalized) as T | undefined;
-    });
-  }
-
-  async all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]> {
-    const activeTx = this.txStorage.getStore();
-    if (activeTx) {
-      return await activeTx.executor.all<T>(sql, ...params);
-    }
-    return await this.runSerialized(async () => {
-      const normalized = params.map(toSqliteParam);
-      return this.database.prepare(sql).all(...normalized) as T[];
-    });
-  }
-
-  async run(sql: string, ...params: unknown[]): Promise<DbRunResult> {
-    const activeTx = this.txStorage.getStore();
-    if (activeTx) {
-      return await activeTx.executor.run(sql, ...params);
-    }
-    return await this.runSerialized(async () => {
-      const normalized = params.map(toSqliteParam);
-      const info = this.database.prepare(sql).run(...normalized);
-      return {
-        changes: Number(info.changes || 0),
-        lastInsertRowid: info.lastInsertRowid,
-      };
-    });
-  }
-
-  async exec(sql: string): Promise<void> {
-    const activeTx = this.txStorage.getStore();
-    if (activeTx) {
-      return await activeTx.executor.exec(sql);
-    }
-    return await this.runSerialized(async () => {
-      this.database.exec(sql);
-    });
-  }
-
-  async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
-    const activeTx = this.txStorage.getStore();
-    if (activeTx) {
-      // Re-entrant nested transaction inside the same async context -> use SQLite SAVEPOINT (zero deadlock!)
-      const spName = `carmen_sp_${++this.savepointSeq}`;
-      this.database.exec(`SAVEPOINT ${spName}`);
-      try {
-        const result = await this.txStorage.run(
-          { executor: activeTx.executor, depth: activeTx.depth + 1 },
-          () => fn(activeTx.executor)
-        );
-        this.database.exec(`RELEASE SAVEPOINT ${spName}`);
-        return result;
-      } catch (err) {
-        try {
-          this.database.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
-          this.database.exec(`RELEASE SAVEPOINT ${spName}`);
-        } catch {
-          // Ignore secondary rollback error
-        }
-        throw err;
-      }
-    }
-
-    return await this.runSerialized(async () => {
-      const txExecutor = new SqliteTxExecutor(this.database);
-      this.database.exec('BEGIN IMMEDIATE');
-      try {
-        const result = await this.txStorage.run({ executor: txExecutor, depth: 1 }, () => fn(txExecutor));
-        this.database.exec('COMMIT');
-        return result;
-      } catch (err) {
-        try {
-          this.database.exec('ROLLBACK');
-        } catch {
-          // Ignore secondary rollback error
-        }
-        throw err;
-      }
-    });
-  }
-
-  async healthCheck(): Promise<{ ok: boolean; dialect: DbDialect; detail: string; latencyMs?: number }> {
-    const start = Date.now();
-    try {
-      const row = this.database.prepare('PRAGMA integrity_check(1)').get() as
-        | { integrity_check?: string }
-        | undefined;
-      const detail = row?.integrity_check || 'unknown';
-      return {
-        ok: detail === 'ok',
-        dialect: 'sqlite',
-        detail,
-        latencyMs: Date.now() - start,
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        dialect: 'sqlite',
-        detail: err instanceof Error ? err.message : String(err),
-        latencyMs: Date.now() - start,
-      };
-    }
-  }
-
-  async close(): Promise<void> {
-    this.database.close();
-  }
 }
 
 export function buildPgPoolConfig(
@@ -488,27 +303,100 @@ export class PostgresAsyncDbClient implements AsyncDbClient {
   }
 }
 
-export function createAsyncDbClient(options: {
-  sqliteDb?: DatabaseSync;
-  env?: NodeJS.ProcessEnv;
-  poolFactory?: (poolCfg: PoolConfig) => PgPoolLike;
-}): AsyncDbClient {
-  const env = options.env || process.env;
-  const requested = (env.CARMEN_DB_DRIVER || 'sqlite').trim().toLowerCase();
-  if (requested === 'postgres') {
+/**
+ * Lazy PostgreSQL client wrapper that defers pool creation until the first DB call or init,
+ * while failing closed immediately if DATABASE_URL is missing or CARMEN_DB_DRIVER is invalid.
+ */
+export class LazyPostgresAsyncDbClient implements AsyncDbClient {
+  readonly dialect: DbDialect = 'postgres';
+  private inner: PostgresAsyncDbClient | null = null;
+  private boundUrl: string | null = null;
+
+  constructor(private readonly envProvider: () => NodeJS.ProcessEnv = () => process.env) {}
+
+  private ensureClient(): PostgresAsyncDbClient {
+    const env = this.envProvider();
+    getRequestedDbDriver(env);
+    const rawUrl = (env.DATABASE_URL || '').trim();
+    if (!rawUrl) {
+      throw new Error(
+        'PostgreSQL adalah satu-satunya database resmi CARMEN, tetapi DATABASE_URL belum dikonfigurasi. ' +
+          'Atur DATABASE_URL=postgresql://user:pass@host:5432/carmen.'
+      );
+    }
+    if (this.inner && this.boundUrl === rawUrl) {
+      return this.inner;
+    }
     const pgCfg = parsePostgresConfig(env);
     if (!pgCfg) {
-      throw new Error('CARMEN_DB_DRIVER=postgres diatur tetapi DATABASE_URL belum dikonfigurasi.');
+      throw new Error(
+        'PostgreSQL adalah satu-satunya database resmi CARMEN, tetapi DATABASE_URL belum dikonfigurasi. ' +
+          'Atur DATABASE_URL=postgresql://user:pass@host:5432/carmen.'
+      );
     }
-    return new PostgresAsyncDbClient(pgCfg, { poolFactory: options.poolFactory });
+    if (this.inner) {
+      void this.inner.close().catch(() => {});
+    }
+    this.inner = new PostgresAsyncDbClient(pgCfg);
+    this.boundUrl = rawUrl;
+    return this.inner;
   }
-  if (requested && requested !== 'sqlite') {
-    throw new Error(`Driver database CARMEN_DB_DRIVER="${requested}" tidak didukung. Gunakan "sqlite" atau "postgres".`);
+
+  async get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined> {
+    return await this.ensureClient().get<T>(sql, ...params);
   }
-  if (!options.sqliteDb) {
-    throw new Error('sqliteDb wajib diberikan ketika driver SQLite aktif.');
+
+  async all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]> {
+    return await this.ensureClient().all<T>(sql, ...params);
   }
-  return new SqliteAsyncDbClient(options.sqliteDb);
+
+  async run(sql: string, ...params: unknown[]): Promise<DbRunResult> {
+    return await this.ensureClient().run(sql, ...params);
+  }
+
+  async exec(sql: string): Promise<void> {
+    return await this.ensureClient().exec(sql);
+  }
+
+  async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
+    return await this.ensureClient().transaction(fn);
+  }
+
+  async healthCheck(): Promise<{ ok: boolean; dialect: DbDialect; detail: string; latencyMs?: number }> {
+    try {
+      return await this.ensureClient().healthCheck();
+    } catch (err) {
+      return {
+        ok: false,
+        dialect: 'postgres',
+        detail: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async close(): Promise<void> {
+    const current = this.inner;
+    this.inner = null;
+    this.boundUrl = null;
+    if (current) {
+      await current.close();
+    }
+  }
+}
+
+export function createAsyncDbClient(options: {
+  env?: NodeJS.ProcessEnv;
+  poolFactory?: (poolCfg: PoolConfig) => PgPoolLike;
+} = {}): AsyncDbClient {
+  const env = options.env || process.env;
+  getRequestedDbDriver(env);
+  const pgCfg = parsePostgresConfig(env);
+  if (!pgCfg) {
+    throw new Error(
+      'PostgreSQL wajib dikonfigurasi sebagai satu-satunya database platform CARMEN, tetapi DATABASE_URL belum diatur.'
+    );
+  }
+  return new PostgresAsyncDbClient(pgCfg, { poolFactory: options.poolFactory });
 }
 
 export async function testPostgresConnection(

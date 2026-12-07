@@ -5,12 +5,15 @@ import path from 'node:path';
 import test from 'node:test';
 import type { SearchProvider } from './webTools';
 
+import { setupPostgresTestEnv } from '../testing/postgresTestEnv';
+
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-web-tools-unit-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'web-tools-unit.db');
+const pgEnv = await setupPostgresTestEnv('web_tools');
+process.env.CARMEN_DATA_DIR = tempDir;
 process.env.CARMEN_DISABLE_AUTO_START = '1';
 process.env.CARMEN_MASTER_KEY = 'web-tools-unit-master-key-1234567890';
 
-const { db, initDatabaseAsync } = await import('../db');
+const { closeDatabaseAsync, initDatabaseAsync } = await import('../db');
 const { formatActionVerb } = await import('../../src/i18n');
 const {
   getRegisteredTool,
@@ -46,13 +49,10 @@ test.before(async () => {
   await initDatabaseAsync();
 });
 
-test.after(() => {
+test.after(async () => {
   resetDefaultSearchProvider();
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   try {
     fs.rmSync(tempDir, { recursive: true, force: true });
   } catch {

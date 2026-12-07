@@ -5,13 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+import { setupPostgresTestEnv } from '../testing/postgresTestEnv';
+
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-p31-sm-test-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'p31-sm.db');
+const pgEnv = await setupPostgresTestEnv('workflow_sm');
+process.env.CARMEN_DATA_DIR = tempDir;
 process.env.CARMEN_DISABLE_AUTO_START = '1';
 process.env.CARMEN_MASTER_KEY = 'p31-state-machine-test-master-key-12345678';
 
 const { app } = await import('../../server');
-const { asyncDb, db, initDatabaseAsync } = await import('../db');
+const { asyncDb, closeDatabaseAsync, initDatabaseAsync } = await import('../db');
 import type { StateVerificationEvidence } from './workflowStateMachine';
 
 const {
@@ -116,11 +119,8 @@ test.before(async () => {
 
 test.after(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   try {
     fs.rmSync(tempDir, { recursive: true, force: true });
   } catch {

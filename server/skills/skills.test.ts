@@ -6,14 +6,17 @@ import os from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
 
+import { setupPostgresTestEnv } from '../testing/postgresTestEnv';
+
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-skills-suite-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'skills-suite.sqlite');
+const pgEnv = await setupPostgresTestEnv('skills');
+process.env.CARMEN_DATA_DIR = tempDir;
 process.env.CARMEN_DISABLE_AUTO_START = '1';
 process.env.CARMEN_MASTER_KEY = 'skills-test-master-key-secret-value-12345';
 
 const { app, resetRateLimitsForTest } = await import('../../server');
-const { db, initDatabase } = await import('../db');
-initDatabase();
+const { asyncDb, closeDatabaseAsync, initDatabaseAsync } = await import('../db');
+await initDatabaseAsync();
 
 const {
   approveSkillPermissions,
@@ -67,11 +70,8 @@ test.before(async () => {
 
 test.after(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   try {
     fs.rmSync(tempDir, { recursive: true, force: true });
   } catch {
@@ -258,9 +258,11 @@ None
 
 test('Security: ZIP import rejects ZIP Slip, symlinks, disallowed files, and ZIP bombs; valid imports start UNTRUSTED & disabled', async () => {
   const userId = 'u_zip_sec_test';
-  db.prepare(
-    `INSERT OR IGNORE INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, 'ZipUser', 'h', 'en', 'dark')`
-  ).run(userId, 'zip@example.com');
+  await asyncDb.run(
+    `INSERT OR IGNORE INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, 'ZipUser', 'h', 'en', 'dark')`,
+    userId,
+    'zip@example.com'
+  );
 
   const validMd = `---
 name: zip-demo-skill
@@ -408,9 +410,11 @@ Project files.
 
 test('Skill Creator, Versioning, Rollback, ZIP Export Round-Trip & Analytics Scrubbing', async () => {
   const userId = 'u_creator_test';
-  db.prepare(
-    `INSERT OR IGNORE INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, 'Creator', 'h', 'en', 'dark')`
-  ).run(userId, 'creator@example.com');
+  await asyncDb.run(
+    `INSERT OR IGNORE INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, 'Creator', 'h', 'en', 'dark')`,
+    userId,
+    'creator@example.com'
+  );
 
   const created = await createSkillDraft({
     userId,
@@ -439,9 +443,10 @@ test('Skill Creator, Versioning, Rollback, ZIP Export Round-Trip & Analytics Scr
   assert.equal(updated.skill?.currentVersion, '1.1.0');
 
   // Rollback to v1
-  const versions = db
-    .prepare('SELECT id, version FROM skill_versions WHERE skill_id = ? ORDER BY created_at ASC')
-    .all(created.skill.id) as Array<{ id: string; version: string }>;
+  const versions = await asyncDb.all<{ id: string; version: string }>(
+    'SELECT id, version FROM skill_versions WHERE skill_id = ? ORDER BY created_at ASC',
+    created.skill.id
+  );
   assert.ok(versions.length >= 2);
   const rolled = await rollbackSkillVersion(created.skill.id, userId, versions[0].id);
   assert.equal(rolled.ok, true);
@@ -847,9 +852,11 @@ test('Skill Engine V2: recursive dependency resolution, permission propagation, 
 
   // 3. Tampered checksum fails integrity & preflight safely skips tampered skill
   const userId = 'v2-sec-user';
-  db.prepare(
-    `INSERT OR IGNORE INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, 'V2Sec', 'h', 'en', 'dark')`
-  ).run(userId, 'v2sec@example.com');
+  await asyncDb.run(
+    `INSERT OR IGNORE INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, 'V2Sec', 'h', 'en', 'dark')`,
+    userId,
+    'v2sec@example.com'
+  );
 
   const validMd = [
     '---',
@@ -941,9 +948,11 @@ test('Skill Engine V2: recursive dependency resolution, permission propagation, 
 
 test('P0 Security: APPROVED skill without EXECUTE grant cannot run scripts, tampered script checksum fails closed, and permission/script escalation demotes trust to DRAFT', async () => {
   const userId = 'u_p0_skill_sec';
-  db.prepare(
-    `INSERT OR IGNORE INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, 'P0 Sec', 'h', 'en', 'dark')`
-  ).run(userId, 'p0sec@example.com');
+  await asyncDb.run(
+    `INSERT OR IGNORE INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, 'P0 Sec', 'h', 'en', 'dark')`,
+    userId,
+    'p0sec@example.com'
+  );
 
   const readOnlyMd = [
     '---',
@@ -1073,9 +1082,10 @@ test('P0 Security: APPROVED skill without EXECUTE grant cannot run scripts, tamp
   assert.equal(v2Saved.skill?.trustLevel, 'APPROVED');
   assert.equal(v2Saved.skill?.enabled, true);
 
-  const rbVersions = db
-    .prepare('SELECT id, version FROM skill_versions WHERE skill_id = ? ORDER BY created_at ASC')
-    .all(rbSkillId) as Array<{ id: string; version: string }>;
+  const rbVersions = await asyncDb.all<{ id: string; version: string }>(
+    'SELECT id, version FROM skill_versions WHERE skill_id = ? ORDER BY created_at ASC',
+    rbSkillId
+  );
   const v1Version = rbVersions.find((v) => v.version === '1.0.0');
   assert.ok(v1Version, 'v1 version record must exist');
 
@@ -1086,7 +1096,7 @@ test('P0 Security: APPROVED skill without EXECUTE grant cannot run scripts, tamp
   assert.equal(rolledBack.skill?.enabled, false, 'Rollback introducing scripts/EXECUTE must disable skill');
 
   // 5) REVOKED skills MUST NOT be approved or enabled via approveSkillPermissions
-  db.prepare(`UPDATE skills SET trust_level = 'REVOKED', enabled = 0 WHERE id = ?`).run(rbSkillId);
+  await asyncDb.run(`UPDATE skills SET trust_level = 'REVOKED', enabled = 0 WHERE id = ?`, rbSkillId);
   const approveRevoked = await approveSkillPermissions({
     skillId: rbSkillId,
     userId,
@@ -1095,10 +1105,12 @@ test('P0 Security: APPROVED skill without EXECUTE grant cannot run scripts, tamp
   });
   assert.equal(approveRevoked.ok, false, 'approveSkillPermissions must reject REVOKED skills');
   assert.match(approveRevoked.error || '', /REVOKED/i);
-  const prefRow = db
-    .prepare('SELECT enabled FROM user_skill_preferences WHERE user_id = ? AND skill_id = ?')
-    .get(userId, rbSkillId) as { enabled?: number } | undefined;
-  assert.notEqual(prefRow?.enabled, 1, 'REVOKED skill must not have enabled preference written');
+  const prefRow = await asyncDb.get<{ enabled?: boolean | number }>(
+    'SELECT enabled FROM user_skill_preferences WHERE user_id = ? AND skill_id = ?',
+    userId,
+    rbSkillId
+  );
+  assert.notEqual(Boolean(prefRow?.enabled), true, 'REVOKED skill must not have enabled preference written');
 });
 
 test('Phase 3 & 4: Framework detection, multi-domain discovery, deterministic quality grading, and install history', async () => {
@@ -1151,9 +1163,11 @@ test('Phase 3 & 4: Framework detection, multi-domain discovery, deterministic qu
 
   // Install history records lifecycle events
   const userId = 'u_hist_test';
-  db.prepare(
-    `INSERT OR IGNORE INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, 'HistUser', 'h', 'en', 'dark')`
-  ).run(userId, 'hist@example.com');
+  await asyncDb.run(
+    `INSERT OR IGNORE INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, 'HistUser', 'h', 'en', 'dark')`,
+    userId,
+    'hist@example.com'
+  );
 
   const histRows = await listSkillInstallHistory({ userId });
   assert.ok(Array.isArray(histRows));
@@ -1189,9 +1203,11 @@ test('Group 1 regression: fenced headings stay intact, non-string buckets fail v
   const zipBuffer = await zip.generateAsync({ type: 'nodebuffer' });
 
   const regUserId = 'u_zip_reg_test';
-  db.prepare(
-    `INSERT OR IGNORE INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, 'ZipRegUser', 'h', 'en', 'dark')`
-  ).run(regUserId, 'zip-reg@example.com');
+  await asyncDb.run(
+    `INSERT OR IGNORE INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, 'ZipRegUser', 'h', 'en', 'dark')`,
+    regUserId,
+    'zip-reg@example.com'
+  );
 
   const imported = await inspectAndImportSkillZip({ userId: regUserId, zipBuffer });
   assert.equal(imported.ok, true, imported.error);

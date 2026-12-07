@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { DatabaseTableInfo, TerminalLogEntry } from '../../src/types';
-import { asyncDb, db, SANDBOX_DIR } from '../db';
+import { asyncDb, SANDBOX_DIR } from '../db';
 import {
   decryptSecret,
   isMasterKeyConfigured,
@@ -227,14 +227,30 @@ export interface CommandExecutionResult {
   syncedFiles?: string[];
 }
 
+export interface SandboxDatabaseIsolationStatus {
+  engine: 'sqlite-isolated-file' | 'postgres-tenant-schema';
+  tenantSchema: string;
+  isolated: boolean;
+  coreTablesSeparated: boolean;
+}
+
+export function getSandboxDatabaseIsolationStatus(projectId: string): SandboxDatabaseIsolationStatus {
+  const safe = String(projectId || '').replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase() || 'default';
+  return {
+    engine: 'sqlite-isolated-file',
+    tenantSchema: `tenant_${safe}`,
+    isolated: true,
+    coreTablesSeparated: true,
+  };
+}
+
 export interface ProjectRuntime {
-  ensureReady(projectId: string): { status: 'running' | 'error'; error?: string };
-  syncWorkspaceToDisk(projectId: string): string;
+  ensureReadyAsync(projectId: string): Promise<{ status: 'running' | 'error'; error?: string }>;
+  syncWorkspaceToDiskAsync(projectId: string): Promise<string>;
   writeBinaryFile(projectId: string, relPath: string, buffer: Buffer): string;
   measureBinaryAssetBytes(projectId: string, knownTextPaths?: ReadonlySet<string>): number;
   copyBinaryAssets(sourceProjectId: string, targetProjectId: string, knownTextPaths?: ReadonlySet<string>): number;
-  syncSchema(projectId: string): { ok: boolean; error?: string };
-  runCommand(projectId: string, cmd: string): { ok: boolean; output: string };
+  syncSchemaAsync(projectId: string): Promise<{ ok: boolean; error?: string }>;
   runCommandAsync(
     projectId: string,
     cmd: string,
@@ -246,6 +262,7 @@ export interface ProjectRuntime {
   getIsolationCapabilities(): SandboxIsolationCapabilities;
   getActiveProcesses(projectId: string): TrackedProcessInfo[];
   getLogs(projectId: string): TerminalLogEntry[];
+  getLogsAsync(projectId: string): Promise<TerminalLogEntry[]>;
   getLastError(projectId: string): string | null;
   clearError(projectId: string): void;
   appendLog(
@@ -254,20 +271,11 @@ export interface ProjectRuntime {
     level: 'info' | 'warn' | 'error' | 'success',
     message: string
   ): void;
-  inspectDatabase(projectId: string): DatabaseTableInfo[];
   inspectDatabaseAsync(projectId: string): Promise<DatabaseTableInfo[]>;
-  queryTable(projectId: string, table: string): Record<string, unknown>[];
   queryTableAsync(projectId: string, table: string): Promise<Record<string, unknown>[]>;
-  insertRow(projectId: string, table: string, body: Record<string, unknown>): { id: number | bigint };
   insertRowAsync(projectId: string, table: string, body: Record<string, unknown>): Promise<{ id: number | bigint }>;
-  updateRow(projectId: string, table: string, id: string, body: Record<string, unknown>): void;
   updateRowAsync(projectId: string, table: string, id: string, body: Record<string, unknown>): Promise<void>;
-  deleteRow(projectId: string, table: string, id: string): void;
   deleteRowAsync(projectId: string, table: string, id: string): Promise<void>;
-  ensureReadyAsync(projectId: string): Promise<{ status: 'running' | 'error'; error?: string }>;
-  syncWorkspaceToDiskAsync(projectId: string): Promise<string>;
-  syncSchemaAsync(projectId: string): Promise<{ ok: boolean; error?: string }>;
-  getLogsAsync(projectId: string): Promise<TerminalLogEntry[]>;
 }
 
 const sandboxDbs = new Map<string, DatabaseSync>();
@@ -847,10 +855,6 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
   }
 
   getLogs(projectId: string): TerminalLogEntry[] {
-    const logs = sandboxLogs.get(projectId);
-    if (!logs || logs.length === 0) {
-      this.ensureReady(projectId);
-    }
     return sandboxLogs.get(projectId) ?? [];
   }
 
@@ -977,16 +981,9 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
   }
 
   /**
-   * Synchronizes project files from DB into the isolated per-project workspace directory on disk
+   * Synchronizes project files from PostgreSQL into the isolated per-project workspace directory on disk
    * so real child processes (node, npm, npx) operate on the actual project files.
    */
-  syncWorkspaceToDisk(projectId: string): string {
-    const rows = db
-      .prepare('SELECT path, content FROM project_files WHERE project_id = ?')
-      .all(projectId) as Array<{ path: string; content: string }>;
-    return this.writeRowsToWorkspaceDisk(projectId, rows);
-  }
-
   async syncWorkspaceToDiskAsync(projectId: string): Promise<string> {
     const rows = await asyncDb.all<{ path: string; content: string }>(
       'SELECT path, content FROM project_files WHERE project_id = ?',
@@ -1137,13 +1134,6 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     }
   }
 
-  syncSchema(projectId: string): { ok: boolean; error?: string } {
-    const schemaRow = db
-      .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
-      .get(projectId, 'schema.sql') as { content: string } | undefined;
-    return this.applySchemaContent(projectId, schemaRow?.content);
-  }
-
   async syncSchemaAsync(projectId: string): Promise<{ ok: boolean; error?: string }> {
     const schemaRow = await asyncDb.get<{ content: string }>(
       'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
@@ -1151,52 +1141,6 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
       'schema.sql'
     );
     return this.applySchemaContent(projectId, schemaRow?.content);
-  }
-
-  ensureReady(projectId: string): { status: 'running' | 'error'; error?: string } {
-    if (!sandboxLogs.has(projectId)) {
-      this.appendLog(projectId, 'dev', 'info', 'Menyiapkan workspace proyek terisolasi...');
-    }
-    try {
-      this.syncWorkspaceToDisk(projectId);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      announcedReadyProjects.delete(projectId);
-      lastRuntimeErrors.set(projectId, `Workspace sync error: ${msg}`);
-      this.appendLog(projectId, 'dev', 'error', `Gagal sinkronisasi workspace: ${msg}`);
-      return { status: 'error', error: msg };
-    }
-
-    const schemaRes = this.syncSchema(projectId);
-    if (!schemaRes.ok) {
-      announcedReadyProjects.delete(projectId);
-      return { status: 'error', error: schemaRes.error };
-    }
-
-    const htmlRow = db
-      .prepare("SELECT content FROM project_files WHERE project_id = ? AND path IN ('index.html', 'client/index.html') ORDER BY path ASC LIMIT 1")
-      .get(projectId) as { content: string } | undefined;
-
-    if (!htmlRow) {
-      const err = 'File index.html tidak ditemukan pada proyek.';
-      announcedReadyProjects.delete(projectId);
-      lastRuntimeErrors.set(projectId, err);
-      this.appendLog(projectId, 'dev', 'error', err);
-      return { status: 'error', error: err };
-    }
-    if (lastRuntimeErrors.get(projectId) === 'File index.html tidak ditemukan pada proyek.') {
-      lastRuntimeErrors.set(projectId, null);
-    }
-
-    if (!announcedReadyProjects.has(projectId)) {
-      announcedReadyProjects.add(projectId);
-      this.appendLog(projectId, 'dev', 'success', `Server preview aktif pada /preview/${projectId}/`);
-    }
-    const existingErr = lastRuntimeErrors.get(projectId);
-    if (existingErr) {
-      return { status: 'error', error: existingErr };
-    }
-    return { status: 'running' };
   }
 
   async ensureReadyAsync(projectId: string): Promise<{ status: 'running' | 'error'; error?: string }> {
@@ -1303,39 +1247,6 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     } catch {
       // Ignore cleanup errors
     }
-  }
-
-  /**
-   * Synchronous helper for fast built-in commands; prefer runCommandAsync for all shell/process execution.
-   */
-  runCommand(projectId: string, cmd: string): { ok: boolean; output: string } {
-    const check = validateSandboxCommand(cmd);
-    if (!check.allowed) {
-      const reason = check.reason || 'Perintah ditolak.';
-      this.appendLog(projectId, 'build', 'error', `$ ${cmd} -> ${reason}`);
-      return { ok: false, output: reason };
-    }
-    const trimmed = cmd.trim();
-    if (trimmed === 'ls' || trimmed.startsWith('ls ')) {
-      const files = db
-        .prepare('SELECT path FROM project_files WHERE project_id = ? ORDER BY path')
-        .all(projectId) as Array<{ path: string }>;
-      const out = files.map((f) => f.path).join('\n') || '(kosong)';
-      this.appendLog(projectId, 'build', 'info', `$ ${trimmed}`);
-      this.appendLog(projectId, 'build', 'info', out);
-      return { ok: true, output: out };
-    }
-    if (trimmed === 'pwd') {
-      return { ok: true, output: '/workspace' };
-    }
-    if (trimmed.startsWith('sqlite') || trimmed.startsWith('db:sync')) {
-      const sync = this.syncSchema(projectId);
-      return { ok: sync.ok, output: sync.ok ? 'Skema SQLite berhasil disinkronkan.' : sync.error || 'Error SQLite' };
-    }
-    return {
-      ok: false,
-      output: 'Gunakan eksekusi asinkron (runCommandAsync) untuk menjalankan proses nyata.',
-    };
   }
 
   /**
@@ -1852,48 +1763,6 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     return entries;
   }
 
-  syncGeneratedFilesFromDisk(projectId: string, workspaceDirArg?: string): string[] {
-    const rawMaxFiles = Number(process.env.CARMEN_MAX_PROJECT_FILES || 500);
-    const maxFiles =
-      Number.isFinite(rawMaxFiles) && rawMaxFiles >= 20 && rawMaxFiles <= 5000 ? Math.floor(rawMaxFiles) : 500;
-    const candidates = this.collectGeneratedFilesFromDisk(workspaceDirArg, projectId);
-    const changed: string[] = [];
-
-    for (const item of candidates) {
-      const existing = db
-        .prepare('SELECT id, hash FROM project_files WHERE project_id = ? AND path = ?')
-        .get(projectId, item.relPath) as { id: string; hash: string } | undefined;
-
-      if (existing) {
-        if (existing.hash === item.nextHash) continue;
-        db.prepare(`UPDATE project_files SET content = ?, hash = ?, updated_at = datetime('now') WHERE id = ?`).run(
-          item.content,
-          item.nextHash,
-          existing.id
-        );
-        changed.push(item.relPath);
-      } else {
-        const countRow = db
-          .prepare('SELECT COUNT(*) as c FROM project_files WHERE project_id = ?')
-          .get(projectId) as { c: number };
-        if (countRow.c >= maxFiles) continue;
-        db.prepare(`INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)`).run(
-          crypto.randomUUID(),
-          projectId,
-          item.relPath,
-          item.content,
-          item.nextHash
-        );
-        changed.push(item.relPath);
-      }
-    }
-
-    if (changed.length > 0) {
-      db.prepare(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`).run(projectId);
-    }
-    return changed;
-  }
-
   async syncGeneratedFilesFromDiskAsync(projectId: string, workspaceDirArg?: string): Promise<string[]> {
     const rawMaxFiles = Number(process.env.CARMEN_MAX_PROJECT_FILES || 500);
     const maxFiles =
@@ -1973,14 +1842,6 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     });
   }
 
-  inspectDatabase(projectId: string): DatabaseTableInfo[] {
-    const sync = this.syncSchema(projectId);
-    if (!sync.ok) {
-      throw new Error(sync.error || 'Skema SQLite gagal disinkronkan.');
-    }
-    return this.readDatabaseInspection(projectId);
-  }
-
   async inspectDatabaseAsync(projectId: string): Promise<DatabaseTableInfo[]> {
     const sync = await this.syncSchemaAsync(projectId);
     if (!sync.ok) {
@@ -2023,25 +1884,11 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     return { id: info.lastInsertRowid };
   }
 
-  queryTable(projectId: string, table: string): Record<string, unknown>[] {
-    if (!isSafeIdentifier(table)) throw new Error('Nama tabel tidak valid.');
-    const sync = this.syncSchema(projectId);
-    if (!sync.ok) throw new Error(sync.error || 'Skema database tidak valid.');
-    return this.executeTableQuery(projectId, table);
-  }
-
   async queryTableAsync(projectId: string, table: string): Promise<Record<string, unknown>[]> {
     if (!isSafeIdentifier(table)) throw new Error('Nama tabel tidak valid.');
     const sync = await this.syncSchemaAsync(projectId);
     if (!sync.ok) throw new Error(sync.error || 'Skema database tidak valid.');
     return this.executeTableQuery(projectId, table);
-  }
-
-  insertRow(projectId: string, table: string, body: Record<string, unknown>): { id: number | bigint } {
-    if (!isSafeIdentifier(table)) throw new Error('Nama tabel tidak valid.');
-    const sync = this.syncSchema(projectId);
-    if (!sync.ok) throw new Error(sync.error || 'Skema database tidak valid.');
-    return this.executeTableInsert(projectId, table, body);
   }
 
   async insertRowAsync(projectId: string, table: string, body: Record<string, unknown>): Promise<{ id: number | bigint }> {
@@ -2062,26 +1909,11 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     sdb.prepare(`UPDATE "${table}" SET ${setSql} WHERE id = ?`).run(...values, id);
   }
 
-  updateRow(projectId: string, table: string, id: string, body: Record<string, unknown>): void {
-    if (!isSafeIdentifier(table)) throw new Error('Nama tabel tidak valid.');
-    const sync = this.syncSchema(projectId);
-    if (!sync.ok) throw new Error(sync.error || 'Skema database tidak valid.');
-    this.executeTableUpdate(projectId, table, id, body);
-  }
-
   async updateRowAsync(projectId: string, table: string, id: string, body: Record<string, unknown>): Promise<void> {
     if (!isSafeIdentifier(table)) throw new Error('Nama tabel tidak valid.');
     const sync = await this.syncSchemaAsync(projectId);
     if (!sync.ok) throw new Error(sync.error || 'Skema database tidak valid.');
     this.executeTableUpdate(projectId, table, id, body);
-  }
-
-  deleteRow(projectId: string, table: string, id: string): void {
-    if (!isSafeIdentifier(table)) throw new Error('Nama tabel tidak valid.');
-    const sync = this.syncSchema(projectId);
-    if (!sync.ok) throw new Error(sync.error || 'Skema database tidak valid.');
-    const sdb = getSandboxDb(projectId);
-    sdb.prepare(`DELETE FROM "${table}" WHERE id = ?`).run(id);
   }
 
   async deleteRowAsync(projectId: string, table: string, id: string): Promise<void> {
@@ -2396,17 +2228,6 @@ export async function ensureProjectDependenciesInstalled(
 
   inflightDependencyInstalls.set(projectId, promise);
   return promise;
-}
-
-export function triggerProjectDependenciesInstallIfNeeded(
-  projectId: string,
-  options?: {
-    runner?: (projectId: string, cmd: string) => Promise<CommandExecutionResult>;
-    checkBunAvailable?: () => boolean;
-  }
-): { started: boolean; state: DependencyInstallState; inspection: DependencyInstallInspection } {
-  const workspaceDir = projectRuntime.syncWorkspaceToDisk(projectId);
-  return triggerInstallFromWorkspaceDir(projectId, workspaceDir, options);
 }
 
 export async function triggerProjectDependenciesInstallIfNeededAsync(

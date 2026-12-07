@@ -5,10 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-p2-ast-test-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'p2-ast.db');
+import { setupPostgresTestEnv } from '../testing/postgresTestEnv';
 
-const { asyncDb, db, initDatabaseAsync } = await import('../db');
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-p2-ast-test-'));
+const pgEnv = await setupPostgresTestEnv('p2_ast');
+process.env.CARMEN_DATA_DIR = tempDir;
+
+const { asyncDb, closeDatabaseAsync, initDatabaseAsync } = await import('../db');
 const { parseFileAst } = await import('./astIndexer');
 const { detectMonorepoTopology } = await import('./monorepo');
 const { analyzeChangeImpact } = await import('./architectureMap');
@@ -21,12 +24,9 @@ const {
 } = await import('./codeMemory');
 const { buildOrchestratorContextAppendixAsync, executeTool } = await import('./orchestrator');
 
-test.after(() => {
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
+test.after(async () => {
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   try {
     fs.rmSync(tempDir, { recursive: true, force: true });
   } catch {

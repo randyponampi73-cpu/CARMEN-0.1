@@ -21,11 +21,14 @@ import {
   type RouteCandidate,
 } from './router';
 
+import { setupPostgresTestEnv, type PostgresTestEnv } from '../testing/postgresTestEnv';
+
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-router-test-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'test.db');
+process.env.CARMEN_DATA_DIR = tempDir;
 process.env.CARMEN_SANDBOX_ROOT = path.join(tempDir, 'sandboxes');
 process.env.CARMEN_MASTER_KEY = 'router-test-master-key-32-bytes-minimum!!';
 
+let pgEnv: PostgresTestEnv;
 let dbMod: typeof import('../db');
 let orchMod: typeof import('./orchestrator');
 
@@ -45,12 +48,15 @@ function makeConfig(
 
 describe('Autonomous Agent Planner, Router, Multi-Model Fallback & Session Race Safety', () => {
   before(async () => {
+    pgEnv = await setupPostgresTestEnv('router');
     dbMod = await import('../db');
-    dbMod.initDatabase();
+    await dbMod.initDatabaseAsync();
     orchMod = await import('./orchestrator');
   });
 
-  after(() => {
+  after(async () => {
+    await dbMod?.closeDatabaseAsync().catch(() => {});
+    await pgEnv?.drop().catch(() => {});
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -201,15 +207,31 @@ describe('Autonomous Agent Planner, Router, Multi-Model Fallback & Session Race 
   it('executes automatic mid-turn cross-model and cross-provider fallback inside runAgentTurn', async () => {
     const userId = `usr_${crypto.randomUUID().slice(0, 8)}`;
     const projectId = `prj_${crypto.randomUUID().slice(0, 8)}`;
-    dbMod.db
-      .prepare('INSERT INTO users (id, email, name, password_hash) VALUES (?, ?, ?, ?)')
-      .run(userId, `${userId}@example.com`, 'Fallback User', 'hash');
-    dbMod.db
-      .prepare('INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(projectId, userId, 'Fallback App', 'web', 'HTML + SQLite', '', '{}');
-    dbMod.db
-      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
-      .run(crypto.randomUUID(), projectId, 'index.html', '<!-- carmen:blank-starter --><html><body>Starter</body></html>', 'h0');
+    await dbMod.asyncDb.run(
+      'INSERT INTO users (id, email, name, password_hash) VALUES (?, ?, ?, ?)',
+      userId,
+      `${userId}@example.com`,
+      'Fallback User',
+      'hash'
+    );
+    await dbMod.asyncDb.run(
+      'INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      projectId,
+      userId,
+      'Fallback App',
+      'web',
+      'HTML + SQLite',
+      '',
+      '{}'
+    );
+    await dbMod.asyncDb.run(
+      'INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)',
+      crypto.randomUUID(),
+      projectId,
+      'index.html',
+      '<!-- carmen:blank-starter --><html><body>Starter</body></html>',
+      'h0'
+    );
 
     const calledRoutes: string[] = [];
     const emittedFallbacks: Array<Record<string, unknown>> = [];
@@ -288,24 +310,42 @@ describe('Autonomous Agent Planner, Router, Multi-Model Fallback & Session Race 
     assert.equal(msg.provider, 'openrouter');
     assert.equal(msg.model, 'claude-fallback');
 
-    const saved = dbMod.db
-      .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
-      .get(projectId, 'index.html') as { content: string };
-    assert.ok(saved.content.includes('Built via Fallback'));
+    const saved = await dbMod.asyncDb.get<{ content: string }>(
+      'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
+      projectId,
+      'index.html'
+    );
+    assert.ok(saved && saved.content.includes('Built via Fallback'));
   });
 
   it('prevents session race condition: Session A cleanup/stop NEVER deletes or aborts Session B', async () => {
     const userId = `usr_${crypto.randomUUID().slice(0, 8)}`;
     const projectId = `prj_${crypto.randomUUID().slice(0, 8)}`;
-    dbMod.db
-      .prepare('INSERT INTO users (id, email, name, password_hash) VALUES (?, ?, ?, ?)')
-      .run(userId, `${userId}@example.com`, 'Race User', 'hash');
-    dbMod.db
-      .prepare('INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(projectId, userId, 'Race App', 'web', 'HTML', '', '{}');
-    dbMod.db
-      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
-      .run(crypto.randomUUID(), projectId, 'index.html', '<html><body>Init</body></html>', 'h0');
+    await dbMod.asyncDb.run(
+      'INSERT INTO users (id, email, name, password_hash) VALUES (?, ?, ?, ?)',
+      userId,
+      `${userId}@example.com`,
+      'Race User',
+      'hash'
+    );
+    await dbMod.asyncDb.run(
+      'INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      projectId,
+      userId,
+      'Race App',
+      'web',
+      'HTML',
+      '',
+      '{}'
+    );
+    await dbMod.asyncDb.run(
+      'INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)',
+      crypto.randomUUID(),
+      projectId,
+      'index.html',
+      '<html><body>Init</body></html>',
+      'h0'
+    );
 
     let releaseA!: () => void;
     let releaseB!: () => void;

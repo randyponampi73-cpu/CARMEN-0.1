@@ -1,12 +1,11 @@
 services:
   postgres:
     image: postgres:16-alpine
-    profiles: ["postgres"]
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-carmen}
       POSTGRES_USER: ${POSTGRES_USER:-carmen}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./server/db/postgres-schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
@@ -18,7 +17,7 @@ services:
 
   pgbouncer:
     image: edoburu/pgbouncer:v1.23.1-p3
-    profiles: ["postgres"]
+    profiles: ["pgbouncer"]
     restart: unless-stopped
     depends_on:
       postgres:
@@ -27,7 +26,7 @@ services:
       DB_HOST: postgres
       DB_PORT: 5432
       DB_USER: ${POSTGRES_USER:-carmen}
-      DB_PASSWORD: ${POSTGRES_PASSWORD:-}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
       DB_NAME: ${POSTGRES_DB:-carmen}
       POOL_MODE: ${PGBOUNCER_POOL_MODE:-transaction}
       MAX_CLIENT_CONN: ${PGBOUNCER_MAX_CLIENT_CONN:-200}
@@ -62,6 +61,9 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     cap_drop:
       - ALL
     security_opt:
@@ -86,10 +88,13 @@ services:
       CARMEN_ENABLE_DEMO: ${CARMEN_ENABLE_DEMO:-0}
       CARMEN_DEMO_PASSWORD: ${CARMEN_DEMO_PASSWORD:-}
       CARMEN_EMBEDDED: ${CARMEN_EMBEDDED:-}
-      CARMEN_DB_PATH: /app/data/carmen.db
+      CARMEN_DATA_DIR: /app/data
       ARTIFACT_DIR: ${ARTIFACT_DIR:-}
       CARMEN_SANDBOX_ROOT: ${CARMEN_SANDBOX_ROOT:-}
       CARMEN_SANDBOX_DRIVER: ${CARMEN_SANDBOX_DRIVER:-auto}
+      CARMEN_RUNTIME_ADAPTER: ${CARMEN_RUNTIME_ADAPTER:-isolated-sandbox}
+      CARMEN_REMOTE_RUNTIME_URL: ${CARMEN_REMOTE_RUNTIME_URL:-}
+      CARMEN_REMOTE_RUNTIME_TOKEN: ${CARMEN_REMOTE_RUNTIME_TOKEN:-}
       CARMEN_SANDBOX_IMAGE: ${CARMEN_SANDBOX_IMAGE:-}
       CARMEN_SANDBOX_PULL_TIMEOUT_MS: ${CARMEN_SANDBOX_PULL_TIMEOUT_MS:-}
       CARMEN_SANDBOX_OFFLINE_ONLY: ${CARMEN_SANDBOX_OFFLINE_ONLY:-}
@@ -97,10 +102,11 @@ services:
       CARMEN_NPM_REGISTRY_ALLOWLIST: ${CARMEN_NPM_REGISTRY_ALLOWLIST:-}
       CARMEN_BROWSER_NO_SANDBOX: ${CARMEN_BROWSER_NO_SANDBOX:-}
       CARMEN_BROWSER_REQUIRE_SANDBOX: ${CARMEN_BROWSER_REQUIRE_SANDBOX:-}
-      CARMEN_DB_DRIVER: ${CARMEN_DB_DRIVER:-sqlite}
-      DATABASE_URL: ${DATABASE_URL:-}
+      CARMEN_DB_DRIVER: postgres
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-carmen}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-carmen}}
       DIRECT_URL: ${DIRECT_URL:-}
-      PGSSLMODE: ${PGSSLMODE:-}
+      PGSSLMODE: ${PGSSLMODE:-disable}
+      PGSSL_ALLOW_INSECURE_IN_PROD: ${PGSSL_ALLOW_INSECURE_IN_PROD:-1}
       PGSSLROOTCERT: ${PGSSLROOTCERT:-}
       PGSSLROOTCERT_PEM: ${PGSSLROOTCERT_PEM:-}
       PG_POOL_MAX: ${PG_POOL_MAX:-20}

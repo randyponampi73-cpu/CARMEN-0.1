@@ -8,17 +8,20 @@ import { CoarenaAdapter } from './providers/coarena';
 import { OpenAICompatibleAdapter } from './providers/openaiCompatible';
 import type { ChatStreamRequest, ProviderAdapter, ProviderAdapterConfig, StreamEvent } from './providers/types';
 
+import { setupPostgresTestEnv } from './testing/postgresTestEnv';
+
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-reliability-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'reliability.db');
+const pgEnv = await setupPostgresTestEnv('reliability');
+process.env.CARMEN_DATA_DIR = tempDir;
 process.env.CARMEN_MASTER_KEY = 'carmen-reliability-master-key-32b';
 
-const { db, initDatabase } = await import('./db');
+const { asyncDb, closeDatabaseAsync, initDatabaseAsync } = await import('./db');
 const { runAgentTurn } = await import('./agent/orchestrator');
 const { projectRuntime } = await import('./runtime/sandbox');
 const { processRegistry } = await import('./runtime/isolation');
 const { exportProjectZip } = await import('./export/zipExporter');
 
-initDatabase();
+await initDatabaseAsync();
 
 function makeSseResponse(lines: string[], status = 200, headers: Record<string, string> = {}): Response {
   const payload = lines.join('\n') + '\n';
@@ -51,20 +54,27 @@ const openaiConfig: ProviderAdapterConfig = {
   tierDeclared: 'paid',
 };
 
-test('Reliability: Concurrent AI agent sessions across 4 projects run without cross-project state bleed or SQLite lock errors', async () => {
+test('Reliability: Concurrent AI agent sessions across 4 projects run without cross-project state bleed or DB lock errors', async () => {
   const userId = 'usr_rel_concurrent';
   const now = new Date().toISOString();
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO users (id, email, password_hash, name, locale, theme, created_at)
-     VALUES (?, 'rel@example.com', 'hash', 'Reliability User', 'id', 'dark', ?)`
-  ).run(userId, now);
+     VALUES (?, 'rel@example.com', 'hash', 'Reliability User', 'id', 'dark', ?)`,
+    userId,
+    now
+  );
 
   const projectIds = ['prj_c1', 'prj_c2', 'prj_c3', 'prj_c4'];
   for (const pid of projectIds) {
-    db.prepare(
+    await asyncDb.run(
       `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json, created_at, updated_at)
-       VALUES (?, ?, ?, 'web', 'HTML', '', '{}', ?, ?)`
-    ).run(pid, userId, `Project ${pid}`, now, now);
+       VALUES (?, ?, ?, 'web', 'HTML', '', '{}', ?, ?)`,
+      pid,
+      userId,
+      `Project ${pid}`,
+      now,
+      now
+    );
   }
 
   const results = await Promise.all(
@@ -112,9 +122,12 @@ test('Reliability: Concurrent AI agent sessions across 4 projects run without cr
 
   assert.equal(results.length, 4);
   for (const pid of projectIds) {
-    const row = db
-      .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
-      .get(pid, 'index.html') as { content: string };
+    const row = await asyncDb.get<{ content: string }>(
+      'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
+      pid,
+      'index.html'
+    );
+    assert.ok(row);
     assert.match(row.content, new RegExp(`Marker-${pid}`), `Project ${pid} must only contain its own generated file`);
   }
 });
@@ -221,12 +234,26 @@ test('Reliability: Concurrent provider requests, transient 503/429 outage recove
 test('Reliability: Long-running terminal process cancellation, snapshot recovery, and clean ZIP export integrity', async () => {
   const pid = 'prj_c1';
   const now = new Date().toISOString();
-  db.prepare(
-    `INSERT OR REPLACE INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, ?, ?, 'h_sleep', ?)`
-  ).run('f_sleep', pid, 'sleep.mjs', 'setInterval(() => {}, 1000);\n', now);
-  db.prepare(
-    `INSERT OR REPLACE INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, ?, ?, 'h_env', ?)`
-  ).run('f_env', pid, '.env', 'SECRET_KEY=sk-proj-1234567890abcdef1234567890abcdef\n', now);
+  await asyncDb.run(
+    `INSERT INTO project_files (id, project_id, path, content, hash, updated_at)
+     VALUES (?, ?, ?, ?, 'h_sleep', ?)
+     ON CONFLICT(project_id, path) DO UPDATE SET content = excluded.content, hash = excluded.hash, updated_at = excluded.updated_at`,
+    'f_sleep',
+    pid,
+    'sleep.mjs',
+    'setInterval(() => {}, 1000);\n',
+    now
+  );
+  await asyncDb.run(
+    `INSERT INTO project_files (id, project_id, path, content, hash, updated_at)
+     VALUES (?, ?, ?, ?, 'h_env', ?)
+     ON CONFLICT(project_id, path) DO UPDATE SET content = excluded.content, hash = excluded.hash, updated_at = excluded.updated_at`,
+    'f_env',
+    pid,
+    '.env',
+    'SECRET_KEY=sk-proj-1234567890abcdef1234567890abcdef\n',
+    now
+  );
 
   const ac = new AbortController();
   setTimeout(() => ac.abort(), 250);
@@ -242,13 +269,10 @@ test('Reliability: Long-running terminal process cancellation, snapshot recovery
   assert.equal(zip.file('.env'), null, 'ZIP must NEVER include .env secrets');
 });
 
-test.after(() => {
+test.after(async () => {
   processRegistry.terminateAll();
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   try {
     fs.rmSync(tempDir, { recursive: true, force: true });
   } catch {

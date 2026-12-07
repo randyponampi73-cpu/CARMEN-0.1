@@ -6,20 +6,23 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AdapterMessage, ProviderAdapter, ProviderAdapterConfig, StreamEvent } from '../providers/types';
 
-// Must set CARMEN_DB_PATH BEFORE dynamically importing db/orchestrator
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-orch-test-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'test.sqlite');
+import { setupPostgresTestEnv } from '../testing/postgresTestEnv';
 
-const { db, initDatabase } = await import('../db');
-initDatabase();
+// Provision isolated PostgreSQL test DB BEFORE dynamically importing db/orchestrator
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-orch-test-'));
+const pgEnv = await setupPostgresTestEnv('orch');
+process.env.CARMEN_DATA_DIR = tempDir;
+
+const { asyncDb, closeDatabaseAsync, initDatabaseAsync } = await import('../db');
+await initDatabaseAsync();
 
 const {
   compactLoopMessages,
-  createVersionSnapshot,
+  createVersionSnapshotAsync,
   DEFAULT_MAX_AGENT_STEPS,
   executeTool,
   formatFileSlice,
-  getRecentHistoryForPrompt,
+  getRecentHistoryForPromptAsync,
   hydrateVersionSnapshotAsync,
   MAX_AUTO_FIX_CYCLES,
   MAX_PROJECT_FILE_BYTES,
@@ -34,9 +37,9 @@ const {
   truncateSafeForPrompt,
 } = await import('./orchestrator');
 const {
-  getProjectHandoff,
-  getProjectMemory,
-  setProjectMemory,
+  getProjectHandoffAsync,
+  getProjectMemoryAsync,
+  setProjectMemoryAsync,
   formatProjectMemoryForPrompt,
   MAX_PROJECT_MEMORY_CHARS,
 } = await import('./projectMemory');
@@ -51,47 +54,66 @@ const mockAdapterConfig: ProviderAdapterConfig = {
   tierDeclared: 'free',
 };
 
-function seedTestProject(label: string) {
+async function seedTestProject(label: string) {
   const userId = `u_${crypto.randomBytes(6).toString('hex')}`;
   const projectId = `p_${crypto.randomBytes(6).toString('hex')}`;
   const now = new Date().toISOString();
 
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO users (id, email, name, password_hash, locale, theme, created_at)
-     VALUES (?, ?, 'Tester', 'hash', 'id', 'dark', ?)`
-  ).run(userId, `${userId}@example.com`, now);
+     VALUES (?, ?, 'Tester', 'hash', 'id', 'dark', ?)`,
+    userId,
+    `${userId}@example.com`,
+    now
+  );
 
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json, created_at, updated_at)
-     VALUES (?, ?, ?, 'web', 'HTML/CSS/JS', '', '{}', ?, ?)`
-  ).run(projectId, userId, label, now, now);
+     VALUES (?, ?, ?, 'web', 'HTML/CSS/JS', '', '{}', ?, ?)`,
+    projectId,
+    userId,
+    label,
+    now,
+    now
+  );
 
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO project_files (id, project_id, path, content, hash, updated_at)
-     VALUES (?, ?, 'index.html', '<!-- carmen:blank-starter --><html><body><h1>Hello SearchTarget</h1></body></html>', 'starter_hash', ?)`
-  ).run(crypto.randomUUID(), projectId, now);
+     VALUES (?, ?, 'index.html', '<!-- carmen:blank-starter --><html><body><h1>Hello SearchTarget</h1></body></html>', 'starter_hash', ?)`,
+    crypto.randomUUID(),
+    projectId,
+    now
+  );
 
   return { userId, projectId };
 }
 
-test('getRecentHistoryForPrompt returns the 16 LATEST messages in chronological order without duplicating current user prompt', () => {
-  const { projectId } = seedTestProject('History > 16 Test');
+test('getRecentHistoryForPromptAsync returns the 16 LATEST messages in chronological order without duplicating current user prompt', async () => {
+  const { projectId } = await seedTestProject('History > 16 Test');
 
   for (let i = 1; i <= 20; i++) {
     const ts = new Date(Date.UTC(2026, 0, 1, 0, i, 0)).toISOString();
-    db.prepare(
+    await asyncDb.run(
       `INSERT INTO messages (id, project_id, role, content, mode, tool_events_json, created_at)
-       VALUES (?, ?, ?, ?, 'build', '[]', ?)`
-    ).run(`msg_${i}`, projectId, i % 2 === 1 ? 'user' : 'assistant', `Pesan nomor ${i}`, ts);
+       VALUES (?, ?, ?, ?, 'build', '[]', ?)`,
+      `msg_${i}`,
+      projectId,
+      i % 2 === 1 ? 'user' : 'assistant',
+      `Pesan nomor ${i}`,
+      ts
+    );
   }
 
   const currentId = 'msg_21';
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO messages (id, project_id, role, content, mode, tool_events_json, created_at)
-     VALUES (?, ?, 'user', 'Pesan terbaru 21', 'build', '[]', ?)`
-  ).run(currentId, projectId, new Date(Date.UTC(2026, 0, 1, 0, 21, 0)).toISOString());
+     VALUES (?, ?, 'user', 'Pesan terbaru 21', 'build', '[]', ?)`,
+    currentId,
+    projectId,
+    new Date(Date.UTC(2026, 0, 1, 0, 21, 0)).toISOString()
+  );
 
-  const history = getRecentHistoryForPrompt(projectId, currentId, 16);
+  const history = await getRecentHistoryForPromptAsync(projectId, currentId, 16);
   assert.equal(history.length, 16);
   assert.equal(history[0].content, 'Pesan nomor 5');
   assert.equal(history[15].content, 'Pesan nomor 20');
@@ -99,7 +121,7 @@ test('getRecentHistoryForPrompt returns the 16 LATEST messages in chronological 
 });
 
 test('Agent tools support search_files, create_directory, real node command, path traversal rejection, and size limits', async () => {
-  const { projectId } = seedTestProject('Tools Suite Test');
+  const { projectId } = await seedTestProject('Tools Suite Test');
 
   const searchRes = await executeTool(projectId, 'search_files', { query: 'SearchTarget' }, []);
   assert.equal(searchRes.ok, true);
@@ -127,7 +149,7 @@ test('Agent tools support search_files, create_directory, real node command, pat
 });
 
 test('runAgentTurn breaks out of repeated identical failing tool call loops automatically', async () => {
-  const { projectId } = seedTestProject('Loop Breaker Test');
+  const { projectId } = await seedTestProject('Loop Breaker Test');
   let callNum = 0;
 
   const loopingAdapter: ProviderAdapter = {
@@ -172,19 +194,20 @@ test('runAgentTurn breaks out of repeated identical failing tool call loops auto
   assert.match(msg.content, /Loop dihentikan otomatis/i);
 });
 
-test('createVersionSnapshot enforces version retention cap per project', () => {
-  const { projectId } = seedTestProject('Version Retention Test');
+test('createVersionSnapshotAsync enforces version retention cap per project', async () => {
+  const { projectId } = await seedTestProject('Version Retention Test');
   for (let i = 0; i < MAX_PROJECT_VERSIONS + 5; i++) {
-    createVersionSnapshot(projectId, null, `Snap ${i}`);
+    await createVersionSnapshotAsync(projectId, null, `Snap ${i}`);
   }
-  const row = db
-    .prepare('SELECT COUNT(*) as c FROM project_versions WHERE project_id = ?')
-    .get(projectId) as { c: number };
-  assert.equal(row.c, MAX_PROJECT_VERSIONS);
+  const row = await asyncDb.get<{ c: number | string }>(
+    'SELECT COUNT(*) as c FROM project_versions WHERE project_id = ?',
+    projectId
+  );
+  assert.equal(Number(row?.c ?? 0), MAX_PROJECT_VERSIONS);
 });
 
 test('runAgentTurn retries once when AI writes no file with empty text, then emits warning instead of Selesai', async () => {
-  const { projectId } = seedTestProject('No Write Retry Test');
+  const { projectId } = await seedTestProject('No Write Retry Test');
   const seenCalls: AdapterMessage[][] = [];
 
   const mockAdapter: ProviderAdapter = {
@@ -231,11 +254,11 @@ test('runAgentTurn retries once when AI writes no file with empty text, then emi
   const retryCallMessages = seenCalls[2];
   assert.equal(retryCallMessages[retryCallMessages.length - 1].content, NO_WRITE_RETRY_PROMPT);
 
-  const lastAssistant = db
-    .prepare(
-      `SELECT content FROM messages WHERE project_id = ? AND role = 'assistant' ORDER BY created_at DESC LIMIT 1`
-    )
-    .get(projectId) as { content: string };
+  const lastAssistant = await asyncDb.get<{ content: string }>(
+    `SELECT content FROM messages WHERE project_id = ? AND role = 'assistant' ORDER BY created_at DESC, id DESC LIMIT 1`,
+    projectId
+  );
+  assert.ok(lastAssistant);
 
   assert.equal(lastAssistant.content, NO_CHANGE_WARNING_TEXT);
   assert.notEqual(lastAssistant.content, 'Selesai.');
@@ -246,7 +269,7 @@ test('runAgentTurn retries once when AI writes no file with empty text, then emi
 });
 
 test('runAgentTurn aborts cleanly on per-request timeout without hanging', async () => {
-  const { projectId } = seedTestProject('Timeout Test');
+  const { projectId } = await seedTestProject('Timeout Test');
 
   const stalledAdapter: ProviderAdapter = {
     id: 'gemini',
@@ -294,13 +317,15 @@ test('runAgentTurn aborts cleanly on per-request timeout without hanging', async
 test('E2E agent workflow: inspect -> multi-file frontend+SQLite edit -> detect error -> repair -> validate -> snapshot/restore -> ZIP export', async () => {
   const { exportProjectZip } = await import('../export/zipExporter');
   const JSZip = (await import('jszip')).default;
-  const { projectId } = seedTestProject('E2E Fullstack Workflow');
+  const { projectId } = await seedTestProject('E2E Fullstack Workflow');
 
   // Seed an existing unrelated file to verify the agent does not overwrite unrelated files
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO project_files (id, project_id, path, content, hash, updated_at)
-     VALUES (?, ?, 'NOTES.md', 'Do not delete this unrelated note.', 'notes_hash', datetime('now'))`
-  ).run(crypto.randomUUID(), projectId);
+     VALUES (?, ?, 'NOTES.md', 'Do not delete this unrelated note.', 'notes_hash', datetime('now'))`,
+    crypto.randomUUID(),
+    projectId
+  );
 
   let step = 0;
   const workflowAdapter: ProviderAdapter = {
@@ -411,9 +436,11 @@ test('E2E agent workflow: inspect -> multi-file frontend+SQLite edit -> detect e
   assert.ok(savedMsg.versionId, 'Automatic version snapshot must be created');
 
   // Unrelated file NOTES.md was preserved untouched
-  const notesRow = db
-    .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
-    .get(projectId, 'NOTES.md') as { content: string } | undefined;
+  const notesRow = await asyncDb.get<{ content: string }>(
+    'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
+    projectId,
+    'NOTES.md'
+  );
   assert.equal(notesRow?.content, 'Do not delete this unrelated note.');
 
   // First validate_project detected the broken package.json, second validate_project passed
@@ -424,21 +451,25 @@ test('E2E agent workflow: inspect -> multi-file frontend+SQLite edit -> detect e
   assert.equal(validateEvents[1].status, 'success');
 
   // Mutate index.html then restore version snapshot and verify exact content restoration
-  db.prepare(`UPDATE project_files SET content = 'CORRUPTED' WHERE project_id = ? AND path = 'index.html'`).run(projectId);
-  const verRow = db
-    .prepare('SELECT snapshot_json FROM project_versions WHERE id = ?')
-    .get(savedMsg.versionId) as { snapshot_json: string };
+  await asyncDb.run(`UPDATE project_files SET content = 'CORRUPTED' WHERE project_id = ? AND path = 'index.html'`, projectId);
+  const verRow = await asyncDb.get<{ snapshot_json: unknown }>(
+    'SELECT snapshot_json FROM project_versions WHERE id = ?',
+    savedMsg.versionId
+  );
+  assert.ok(verRow);
   const snapshot = await hydrateVersionSnapshotAsync(projectId, verRow.snapshot_json);
   assert.ok(snapshot, 'Hydrated snapshot must resolve all version blobs');
   assert.match(snapshot['index.html'], /Task Tracker/);
 
   // Restore snapshot back to project_files
   for (const [p, c] of Object.entries(snapshot)) {
-    db.prepare(`UPDATE project_files SET content = ? WHERE project_id = ? AND path = ?`).run(c, projectId, p);
+    await asyncDb.run(`UPDATE project_files SET content = ? WHERE project_id = ? AND path = ?`, c, projectId, p);
   }
-  const restored = db
-    .prepare(`SELECT content FROM project_files WHERE project_id = ? AND path = 'index.html'`)
-    .get(projectId) as { content: string };
+  const restored = await asyncDb.get<{ content: string }>(
+    `SELECT content FROM project_files WHERE project_id = ? AND path = 'index.html'`,
+    projectId
+  );
+  assert.ok(restored);
   assert.match(restored.content, /Task Tracker/);
 
   // Export clean ZIP and verify files included
@@ -468,7 +499,7 @@ test('formatFileSlice returns small files intact, notifies truncation on large f
   const outOfRange = formatFileSlice(lines, 999, 1005);
   assert.match(outOfRange, /melebihi jumlah baris file/);
 
-  const { projectId } = seedTestProject('ReadFile Range Test');
+  const { projectId } = await seedTestProject('ReadFile Range Test');
   await executeTool(projectId, 'write_file', { path: 'big.txt', content: lines }, []);
   const res = await executeTool(projectId, 'read_file', { path: 'big.txt', start_line: 25, end_line: 26 }, []);
   assert.equal(res.ok, true);
@@ -477,12 +508,9 @@ test('formatFileSlice returns small files intact, notifies truncation on large f
   assert.match(res.result, /row-26:/);
 });
 
-test.after(() => {
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
+test.after(async () => {
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   try {
     fs.rmSync(tempDir, { recursive: true, force: true });
   } catch {
@@ -535,7 +563,7 @@ test('runAgentTurn tells the user when the per-turn step budget runs out mid-wor
 
   // Model keeps calling tools until the budget (5) is exhausted -> explicit notice
   {
-    const { projectId } = seedTestProject('Step Limit Test');
+    const { projectId } = await seedTestProject('Step Limit Test');
     const { adapter, calls } = makeAdapter(null);
     const events: Array<{ event: string; data: unknown }> = [];
     const msg = await runAgentTurn({
@@ -558,7 +586,7 @@ test('runAgentTurn tells the user when the per-turn step budget runs out mid-wor
 
   // Model finishes on its own after 2 tool steps -> no notice
   {
-    const { projectId } = seedTestProject('Step Limit Finished Test');
+    const { projectId } = await seedTestProject('Step Limit Finished Test');
     const { adapter } = makeAdapter(2);
     const msg = await runAgentTurn({
       projectId,
@@ -575,49 +603,52 @@ test('runAgentTurn tells the user when the per-turn step budget runs out mid-wor
 });
 
 test('project memory: set, replace, clear, size limit, secret scrubbing, and cascade delete', async () => {
-  const { projectId } = seedTestProject('Memory Basics');
-  assert.equal(getProjectMemory(projectId), '');
+  const { projectId } = await seedTestProject('Memory Basics');
+  assert.equal(await getProjectMemoryAsync(projectId), '');
 
-  assert.equal(setProjectMemory(projectId, '## Arsitektur\n- API di server.ts').ok, true);
-  assert.equal(getProjectMemory(projectId), '## Arsitektur\n- API di server.ts');
+  assert.equal((await setProjectMemoryAsync(projectId, '## Arsitektur\n- API di server.ts')).ok, true);
+  assert.equal(await getProjectMemoryAsync(projectId), '## Arsitektur\n- API di server.ts');
 
   // Full replacement, not append
-  assert.equal(setProjectMemory(projectId, 'catatan baru').ok, true);
-  assert.equal(getProjectMemory(projectId), 'catatan baru');
+  assert.equal((await setProjectMemoryAsync(projectId, 'catatan baru')).ok, true);
+  assert.equal(await getProjectMemoryAsync(projectId), 'catatan baru');
 
   // Too long -> rejected, previous notes untouched
-  const tooLong = setProjectMemory(projectId, 'x'.repeat(MAX_PROJECT_MEMORY_CHARS + 1));
+  const tooLong = await setProjectMemoryAsync(projectId, 'x'.repeat(MAX_PROJECT_MEMORY_CHARS + 1));
   assert.equal(tooLong.ok, false);
   assert.match(tooLong.result, /Catatan terlalu panjang/);
-  assert.equal(getProjectMemory(projectId), 'catatan baru');
-  assert.equal(setProjectMemory(projectId, 'y'.repeat(MAX_PROJECT_MEMORY_CHARS)).ok, true);
+  assert.equal(await getProjectMemoryAsync(projectId), 'catatan baru');
+  assert.equal((await setProjectMemoryAsync(projectId, 'y'.repeat(MAX_PROJECT_MEMORY_CHARS))).ok, true);
 
   // Active secrets are scrubbed before storing
   const secret = 'sk-live-ABCDEF1234567890-secret';
-  assert.equal(setProjectMemory(projectId, `kunci: ${secret} dipakai`, [secret]).ok, true);
-  assert.ok(!getProjectMemory(projectId).includes(secret));
+  assert.equal((await setProjectMemoryAsync(projectId, `kunci: ${secret} dipakai`, [secret])).ok, true);
+  assert.ok(!(await getProjectMemoryAsync(projectId)).includes(secret));
 
   // Empty content clears
-  assert.equal(setProjectMemory(projectId, '   ').ok, true);
-  assert.equal(getProjectMemory(projectId), '');
+  assert.equal((await setProjectMemoryAsync(projectId, '   ')).ok, true);
+  assert.equal(await getProjectMemoryAsync(projectId), '');
 
   // Deleting the project removes its notes (ON DELETE CASCADE)
-  setProjectMemory(projectId, 'akan terhapus');
-  db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
-  const left = db.prepare('SELECT COUNT(*) as c FROM project_memory WHERE project_id = ?').get(projectId) as { c: number };
-  assert.equal(left.c, 0);
+  await setProjectMemoryAsync(projectId, 'akan terhapus');
+  await asyncDb.run('DELETE FROM projects WHERE id = ?', projectId);
+  const left = await asyncDb.get<{ c: number | string }>(
+    'SELECT COUNT(*) as c FROM project_memory WHERE project_id = ?',
+    projectId
+  );
+  assert.equal(Number(left?.c ?? 0), 0);
 });
 
 test('executeTool update_project_memory stores notes without mutating project files; unknown/invalid input is safe', async () => {
-  const { projectId } = seedTestProject('Memory Tool');
+  const { projectId } = await seedTestProject('Memory Tool');
   const ok = await executeTool(projectId, 'update_project_memory', { content: 'Tugas: 1) skema [x] 2) API [ ]' }, []);
   assert.equal(ok.ok, true);
   assert.equal(ok.mutated, false);
-  assert.equal(getProjectMemory(projectId), 'Tugas: 1) skema [x] 2) API [ ]');
+  assert.equal(await getProjectMemoryAsync(projectId), 'Tugas: 1) skema [x] 2) API [ ]');
 
   const tooLong = await executeTool(projectId, 'update_project_memory', { content: 'z'.repeat(MAX_PROJECT_MEMORY_CHARS + 50) }, []);
   assert.equal(tooLong.ok, false);
-  assert.equal(getProjectMemory(projectId), 'Tugas: 1) skema [x] 2) API [ ]');
+  assert.equal(await getProjectMemoryAsync(projectId), 'Tugas: 1) skema [x] 2) API [ ]');
 });
 
 test('buildAgentSystemPrompt includes project notes as delimited DATA only when present', () => {
@@ -644,8 +675,8 @@ test('buildAgentSystemPrompt includes project notes as delimited DATA only when 
 });
 
 test('runAgentTurn injects stored project notes into the system prompt of the next turn', async () => {
-  const { projectId } = seedTestProject('Memory Injection');
-  setProjectMemory(projectId, 'Keputusan arsitektur: gunakan SQLite dan Express.');
+  const { projectId } = await seedTestProject('Memory Injection');
+  await setProjectMemoryAsync(projectId, 'Keputusan arsitektur: gunakan SQLite dan Express.');
   const seenPrompts: string[] = [];
   const spyAdapter: ProviderAdapter = {
     id: 'gemini',
@@ -680,7 +711,7 @@ test('runAgentTurn injects stored project notes into the system prompt of the ne
 });
 
 test('Group A1 & A2: deterministic handoff saves on step-limit/error/abort and continuation planner inherits objective', async () => {
-  const { projectId } = seedTestProject('Handoff & Continuation Test');
+  const { projectId } = await seedTestProject('Handoff & Continuation Test');
 
   // Simulate Provider A (OpenRouter) hitting step-limit mid-work without calling update_project_memory
   let stepA = 0;
@@ -716,7 +747,7 @@ test('Group A1 & A2: deterministic handoff saves on step-limit/error/abort and c
     emit() {},
   });
 
-  const handoff = getProjectHandoff(projectId);
+  const handoff = await getProjectHandoffAsync(projectId);
   assert.match(handoff, /Status giliran terakhir: batas langkah tercapai \(belum selesai\) \(openrouter\/llama-free\)/);
   assert.match(handoff, /Tujuan: Bangun aplikasi kasir multi-modul dengan laporan harian/);
   assert.match(handoff, /mod_1\.js/);
@@ -773,36 +804,41 @@ test('Group A1 & A2: deterministic handoff saves on step-limit/error/abort and c
   assert.match(seenSystemPromptB, /Rencana Eksekusi Terstruktur/);
 });
 
-test('Group A3: getRecentHistoryForPrompt filters failure noise, summarizes tools, and closes truncated code fences', () => {
-  const { projectId } = seedTestProject('History Cleanup Test');
+test('Group A3: getRecentHistoryForPromptAsync filters failure noise, summarizes tools, and closes truncated code fences', async () => {
+  const { projectId } = await seedTestProject('History Cleanup Test');
 
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO messages (id, project_id, role, content, mode, tool_events_json, created_at)
-     VALUES (?, ?, 'user', 'Buat file utilitas', 'build', '[]', '2026-01-01T00:01:00.000Z')`
-  ).run('h_u1', projectId);
+     VALUES (?, ?, 'user', 'Buat file utilitas', 'build', '[]', '2026-01-01T00:01:00.000Z')`,
+    'h_u1',
+    projectId
+  );
 
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO messages (id, project_id, role, content, mode, tool_events_json, created_at)
-     VALUES (?, ?, 'assistant', 'Utilitas dibuat.', 'build', ?, '2026-01-01T00:02:00.000Z')`
-  ).run(
+     VALUES (?, ?, 'assistant', 'Utilitas dibuat.', 'build', ?, '2026-01-01T00:02:00.000Z')`,
     'h_a1',
     projectId,
-    JSON.stringify([{ id: 't1', tool: 'write_file', target: 'utils.js', status: 'success' }]),
-    
+    JSON.stringify([{ id: 't1', tool: 'write_file', target: 'utils.js', status: 'success' }])
   );
 
   // Noise message with no successful tool call must be excluded
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO messages (id, project_id, role, content, mode, tool_events_json, created_at)
-     VALUES (?, ?, 'assistant', ?, 'build', '[]', '2026-01-01T00:03:00.000Z')`
-  ).run('h_noise', projectId, NO_CHANGE_WARNING_TEXT);
+     VALUES (?, ?, 'assistant', ?, 'build', '[]', '2026-01-01T00:03:00.000Z')`,
+    'h_noise',
+    projectId,
+    NO_CHANGE_WARNING_TEXT
+  );
 
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO messages (id, project_id, role, content, mode, tool_events_json, created_at)
-     VALUES (?, ?, 'assistant', 'Key ditolak oleh provider (HTTP 401).', 'build', '[]', '2026-01-01T00:04:00.000Z')`
-  ).run('h_noise_401', projectId);
+     VALUES (?, ?, 'assistant', 'Key ditolak oleh provider (HTTP 401).', 'build', '[]', '2026-01-01T00:04:00.000Z')`,
+    'h_noise_401',
+    projectId
+  );
 
-  const history = getRecentHistoryForPrompt(projectId, 'current_msg', 16);
+  const history = await getRecentHistoryForPromptAsync(projectId, 'current_msg', 16);
   assert.equal(history.length, 2);
   assert.match(history[1].content, /\[Aksi sebelumnya: write_file\(utils\.js\):success\]/);
 
@@ -813,7 +849,7 @@ test('Group A3: getRecentHistoryForPrompt filters failure noise, summarizes tool
 });
 
 test('Group A4 & A8: structured fallback suppresses <carmen_action> from SSE/DB and runs multi-step loop', async () => {
-  const { projectId } = seedTestProject('Structured Multi-Step Test');
+  const { projectId } = await seedTestProject('Structured Multi-Step Test');
   await executeTool(projectId, 'write_file', { path: 'config.json', content: '{"version": 1}' }, []);
 
   let callCount = 0;
@@ -873,9 +909,12 @@ test('Group A4 & A8: structured fallback suppresses <carmen_action> from SSE/DB 
   assert.doesNotMatch(saved.content, /<carmen_action/);
   assert.match(saved.content, /Semua pembaruan selesai diterapkan/);
 
-  const updatedIndex = db
-    .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
-    .get(projectId, 'index.html') as { content: string };
+  const updatedIndex = await asyncDb.get<{ content: string }>(
+    'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
+    projectId,
+    'index.html'
+  );
+  assert.ok(updatedIndex);
   assert.match(updatedIndex.content, /Versi 2/);
 });
 
@@ -930,7 +969,7 @@ test('Group A5: normalizeMessagesForRoute converts foreign tool history cleanly 
 });
 
 test('Group A6 & A7: mid-step failover rolls back partial failed text and next step sees fresh filePaths', async () => {
-  const { projectId } = seedTestProject('Failover Rollback & Fresh Snapshot');
+  const { projectId } = await seedTestProject('Failover Rollback & Fresh Snapshot');
   let primaryCalls = 0;
   let seenSecondStepPrompt = '';
 
@@ -999,7 +1038,7 @@ test('Group A6 & A7: mid-step failover rolls back partial failed text and next s
 test('Group A9 & A12: CONTEXT_TOO_LONG compacts messages and retries same route; unknown tool-calling falls back to structured mode', async () => {
   // A9: CONTEXT_TOO_LONG retry on same route
   {
-    const { projectId } = seedTestProject('Context Compaction Retry Test');
+    const { projectId } = await seedTestProject('Context Compaction Retry Test');
     let attempt = 0;
     let compactedMsgLen = 0;
     const hugeOutput = 'Z'.repeat(50_000);
@@ -1048,7 +1087,7 @@ test('Group A9 & A12: CONTEXT_TOO_LONG compacts messages and retries same route;
 
   // A12: unknown tool-calling model rejects `tools` -> retries same route in structured mode
   {
-    const { projectId } = seedTestProject('Unknown Tool Fallback Test');
+    const { projectId } = await seedTestProject('Unknown Tool Fallback Test');
     const seenToolCounts: number[] = [];
     const unknownCapAdapter: ProviderAdapter = {
       id: 'custom',
@@ -1106,7 +1145,7 @@ test('Group A9 & A12: CONTEXT_TOO_LONG compacts messages and retries same route;
 });
 
 test('Group B (B1, B7, B8): truncation auto-continues & warns, corrupted version JSON fails safely in workspace_diff, and unchanged snapshots deduplicate', async () => {
-  const { createVersionSnapshotIfChanged, formatByteLimitLabel } = await import('./orchestrator');
+  const { createVersionSnapshotIfChangedAsync, formatByteLimitLabel } = await import('./orchestrator');
 
   // B4: formatByteLimitLabel formats dynamically
   assert.equal(formatByteLimitLabel(512 * 1024), '512 KB');
@@ -1114,7 +1153,7 @@ test('Group B (B1, B7, B8): truncation auto-continues & warns, corrupted version
 
   // B1: Truncated stream triggers automatic continuation, and still warns if final step hits token limit
   {
-    const { projectId } = seedTestProject('Truncation Continuation Test');
+    const { projectId } = await seedTestProject('Truncation Continuation Test');
     let step = 0;
     const truncAdapter: ProviderAdapter = {
       id: 'anthropic',
@@ -1163,28 +1202,30 @@ test('Group B (B1, B7, B8): truncation auto-continues & warns, corrupted version
     assert.match(msg.content, /Bagian 2 selesai/);
   }
 
-  // B7: workspace_diff handles corrupted snapshot_json gracefully without crashing
+  // B7: workspace_diff handles non-object snapshot_json gracefully without crashing
   {
-    const { projectId } = seedTestProject('Corrupt Snapshot Test');
-    db.prepare(
-      `INSERT INTO project_versions (id, project_id, message_id, label, snapshot_json) VALUES (?, ?, NULL, 'Corrupt', '{bad-json')`
-    ).run('ver_corrupt_1', projectId);
+    const { projectId } = await seedTestProject('Corrupt Snapshot Test');
+    await asyncDb.run(
+      `INSERT INTO project_versions (id, project_id, message_id, label, snapshot_json) VALUES (?, ?, NULL, 'Corrupt', '[]'::jsonb)`,
+      'ver_corrupt_1',
+      projectId
+    );
 
     const diffRes = await executeTool(projectId, 'workspace_diff', {}, []);
     assert.equal(diffRes.ok, true);
     assert.match(diffRes.result, /index\.html/);
   }
 
-  // B8: createVersionSnapshotIfChanged skips creating redundant duplicate rows
+  // B8: createVersionSnapshotIfChangedAsync skips creating redundant duplicate rows
   {
-    const { projectId } = seedTestProject('Deduplicate Snapshot Test');
-    const v1 = createVersionSnapshotIfChanged(projectId, null, 'Awal');
+    const { projectId } = await seedTestProject('Deduplicate Snapshot Test');
+    const v1 = await createVersionSnapshotIfChangedAsync(projectId, null, 'Awal');
     assert.ok(v1);
-    const vDup = createVersionSnapshotIfChanged(projectId, null, 'Sama');
+    const vDup = await createVersionSnapshotIfChangedAsync(projectId, null, 'Sama');
     assert.equal(vDup, null, 'Identical workspace state must not insert duplicate snapshot row');
 
     await executeTool(projectId, 'write_file', { path: 'app.js', content: 'console.log(1);' }, []);
-    const v2 = createVersionSnapshotIfChanged(projectId, null, 'Berubah');
+    const v2 = await createVersionSnapshotIfChangedAsync(projectId, null, 'Berubah');
     assert.ok(v2 && v2 !== v1);
   }
 });
@@ -1194,7 +1235,7 @@ test('Group C (C1, C2, C3, C5, C6): safe edit_file, secret redaction warnings, b
 
   // C1: edit_file literal replacement ($&, $1, $$), CRLF normalization, and ambiguity rejection
   {
-    const { projectId } = seedTestProject('C1 Edit File Test');
+    const { projectId } = await seedTestProject('C1 Edit File Test');
     await executeTool(projectId, 'write_file', { path: 'app.js', content: 'const price = "__TOKEN__";\n' }, []);
     const dollarRes = await executeTool(
       projectId,
@@ -1230,7 +1271,7 @@ test('Group C (C1, C2, C3, C5, C6): safe edit_file, secret redaction warnings, b
 
   // C2: write_file, edit_file, update_project_memory report explicit warning when secrets are redacted
   {
-    const { projectId } = seedTestProject('C2 Redaction Warning Test');
+    const { projectId } = await seedTestProject('C2 Redaction Warning Test');
     const fakeKey = 'sk-ant-api03-1234567890abcdef1234567890abcdef';
     const wRes = await executeTool(projectId, 'write_file', { path: 'cfg.js', content: `export const k = "${fakeKey}";` }, []);
     assert.equal(wRes.ok, true);
@@ -1257,7 +1298,7 @@ test('Group C (C1, C2, C3, C5, C6): safe edit_file, secret redaction warnings, b
 
   // C3: list_files/search_files enforce strict directory boundary; delete_file updates updated_at & clears schema error
   {
-    const { projectId } = seedTestProject('C3 Boundary & Delete Test');
+    const { projectId } = await seedTestProject('C3 Boundary & Delete Test');
     await executeTool(projectId, 'write_file', { path: 'src/app.ts', content: 'export const marker = 1;' }, []);
     await executeTool(projectId, 'write_file', { path: 'src-old/legacy.ts', content: 'export const marker = 2;' }, []);
 
@@ -1271,20 +1312,24 @@ test('Group C (C1, C2, C3, C5, C6): safe edit_file, secret redaction warnings, b
     assert.match(searchRes.result, /src\/app\.ts:1:/);
     assert.doesNotMatch(searchRes.result, /src-old\/legacy\.ts/);
 
-    db.prepare(`UPDATE projects SET updated_at = '2000-01-01 00:00:00' WHERE id = ?`).run(projectId);
+    await asyncDb.run(`UPDATE projects SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?`, projectId);
     await executeTool(projectId, 'write_file', { path: 'schema.sql', content: 'CREATE TABLE bad (' }, []);
     assert.ok(projectRuntime.getLastError(projectId)?.startsWith('SQLite '));
 
     const delRes = await executeTool(projectId, 'delete_file', { path: 'schema.sql' }, []);
     assert.equal(delRes.ok, true);
     assert.equal(projectRuntime.getLastError(projectId), null);
-    const updatedRow = db.prepare('SELECT updated_at FROM projects WHERE id = ?').get(projectId) as { updated_at: string };
-    assert.notEqual(updatedRow.updated_at, '2000-01-01 00:00:00');
+    const updatedRow = await asyncDb.get<{ updated_at: string | Date }>(
+      'SELECT updated_at FROM projects WHERE id = ?',
+      projectId
+    );
+    assert.ok(updatedRow);
+    assert.notEqual(new Date(updatedRow.updated_at).toISOString(), '2000-01-01T00:00:00.000Z');
   }
 
   // C5: preTurnCheckpoints is cleaned up in finally block after runAgentTurn completes or errors
   {
-    const { projectId } = seedTestProject('C5 Checkpoint Cleanup Test');
+    const { projectId } = await seedTestProject('C5 Checkpoint Cleanup Test');
     const failingAdapter: ProviderAdapter = {
       id: 'groq',
       capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 64_000, maxOutput: 4096 }),
@@ -1313,16 +1358,18 @@ test('Group C (C1, C2, C3, C5, C6): safe edit_file, secret redaction warnings, b
     assert.equal(rollbackAfter.ok, false, 'Pre-turn checkpoint must be cleared in finally once turn finishes');
   }
 
-  // C6: syncGeneratedFilesFromDisk syncs package-lock.json back into project_files DB
+  // C6: syncGeneratedFilesFromDiskAsync syncs package-lock.json back into project_files DB
   {
-    const { projectId } = seedTestProject('C6 Sync Generated Files Test');
-    const workspaceDir = projectRuntime.syncWorkspaceToDisk(projectId);
+    const { projectId } = await seedTestProject('C6 Sync Generated Files Test');
+    const workspaceDir = await projectRuntime.syncWorkspaceToDiskAsync(projectId);
     fs.writeFileSync(path.join(workspaceDir, 'package-lock.json'), JSON.stringify({ name: 'demo', lockfileVersion: 3 }));
-    const synced = projectRuntime.syncGeneratedFilesFromDisk(projectId, workspaceDir);
+    const synced = await projectRuntime.syncGeneratedFilesFromDiskAsync(projectId, workspaceDir);
     assert.ok(synced.includes('package-lock.json'));
-    const row = db
-      .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
-      .get(projectId, 'package-lock.json') as { content: string } | undefined;
+    const row = await asyncDb.get<{ content: string }>(
+      'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
+      projectId,
+      'package-lock.json'
+    );
     assert.ok(row && row.content.includes('"lockfileVersion":3'));
   }
 });
@@ -1330,7 +1377,7 @@ test('Group C (C1, C2, C3, C5, C6): safe edit_file, secret redaction warnings, b
 test('Unlimited fallback chain traversal (>4 routes), >140k context preservation, and error preservation after partial output', async () => {
   // 1) Primary + 4 backups hit quota/rate-limit -> 5th backup (6th route) still executes and finishes task
   {
-    const { projectId } = seedTestProject('Deep Fallback Chain Test');
+    const { projectId } = await seedTestProject('Deep Fallback Chain Test');
     const attemptedModels: string[] = [];
 
     const makeAdapter = (provider: ProviderAdapterConfig['provider']): ProviderAdapter => ({
@@ -1386,15 +1433,17 @@ test('Unlimited fallback chain traversal (>4 routes), >140k context preservation
     assert.equal(fallbackEvents.length, 5);
     assert.equal(fallbackEvents[4].toModel, 'm-5');
     assert.match(saved.content, /model cadangan ke-5/);
-    const idxRow = db
-      .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
-      .get(projectId, 'index.html') as { content: string } | undefined;
+    const idxRow = await asyncDb.get<{ content: string }>(
+      'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
+      projectId,
+      'index.html'
+    );
     assert.ok(idxRow && idxRow.content.includes('Continued on 6th route'));
   }
 
   // 2) >140k context with maxContext === 'unknown' is preserved without premature compaction
   {
-    const { projectId } = seedTestProject('Unrestricted Context Test');
+    const { projectId } = await seedTestProject('Unrestricted Context Test');
     const longPrompt = `Instruksi panjang: ${'X'.repeat(160_000)}`;
     let seenPromptLen = 0;
 
@@ -1430,7 +1479,7 @@ test('Unlimited fallback chain traversal (>4 routes), >140k context preservation
 
   // 3) Mid-turn fatal stream error after prior step text preserves error explanation in saved assistant message
   {
-    const { projectId } = seedTestProject('Mid-Turn Error Preservation Test');
+    const { projectId } = await seedTestProject('Mid-Turn Error Preservation Test');
     let step = 0;
     const partialThenFailAdapter: ProviderAdapter = {
       id: 'groq',
@@ -1469,7 +1518,7 @@ test('Unlimited fallback chain traversal (>4 routes), >140k context preservation
 });
 
 test('Agent Engineering Phase 4: task_state transitions, schema validation, read-only parallel batching, and verification_gate honesty check', async () => {
-  const { projectId } = seedTestProject('Phase 4 Agent Gate Test');
+  const { projectId } = await seedTestProject('Phase 4 Agent Gate Test');
   await executeTool(projectId, 'write_file', { path: 'a.txt', content: 'alpha' }, []);
   await executeTool(projectId, 'write_file', { path: 'b.txt', content: 'beta' }, []);
 
@@ -1565,7 +1614,7 @@ test('Master Audit F-02/F-03/F-04/F-05: verification gate rejects mixed pass+fai
 
   // 2. F-02: Mixed post-mutation pass (validate_project) + fail (run_tests) MUST emit verified_fail (never verified_pass)
   {
-    const { projectId } = seedTestProject('Mixed Verification Gate Test');
+    const { projectId } = await seedTestProject('Mixed Verification Gate Test');
     let step = 0;
     const mixedGateAdapter: ProviderAdapter = {
       id: 'gemini',
@@ -1612,7 +1661,7 @@ test('Master Audit F-02/F-03/F-04/F-05: verification gate rejects mixed pass+fai
 
   // 3. F-03: Structured fallback updates lastMutationEventIdx so pre-mutation validate_project cannot spoof verified_pass, and emits task_state
   {
-    const { projectId } = seedTestProject('Structured Fallback Gate Parity Test');
+    const { projectId } = await seedTestProject('Structured Fallback Gate Parity Test');
     await executeTool(projectId, 'write_file', { path: 'index.html', content: '<h1>Initial</h1>' }, []);
     let step = 0;
     const structuredFallbackAdapter: ProviderAdapter = {
@@ -1674,7 +1723,7 @@ test('Master Audit F-02/F-03/F-04/F-05: verification gate rejects mixed pass+fai
 
   // 4. F-05: Custom extraHeaders secret values are scrubbed from assistant output
   {
-    const { projectId } = seedTestProject('Extra Headers Scrubbing Test');
+    const { projectId } = await seedTestProject('Extra Headers Scrubbing Test');
     const headerSecret = 'carmen_hdr_secret_token_987654321';
     const leakyAdapter: ProviderAdapter = {
       id: 'custom',
@@ -1715,7 +1764,7 @@ test('Master Audit F-02/F-03/F-04/F-05: verification gate rejects mixed pass+fai
 test('Phase 4 (A1/A2/A5/A6/A9/A10/A12): auto post-mutation verification, repair loop, verify-fail opt-in rollback, turn budgets, blob dedup, text_reset, and TOOL_ARGS_TRUNCATED same-route retry', async () => {
   // 1. A1: Auto post-mutation verification runs automatically when model stops after mutating without verifying
   {
-    const { projectId } = seedTestProject('A1 Auto-Verify Pass');
+    const { projectId } = await seedTestProject('A1 Auto-Verify Pass');
     let step = 0;
     const noVerifyAdapter: ProviderAdapter = {
       id: 'gemini',
@@ -1763,7 +1812,7 @@ test('Phase 4 (A1/A2/A5/A6/A9/A10/A12): auto post-mutation verification, repair 
 
   // 2. A1: Auto post-mutation verification detects broken JSON and feeds failure back into repair loop
   {
-    const { projectId } = seedTestProject('A1 Auto-Verify Repair');
+    const { projectId } = await seedTestProject('A1 Auto-Verify Repair');
     await executeTool(projectId, 'write_file', { path: 'index.html', content: '<!doctype html><html><body><h1>Real App</h1></body></html>' }, []);
     let step = 0;
     const autoRepairAdapter: ProviderAdapter = {
@@ -1830,7 +1879,7 @@ test('Phase 4 (A1/A2/A5/A6/A9/A10/A12): auto post-mutation verification, repair 
 
   // 3a. A2 (default): Explicit [VERIFY FAILED] label on version snapshot and message
   {
-    const { projectId } = seedTestProject('A2 Verify Fail Label');
+    const { projectId } = await seedTestProject('A2 Verify Fail Label');
     await executeTool(projectId, 'write_file', { path: 'package.json', content: JSON.stringify({ name: 'clean-start' }) }, []);
     let step = 0;
     const stubbornBrokenAdapter: ProviderAdapter = {
@@ -1872,13 +1921,13 @@ test('Phase 4 (A1/A2/A5/A6/A9/A10/A12): auto post-mutation verification, repair 
     assert.equal(gate.status, 'verified_fail');
     assert.match(msg.content, /\[VERIFY FAILED\]/);
     assert.ok(msg.versionId, 'Expected versionId on non-rollback verify fail');
-    const verRow = db.prepare('SELECT label FROM project_versions WHERE id = ?').get(msg.versionId) as { label: string } | undefined;
+    const verRow = await asyncDb.get<{ label: string }>('SELECT label FROM project_versions WHERE id = ?', msg.versionId);
     assert.match(verRow?.label || '', /\[VERIFY FAILED\]/);
   }
 
   // 3b. A2 (opt-in CARMEN_ROLLBACK_ON_VERIFY_FAIL=1): restores pre-turn files cleanly
   {
-    const { projectId } = seedTestProject('A2 Verify Fail Opt-In Rollback');
+    const { projectId } = await seedTestProject('A2 Verify Fail Opt-In Rollback');
     await executeTool(projectId, 'write_file', { path: 'package.json', content: JSON.stringify({ name: 'clean-start' }) }, []);
     const prevRollbackEnv = process.env.CARMEN_ROLLBACK_ON_VERIFY_FAIL;
     process.env.CARMEN_ROLLBACK_ON_VERIFY_FAIL = '1';
@@ -1923,9 +1972,11 @@ test('Phase 4 (A1/A2/A5/A6/A9/A10/A12): auto post-mutation verification, repair 
       assert.equal(gate.status, 'verified_fail');
       assert.match(msg.content, /VERIFY FAILED — ROLLBACK DITERAPKAN/);
       assert.equal(msg.versionId, null);
-      const pkgAfter = db
-        .prepare(`SELECT content FROM project_files WHERE project_id = ? AND path = 'package.json'`)
-        .get(projectId) as { content: string };
+      const pkgAfter = await asyncDb.get<{ content: string }>(
+        `SELECT content FROM project_files WHERE project_id = ? AND path = 'package.json'`,
+        projectId
+      );
+      assert.ok(pkgAfter);
       assert.equal(JSON.parse(pkgAfter.content).name, 'clean-start', 'Opt-in rollback must restore pre-turn workspace on verified_fail');
     } finally {
       if (prevRollbackEnv === undefined) delete process.env.CARMEN_ROLLBACK_ON_VERIFY_FAIL;
@@ -1935,7 +1986,7 @@ test('Phase 4 (A1/A2/A5/A6/A9/A10/A12): auto post-mutation verification, repair 
 
   // 4. A5: Per-turn token budget stops loop cleanly without runaway spend
   {
-    const { projectId } = seedTestProject('A5 Token Budget');
+    const { projectId } = await seedTestProject('A5 Token Budget');
     let calls = 0;
     const hungryAdapter: ProviderAdapter = {
       id: 'gemini',
@@ -1979,17 +2030,23 @@ test('Phase 4 (A1/A2/A5/A6/A9/A10/A12): auto post-mutation verification, repair 
 
   // 6. A9: Content-addressed version blob deduplication & legacy inline JSON backward compatibility
   {
-    const { projectId } = seedTestProject('A9 Blob Dedup');
+    const { projectId } = await seedTestProject('A9 Blob Dedup');
     await executeTool(projectId, 'write_file', { path: 'index.html', content: '<h1>Same Content</h1>' }, []);
     await executeTool(projectId, 'write_file', { path: 'app.js', content: 'console.log("v1");' }, []);
-    const v1 = createVersionSnapshot(projectId, null, 'Snap 1');
+    const v1 = await createVersionSnapshotAsync(projectId, null, 'Snap 1');
     await executeTool(projectId, 'write_file', { path: 'app.js', content: 'console.log("v2");' }, []);
-    const v2 = createVersionSnapshot(projectId, null, 'Snap 2');
+    const v2 = await createVersionSnapshotAsync(projectId, null, 'Snap 2');
 
-    const row1 = db.prepare('SELECT snapshot_json FROM project_versions WHERE id = ?').get(v1) as { snapshot_json: string };
-    const row2 = db.prepare('SELECT snapshot_json FROM project_versions WHERE id = ?').get(v2) as { snapshot_json: string };
-    const parsed1 = JSON.parse(row1.snapshot_json) as { __blobManifestV1?: boolean; files: Record<string, string> };
-    const parsed2 = JSON.parse(row2.snapshot_json) as { __blobManifestV1?: boolean; files: Record<string, string> };
+    const row1 = (await asyncDb.get<{ snapshot_json: unknown }>('SELECT snapshot_json FROM project_versions WHERE id = ?', v1))!;
+    const row2 = (await asyncDb.get<{ snapshot_json: unknown }>('SELECT snapshot_json FROM project_versions WHERE id = ?', v2))!;
+    const parsed1 = (typeof row1.snapshot_json === 'string' ? JSON.parse(row1.snapshot_json) : row1.snapshot_json) as {
+      __blobManifestV1?: boolean;
+      files: Record<string, string>;
+    };
+    const parsed2 = (typeof row2.snapshot_json === 'string' ? JSON.parse(row2.snapshot_json) : row2.snapshot_json) as {
+      __blobManifestV1?: boolean;
+      files: Record<string, string>;
+    };
     assert.equal(parsed1.__blobManifestV1, true);
     assert.equal(parsed1.files['index.html'], parsed2.files['index.html'], 'Identical unchanged files share the same blob hash');
     assert.notEqual(parsed1.files['app.js'], parsed2.files['app.js']);
@@ -2006,7 +2063,7 @@ test('Phase 4 (A1/A2/A5/A6/A9/A10/A12): auto post-mutation verification, repair 
 
   // 7. A10 + A12: TOOL_ARGS_TRUNCATED retries on SAME route with text_reset and chunking instruction without switching models
   {
-    const { projectId } = seedTestProject('A10 A12 Truncated Tool Retry');
+    const { projectId } = await seedTestProject('A10 A12 Truncated Tool Retry');
     let calls = 0;
     const seenModels: string[] = [];
     const truncatingAdapter: ProviderAdapter = {
@@ -2070,7 +2127,7 @@ test('Phase 4 (A1/A2/A5/A6/A9/A10/A12): auto post-mutation verification, repair 
 });
 
 test('FIND-008: failover from unrestricted local Ollama to cloud fallback dynamically enforces cloud turn token budget', async () => {
-  const { projectId } = seedTestProject('Failover Dynamic Policy Project');
+  const { projectId } = await seedTestProject('Failover Dynamic Policy Project');
   const warnings: string[] = [];
   let cloudCalls = 0;
 
@@ -2166,7 +2223,7 @@ test('Fase 1 Poin 5: infrastructure errors are classified distinctly and NEVER d
   }
 
   // 3. runAgentTurn with Fix-with-AI prompt containing Docker pull error makes 0 LLM calls
-  const { projectId } = seedTestProject('Infra Guard Project');
+  const { projectId } = await seedTestProject('Infra Guard Project');
   let llmCalls = 0;
   const neverCalledAdapter: ProviderAdapter = {
     id: 'openai',
@@ -2201,8 +2258,8 @@ test('Fase 1 Poin 5: infrastructure errors are classified distinctly and NEVER d
 
   // 4. Imported untouched project with uninstalled packages must NOT run AI auto-fix on `vite: not found`
   const { projectRuntime } = await import('../runtime/sandbox');
-  const importedProj = seedTestProject('Imported Anak Bangsa');
-  db.prepare(`UPDATE projects SET stack = 'Imported GitHub Repository' WHERE id = ?`).run(importedProj.projectId);
+  const importedProj = await seedTestProject('Imported Anak Bangsa');
+  await asyncDb.run(`UPDATE projects SET stack = 'Imported GitHub Repository' WHERE id = ?`, importedProj.projectId);
   await executeTool(
     importedProj.projectId,
     'write_file',
@@ -2292,7 +2349,7 @@ test('Fase 1 Poin 8: proactive modular/edit_file prompt rules and soft write_fil
   );
 
   // executeTool integration: creating new 340-line file succeeds, then overwriting it via write_file is rejected
-  const { projectId } = seedTestProject('Write Guard Project');
+  const { projectId } = await seedTestProject('Write Guard Project');
   const createRes = await executeTool(projectId, 'write_file', { path: 'src/large.ts', content: bigContent }, []);
   assert.equal(createRes.ok, true, 'Creating a new file must remain allowed');
 

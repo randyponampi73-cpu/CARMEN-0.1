@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import JSZip from 'jszip';
-import { checkSqliteIntegrity, rollbackLastSqliteMigration, runSqliteMigrations } from '../db/migrations';
 import {
   buildTenantSchemaProvisionSql,
   getDatabaseDriverStatus,
@@ -13,58 +12,83 @@ import {
   parsePostgresConfig,
   validateTenantQuerySql,
 } from '../db/postgres';
+import { bootstrapPostgresDatabase } from '../db/postgresMigrations';
+import { setupPostgresTestEnv, type PostgresTestEnv } from '../testing/postgresTestEnv';
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-deploy-test-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'test.db');
+process.env.CARMEN_DATA_DIR = tempDir;
 process.env.CARMEN_SANDBOX_ROOT = path.join(tempDir, 'sandboxes');
 process.env.CARMEN_MASTER_KEY = 'deploy-test-master-key-32-bytes-minimum!!';
 
+let pgEnv: PostgresTestEnv;
 let dbMod: typeof import('../db');
 let deployMod: typeof import('./adapters');
 let projectId = '';
 
 describe('Database Migrations, Postgres Config & Real Deployment Adapters', () => {
   before(async () => {
+    pgEnv = await setupPostgresTestEnv('deploy');
     dbMod = await import('../db');
-    dbMod.initDatabase();
+    await dbMod.initDatabaseAsync();
     deployMod = await import('./adapters');
 
     const userId = `usr_${crypto.randomUUID().slice(0, 8)}`;
     projectId = `prj_${crypto.randomUUID().slice(0, 8)}`;
-    dbMod.db
-      .prepare('INSERT INTO users (id, email, name, password_hash) VALUES (?, ?, ?, ?)')
-      .run(userId, `${userId}@example.com`, 'Deploy User', 'hash');
-    dbMod.db
-      .prepare('INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(projectId, userId, 'My Store App', 'web', 'HTML + SQLite', '', '{}');
-    dbMod.db
-      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
-      .run(crypto.randomUUID(), projectId, 'index.html', '<!doctype html><html><body><h1>Store</h1></body></html>', 'h1');
-    dbMod.db
-      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
-      .run(crypto.randomUUID(), projectId, '.env', 'SECRET_KEY=must_be_excluded', 'h2');
+    await dbMod.asyncDb.run(
+      'INSERT INTO users (id, email, name, password_hash) VALUES (?, ?, ?, ?)',
+      userId,
+      `${userId}@example.com`,
+      'Deploy User',
+      'hash'
+    );
+    await dbMod.asyncDb.run(
+      'INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      projectId,
+      userId,
+      'My Store App',
+      'web',
+      'HTML + SQLite',
+      '',
+      '{}'
+    );
+    await dbMod.asyncDb.run(
+      'INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)',
+      crypto.randomUUID(),
+      projectId,
+      'index.html',
+      '<!doctype html><html><body><h1>Store</h1></body></html>',
+      'h1'
+    );
+    await dbMod.asyncDb.run(
+      'INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)',
+      crypto.randomUUID(),
+      projectId,
+      '.env',
+      'SECRET_KEY=must_be_excluded',
+      'h2'
+    );
   });
 
-  after(() => {
+  after(async () => {
+    await dbMod?.closeDatabaseAsync().catch(() => {});
+    await pgEnv?.drop().catch(() => {});
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('runs idempotent SQLite migrations, supports rollback, and verifies PRAGMA integrity_check', () => {
-    const first = runSqliteMigrations(dbMod.db);
-    assert.equal(first.integrityOk, true);
+  it('runs idempotent PostgreSQL migrations and verifies live healthCheck()', async () => {
+    const first = await bootstrapPostgresDatabase(dbMod.asyncDb);
     assert.ok(first.alreadyApplied.includes('001_deployments_table'));
+    assert.ok(first.alreadyApplied.includes('014_workflow_execution_leases'));
 
-    const integrity = checkSqliteIntegrity(dbMod.db);
-    assert.equal(integrity.ok, true);
+    const health = await dbMod.asyncDb.healthCheck();
+    assert.equal(health.ok, true);
+    assert.equal(health.dialect, 'postgres');
 
-    const rolled = rollbackLastSqliteMigration(dbMod.db);
-    assert.equal(rolled.rolledBack, '014_workflow_execution_leases');
-
-    const reapplied = runSqliteMigrations(dbMod.db);
-    assert.deepEqual(reapplied.applied, ['014_workflow_execution_leases']);
+    const second = await bootstrapPostgresDatabase(dbMod.asyncDb);
+    assert.equal(second.applied.length, 0);
   });
 
-  it('validates PostgreSQL pool configuration and schema readiness without fabricating active PG connection', () => {
+  it('validates PostgreSQL pool configuration, rejects legacy sqlite driver, and verifies schema readiness', () => {
     assert.equal(parsePostgresConfig({}), null);
     assert.throws(() => parsePostgresConfig({ DATABASE_URL: 'mysql://bad' }));
 
@@ -89,17 +113,20 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
       PG_IDLE_TIMEOUT_MS: '20000',
     });
     assert.equal(status.activeDriver, 'postgres');
+    assert.equal(status.ready, true);
     assert.equal(status.schemaReady, true);
     assert.equal(status.pgBouncerEnabled, true);
     assert.equal(status.poolMax, 15);
     assert.equal(status.idleTimeoutMs, 20000);
     assert.match(status.notes, /PostgreSQL aktif/i);
 
-    const sqliteDefaultStatus = getDatabaseDriverStatus({
+    const defaultPgStatus = getDatabaseDriverStatus({
       DATABASE_URL: 'postgresql://carmen:secret@pgbouncer:6432/carmen',
     });
-    assert.equal(sqliteDefaultStatus.activeDriver, 'sqlite');
-    assert.match(sqliteDefaultStatus.notes, /SQLite/i);
+    assert.equal(defaultPgStatus.activeDriver, 'postgres');
+    assert.equal(defaultPgStatus.ready, true);
+
+    assert.throws(() => getDatabaseDriverStatus({ CARMEN_DB_DRIVER: 'sqlite' }), /sqlite tidak lagi didukung/i);
   });
 
   it('enforces PostgreSQL tenant schema naming and blocks queries targeting core platform tables or foreign schemas', () => {
@@ -175,9 +202,9 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.equal(record.target, 'self-hosted');
     assert.equal(record.deploymentUrl, null); // Never fabricates a fake live URL for self-hosted!
 
-    const listed = deployMod.listProjectDeployments(projectId);
+    const listed = await deployMod.listProjectDeploymentsAsync(projectId);
     assert.ok(listed.some((d) => d.id === record.id));
-    assert.equal(deployMod.getDeploymentById(record.id)?.id, record.id);
+    assert.equal((await deployMod.getDeploymentByIdAsync(record.id))?.id, record.id);
   });
 
   it('rejects missing tokens honestly for Vercel, Netlify, and Cloudflare Pages (never fakes success)', async () => {
@@ -241,15 +268,14 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
   });
 
   it('scrubs inline API key patterns from uploaded project files across Vercel deployments', async () => {
-    dbMod.db
-      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
-      .run(
-        crypto.randomUUID(),
-        projectId,
-        'config.js',
-        'export const LEAK = "coa_test_secret_token_1234567890"; export const SK = "sk-live-secret-key-1234567890";',
-        'h3'
-      );
+    await dbMod.asyncDb.run(
+      'INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)',
+      crypto.randomUUID(),
+      projectId,
+      'config.js',
+      'export const LEAK = "coa_test_secret_token_1234567890"; export const SK = "sk-live-secret-key-1234567890";',
+      'h3'
+    );
 
     let uploadedPayload = '';
     const rec = await deployMod.executeDeployment(
@@ -374,17 +400,34 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
   });
 
   it('D3: rejects custom Node.js backend projects on static targets (Vercel/Netlify/Cloudflare) and recommends self-hosted', async () => {
-    const userRow = dbMod.db.prepare('SELECT id FROM users LIMIT 1').get() as { id: string };
+    const userRow = (await dbMod.asyncDb.get<{ id: string }>('SELECT id FROM users LIMIT 1'))!;
     const backendProjectId = `prj_${crypto.randomUUID().slice(0, 8)}`;
-    dbMod.db
-      .prepare('INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(backendProjectId, userRow.id, 'API Backend App', 'web', 'Node + Express', '', '{}');
-    dbMod.db
-      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
-      .run(crypto.randomUUID(), backendProjectId, 'server/index.ts', 'import http from "node:http"; http.createServer().listen(3000);', 'hb1');
-    dbMod.db
-      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
-      .run(crypto.randomUUID(), backendProjectId, 'index.html', '<!doctype html><html><body>API UI</body></html>', 'hb2');
+    await dbMod.asyncDb.run(
+      'INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      backendProjectId,
+      userRow.id,
+      'API Backend App',
+      'web',
+      'Node + Express',
+      '',
+      '{}'
+    );
+    await dbMod.asyncDb.run(
+      'INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)',
+      crypto.randomUUID(),
+      backendProjectId,
+      'server/index.ts',
+      'import http from "node:http"; http.createServer().listen(3000);',
+      'hb1'
+    );
+    await dbMod.asyncDb.run(
+      'INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)',
+      crypto.randomUUID(),
+      backendProjectId,
+      'index.html',
+      '<!doctype html><html><body>API UI</body></html>',
+      'hb2'
+    );
 
     let fetchCalled = false;
     for (const target of ['vercel', 'netlify', 'cloudflare-pages'] as const) {
@@ -410,26 +453,42 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
   });
 
   it('D3: builds projects with scripts.build before upload and uploads only compiled dist/ assets', async () => {
-    const userRow = dbMod.db.prepare('SELECT id FROM users LIMIT 1').get() as { id: string };
+    const userRow = (await dbMod.asyncDb.get<{ id: string }>('SELECT id FROM users LIMIT 1'))!;
     const viteProjectId = `prj_${crypto.randomUUID().slice(0, 8)}`;
-    dbMod.db
-      .prepare('INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(viteProjectId, userRow.id, 'Vite SPA', 'web', 'React + Vite', '', '{}');
-    dbMod.db
-      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
-      .run(
-        crypto.randomUUID(),
-        viteProjectId,
-        'package.json',
-        JSON.stringify({ name: 'vite-spa', scripts: { build: 'vite build' } }),
-        'hv1'
-      );
-    dbMod.db
-      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
-      .run(crypto.randomUUID(), viteProjectId, 'src/main.tsx', 'console.log("raw tsx source");', 'hv2');
-    dbMod.db
-      .prepare('INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)')
-      .run(crypto.randomUUID(), viteProjectId, 'index.html', '<!doctype html><html><body><script type="module" src="/src/main.tsx"></script></body></html>', 'hv3');
+    await dbMod.asyncDb.run(
+      'INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      viteProjectId,
+      userRow.id,
+      'Vite SPA',
+      'web',
+      'React + Vite',
+      '',
+      '{}'
+    );
+    await dbMod.asyncDb.run(
+      'INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)',
+      crypto.randomUUID(),
+      viteProjectId,
+      'package.json',
+      JSON.stringify({ name: 'vite-spa', scripts: { build: 'vite build' } }),
+      'hv1'
+    );
+    await dbMod.asyncDb.run(
+      'INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)',
+      crypto.randomUUID(),
+      viteProjectId,
+      'src/main.tsx',
+      'console.log("raw tsx source");',
+      'hv2'
+    );
+    await dbMod.asyncDb.run(
+      'INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)',
+      crypto.randomUUID(),
+      viteProjectId,
+      'index.html',
+      '<!doctype html><html><body><script type="module" src="/src/main.tsx"></script></body></html>',
+      'hv3'
+    );
 
     let uploadedFiles: Array<{ file: string; data: string }> = [];
     const rec = await deployMod.executeDeployment(

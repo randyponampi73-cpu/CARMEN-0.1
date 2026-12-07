@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
 import type { ToolActionEvent } from '../../src/types';
-import { asyncDb, db, runInTransaction } from '../db';
+import { asyncDb } from '../db';
 import { parseJsonColumn } from '../db/dialect';
 import { sha256 } from '../security';
 import { MAX_PROJECT_VERSIONS, MAX_TOOL_EVENT_DETAIL_CHARS } from './orchestratorPolicy';
-import { captureWorkspaceSnapshotMap, captureWorkspaceSnapshotMapAsync } from './sessionState';
+import { captureWorkspaceSnapshotMapAsync } from './sessionState';
 
 export const SNAPSHOT_BLOB_MANIFEST_KEY = '__blobManifestV1';
 
@@ -112,49 +112,6 @@ export function sanitizeToolEventsForStorage(events: ToolActionEvent[]): ToolAct
   });
 }
 
-export function createVersionSnapshot(projectId: string, messageId: string | null, label: string): string {
-  return runInTransaction(() => {
-    const snapshot = captureWorkspaceSnapshotMap(projectId);
-    const hasBlobTable = Boolean(
-      db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_version_blobs'`).get()
-    );
-    let serialized: string;
-    if (hasBlobTable) {
-      const manifest = buildSnapshotManifest(snapshot);
-      const insertBlob = db.prepare(
-        `INSERT OR IGNORE INTO project_version_blobs (hash, content) VALUES (?, ?)`
-      );
-      for (const [filePath, content] of Object.entries(snapshot)) {
-        insertBlob.run(manifest.files[filePath], content);
-      }
-      serialized = JSON.stringify(manifest);
-    } else {
-      serialized = JSON.stringify(snapshot);
-    }
-
-    const countRow = db
-      .prepare('SELECT COUNT(*) as c FROM project_versions WHERE project_id = ?')
-      .get(projectId) as { c: number };
-    const versionId = `ver_${crypto.randomUUID().slice(0, 8)}`;
-    const fullLabel = `Versi ${countRow.c + 1} — ${label.slice(0, 60)}`;
-
-    db.prepare(
-      `INSERT INTO project_versions (id, project_id, message_id, label, snapshot_json) VALUES (?, ?, ?, ?, ?)`
-    ).run(versionId, projectId, messageId, fullLabel, serialized);
-
-    // Enforce retention cap (keep latest MAX_PROJECT_VERSIONS per project)
-    db.prepare(
-      `DELETE FROM project_versions
-       WHERE project_id = ?
-         AND id NOT IN (
-           SELECT id FROM project_versions WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
-         )`
-    ).run(projectId, projectId, MAX_PROJECT_VERSIONS);
-
-    return versionId;
-  });
-}
-
 export async function createVersionSnapshotAsync(
   projectId: string,
   messageId: string | null,
@@ -169,9 +126,7 @@ export async function createVersionSnapshotAsync(
     for (const r of fileRows) snapshot[r.path] = r.content;
     const manifest = buildSnapshotManifest(snapshot);
     let serialized: string;
-    if (tx.dialect === 'postgres') {
-      await tx.exec('SAVEPOINT sp_version_blobs');
-    }
+    await tx.exec('SAVEPOINT sp_version_blobs');
     try {
       const seenHashes = new Set<string>();
       for (const [filePath, content] of Object.entries(snapshot)) {
@@ -184,15 +139,11 @@ export async function createVersionSnapshotAsync(
           content
         );
       }
-      if (tx.dialect === 'postgres') {
-        await tx.exec('RELEASE SAVEPOINT sp_version_blobs');
-      }
+      await tx.exec('RELEASE SAVEPOINT sp_version_blobs');
       serialized = JSON.stringify(manifest);
     } catch {
-      if (tx.dialect === 'postgres') {
-        await tx.exec('ROLLBACK TO SAVEPOINT sp_version_blobs').catch(() => {});
-        await tx.exec('RELEASE SAVEPOINT sp_version_blobs').catch(() => {});
-      }
+      await tx.exec('ROLLBACK TO SAVEPOINT sp_version_blobs').catch(() => {});
+      await tx.exec('RELEASE SAVEPOINT sp_version_blobs').catch(() => {});
       // Fallback for minimal test schemas without project_version_blobs
       serialized = JSON.stringify(snapshot);
     }
@@ -217,7 +168,7 @@ export async function createVersionSnapshotAsync(
       `DELETE FROM project_versions
        WHERE project_id = ?
          AND id NOT IN (
-           SELECT id FROM project_versions WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+           SELECT id FROM project_versions WHERE project_id = ? ORDER BY created_at DESC, id DESC LIMIT ?
          )`,
       projectId,
       projectId,
@@ -272,25 +223,6 @@ export async function pruneOrphanedVersionBlobsAsync(): Promise<number> {
  * Creates a version snapshot only if the workspace differs from the latest saved snapshot,
  * preventing redundant duplicate snapshot rows when a turn leaves files identical.
  */
-export function createVersionSnapshotIfChanged(
-  projectId: string,
-  messageId: string | null,
-  label: string
-): string | null {
-  const snapshot = captureWorkspaceSnapshotMap(projectId);
-  const currentHashes = buildSnapshotManifest(snapshot).files;
-  const latest = db
-    .prepare('SELECT snapshot_json FROM project_versions WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
-    .get(projectId) as { snapshot_json: unknown } | undefined;
-  if (latest) {
-    const latestHashes = normalizeSnapshotHashMap(latest.snapshot_json);
-    if (latestHashes && JSON.stringify(latestHashes) === JSON.stringify(currentHashes)) {
-      return null;
-    }
-  }
-  return createVersionSnapshot(projectId, messageId, label);
-}
-
 export async function createVersionSnapshotIfChangedAsync(
   projectId: string,
   messageId: string | null,
@@ -299,7 +231,7 @@ export async function createVersionSnapshotIfChangedAsync(
   const snapshot = await captureWorkspaceSnapshotMapAsync(projectId);
   const currentHashes = buildSnapshotManifest(snapshot).files;
   const latest = await asyncDb.get<{ snapshot_json: unknown }>(
-    'SELECT snapshot_json FROM project_versions WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+    'SELECT snapshot_json FROM project_versions WHERE project_id = ? ORDER BY created_at DESC, id DESC LIMIT 1',
     projectId
   );
   if (latest) {

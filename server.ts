@@ -8,9 +8,7 @@ import { createServer as createViteServer } from 'vite';
 import { stopAllAgentSessions } from './server/agent/orchestrator';
 import { formatEnvironmentStartupReport, validateEnvironmentConfig } from './server/config/envConfig';
 import {
-  ACTIVE_DB_DRIVER,
   closeDatabaseAsync,
-  initDatabase,
   initDatabaseAsync,
 } from './server/db';
 import { createAuthMiddleware } from './server/middleware/auth';
@@ -48,10 +46,6 @@ import { closeAllSandboxDbs, projectRuntime } from './server/runtime/sandbox';
 import { scrubSecrets, validateRawPreviewRequestUrl } from './server/security';
 
 export { resetRateLimitsForTest };
-
-if (ACTIVE_DB_DRIVER === 'sqlite') {
-  initDatabase();
-}
 
 export const app = express();
 app.set('trust proxy', resolveTrustProxySetting());

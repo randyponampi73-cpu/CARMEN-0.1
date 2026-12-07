@@ -46,6 +46,7 @@ interface CodePaneProps {
   onToggleLockPath?: (path: string) => Promise<void>;
   onDirtyChange?: (hasDirty: boolean) => void;
   onOpenMobileTerminal?: () => void;
+  requestedFile?: { path: string; seq: number } | null;
 }
 
 interface TreeNode {
@@ -203,6 +204,7 @@ export function CodePane({
   onToggleLockPath,
   onDirtyChange,
   onOpenMobileTerminal,
+  requestedFile,
 }: CodePaneProps) {
   const t = COPY[locale];
   const isDark = theme === 'dark';
@@ -213,6 +215,7 @@ export function CodePane({
   const [allTabsClosed, setAllTabsClosed] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  const [pendingCloseTabPath, setPendingCloseTabPath] = useState<string | null>(null);
 
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
   const [extraFolders, setExtraFolders] = useState<string[]>([]);
@@ -229,6 +232,20 @@ export function CodePane({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
+
+  const lastRequestedSeqRef = useRef(0);
+  useEffect(() => {
+    if (!requestedFile || requestedFile.seq === lastRequestedSeqRef.current) return;
+    lastRequestedSeqRef.current = requestedFile.seq;
+    const targetPath = requestedFile.path;
+    if (!files.some((f) => f.path === targetPath)) return;
+    const frame = requestAnimationFrame(() => {
+      setOpenTabs((prev) => (prev.includes(targetPath) ? prev : [...prev, targetPath]));
+      setActivePath(targetPath);
+      setAllTabsClosed(false);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [requestedFile, files]);
 
   const [cursorBus] = useState(() => {
     const listeners = new Set<(pos: { line: number; column: number }) => void>();
@@ -478,12 +495,8 @@ export function CodePane({
         const savedContent = fileMap.get(path)?.content;
         const isDirty = path in drafts && drafts[path] !== savedContent;
         if (isDirty) {
-          const confirmed = window.confirm(
-            locale === 'id'
-              ? `File "${path}" memiliki perubahan belum disimpan. Tutup tab dan buang perubahan?`
-              : `File "${path}" has unsaved changes. Close tab and discard changes?`
-          );
-          if (!confirmed) return;
+          setPendingCloseTabPath(path);
+          return;
         }
       }
       const currentTabs = effectiveOpenTabs;
@@ -511,7 +524,7 @@ export function CodePane({
         // Ignore URI/model disposal edge cases
       }
     },
-    [drafts, effectiveActivePath, effectiveOpenTabs, fileMap, getModelUri, locale]
+    [drafts, effectiveActivePath, effectiveOpenTabs, fileMap, getModelUri]
   );
 
   const handleSave = useCallback(async () => {
@@ -1367,6 +1380,26 @@ export function CodePane({
             setDeleteError(null);
           }
         }}
+      />
+      <ConfirmDialog
+        open={Boolean(pendingCloseTabPath)}
+        locale={locale}
+        title={locale === 'id' ? 'Buang perubahan belum disimpan?' : 'Discard unsaved changes?'}
+        description={
+          pendingCloseTabPath
+            ? locale === 'id'
+              ? `File "${pendingCloseTabPath}" memiliki perubahan yang belum disimpan. Tutup tab dan buang perubahan tersebut?`
+              : `File "${pendingCloseTabPath}" has unsaved changes. Close tab and discard those changes?`
+            : ''
+        }
+        confirmLabel={locale === 'id' ? 'Tutup & Buang' : 'Close & Discard'}
+        danger
+        onConfirm={() => {
+          const target = pendingCloseTabPath;
+          setPendingCloseTabPath(null);
+          if (target) closeTab(target, { force: true });
+        }}
+        onClose={() => setPendingCloseTabPath(null)}
       />
     </div>
   );

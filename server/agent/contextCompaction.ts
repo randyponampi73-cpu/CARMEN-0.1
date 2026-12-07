@@ -1,5 +1,5 @@
 import type { ProviderType, ToolActionEvent } from '../../src/types';
-import { asyncDb, db } from '../db';
+import { asyncDb } from '../db';
 import { parseJsonColumn } from '../db/dialect';
 import type { AdapterMessage } from '../providers';
 
@@ -66,25 +66,6 @@ function buildRecentHistoryFromRows(
     });
   }
   return out;
-}
-
-export function getRecentHistoryForPrompt(
-  projectId: string,
-  excludeMessageId: string,
-  limit = 16,
-  maxCharsPerMessage = 3000
-): Array<{ role: 'user' | 'assistant'; content: string }> {
-  const rows = db
-    .prepare(
-      'SELECT id, role, content, tool_events_json FROM messages WHERE project_id = ? AND id != ? ORDER BY created_at DESC, rowid DESC LIMIT ?'
-    )
-    .all(projectId, excludeMessageId, limit) as Array<{
-    id: string;
-    role: string;
-    content: string;
-    tool_events_json?: unknown;
-  }>;
-  return buildRecentHistoryFromRows(rows, maxCharsPerMessage);
 }
 
 export async function getRecentHistoryForPromptAsync(

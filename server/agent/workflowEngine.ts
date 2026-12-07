@@ -43,7 +43,7 @@ import {
   type WorkflowRetryPolicy,
 } from './workflowStateMachine';
 import { executeTool } from './orchestrator';
-import { projectRuntime } from '../runtime/sandbox';
+import { runtimeManager } from '../runtime/runtimeAdapter';
 
 export { WorkflowStateConflictError } from './workflowStateMachine';
 
@@ -1393,7 +1393,7 @@ export async function executeWorkflowToolWithEvidenceAsync(params: {
         if (!cmd) {
           return { ok: false, exitCode: 1, output: 'Perintah tidak boleh kosong.', summary: 'Empty command' };
         }
-        const res = await projectRuntime.runCommandAsync(projectId, cmd, {
+        const res = await runtimeManager.runCommandAsync(projectId, cmd, {
           signal: attemptSignal,
           caller: 'agent',
         });

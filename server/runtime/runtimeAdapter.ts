@@ -31,6 +31,31 @@ export interface RuntimeAdapterHealth {
   detail: string;
 }
 
+export interface WebContainerFeasibilityReport {
+  supported: false;
+  evaluatedPackage: '@webcontainer/api';
+  status: 'not-integrated';
+  reasons: readonly string[];
+  recommendedAlternative: string;
+}
+
+/**
+ * Factual architectural evaluation of WebContainer browser runtime integration.
+ * Never claims WebContainer is integrated unless actually implemented and browser-tested.
+ */
+export const WEBCONTAINER_FEASIBILITY: WebContainerFeasibilityReport = Object.freeze({
+  supported: false,
+  evaluatedPackage: '@webcontainer/api',
+  status: 'not-integrated',
+  reasons: [
+    'Commercial licensing requirement: StackBlitz WebContainer API requires a paid commercial license for hosted commercial / SaaS platforms beyond permitted open-source/personal usage.',
+    'Cross-Origin Isolation conflict: WebContainer requires Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp (SharedArrayBuffer), which conflicts with cross-origin user preview iframes, third-party assets without CORP headers, and direct browser fetches to local Ollama/LM Studio endpoints.',
+    'Workload limitations: WebContainer runs a browser-virtualized Node subset without native OS process/namespace isolation, Docker/Podman containers, native binaries (git/Chromium), or full backend TCP port exposure.',
+  ],
+  recommendedAlternative:
+    'Use IsolatedSandboxRuntimeAdapter (Docker/Podman/Linux namespaces) or RemoteRuntimeAdapter (authenticated remote execution runner).',
+});
+
 /**
  * Pluggable project execution runtime boundary separating the CARMEN platform
  * from any specific execution engine (OS-isolated sandbox, user-owned remote runner, etc.).
@@ -39,6 +64,7 @@ export interface RuntimeAdapter extends ProjectRuntime {
   readonly id: string;
   getCapabilities(): RuntimeAdapterCapabilities;
   healthCheck(): Promise<RuntimeAdapterHealth>;
+  stopRunningProcessAsync(projectId: string): Promise<boolean>;
 }
 
 /**
@@ -85,14 +111,8 @@ export class IsolatedSandboxRuntimeAdapter implements RuntimeAdapter {
     };
   }
 
-  ensureReady(projectId: string) {
-    return this.inner.ensureReady(projectId);
-  }
   ensureReadyAsync(projectId: string) {
     return this.inner.ensureReadyAsync(projectId);
-  }
-  syncWorkspaceToDisk(projectId: string) {
-    return this.inner.syncWorkspaceToDisk(projectId);
   }
   syncWorkspaceToDiskAsync(projectId: string) {
     return this.inner.syncWorkspaceToDiskAsync(projectId);
@@ -106,14 +126,8 @@ export class IsolatedSandboxRuntimeAdapter implements RuntimeAdapter {
   copyBinaryAssets(sourceProjectId: string, targetProjectId: string, knownTextPaths?: ReadonlySet<string>) {
     return this.inner.copyBinaryAssets(sourceProjectId, targetProjectId, knownTextPaths);
   }
-  syncSchema(projectId: string) {
-    return this.inner.syncSchema(projectId);
-  }
   syncSchemaAsync(projectId: string) {
     return this.inner.syncSchemaAsync(projectId);
-  }
-  runCommand(projectId: string, cmd: string) {
-    return this.inner.runCommand(projectId, cmd);
   }
   runCommandAsync(
     projectId: string,
@@ -123,6 +137,9 @@ export class IsolatedSandboxRuntimeAdapter implements RuntimeAdapter {
     return this.inner.runCommandAsync(projectId, cmd, options);
   }
   stopRunningProcess(projectId: string) {
+    return this.inner.stopRunningProcess(projectId);
+  }
+  async stopRunningProcessAsync(projectId: string): Promise<boolean> {
     return this.inner.stopRunningProcess(projectId);
   }
   stopAllProcesses() {
@@ -157,32 +174,17 @@ export class IsolatedSandboxRuntimeAdapter implements RuntimeAdapter {
   ) {
     this.inner.appendLog(projectId, processName, level, message);
   }
-  inspectDatabase(projectId: string): DatabaseTableInfo[] {
-    return this.inner.inspectDatabase(projectId);
-  }
   inspectDatabaseAsync(projectId: string): Promise<DatabaseTableInfo[]> {
     return this.inner.inspectDatabaseAsync(projectId);
-  }
-  queryTable(projectId: string, table: string) {
-    return this.inner.queryTable(projectId, table);
   }
   queryTableAsync(projectId: string, table: string) {
     return this.inner.queryTableAsync(projectId, table);
   }
-  insertRow(projectId: string, table: string, body: Record<string, unknown>) {
-    return this.inner.insertRow(projectId, table, body);
-  }
   insertRowAsync(projectId: string, table: string, body: Record<string, unknown>) {
     return this.inner.insertRowAsync(projectId, table, body);
   }
-  updateRow(projectId: string, table: string, id: string, body: Record<string, unknown>) {
-    this.inner.updateRow(projectId, table, id, body);
-  }
   updateRowAsync(projectId: string, table: string, id: string, body: Record<string, unknown>) {
     return this.inner.updateRowAsync(projectId, table, id, body);
-  }
-  deleteRow(projectId: string, table: string, id: string) {
-    this.inner.deleteRow(projectId, table, id);
   }
   deleteRowAsync(projectId: string, table: string, id: string) {
     return this.inner.deleteRowAsync(projectId, table, id);
@@ -193,6 +195,11 @@ export interface RemoteRuntimeConfig {
   endpointUrl: string | null;
   authToken: string | null;
   timeoutMs?: number;
+  /**
+   * Explicitly allow local loopback HTTP runner endpoints (e.g., 127.0.0.1 in automated conformance tests
+   * or dedicated local sidecar deployments). Defaults to false (strict SSRF-hardened HTTPS policy).
+   */
+  allowLoopbackHttp?: boolean;
 }
 
 /**
@@ -209,6 +216,7 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
       endpointUrl: (process.env.CARMEN_REMOTE_RUNTIME_URL || '').trim() || null,
       authToken: (process.env.CARMEN_REMOTE_RUNTIME_TOKEN || '').trim() || null,
       timeoutMs: 30_000,
+      allowLoopbackHttp: process.env.CARMEN_REMOTE_RUNTIME_ALLOW_LOOPBACK === '1',
     }),
     storageDelegate: ProjectRuntime = projectRuntime
   ) {
@@ -216,7 +224,9 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
     this.storageDelegate = storageDelegate;
   }
 
-  private resolveValidatedEndpoint(): { ok: true; url: string; token: string | null; timeoutMs: number } | { ok: false; reason: string } {
+  private resolveValidatedEndpoint():
+    | { ok: true; url: string; token: string | null; timeoutMs: number; allowLoopbackHttp: boolean }
+    | { ok: false; reason: string } {
     const cfg = this.getConfig();
     if (!cfg.endpointUrl) {
       return {
@@ -224,6 +234,28 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
         reason: 'REMOTE_RUNTIME_NOT_CONFIGURED: Set CARMEN_REMOTE_RUNTIME_URL (HTTPS) to enable remote runner execution.',
       };
     }
+    const allowLoopbackHttp = Boolean(cfg.allowLoopbackHttp);
+    if (allowLoopbackHttp) {
+      try {
+        const parsed = new URL(cfg.endpointUrl);
+        const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '::1';
+        if (isLoopback && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
+          return {
+            ok: true,
+            url: parsed.toString().replace(/\/+$/, ''),
+            token: cfg.authToken,
+            timeoutMs: cfg.timeoutMs ?? 30_000,
+            allowLoopbackHttp: true,
+          };
+        }
+      } catch {
+        return {
+          ok: false,
+          reason: 'REMOTE_RUNTIME_INVALID_URL: Invalid remote runtime endpoint URL.',
+        };
+      }
+    }
+
     const validation = validateCustomBaseUrl(cfg.endpointUrl);
     if (!validation.valid || !validation.normalized) {
       return {
@@ -236,7 +268,37 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
       url: validation.normalized.replace(/\/+$/, ''),
       token: cfg.authToken,
       timeoutMs: cfg.timeoutMs ?? 30_000,
+      allowLoopbackHttp: false,
     };
+  }
+
+  private async remoteFetch(
+    resolved: { url: string; token: string | null; timeoutMs: number; allowLoopbackHttp: boolean },
+    endpointPath: string,
+    init: RequestInit,
+    timeoutMs: number
+  ): Promise<Response> {
+    const fullUrl = `${resolved.url}${endpointPath}`;
+    if (resolved.allowLoopbackHttp) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const onOuterAbort = () => controller.abort();
+      init.signal?.addEventListener('abort', onOuterAbort, { once: true });
+      try {
+        return await fetch(fullUrl, {
+          ...init,
+          signal: controller.signal,
+          redirect: 'error',
+        });
+      } finally {
+        clearTimeout(timer);
+        init.signal?.removeEventListener('abort', onOuterAbort);
+      }
+    }
+    return await safeOutboundFetch(fullUrl, init, {
+      timeoutMs,
+      urlPolicy: 'custom_provider',
+    });
   }
 
   getCapabilities(): RuntimeAdapterCapabilities {
@@ -266,16 +328,11 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
     try {
       const headers: Record<string, string> = { Accept: 'application/json' };
       if (resolved.token) headers.Authorization = `Bearer ${resolved.token}`;
-      const res = await safeOutboundFetch(
-        `${resolved.url}/health`,
-        {
-          method: 'GET',
-          headers,
-        },
-        {
-          timeoutMs: Math.min(resolved.timeoutMs, 5_000),
-          urlPolicy: 'custom_provider',
-        }
+      const res = await this.remoteFetch(
+        resolved,
+        '/health',
+        { method: 'GET', headers },
+        Math.min(resolved.timeoutMs, 5_000)
       );
       if (!res.ok) {
         return { ok: false, adapterId: this.id, detail: `Remote runner health returned HTTP ${res.status}` };
@@ -306,32 +363,40 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
       };
     }
 
+    const onAbortStopRemote = () => {
+      void this.stopRunningProcessAsync(projectId).catch(() => {});
+    };
+    options?.signal?.addEventListener('abort', onAbortStopRemote, { once: true });
+
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         Accept: 'application/json',
       };
       if (resolved.token) headers.Authorization = `Bearer ${resolved.token}`;
-      const res = await safeOutboundFetch(
-        `${resolved.url}/v1/projects/${encodeURIComponent(projectId)}/exec`,
+      const timeoutMs = options?.timeoutMs ?? resolved.timeoutMs;
+      const res = await this.remoteFetch(
+        resolved,
+        `/v1/projects/${encodeURIComponent(projectId)}/exec`,
         {
           method: 'POST',
           headers,
           body: JSON.stringify({
             command: cmd,
             caller: options?.caller || 'terminal',
-            timeoutMs: options?.timeoutMs ?? resolved.timeoutMs,
+            timeoutMs,
           }),
           signal: options?.signal,
         },
-        {
-          timeoutMs: options?.timeoutMs ?? resolved.timeoutMs,
-          urlPolicy: 'custom_provider',
-        }
+        timeoutMs
       );
       const rawText = await readResponseTextWithLimit(res, 1024 * 1024);
       if (!res.ok) {
-        const msg = scrubSecrets(`Remote runner HTTP ${res.status}: ${rawText.slice(0, 400)}`, resolved.token ? [resolved.token] : []);
+        const msg = scrubSecrets(
+          `Remote runner HTTP ${res.status}: ${rawText.slice(0, 400)}`,
+          resolved.token ? [resolved.token] : []
+        );
+        this.storageDelegate.appendLog(projectId, 'build', 'error', `$ ${cmd} -> ${msg}`);
         return {
           ok: false,
           output: msg,
@@ -346,16 +411,19 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
       const stdout = typeof parsed.stdout === 'string' ? parsed.stdout : '';
       const stderr = typeof parsed.stderr === 'string' ? parsed.stderr : '';
       const exitCode = typeof parsed.exitCode === 'number' ? parsed.exitCode : parsed.ok ? 0 : 1;
+      const output = typeof parsed.output === 'string' ? parsed.output : [stdout, stderr].filter(Boolean).join('\n');
+      const ok = Boolean(parsed.ok && exitCode === 0);
+      this.storageDelegate.appendLog(projectId, 'build', ok ? 'success' : 'error', `$ ${cmd} (remote exit=${exitCode})`);
       return {
-        ok: Boolean(parsed.ok && exitCode === 0),
-        output: typeof parsed.output === 'string' ? parsed.output : [stdout, stderr].filter(Boolean).join('\n'),
+        ok,
+        output,
         stdout,
         stderr,
         exitCode,
         durationMs: Date.now() - startedAt,
         timedOut: Boolean(parsed.timedOut),
         killed: Boolean(parsed.killed),
-        isolationDriver: 'restricted-host',
+        isolationDriver: parsed.isolationDriver || 'restricted-host',
       };
     } catch (err) {
       const msg = scrubSecrets(
@@ -367,30 +435,39 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
         output: msg,
         stdout: '',
         stderr: msg,
-        exitCode: 1,
+        exitCode: options?.signal?.aborted ? 130 : 1,
         durationMs: Date.now() - startedAt,
+        killed: Boolean(options?.signal?.aborted),
         isolationDriver: 'restricted-host',
       };
+    } finally {
+      options?.signal?.removeEventListener('abort', onAbortStopRemote);
     }
   }
 
-  runCommand(_projectId: string, _cmd: string): { ok: boolean; output: string } {
-    return {
-      ok: false,
-      output: 'RemoteRuntimeAdapter requires async execution via runCommandAsync().',
-    };
+  async stopRunningProcessAsync(projectId: string): Promise<boolean> {
+    const resolved = this.resolveValidatedEndpoint();
+    if (!resolved.ok) return false;
+    try {
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (resolved.token) headers.Authorization = `Bearer ${resolved.token}`;
+      const res = await this.remoteFetch(
+        resolved,
+        `/v1/projects/${encodeURIComponent(projectId)}/stop`,
+        { method: 'POST', headers },
+        5_000
+      );
+      if (!res.ok) return false;
+      const data = (await res.json().catch(() => ({}))) as { stopped?: boolean };
+      return Boolean(data.stopped);
+    } catch {
+      return false;
+    }
   }
 
-  ensureReady(_projectId: string) {
-    const resolved = this.resolveValidatedEndpoint();
-    return resolved.ok ? { status: 'running' as const } : { status: 'error' as const, error: resolved.reason };
-  }
   async ensureReadyAsync(_projectId: string) {
     const health = await this.healthCheck();
     return health.ok ? { status: 'running' as const } : { status: 'error' as const, error: health.detail };
-  }
-  syncWorkspaceToDisk(projectId: string) {
-    return this.storageDelegate.syncWorkspaceToDisk(projectId);
   }
   syncWorkspaceToDiskAsync(projectId: string) {
     return this.storageDelegate.syncWorkspaceToDiskAsync(projectId);
@@ -404,13 +481,11 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
   copyBinaryAssets(sourceProjectId: string, targetProjectId: string, knownTextPaths?: ReadonlySet<string>) {
     return this.storageDelegate.copyBinaryAssets(sourceProjectId, targetProjectId, knownTextPaths);
   }
-  syncSchema(projectId: string) {
-    return this.storageDelegate.syncSchema(projectId);
-  }
   syncSchemaAsync(projectId: string) {
     return this.storageDelegate.syncSchemaAsync(projectId);
   }
-  stopRunningProcess(_projectId: string) {
+  stopRunningProcess(projectId: string) {
+    void this.stopRunningProcessAsync(projectId).catch(() => {});
     return false;
   }
   stopAllProcesses() {
@@ -463,32 +538,17 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
   ) {
     this.storageDelegate.appendLog(projectId, processName, level, message);
   }
-  inspectDatabase(projectId: string): DatabaseTableInfo[] {
-    return this.storageDelegate.inspectDatabase(projectId);
-  }
   inspectDatabaseAsync(projectId: string): Promise<DatabaseTableInfo[]> {
     return this.storageDelegate.inspectDatabaseAsync(projectId);
-  }
-  queryTable(projectId: string, table: string) {
-    return this.storageDelegate.queryTable(projectId, table);
   }
   queryTableAsync(projectId: string, table: string) {
     return this.storageDelegate.queryTableAsync(projectId, table);
   }
-  insertRow(projectId: string, table: string, body: Record<string, unknown>) {
-    return this.storageDelegate.insertRow(projectId, table, body);
-  }
   insertRowAsync(projectId: string, table: string, body: Record<string, unknown>) {
     return this.storageDelegate.insertRowAsync(projectId, table, body);
   }
-  updateRow(projectId: string, table: string, id: string, body: Record<string, unknown>) {
-    this.storageDelegate.updateRow(projectId, table, id, body);
-  }
   updateRowAsync(projectId: string, table: string, id: string, body: Record<string, unknown>) {
     return this.storageDelegate.updateRowAsync(projectId, table, id, body);
-  }
-  deleteRow(projectId: string, table: string, id: string) {
-    this.storageDelegate.deleteRow(projectId, table, id);
   }
   deleteRowAsync(projectId: string, table: string, id: string) {
     return this.storageDelegate.deleteRowAsync(projectId, table, id);
@@ -525,13 +585,66 @@ export class RuntimeAdapterRegistry {
       activeAdapterId: active.id,
       capabilities: active.getCapabilities(),
       availableAdapters: this.listCapabilities(),
+      webContainerFeasibility: WEBCONTAINER_FEASIBILITY,
     };
+  }
+}
+
+/**
+ * Unified Runtime Manager facade that routes ALL code execution paths
+ * (Terminal, AI Agent, Workflow, Deploy, Backend build) through the active RuntimeAdapter
+ * so no execution path bypasses runtime policy or isolation controls.
+ */
+export class RuntimeManager {
+  constructor(private readonly registry: RuntimeAdapterRegistry) {}
+
+  getActiveAdapter(env: NodeJS.ProcessEnv = process.env): RuntimeAdapter {
+    return this.registry.resolveActive(env);
+  }
+
+  getOverview(env: NodeJS.ProcessEnv = process.env) {
+    return this.registry.getOverview(env);
+  }
+
+  async healthCheck(env: NodeJS.ProcessEnv = process.env): Promise<RuntimeAdapterHealth> {
+    return await this.getActiveAdapter(env).healthCheck();
+  }
+
+  async ensureReadyAsync(projectId: string, env: NodeJS.ProcessEnv = process.env) {
+    return await this.getActiveAdapter(env).ensureReadyAsync(projectId);
+  }
+
+  async syncWorkspaceToDiskAsync(projectId: string, env: NodeJS.ProcessEnv = process.env) {
+    return await this.getActiveAdapter(env).syncWorkspaceToDiskAsync(projectId);
+  }
+
+  async runCommandAsync(
+    projectId: string,
+    cmd: string,
+    options?: { signal?: AbortSignal; timeoutMs?: number; caller?: 'agent' | 'terminal' | 'deploy' | 'install' },
+    env: NodeJS.ProcessEnv = process.env
+  ): Promise<CommandExecutionResult> {
+    return await this.getActiveAdapter(env).runCommandAsync(projectId, cmd, options);
+  }
+
+  async stopRunningProcessAsync(projectId: string, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+    return await this.getActiveAdapter(env).stopRunningProcessAsync(projectId);
+  }
+
+  async getLogsAsync(projectId: string, env: NodeJS.ProcessEnv = process.env): Promise<TerminalLogEntry[]> {
+    return await this.getActiveAdapter(env).getLogsAsync(projectId);
+  }
+
+  cleanupProjectSandbox(projectId: string, env: NodeJS.ProcessEnv = process.env): void {
+    this.getActiveAdapter(env).cleanupProjectSandbox(projectId);
   }
 }
 
 export const runtimeAdapterRegistry = new RuntimeAdapterRegistry();
 runtimeAdapterRegistry.register(new IsolatedSandboxRuntimeAdapter(projectRuntime));
 runtimeAdapterRegistry.register(new RemoteRuntimeAdapter());
+
+export const runtimeManager = new RuntimeManager(runtimeAdapterRegistry);
 
 export function getActiveRuntimeAdapter(env: NodeJS.ProcessEnv = process.env): RuntimeAdapter {
   return runtimeAdapterRegistry.resolveActive(env);

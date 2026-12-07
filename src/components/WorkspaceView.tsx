@@ -17,6 +17,7 @@ import type {
   Locale,
   PreviewHealthReport,
   ProviderModel,
+  RuntimeOverviewSummary,
   SandboxIsolationStatus,
   SkillMetadataItem,
   ThemeMode,
@@ -25,6 +26,7 @@ import type {
 import { ConfirmDialog } from './ConfirmDialog';
 import { ActivityPane } from './workspace/ActivityPane';
 import { ChatPanel } from './workspace/ChatPanel';
+import { CommandPalette, type CommandPaletteActionId } from './workspace/CommandPalette';
 import { DatabasePane } from './workspace/DatabasePane';
 import { PreviewPane } from './workspace/PreviewPane';
 import { TerminalPane } from './workspace/TerminalPane';
@@ -78,6 +80,7 @@ export function WorkspaceView({
 
   const [data, setData] = useState<WorkspacePayload | null>(null);
   const [sandboxStatus, setSandboxStatus] = useState<SandboxIsolationStatus | null>(null);
+  const [runtimeOverview, setRuntimeOverview] = useState<RuntimeOverviewSummary | null>(null);
   const [previewHealth, setPreviewHealth] = useState<PreviewHealthReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -90,10 +93,38 @@ export function WorkspaceView({
   const [databaseMounted, setDatabaseMounted] = useState(false);
 
   const [tabletChatOpen, setTabletChatOpen] = useState(false);
-  const [desktopChatOpen, setDesktopChatOpen] = useState(true);
-  const [chatWidthPct, setChatWidthPct] = useState(30);
+  const [desktopChatOpen, setDesktopChatOpen] = useState<boolean>(() => {
+    try {
+      const raw = window.localStorage.getItem('carmen_ws_layout_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { desktopChatOpen?: unknown };
+        if (typeof parsed.desktopChatOpen === 'boolean') return parsed.desktopChatOpen;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return true;
+  });
+  const [chatWidthPct, setChatWidthPct] = useState<number>(() => {
+    try {
+      const raw = window.localStorage.getItem('carmen_ws_layout_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { chatWidthPct?: unknown };
+        if (typeof parsed.chatWidthPct === 'number' && Number.isFinite(parsed.chatWidthPct)) {
+          return Math.min(48, Math.max(22, parsed.chatWidthPct));
+        }
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return 30;
+  });
   const [isDraggingSplitter, setIsDraggingSplitter] = useState(false);
   const draggingRef = useRef(false);
+
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [requestedCodeFile, setRequestedCodeFile] = useState<{ path: string; seq: number } | null>(null);
+  const requestedCodeFileSeqRef = useRef(0);
 
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
@@ -116,6 +147,28 @@ export function WorkspaceView({
   const [reloadKey, setReloadKey] = useState(1);
 
   const [availableSkills, setAvailableSkills] = useState<SkillMetadataItem[]>([]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        'carmen_ws_layout_v1',
+        JSON.stringify({ desktopChatOpen, chatWidthPct: Math.round(chatWidthPct) })
+      );
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }, [desktopChatOpen, chatWidthPct]);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const isMountedRef = useRef(true);
   const previewTokenIssuedAtRef = useRef<number>(0);
@@ -324,7 +377,10 @@ export function WorkspaceView({
       api
         .getSandboxStatus()
         .then((res) => {
-          if (!cancelled) setSandboxStatus(res.sandbox);
+          if (!cancelled) {
+            setSandboxStatus(res.sandbox);
+            if (res.runtime) setRuntimeOverview(res.runtime);
+          }
         })
         .catch(() => {});
     });
@@ -930,6 +986,7 @@ export function WorkspaceView({
         }}
         onDirtyChange={setHasUnsavedFiles}
         onOpenMobileTerminal={isMobile ? () => setMobileCodeSubtab('terminal') : undefined}
+        requestedFile={requestedCodeFile}
       />
     </Suspense>
   ) : null;
@@ -939,6 +996,7 @@ export function WorkspaceView({
       locale={locale}
       logs={data.logs}
       sandboxStatus={sandboxStatus}
+      runtimeOverview={runtimeOverview}
       backendStatus={previewHealth?.backend ?? null}
       hasCustomBackend={Boolean(previewHealth?.architecture?.hasCustomBackend)}
       missingPackages={previewHealth?.missingPackages || []}
@@ -971,6 +1029,70 @@ export function WorkspaceView({
       }}
     />
   );
+
+  const handleCommandPaletteAction = (action: CommandPaletteActionId) => {
+    switch (action) {
+      case 'tab:preview':
+        setActiveTab('preview');
+        setMobileTab('preview');
+        break;
+      case 'tab:code':
+        setActiveTab('code');
+        setMobileTab('code');
+        setMobileCodeSubtab('code');
+        break;
+      case 'tab:terminal':
+        setActiveTab('terminal');
+        setMobileTab('code');
+        setMobileCodeSubtab('terminal');
+        break;
+      case 'tab:database':
+        setActiveTab('database');
+        setMobileTab('database');
+        break;
+      case 'tab:activity':
+        setActiveTab('activity');
+        setMobileTab('activity');
+        break;
+      case 'layout:split':
+        setDesktopChatOpen(true);
+        setChatWidthPct(30);
+        break;
+      case 'layout:wide-chat':
+        setDesktopChatOpen(true);
+        setChatWidthPct(42);
+        break;
+      case 'layout:focus-workspace':
+        setDesktopChatOpen(false);
+        setTabletChatOpen(false);
+        break;
+      case 'toggle:chat':
+        setTabletChatOpen((o) => !o);
+        setDesktopChatOpen((o) => !o);
+        break;
+      case 'modal:env':
+        setModal('env');
+        break;
+      case 'modal:rules':
+        setModal('rules');
+        break;
+      case 'modal:git':
+        setModal('git');
+        break;
+      case 'modal:workflow':
+        setModal('workflow');
+        break;
+      case 'modal:deploy':
+        setModal('deploy');
+        break;
+      case 'action:export-zip':
+        void handleExportZip();
+        break;
+      case 'action:settings':
+        onOpenSettings();
+        break;
+    }
+  };
 
   return (
     <div className="h-dvh w-full flex flex-col bg-[var(--bg)] text-[var(--text)] overflow-hidden">
@@ -1026,6 +1148,7 @@ export function WorkspaceView({
           setProjectMenuOpen(false);
           setModal(nextModal);
         }}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
       />
 
       {actionError && (
@@ -1352,6 +1475,20 @@ export function WorkspaceView({
           onBack();
         }}
         onClose={() => setConfirmExitOpen(false)}
+      />
+      <CommandPalette
+        open={commandPaletteOpen}
+        locale={locale}
+        files={data.files}
+        onClose={() => setCommandPaletteOpen(false)}
+        onSelectFile={(filePath) => {
+          setActiveTab('code');
+          setMobileTab('code');
+          setMobileCodeSubtab('code');
+          setCodeMounted(true);
+          setRequestedCodeFile({ path: filePath, seq: ++requestedCodeFileSeqRef.current });
+        }}
+        onSelectAction={handleCommandPaletteAction}
       />
     </div>
   );

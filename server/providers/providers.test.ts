@@ -1529,13 +1529,13 @@ test('Group 4 regression: types normalization, sharedQuota PG lock/release, Anth
   const longQuotaErr = normalizeProviderError(400, `${'A'.repeat(260)} insufficient_quota`);
   assert.equal(longQuotaErr.code, 'QUOTA_EXCEEDED');
 
-  // 2) sharedQuota: SQLite dialect skips pg_advisory_xact_lock & releaseSharedKeyQuotaReservation decrements transactionally clamped at 0
+  // 2) sharedQuota: PostgreSQL dialect acquires pg_advisory_xact_lock & releaseSharedKeyQuotaReservation decrements transactionally clamped at 0
   let mockReqCount = 1;
   const seenSql: string[] = [];
   const sqliteMockDb = {
     async transaction<T>(
       fn: (tx: {
-        dialect: 'sqlite';
+        dialect: 'postgres';
         get: <R = Record<string, unknown>>(sql: string, ...params: unknown[]) => Promise<R | undefined>;
         all: <R = Record<string, unknown>>(sql: string, ...params: unknown[]) => Promise<R[]>;
         run: (sql: string, ...params: unknown[]) => Promise<{ changes: number }>;
@@ -1543,7 +1543,7 @@ test('Group 4 regression: types normalization, sharedQuota PG lock/release, Anth
       }) => Promise<T>
     ): Promise<T> {
       return await fn({
-        dialect: 'sqlite',
+        dialect: 'postgres',
         async get(sql) {
           seenSql.push(sql);
           if (sql.includes('SUM(request_count)')) {
@@ -1573,20 +1573,20 @@ test('Group 4 regression: types normalization, sharedQuota PG lock/release, Anth
   };
 
   const reserved = await checkAndReserveSharedKeyQuota(
-    'usr_sq_sqlite',
+    'usr_sq_pg',
     { CARMEN_SHARED_KEY_MAX_REQUESTS_PER_DAY: '10', CARMEN_SHARED_KEY_GLOBAL_MAX_REQUESTS_PER_DAY: '20' },
     new Date('2026-12-06T00:00:00Z'),
     sqliteMockDb
   );
   assert.equal(reserved.ok, true);
   assert.equal(mockReqCount, 2);
-  assert.equal(seenSql.some((s) => s.includes('pg_advisory_xact_lock')), false);
+  assert.equal(seenSql.some((s) => s.includes('pg_advisory_xact_lock')), true);
 
-  await releaseSharedKeyQuotaReservation('usr_sq_sqlite', new Date('2026-12-06T00:00:00Z'), sqliteMockDb, {});
+  await releaseSharedKeyQuotaReservation('usr_sq_pg', new Date('2026-12-06T00:00:00Z'), sqliteMockDb, {});
   assert.equal(mockReqCount, 1);
-  await releaseSharedKeyQuotaReservation('usr_sq_sqlite', new Date('2026-12-06T00:00:00Z'), sqliteMockDb, {});
+  await releaseSharedKeyQuotaReservation('usr_sq_pg', new Date('2026-12-06T00:00:00Z'), sqliteMockDb, {});
   assert.equal(mockReqCount, 0);
-  await releaseSharedKeyQuotaReservation('usr_sq_sqlite', new Date('2026-12-06T00:00:00Z'), sqliteMockDb, {});
+  await releaseSharedKeyQuotaReservation('usr_sq_pg', new Date('2026-12-06T00:00:00Z'), sqliteMockDb, {});
   assert.equal(mockReqCount, 0);
 
   // 3) Anthropic: max_tokens regex avoids version digits & requested max, HTTP 200 JSON fallback, message_stop exit, and testConnection cancel

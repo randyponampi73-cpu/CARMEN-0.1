@@ -6,13 +6,16 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AdapterMessage, ChatStreamRequest, ProviderAdapter, ProviderAdapterConfig, StreamEvent } from '../providers/types';
 
-// Isolate SQLite test DB before importing CARMEN modules
+import { setupPostgresTestEnv } from '../testing/postgresTestEnv';
+
+// Isolate PostgreSQL test DB before importing CARMEN modules
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-skill-optional-test-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'skill-optional.sqlite');
+const pgEnv = await setupPostgresTestEnv('skill_opt');
+process.env.CARMEN_DATA_DIR = tempDir;
 process.env.CARMEN_DISABLE_AUTO_START = '1';
 
-const { db, initDatabase } = await import('../db');
-initDatabase();
+const { asyncDb, closeDatabaseAsync, initDatabaseAsync } = await import('../db');
+await initDatabaseAsync();
 
 const { runAgentTurn } = await import('./orchestrator');
 const { syncBuiltinSkillsAsync, setUserSkillEnabled, saveUserSkillPackage, runSkillSandboxScript } = await import('../skills');
@@ -27,30 +30,40 @@ const mockAdapterConfig: ProviderAdapterConfig = {
   tierDeclared: 'free',
 };
 
-function seedWorkspace(label: string) {
+async function seedWorkspace(label: string) {
   const userId = `u_${crypto.randomBytes(6).toString('hex')}`;
   const projectId = `p_${crypto.randomBytes(6).toString('hex')}`;
   const now = new Date().toISOString();
 
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO users (id, email, name, password_hash, locale, theme, created_at)
-     VALUES (?, ?, 'Tester', 'hash', 'en', 'dark', ?)`
-  ).run(userId, `${userId}@example.com`, now);
+     VALUES (?, ?, 'Tester', 'hash', 'en', 'dark', ?)`,
+    userId,
+    `${userId}@example.com`,
+    now
+  );
 
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json, created_at, updated_at)
-     VALUES (?, ?, ?, 'web', 'HTML/CSS/JS', '', '{}', ?, ?)`
-  ).run(projectId, userId, label, now, now);
+     VALUES (?, ?, ?, 'web', 'HTML/CSS/JS', '', '{}', ?, ?)`,
+    projectId,
+    userId,
+    label,
+    now,
+    now
+  );
 
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO project_files (id, project_id, path, content, hash, updated_at)
-     VALUES (?, ?, 'index.html', '<!-- carmen:blank-starter --><html><body><h1>Starter</h1></body></html>', 'starter_hash', ?)`
-  ).run(crypto.randomUUID(), projectId, now);
+     VALUES (?, ?, 'index.html', '<!-- carmen:blank-starter --><html><body><h1>Starter</h1></body></html>', 'starter_hash', ?)`,
+    crypto.randomUUID(),
+    projectId,
+    now
+  );
 
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO project_files (id, project_id, path, content, hash, updated_at)
-     VALUES (?, ?, 'package.json', ?, 'pkg_hash', ?)`
-  ).run(
+     VALUES (?, ?, 'package.json', ?, 'pkg_hash', ?)`,
     crypto.randomUUID(),
     projectId,
     JSON.stringify({
@@ -110,7 +123,7 @@ async function runFullLifecycleCheck(opts: {
   skillPreflightOverride?: () => Promise<never>;
   prompt?: string;
 }) {
-  const { userId, projectId } = seedWorkspace(opts.label);
+  const { userId, projectId } = await seedWorkspace(opts.label);
   const events: Array<{ event: string; payload: unknown }> = [];
 
   const { adapter, capturedSystemPrompts } = createScriptedAdapter([
@@ -182,9 +195,11 @@ async function runFullLifecycleCheck(opts: {
     emit: (event, payload) => events.push({ event, payload }),
   });
 
-  const appFile = db
-    .prepare('SELECT content FROM project_files WHERE project_id = ? AND path = ?')
-    .get(projectId, 'app.js') as { content: string } | undefined;
+  const appFile = await asyncDb.get<{ content: string }>(
+    'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
+    projectId,
+    'app.js'
+  );
   assert.ok(appFile, 'app.js must be generated');
   assert.match(appFile.content, /return "READY"/, 'edit_file fix must persist');
 
@@ -198,13 +213,10 @@ async function runFullLifecycleCheck(opts: {
   return { userId, projectId, savedMsg, events, capturedSystemPrompts };
 }
 
-test.after(() => {
+test.after(async () => {
   projectRuntime.stopAllProcesses();
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   try {
     fs.rmSync(tempDir, { recursive: true, force: true });
   } catch {
@@ -213,7 +225,7 @@ test.after(() => {
 });
 
 test('Skill-Optional Scenario 1: Zero installed skills — full generate/edit/debug/build workflow succeeds', async () => {
-  db.prepare('DELETE FROM skills').run();
+  await asyncDb.run('DELETE FROM skills');
   const res = await runFullLifecycleCheck({
     label: 'Zero Skills Test',
     forceEmptySkills: true,
@@ -271,10 +283,10 @@ test('Skill-Optional Scenario 3: Relevant skills enabled — discovers, loads SK
 
 test('Skill-Optional Scenario 4: Irrelevant skills installed — filtered out cleanly without polluting prompt', async () => {
   await syncBuiltinSkillsAsync();
-  const { userId, projectId } = seedWorkspace('Irrelevant Skills Filtered');
+  const { userId, projectId } = await seedWorkspace('Irrelevant Skills Filtered');
 
   // Disable every skill except docker-management for this test user
-  const allSkills = db.prepare('SELECT id, slug FROM skills').all() as Array<{ id: string; slug: string }>;
+  const allSkills = await asyncDb.all<{ id: string; slug: string }>('SELECT id, slug FROM skills');
   for (const sk of allSkills) {
     await setUserSkillEnabled(sk.id, userId, sk.slug === 'docker-management');
   }
@@ -346,7 +358,7 @@ test('Skill-Optional Scenario 5: Skill loading failure — falls back gracefully
 
 test('Skill-Optional Scenario 6: Skill execution & permission failures — handled safely without crashing agent or app', async () => {
   await syncBuiltinSkillsAsync();
-  const { userId, projectId } = seedWorkspace('Skill Execution Failure Recovery');
+  const { userId, projectId } = await seedWorkspace('Skill Execution Failure Recovery');
 
   // Create an UNTRUSTED imported skill requesting EXECUTE script permission (not approved)
   const untrustedMd = `---

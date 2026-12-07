@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
+import { setupPostgresTestEnv, type PostgresTestEnv } from '../server/testing/postgresTestEnv';
 
 function resolveChromiumExecutable(): string {
   const candidates = [
@@ -95,6 +96,7 @@ async function registerAndSkipOnboarding(page: Page, baseUrl: string, email: str
 
 describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-e2e-'));
+  let pgEnv: PostgresTestEnv | null = null;
   let serverProc: ChildProcess | null = null;
   let browser: Browser | null = null;
   let baseUrl = '';
@@ -104,6 +106,8 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
       fs.existsSync(CHROMIUM_EXECUTABLE),
       `Headless Chromium binary not found at ${CHROMIUM_EXECUTABLE}`
     );
+
+    pgEnv = await setupPostgresTestEnv('e2e_playwright');
 
     const distIndex = path.resolve(process.cwd(), 'dist/index.html');
     if (!fs.existsSync(distIndex)) {
@@ -120,7 +124,11 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
         ...process.env,
         NODE_ENV: 'production',
         PORT: String(port),
-        CARMEN_DB_PATH: path.join(tempDir, 'e2e.db'),
+        CARMEN_DB_DRIVER: 'postgres',
+        DATABASE_URL: pgEnv.databaseUrl,
+        PGSSLMODE: 'disable',
+        PGSSL_ALLOW_INSECURE_IN_PROD: '1',
+        CARMEN_DATA_DIR: tempDir,
         CARMEN_SANDBOX_ROOT: path.join(tempDir, 'sandboxes'),
         CARMEN_MASTER_KEY: 'carmen-e2e-master-key-32-bytes-min!!',
         CARMEN_ENABLE_DEMO: '0',
@@ -161,6 +169,9 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
       if (serverProc.exitCode === null && serverProc.signalCode === null) {
         serverProc.kill('SIGKILL');
       }
+    }
+    if (pgEnv) {
+      await pgEnv.drop().catch(() => {});
     }
     fs.rmSync(tempDir, { recursive: true, force: true });
   });

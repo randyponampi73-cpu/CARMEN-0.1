@@ -103,7 +103,6 @@ export * from './versionSnapshots';
 export {
   compactLoopMessages,
   estimateMessagesChars,
-  getRecentHistoryForPrompt,
   getRecentHistoryForPromptAsync,
   NO_CHANGE_WARNING_TEXT,
   NO_WRITE_RETRY_PROMPT,

@@ -3,20 +3,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { AsyncDbClient } from './db/client';
+import { setupPostgresTestEnv } from './testing/postgresTestEnv';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-master-audit-'));
-process.env.CARMEN_DB_PATH = path.join(tmpDir, 'audit.db');
+const pgEnv = await setupPostgresTestEnv('master_audit');
+process.env.CARMEN_DATA_DIR = tmpDir;
 process.env.CARMEN_MASTER_KEY = 'master-audit-regression-key-32-chars-minimum!';
 process.env.NODE_ENV = 'test';
 
-const { initDatabase, asyncDb } = await import('./db');
-initDatabase();
+const { initDatabaseAsync, closeDatabaseAsync, asyncDb } = await import('./db');
+await initDatabaseAsync();
 
 const { compileTailwindCssSandboxed } = await import('./runtime/preview');
-const { SqliteAsyncDbClient } = await import('./db/client');
 const { bootstrapPostgresDatabase } = await import('./db/postgresMigrations');
 const { translateSqliteToPostgres } = await import('./db/dialect');
 const { generateSelfHostedArtifacts } = await import('./deploy/adapters');
@@ -32,7 +32,9 @@ const {
 const { selectModelRouteForRole } = await import('./agent/roles');
 const { OpenAICompatibleAdapter } = await import('./providers/openaiCompatible');
 
-test.after(() => {
+test.after(async () => {
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -71,11 +73,9 @@ test('P0-1: compileTailwindCssSandboxed compiles valid Tailwind v4 CSS and block
   );
 });
 
-test('P0-2: SqliteAsyncDbClient isolates concurrent outer queries from uncommitted transactions and supports nested SAVEPOINTs', async () => {
-  const isoDbPath = path.join(tmpDir, 'tx-iso.db');
-  const rawDb = new DatabaseSync(isoDbPath);
-  rawDb.exec('CREATE TABLE items (id TEXT PRIMARY KEY, val TEXT NOT NULL);');
-  const client = new SqliteAsyncDbClient(rawDb);
+test('P0-2: PostgresAsyncDbClient isolates concurrent outer queries from uncommitted transactions and supports nested SAVEPOINTs', async () => {
+  await asyncDb.exec('CREATE TABLE IF NOT EXISTS tx_iso_items (id TEXT PRIMARY KEY, val TEXT NOT NULL);');
+  await asyncDb.run('DELETE FROM tx_iso_items');
 
   // 1) Start a transaction that awaits microtasks and then ROLLS BACK, while an outer concurrent write runs
   let releaseTx!: () => void;
@@ -83,16 +83,16 @@ test('P0-2: SqliteAsyncDbClient isolates concurrent outer queries from uncommitt
     releaseTx = resolve;
   });
 
-  const txPromise = client
+  const txPromise = asyncDb
     .transaction(async (tx) => {
-      await tx.run('INSERT INTO items (id, val) VALUES (?, ?)', 'rolled_back', 'secret_uncommitted');
+      await tx.run('INSERT INTO tx_iso_items (id, val) VALUES (?, ?)', 'rolled_back', 'secret_uncommitted');
       await txGate;
       throw new Error('INTENTIONAL_ROLLBACK');
     })
     .catch((err) => err);
 
   // Issue outer query concurrently while tx is active
-  const outerWritePromise = client.run('INSERT INTO items (id, val) VALUES (?, ?)', 'outer_survivor', 'committed');
+  const outerWritePromise = asyncDb.run('INSERT INTO tx_iso_items (id, val) VALUES (?, ?)', 'outer_survivor', 'committed');
 
   // Release the transaction so it rolls back
   await new Promise((r) => setTimeout(r, 15));
@@ -102,29 +102,29 @@ test('P0-2: SqliteAsyncDbClient isolates concurrent outer queries from uncommitt
   assert.ok(txErr instanceof Error && txErr.message === 'INTENTIONAL_ROLLBACK');
   await outerWritePromise;
 
-  const rows = (await client.all<{ id: string; val: string }>('SELECT id, val FROM items ORDER BY id')).map((r) => ({ ...r }));
+  const rows = (await asyncDb.all<{ id: string; val: string }>('SELECT id, val FROM tx_iso_items ORDER BY id')).map((r) => ({ ...r }));
   assert.deepEqual(rows, [{ id: 'outer_survivor', val: 'committed' }], 'Outer write must survive inner tx rollback without interleaving');
 
   // 2) Nested transaction uses SAVEPOINT without deadlocking; inner rollback preserves outer commit
-  await client.transaction(async (outerTx) => {
-    await outerTx.run('INSERT INTO items (id, val) VALUES (?, ?)', 'nested_outer', 'kept');
+  await asyncDb.transaction(async (outerTx) => {
+    await outerTx.run('INSERT INTO tx_iso_items (id, val) VALUES (?, ?)', 'nested_outer', 'kept');
     await assert.rejects(
       () =>
-        client.transaction(async (innerTx) => {
-          await innerTx.run('INSERT INTO items (id, val) VALUES (?, ?)', 'nested_inner', 'discarded');
+        asyncDb.transaction(async (innerTx) => {
+          await innerTx.run('INSERT INTO tx_iso_items (id, val) VALUES (?, ?)', 'nested_inner', 'discarded');
           throw new Error('INNER_ROLLBACK');
         }),
       /INNER_ROLLBACK/
     );
   });
 
-  const rowsAfterNested = (await client.all<{ id: string; val: string }>('SELECT id, val FROM items ORDER BY id')).map((r) => ({ ...r }));
+  const rowsAfterNested = (await asyncDb.all<{ id: string; val: string }>('SELECT id, val FROM tx_iso_items ORDER BY id')).map((r) => ({ ...r }));
   assert.deepEqual(rowsAfterNested, [
     { id: 'nested_outer', val: 'kept' },
     { id: 'outer_survivor', val: 'committed' },
   ]);
 
-  rawDb.close();
+  await asyncDb.exec('DROP TABLE IF EXISTS tx_iso_items;');
 });
 
 test('P0-3: bootstrapPostgresDatabase skips postgres-schema.sql on existing upgraded DB and runs pending migrations safely', async () => {

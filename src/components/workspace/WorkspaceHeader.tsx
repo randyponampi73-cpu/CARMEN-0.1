@@ -13,6 +13,7 @@ import {
   Loader2,
   PanelLeft,
   Rocket,
+  Search,
 } from 'lucide-react';
 import type { MutableRefObject, RefObject } from 'react';
 import { COPY, formatDateTime } from '../../i18n';
@@ -46,6 +47,7 @@ export interface WorkspaceHeaderProps {
   onRequestRestoreVersion: (versionId: string) => void;
   onExportZip: () => Promise<void>;
   onOpenModal: (modal: WorkspaceModalKind) => void;
+  onOpenCommandPalette?: () => void;
 }
 
 export function WorkspaceHeader({
@@ -74,6 +76,7 @@ export function WorkspaceHeader({
   onRequestRestoreVersion,
   onExportZip,
   onOpenModal,
+  onOpenCommandPalette,
 }: WorkspaceHeaderProps) {
   const t = COPY[locale];
 
@@ -207,6 +210,18 @@ export function WorkspaceHeader({
 
       {/* Right Actions */}
       <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+        {onOpenCommandPalette && (
+          <button
+            type="button"
+            onClick={onOpenCommandPalette}
+            title={locale === 'id' ? 'Palet Perintah (Ctrl+K / ⌘K)' : 'Command Palette (Ctrl+K / ⌘K)'}
+            aria-label={locale === 'id' ? 'Buka palet perintah' : 'Open command palette'}
+            className="h-8 sm:h-7 px-2 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:border-[var(--text-muted)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text)] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+          >
+            <Search className="w-3.5 h-3.5" strokeWidth={1.6} />
+            <span className="hidden md:inline font-mono text-[11px]">⌘K</span>
+          </button>
+        )}
         <div className="relative" ref={projectMenuRef}>
           <button
             type="button"

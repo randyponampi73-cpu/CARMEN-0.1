@@ -1,6 +1,6 @@
 # CARMEN — Configuration & Environment Guide
 
-CARMEN dirancang dengan prinsip **zero-config by default, zero-feature-regression, dan fail-closed security**. Anda tidak perlu mengisi puluhan environment variables secara manual untuk menjalankan CARMEN di lingkungan lokal, Preview (termasuk Google AI Studio), maupun single-instance self-hosted.
+CARMEN dirancang dengan prinsip **fail-closed security, zero-feature-regression, dan PostgreSQL 16+ sebagai satu-satunya database resmi platform**.
 
 Seluruh validasi startup dilakukan oleh [`validateEnvironmentConfig`](../server/config/envConfig.ts#L165-L434) tanpa pernah mencetak nilai secret ke log.
 
@@ -10,12 +10,12 @@ Seluruh validasi startup dilakukan oleh [`validateEnvironmentConfig`](../server/
 
 Jika `CARMEN_PROFILE` dibiarkan kosong, CARMEN mendeteksi profil secara otomatis berdasarkan marker runtime aktual di [`detectRuntimeProfile`](../server/config/envConfig.ts#L116-L151):
 
-| Profil | Deteksi Otomatis | Database Default | Redis Default | Vault / Secret |
+| Profil | Deteksi Otomatis | Database Platform | Redis Default | Vault / Secret |
 | :--- | :--- | :--- | :--- | :--- |
-| **`development`** | Default lokal saat tidak ada marker lain | SQLite (`./data/carmen.db`) | In-memory (single-instance) | Opsional (Local-Only browser vault tetap aktif jika `ENCRYPTION_SECRET` kosong) |
-| **`preview`** | `APPLET_ID`, `K_SERVICE`, `DISABLE_HMR=true`, atau `CARMEN_EMBEDDED=1` | SQLite (`./data/carmen.db`) | In-memory (single-instance) | Opsional (Local-Only browser vault aktif; cookie embedded `SameSite=None` + bearer fallback otomatis) |
-| **`self-hosted`** | `NODE_ENV=production` atau di dalam container (`/.dockerenv`) tanpa domain publik | SQLite (`./data/carmen.db`) | In-memory (opsional `--profile redis`) | Sangat disarankan mengisi `ENCRYPTION_SECRET` & `SESSION_SECRET` (`>= 32` karakter acak) |
-| **`production`** | `NODE_ENV=production` + domain publik non-localhost (`CARMEN_DOMAIN`, `APP_URL`, atau `PREVIEW_ORIGIN`) | SQLite (single-node) atau PostgreSQL (`CARMEN_DB_DRIVER=postgres`) | Disarankan `REDIS_URL` jika multi-instance | Wajib mengisi `ENCRYPTION_SECRET` & `SESSION_SECRET` (`>= 32` karakter acak) |
+| **`development`** | Default lokal saat tidak ada marker lain | **PostgreSQL (`DATABASE_URL` wajib)** | In-memory (single-instance) | Opsional (Local-Only browser vault tetap aktif jika `ENCRYPTION_SECRET` kosong) |
+| **`preview`** | `APPLET_ID`, `K_SERVICE`, `DISABLE_HMR=true`, atau `CARMEN_EMBEDDED=1` | **PostgreSQL (`DATABASE_URL` wajib)** | In-memory (single-instance) | Opsional (Local-Only browser vault aktif; cookie embedded `SameSite=None` + bearer fallback otomatis) |
+| **`self-hosted`** | `NODE_ENV=production` atau di dalam container (`/.dockerenv`) tanpa domain publik | **PostgreSQL (`DATABASE_URL` wajib; default `postgres:16-alpine` di `docker-compose.yml`)** | In-memory (opsional `--profile redis`) | Sangat disarankan mengisi `ENCRYPTION_SECRET` & `SESSION_SECRET` (`>= 32` karakter acak) |
+| **`production`** | `NODE_ENV=production` + domain publik non-localhost (`CARMEN_DOMAIN`, `APP_URL`, atau `PREVIEW_ORIGIN`) | **PostgreSQL (`DATABASE_URL` wajib + `PGSSLMODE=verify-full`)** | Disarankan `REDIS_URL` jika multi-instance | Wajib mengisi `ENCRYPTION_SECRET` & `SESSION_SECRET` (`>= 32` karakter acak) |
 
 > [!NOTE]
 > **Keterbatasan Host Google AI Studio / Preview:**
@@ -25,36 +25,35 @@ Jika `CARMEN_PROFILE` dibiarkan kosong, CARMEN mendeteksi profil secara otomatis
 
 ## 2. Skenario Konfigurasi Cepat
 
-### A. Minimum Zero-Config (Development & Preview)
-
-Tidak ada environment variable wajib. Jalankan langsung:
+### A. Development Lokal (PostgreSQL 16+)
 
 ```bash
 npm install
-npm run dev
+DATABASE_URL="postgresql://carmen:password@127.0.0.1:5432/carmen" PGSSLMODE=disable npm run dev
 ```
 
-Perilaku bawaan saat semua variabel opsional kosong:
-- **Database:** SQLite di `./data/carmen.db` (otomatis dibuat beserta direktori `./data/sandboxes` dan `./data/artifacts`).
+Perilaku bawaan saat variabel opsional kosong:
+- **Database Platform:** **PostgreSQL wajib** via `DATABASE_URL` (server fail-closed tanpa fallback SQLite; `CARMEN_DB_DRIVER=sqlite` ditolak). Aplikasi web buatan pengguna tetap menggunakan sandbox SQLite terisolasi per proyek di bawah `CARMEN_DATA_DIR/sandboxes`.
 - **Rate Limiting:** Fallback in-memory yang aman untuk single-instance (tanpa memerlukan Redis).
 - **Concurrency Sandbox & Agent:** Dihitung otomatis dari CPU & RAM host/cgroup melalui [`computeRuntimeResourceBudget`](../server/runtime/resourceBudget.ts).
 - **AI Providers:** Pengguna dapat langsung memasukkan BYOK key melalui UI Settings (mode **Local-Only WebCrypto vault** berjalan di browser bahkan ketika `ENCRYPTION_SECRET` belum diatur di server).
 - **Akun Demo:** Nonaktif secara default (`CARMEN_ENABLE_DEMO=0`).
 
-### B. Self-Hosted (Docker Compose — SQLite Default)
+### B. Self-Hosted (Docker Compose — PostgreSQL 16 Default)
 
-Cukup buat dua secret kriptografis:
+Buat secret kriptografis dan password PostgreSQL:
 
 ```bash
 cat <<EOF > .env
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
 ENCRYPTION_SECRET=$(openssl rand -hex 32)
 SESSION_SECRET=$(openssl rand -hex 32)
 EOF
 docker compose up -d
 ```
 
-- PostgreSQL dan PgBouncer **tidak** dinyalakan kecuali Anda menambahkan `--profile postgres`.
-- Redis **tidak** dinyalakan kecuali Anda menambahkan `--profile redis`.
+- Layanan `postgres` (`postgres:16-alpine`) berjalan secara **default** dan menjadi dependensi wajib `app` (`condition: service_healthy`).
+- PgBouncer opsional tersedia via `--profile pgbouncer`, dan Redis via `--profile redis`.
 
 ### C. Production Publik (Skala Penuh / Multi-Instance)
 
@@ -70,7 +69,7 @@ PREVIEW_DOMAIN=preview.example.com
 PREVIEW_ORIGIN=https://preview.example.com
 CARMEN_TRUST_PROXY=1
 
-# 3. Database PostgreSQL (opsional jika migrasi dari SQLite)
+# 3. Database PostgreSQL (WAJIB)
 CARMEN_DB_DRIVER=postgres
 DATABASE_URL=postgresql://user:pass@pgbouncer:6432/carmen?sslmode=verify-full
 DIRECT_URL=postgresql://user:pass@postgres-primary:5432/carmen?sslmode=verify-full
@@ -102,22 +101,22 @@ CARMEN mendukung enkripsi BYOK berbasis AES-256-GCM berversi (`v3:<kid>:<iv>:<ta
 
 ---
 
-## 4. Audit Lengkap Seluruh Environment Variables (89 Variabel)
+## 4. Audit Lengkap Seluruh Environment Variables
 
 Klasifikasi:
-- **`REQUIRED`**: Wajib untuk mengaktifkan fungsionalitas inti tertentu (terutama di produksi/server-side BYOK).
+- **`REQUIRED`**: Wajib untuk mengaktifkan fungsionalitas inti tertentu (`DATABASE_URL`, dan secret produksi/server-side BYOK).
 - **`OPTIONAL`**: Boleh dikosongkan karena memiliki default aman bawaan.
-- **`CONDITIONAL`**: Hanya diperlukan saat mengaktifkan fitur/arsitektur tertentu (mis. PostgreSQL, PgBouncer, rotasi key, demo, local LLM).
+- **`CONDITIONAL`**: Hanya diperlukan saat mengaktifkan fitur/arsitektur tertentu (mis. PgBouncer, Remote Runner, rotasi key, demo, local LLM).
 - **`AUTO-CONFIGURABLE`**: Ditentukan otomatis dari lingkungan/host/cgroup jika kosong.
 - **`SECRET`**: Menyimpan nilai rahasia kriptografis (tidak boleh statis, tidak boleh masuk repo/log).
 - **`INFRASTRUCTURE-DEPENDENT`**: Bergantung pada layanan/infrastruktur eksternal (PostgreSQL, PgBouncer, Redis, domain TLS, image container).
 
-### 4.1 Database (SQLite Utama & PostgreSQL Opsional)
+### 4.1 Database (PostgreSQL 16+ Wajib) & Direktori Data
 
 | Variabel | Klasifikasi | Fungsi Sebenarnya | File & Baris | Default Aktual | Jika Kosong | Dampak Fitur | Risiko Keamanan | Rekomendasi |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `CARMEN_DB_DRIVER` | `OPTIONAL` | Memilih driver database platform (`sqlite` atau `postgres`). | [`server/db/postgres.ts:767`](../server/db/postgres.ts#L767), [`server/db.ts:27`](../server/db.ts#L27) | `sqlite` | Menggunakan SQLite secara default; variabel PG diabaikan. | Memilih backend penyimpanan platform. | Nilai tidak valid gagal startup secara aman (fail-fast). | Biarkan kosong (`sqlite`) untuk single-node; set `postgres` hanya jika memakai PostgreSQL. |
-| `CARMEN_DB_PATH` | `OPTIONAL` | Lokasi file database SQLite platform CARMEN. | [`server/db.ts:14`](../server/db.ts#L14) | `./data/carmen.db` | Menggunakan `./data/carmen.db` (otomatis membuat folder). | Menentukan lokasi persistence SQLite & base `DATA_DIR`. | Jangan arahkan ke direktori publik web. | Biarkan kosong kecuali ingin volume khusus (mis. `/app/data/carmen.db`). |
+| `CARMEN_DB_DRIVER` | `OPTIONAL` | Driver database platform resmi (hanya `postgres`; nilai `sqlite` ditolak fail-closed). | [`server/db/postgres.ts`](../server/db/postgres.ts), [`server/db.ts`](../server/db.ts) | `postgres` | Menggunakan `postgres` (wajib `DATABASE_URL`). | Menegakkan PostgreSQL sebagai satu-satunya database platform. | Nilai `sqlite` atau tidak valid gagal startup secara aman (fail-fast). | Biarkan kosong atau set `postgres`. |
+| `CARMEN_DATA_DIR` / `CARMEN_DB_PATH` | `OPTIONAL` | Direktori root sandbox & artefak proyek (`CARMEN_DB_PATH` hanya alias legacy untuk menurunkan `DATA_DIR`). | [`server/db.ts`](../server/db.ts) | `./data` | Menggunakan `./data` (otomatis membuat `sandboxes/` & `artifacts/`). | Menentukan lokasi penyimpanan sandbox dan artefak proyek. | Jangan arahkan ke direktori publik web. | Gunakan `CARMEN_DATA_DIR=/app/data` di container. |
 | `SQLITE_DB_PATH` | `OPTIONAL` | Path file SQLite di dalam **aplikasi backend buatan pengguna** (BUKAN DB platform CARMEN). | [`server/runtime/backendRuntime.ts:985`](../server/runtime/backendRuntime.ts#L985), [`server/templates/starterFiles.ts:616`](../server/templates/starterFiles.ts#L616) | `./data/app.db` (di dalam sandbox proyek) | Backend proyek yang digenerate CARMEN memakai `./data/app.db`. | Hanya memengaruhi proyek full-stack yang dibangun pengguna. | Jangan samakan dengan `CARMEN_DB_PATH` agar tidak menimpa DB platform. | Biarkan kosong di host CARMEN. |
 | `DATABASE_URL` | `CONDITIONAL`, `SECRET`, `INFRASTRUCTURE-DEPENDENT` | Connection string PostgreSQL utama (runtime/pooled). | [`server/db/postgres.ts:685`](../server/db/postgres.ts#L685), [`server/db/client.ts:501`](../server/db/client.ts#L501) | `""` | Diabaikan saat SQLite; error startup jika `CARMEN_DB_DRIVER=postgres`. | Wajib hanya untuk mode PostgreSQL. | Mengandung kredensial DB (di-scrub otomatis dari error/sandbox). | Kosongkan saat SQLite; isi URL PostgreSQL dengan TLS saat mode `postgres`. |
 | `DIRECT_URL` | `CONDITIONAL`, `SECRET`, `INFRASTRUCTURE-DEPENDENT` | Connection string PostgreSQL langsung (non-PgBouncer) untuk migrasi DDL. | [`server/db/postgres.ts:691`](../server/db/postgres.ts#L691) | Fallback ke `DATABASE_URL` | Migrasi memakai `DATABASE_URL`. | Diperlukan agar migrasi DDL aman saat PgBouncer transaction-mode aktif. | Mengandung kredensial DB (di-scrub otomatis). | Isi hanya saat memakai `postgres` + PgBouncer. |

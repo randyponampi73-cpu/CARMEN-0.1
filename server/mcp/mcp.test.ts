@@ -7,13 +7,16 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import type { ChildProcess } from 'node:child_process';
 
+import { setupPostgresTestEnv } from '../testing/postgresTestEnv';
+
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-mcp-unit-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'mcp-unit.db');
+const pgEnv = await setupPostgresTestEnv('mcp_unit');
+process.env.CARMEN_DATA_DIR = tempDir;
 process.env.CARMEN_DISABLE_AUTO_START = '1';
 process.env.CARMEN_MASTER_KEY = 'mcp-unit-test-master-key-1234567890';
 process.env.CARMEN_SANDBOX_ROOT = path.join(tempDir, 'sandboxes');
 
-const { asyncDb, db, initDatabaseAsync } = await import('../db');
+const { asyncDb, closeDatabaseAsync, initDatabaseAsync } = await import('../db');
 const { executeTool } = await import('../agent/orchestrator');
 const { authorizeRoleToolCall } = await import('../agent/roles');
 const { clearDynamicMcpTools, getRegisteredTool, registerDynamicMcpTool } = await import('../agent/toolRegistry');
@@ -54,13 +57,10 @@ test.before(async () => {
   );
 });
 
-test.after(() => {
+test.after(async () => {
   clearDynamicMcpTools();
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   try {
     fs.rmSync(tempDir, { recursive: true, force: true });
   } catch {

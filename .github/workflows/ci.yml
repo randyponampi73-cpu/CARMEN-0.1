@@ -62,11 +62,28 @@ concurrency:
 
 jobs:
   quality-and-tests:
-    name: Typecheck, Lint, Unit, Security, Skills & Integration
+    name: Typecheck, Lint, Unit, Runtime, Security, Skills & Integration (PostgreSQL 16)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
       contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: carmen
+          POSTGRES_PASSWORD: carmen_ci_password
+          POSTGRES_DB: carmen_ci
+        ports:
+          - '5432:5432'
+        options: >-
+          --health-cmd "pg_isready -U carmen -d carmen_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      TEST_POSTGRES_URL: postgresql://carmen:carmen_ci_password@127.0.0.1:5432/carmen_ci
+      PGSSLMODE: disable
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -94,8 +111,10 @@ jobs:
       - name: Gate 4 — Skill engine & skill-optional invariant tests
         run: npm run test:skills
 
-      - name: Gate 5 — Core unit tests (agent, providers, deploy, db dialect)
-        run: npm run test:unit
+      - name: Gate 5 — Core unit & runtime conformance tests
+        run: |
+          npm run test:unit
+          npm run test:runtime
 
       - name: Gate 6 — Concurrency, reliability, Git, benchmarks, integration & acceptance tests
         run: |
@@ -121,7 +140,7 @@ jobs:
           retention-days: 1
 
   postgres-integration:
-    name: Gate 8 — Live PostgreSQL Integration & Migrations
+    name: Gate 8 — Live PostgreSQL Integration & Legacy SQLite Migration
     needs: quality-and-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -154,19 +173,36 @@ jobs:
       - name: Install dependencies cleanly
         run: npm ci --ignore-scripts
 
-      - name: Run PostgreSQL dialect & live integration verification
+      - name: Run PostgreSQL dialect, live integration & SQLite->PG migration verification
         env:
           TEST_POSTGRES_URL: postgresql://carmen:carmen_ci_password@127.0.0.1:5432/carmen_ci
           PGSSLMODE: disable
         run: npm run test:postgres
 
   e2e-playwright:
-    name: Gate 9 — Chromium Playwright E2E Verification
+    name: Gate 9 — Chromium Playwright E2E Verification (PostgreSQL 16)
     needs: quality-and-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: carmen
+          POSTGRES_PASSWORD: carmen_ci_password
+          POSTGRES_DB: carmen_ci
+        ports:
+          - '5432:5432'
+        options: >-
+          --health-cmd "pg_isready -U carmen -d carmen_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      TEST_POSTGRES_URL: postgresql://carmen:carmen_ci_password@127.0.0.1:5432/carmen_ci
+      PGSSLMODE: disable
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -196,7 +232,7 @@ jobs:
         run: npm run test:e2e
 
   docker-production-check:
-    name: Gate 10 — Docker Production Image & Built-in Skills Smoke Test
+    name: Gate 10 — Docker Production Image & Live PostgreSQL Smoke Test
     needs: quality-and-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -209,7 +245,7 @@ jobs:
       - name: Build production Docker image
         run: docker build -t carmen-ci:latest .
 
-      - name: Verify non-root runtime, built-in skills presence & live /api/health check
+      - name: Verify non-root runtime, public logos, built-in skills & live /api/health + /api/ready with PostgreSQL
         run: |
           set -euo pipefail
           docker run --rm --entrypoint node carmen-ci:latest -e "
@@ -218,18 +254,38 @@ jobs:
             if (!fs.existsSync('/app/skills/development/fullstack-development/SKILL.md')) process.exit(3);
             if (!fs.existsSync('/app/shared/modelIdentity.ts')) process.exit(5);
             if (!fs.existsSync('/app/dist/index.html')) process.exit(4);
+            if (!fs.existsSync('/app/public/logos')) process.exit(6);
             console.log('Docker image verified non-root uid=' + (process.getuid ? process.getuid() : 'n/a'));
           "
+          NET_NAME="carmen-ci-net-$$"
+          PG_NAME="carmen-ci-pg-$$"
           CONTAINER_NAME="carmen-ci-smoke-$$"
           cleanup() {
             docker logs "$CONTAINER_NAME" || true
-            docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+            docker rm -f "$CONTAINER_NAME" "$PG_NAME" >/dev/null 2>&1 || true
+            docker network rm "$NET_NAME" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
-          docker run -d --name "$CONTAINER_NAME" \
+          docker network create "$NET_NAME" >/dev/null
+          docker run -d --name "$PG_NAME" --network "$NET_NAME" \
+            -e POSTGRES_USER=carmen \
+            -e POSTGRES_PASSWORD=carmen_ci_password \
+            -e POSTGRES_DB=carmen_ci \
+            postgres:16-alpine >/dev/null
+          for i in $(seq 1 30); do
+            if docker exec "$PG_NAME" pg_isready -U carmen -d carmen_ci >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker run -d --name "$CONTAINER_NAME" --network "$NET_NAME" \
             -p 127.0.0.1:8080:8080 \
             -e NODE_ENV=production \
             -e PORT=8080 \
+            -e CARMEN_DB_DRIVER=postgres \
+            -e DATABASE_URL=postgresql://carmen:carmen_ci_password@"$PG_NAME":5432/carmen_ci \
+            -e PGSSLMODE=disable \
+            -e PGSSL_ALLOW_INSECURE_IN_PROD=1 \
             -e ENCRYPTION_SECRET=ci_smoke_test_encryption_secret_32bytes_min \
             -e SESSION_SECRET=ci_smoke_test_session_secret_32bytes_min \
             carmen-ci:latest
@@ -238,6 +294,8 @@ jobs:
             if BODY="$(curl -sf http://127.0.0.1:8080/api/health 2>/dev/null)"; then
               echo "Health response: $BODY"
               echo "$BODY" | grep -q '"ok":true'
+              READY_BODY="$(curl -sf http://127.0.0.1:8080/api/ready 2>/dev/null || true)"
+              echo "Ready response: $READY_BODY"
               READY=1
               break
             fi

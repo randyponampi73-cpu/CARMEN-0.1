@@ -8,13 +8,14 @@ CARMEN adalah platform pembuat **aplikasi web full-stack** (*web-only*) berbasis
 
 ## Arsitektur Singkat
 
-- **Frontend**: React 19 + Vite + Tailwind CSS + Monaco Editor (`src/`).
-- **Backend**: Express + TypeScript (`server.ts`, `server/`) + SQLite bawaan Node (`node:sqlite`, `data/carmen.db`) serta adapter PostgreSQL (`server/db/postgres.ts`).
+- **Frontend**: React 19 + Vite + Tailwind CSS + Monaco Editor (`src/`), lengkap dengan Workspace Command Palette (`Ctrl/Cmd+K`), multi-session Terminal, dan persistensi layout workspace.
+- **Backend**: Express + TypeScript (`server.ts`, `server/`) + **PostgreSQL 16+** sebagai satu-satunya database resmi platform (`server/db/postgres.ts`, `server/db/client.ts`, `server/db/postgresMigrations.ts`). Aplikasi web buatan pengguna tetap menggunakan sandbox SQLite terisolasi per proyek (`data/sandboxes/<id>.db`) di dalam sandbox eksekusi.
 - **Built-in Agent Skills**: 71 paket skill terverifikasi di `skills/` dengan progressive disclosure (`DISCOVERY → ACTIVATION → EXECUTION`), validasi keamanan ketat, dan mode skill-opsional.
 - **Secret Vault**: Enkripsi AES-256-GCM (`server/security.ts`) dengan `CARMEN_MASTER_KEY` (atau `ENCRYPTION_SECRET`) minimal 32 karakter serta dukungan rotasi kunci (`ENCRYPTION_SECRET_PREVIOUS`). Tersedia juga mode `KEY-8` penyimpanan key hanya di perangkat (terenkripsi WebCrypto AES-GCM pada IndexedDB) yang dikirim secara *ephemeral* ke `POST /api/providers/models/ephemeral` dan chat tanpa menulis kunci ke database server.
-- **Isolasi Eksekusi (`server/runtime/isolation.ts` & `server/runtime/sandbox.ts`)**:
-  - Prioritas 1: **Docker / Podman container** (`--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit --memory --cpus`).
-  - Prioritas 2: **Linux Namespaces** (`unshare -Urnm -pf --mount-proc --kill-child`) + **`prlimit`** (CPU, ukuran file, file descriptor, batas proses), menyembunyikan direktori host sensitif dengan `tmpfs` kosong *read-only* terverifikasi canary, memutus jaringan pada eksekusi kode, membatasi egress `npm install` ke registry allowlist, dan menghapus env rahasia host.
+- **Runtime Engine & Isolasi Eksekusi (`server/runtime/runtimeAdapter.ts`, `remoteRunnerServer.ts`, `isolation.ts`, `sandbox.ts`)**:
+  - Seluruh jalur eksekusi kode (Terminal, AI Agent tools, Workflow Engine, Deploy build, Backend runtime) disalurkan terpusat melalui **`RuntimeManager`** (`runtimeManager`) dan kontrak `RuntimeAdapter`.
+  - **Adapter 1 (`isolated-sandbox`, default)**: Docker / Podman container (`--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit --memory --cpus`) atau **Linux Namespaces** (`unshare -Urnm -pf --mount-proc --kill-child`) + **`prlimit`**.
+  - **Adapter 2 (`remote-runner`, opt-in)**: `RemoteRuntimeAdapter` terhubung ke layanan HTTP terautentikasi `server/runtime/remoteRunnerServer.ts` (`npm run remote-runner`) dengan Bearer token timing-safe (`>=16` karakter), validasi payload, secret scrubbing, dan endpoint cancel/stop (`POST /v1/projects/:projectId/stop`).
   - Fail-closed: bila host tidak menyediakan container maupun Linux namespaces (`osLevelIsolation=false`), eksekusi perintah proyek ditolak secara eksplisit dan dilaporkan di log startup, `/api/health` (terautentikasi), serta ke agent/UI.
   - Manajemen siklus proses (`ProcessLifecycleRegistry`): menghentikan seluruh *process group* (`-pgid`) termasuk proses cucu saat pembatalan, *timeout*, atau *shutdown* server.
 - **Proteksi SSRF & DNS Rebinding (`server/security.ts`)**:
@@ -23,8 +24,8 @@ CARMEN adalah platform pembuat **aplikasi web full-stack** (*web-only*) berbasis
 - **Pratinjau Terisolasi & Health Check**: Iframe `sandbox="allow-scripts allow-forms allow-downloads"` tanpa `allow-same-origin`, token preview HMAC berumur pendek khusus proyek (menggunakan kunci penandatanganan terpisah dari vault master key), endpoint `GET /api/projects/:id/preview-health`, dan pelaporan error runtime kembali ke agent.
 - **Autonomous AI Agent (`server/agent/planner.ts`, `router.ts`, `orchestrator.ts`)**:
   - Klasifikasi intent terstruktur, rencana eksekusi live (`event: plan`), *pre-turn workspace checkpoint* untuk `rollback_checkpoint`, gerbang verifikasi otomatis pasca-mutasi (`validate_project` + `build_project` + `run_tests`), dan fallback yang menghormati preferensi fallback pengguna.
-- **Database Migrations & PostgreSQL (`server/db/migrations.ts`, `server/db/postgres-schema.sql`, `server/db/postgres.ts`)**:
-  - Runner migrasi SQLite berversi dengan `PRAGMA integrity_check`, serta skema dan runner migrasi PostgreSQL (`server/db/postgresMigrations.ts`).
+- **Database PostgreSQL & Migrasi (`server/db/postgres-schema.sql`, `server/db/postgresMigrations.ts`, `scripts/migrate-sqlite-to-postgres.ts`)**:
+  - PostgreSQL 16+ adalah satu-satunya database resmi platform CARMEN (server menolak start tanpa `DATABASE_URL` dan menolak `CARMEN_DB_DRIVER=sqlite` secara fail-closed). Tersedia skrip migrasi satu kali (`npm run db:migrate:sqlite`) dari legacy `carmen.db` ke PostgreSQL serta skrip operasional backup/restore (`scripts/pg-backup-restore.sh`).
 - **Verifikasi Browser Terisolasi (`server/runtime/browserVerifier.ts`, tool `verify_browser`)**: Menjalankan aplikasi buatan pengguna di Headless Chromium tanpa cookie sesi CARMEN dan dengan pemblokiran jaringan eksternal (anti-SSRF) untuk memeriksa render HTTP, `console.error`, uncaught `pageerror`, blank root, gambar rusak, serta layout desktop/mobile (`PASS | FAIL | BLOCKED`).
 - **Deployment (`server/deploy/adapters.ts`, `DeployModal.tsx`)**:
   - Mendukung **Vercel**, **Netlify**, **Cloudflare Pages** (membangun proyek di sandbox terlebih dahulu sebelum mengunggah output `dist/`, menolak target statis untuk proyek dengan backend kustom, dan polling status deployment hingga `READY`/`ERROR`), serta **Self-Hosted** (menyimpan `Dockerfile`, `docker-compose.yml`, dan `.dockerignore` langsung ke proyek + ZIP bersih).
@@ -53,6 +54,8 @@ Salin `.env.example` menjadi `.env` atau atur melalui panel **Secrets**:
 
 | Variabel | Status | Keterangan |
 | --- | --- | --- |
+| `DATABASE_URL` | **Wajib** | Connection string PostgreSQL 16+ (satu-satunya database platform CARMEN; server gagal startup secara fail-closed bila kosong). |
+| `CARMEN_DB_DRIVER`, `DIRECT_URL`, `CARMEN_PG_TENANT_ROLE`, `CARMEN_PG_REQUIRE_TENANT_ROLE` | Opsional / PostgreSQL | Driver resmi hanya `postgres` (`sqlite` ditolak fail-closed). `DIRECT_URL` untuk migrasi non-pooled, `PGSSLMODE=verify-full` default di produksi, serta role tenant opsional (`SET LOCAL ROLE`). |
 | `CARMEN_MASTER_KEY` / `ENCRYPTION_SECRET` | **Wajib** (penyimpanan key di server) | Kunci rahasia (minimal 32 karakter acak) untuk enkripsi AES-256-GCM API key & env var proyek. |
 | `ENCRYPTION_SECRET_PREVIOUS` | Opsional | Kunci vault lama untuk rotasi tanpa downtime (mendekripsi ciphertext lama, mengenkripsi ulang dengan kunci baru). |
 | `SESSION_SECRET` | Direkomendasikan | Kunci rahasia terpisah untuk penandatanganan HMAC token pratinjau (terpisah dari vault master key). |
@@ -60,8 +63,8 @@ Salin `.env.example` menjadi `.env` atau atur melalui panel **Secrets**:
 | `APP_URL` | Opsional | URL publik aplikasi (HTTPS) untuk header referer dan cookie `Secure`. |
 | `CARMEN_EMBEDDED` | Opsional | Setel `1` **hanya** bila CARMEN di-embed di iframe lintas-situs (mengaktifkan `SameSite=None; Partitioned` dan token Bearer fallback; default mati → `SameSite=Lax`). |
 | `CARMEN_TRUST_PROXY` | Opsional | Konfigurasi Express `trust proxy` untuk reverse proxy (default: `1`, atau `false`/`0` bila langsung terpapar tanpa proxy). |
-| `CARMEN_DB_PATH`, `ARTIFACT_DIR` | Opsional | Path file SQLite utama (default: `./data/carmen.db`) dan root direktori artefak proyek (default: `<DATA_DIR>/artifacts`, dibersihkan otomatis saat penghapusan proyek/akun). |
-| `CARMEN_DB_DRIVER`, `DATABASE_URL`, `DIRECT_URL`, `CARMEN_PG_TENANT_ROLE`, `CARMEN_PG_REQUIRE_TENANT_ROLE` | Opsional | Driver database (`sqlite` default atau `postgres` dengan `PGSSLMODE=verify-full`), serta role PostgreSQL hak minimal opsional (`SET LOCAL ROLE` untuk query tenant; set `CARMEN_PG_REQUIRE_TENANT_ROLE=1` untuk mode fail-closed bila role belum diatur). |
+| `CARMEN_DATA_DIR`, `CARMEN_DB_PATH`, `ARTIFACT_DIR` | Opsional | Root direktori data workspace sandbox & artefak (default: `./data`; `CARMEN_DB_PATH` dipertahankan hanya sebagai alias legacy untuk penentuan `DATA_DIR`), serta root direktori artefak proyek (`<DATA_DIR>/artifacts`, dibersihkan otomatis saat penghapusan proyek/akun). |
+| `CARMEN_RUNTIME_ADAPTER`, `CARMEN_REMOTE_RUNTIME_URL`, `CARMEN_REMOTE_RUNTIME_TOKEN` | Opsional | Memilih runtime adapter aktif (`isolated-sandbox` default \| `remote-runner`) beserta endpoint HTTPS & Bearer token (`>=16` karakter) untuk `RemoteRunnerServer`. |
 | `CARMEN_SANDBOX_DRIVER` | Opsional | Override driver isolasi: `auto` (default), `docker`, `podman`, `linux-namespace`, atau `restricted-host`. |
 | `CARMEN_SANDBOX_IMAGE`, `CARMEN_SANDBOX_PULL_TIMEOUT_MS` | Opsional | Image OCI untuk mode Docker/Podman (default: `node:22-alpine`) dan timeout tarik image `docker pull`/`podman pull` dalam ms (default: `180000`, batas `15000..600000`). |
 | `CARMEN_BROWSER_NO_SANDBOX`, `CARMEN_BROWSER_REQUIRE_SANDBOX` | Opsional | Kontrol sandbox Headless Chromium pada `verify_browser`: default mencoba native OS sandbox terlebih dahulu lalu fallback bila tidak didukung host; `CARMEN_BROWSER_NO_SANDBOX=1` langsung memakai `--no-sandbox` (kecuali di-override `CARMEN_BROWSER_REQUIRE_SANDBOX=1` yang fail-closed `BLOCKED` bila sandbox Chromium tidak tersedia). |
@@ -80,8 +83,8 @@ Salin `.env.example` menjadi `.env` atau atur melalui panel **Secrets**:
 
 Image produksi berjalan sebagai user non-root (`USER node`). Profil seccomp bawaan Docker sering memblokir syscall `unshare(CLONE_NEWUSER)` yang dibutuhkan driver `linux-namespace`.
 
-- `docker-compose.yml` menyertakan profil seccomp khusus `./docker/seccomp-unshare.json` yang mempertahankan `no-new-privileges:true` sambil mengizinkan `unshare`/`mount`/`umount2` di dalam user namespace agar isolasi sandbox tingkat OS bekerja tanpa memberi hak root.
-- Alternatif lain: jalankan dengan runtime container sandbox terpisah (`CARMEN_SANDBOX_DRIVER=docker` atau `podman`) yang memiliki daemon terisolasi.
+- `docker-compose.yml` menyalakan layanan `postgres` (`postgres:16-alpine`) secara default sebagai dependensi wajib `app` (`condition: service_healthy`), serta menyertakan profil seccomp khusus `./docker/seccomp-unshare.json` yang mempertahankan `no-new-privileges:true` sambil mengizinkan `unshare`/`mount`/`umount2` di dalam user namespace.
+- Alternatif lain: jalankan dengan runtime container sandbox terpisah (`CARMEN_SANDBOX_DRIVER=docker` atau `podman`) atau delegasikan ke `RemoteRunnerServer` (`CARMEN_RUNTIME_ADAPTER=remote-runner`).
 - Bila `osLevelIsolation=false`, server mencatat peringatan saat startup, menandainya pada `GET /api/health` (terautentikasi), dan menolak perintah `build_project` / `run_tests` / `run_command` dengan pesan eksplisit.
 
 ---
@@ -95,16 +98,18 @@ Mode operasional saat ini dirancang untuk **single-instance** (`deploymentMode: 
 
 ---
 
-## Backup & Pemulihan (Backup / Restore)
+## Backup, Pemulihan & Migrasi Legacy SQLite
 
-1. **SQLite (`CARMEN_DB_PATH`, default `data/carmen.db`)**:
-   - Hentikan server atau gunakan `sqlite3 data/carmen.db ".backup 'backup-carmen.db'"` agar WAL konsisten (jangan menyalin file `.db` mentah saat ada penulisan aktif tanpa menyertakan `.db-wal`/`.db-shm`).
+1. **PostgreSQL (`DATABASE_URL` — Database Platform Resmi)**:
+   - Backup terverifikasi SHA-256: `DATABASE_URL=... npm run db:backup -- ./backups/carmen.dump`
+   - Verifikasi dump: `bash scripts/pg-backup-restore.sh verify ./backups/carmen.dump`
+   - Restore aman (eksplisit `--confirm`): `DATABASE_URL=... npm run db:restore -- ./backups/carmen.dump --confirm`
    - Simpan cadangan `CARMEN_MASTER_KEY` / `ENCRYPTION_SECRET` di secret manager terpisah—tanpa kunci ini, API key dan env var terenkripsi tidak dapat didekripsi.
-2. **PostgreSQL (`DATABASE_URL`)**:
-   - Backup: `pg_dump --format=custom --no-owner --no-acl "$DATABASE_URL" > carmen.dump`
-   - Restore: `pg_restore --clean --if-exists --no-owner --no-acl -d "$DATABASE_URL" carmen.dump`
+2. **Migrasi Satu Kali dari Legacy SQLite (`carmen.db`) ke PostgreSQL**:
+   - Dry-run: `DATABASE_URL=... npm run db:migrate:sqlite -- --sqlite ./data/carmen.db --dry-run`
+   - Eksekusi transaksi idempoten: `DATABASE_URL=... npm run db:migrate:sqlite -- --sqlite ./data/carmen.db`
 3. **Volume Sandbox & Artefak (`/app/data/sandboxes`, `/app/data/artifacts`)**:
-   - Direktori sandbox dapat dibangun ulang otomatis dari tabel `project_files` saat proyek dibuka; yang kritis untuk dicadangkan adalah database (`carmen.db` / PostgreSQL) beserta kunci enkripsi vault.
+   - Direktori sandbox proyek dapat dibangun ulang otomatis dari tabel `project_files` di PostgreSQL saat proyek dibuka; yang kritis untuk dicadangkan adalah PostgreSQL beserta kunci enkripsi vault.
 
 ---
 
@@ -114,8 +119,8 @@ Mode operasional saat ini dirancang untuk **single-instance** (`deploymentMode: 
 # 1. Pasang dependensi
 npm install
 
-# 2. Jalankan server pengembangan (Express + Vite di port default 3000; zero-config juga bekerja)
-ENCRYPTION_SECRET="$(openssl rand -hex 32)" npm run dev
+# 2. Jalankan server pengembangan (membutuhkan PostgreSQL di DATABASE_URL)
+DATABASE_URL="postgresql://carmen:password@127.0.0.1:5432/carmen" PGSSLMODE=disable ENCRYPTION_SECRET="$(openssl rand -hex 32)" npm run dev
 
 # 3. Pemeriksaan tipe & lint
 npm run typecheck

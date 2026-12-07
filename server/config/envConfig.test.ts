@@ -68,42 +68,53 @@ test('detectRuntimeProfile auto-detects development, preview (AI Studio), self-h
   );
 });
 
-test('Zero-optional-vars SQLite startup succeeds with 0 fatal errors and never requires PostgreSQL or Redis', () => {
-  const summary = validateEnvironmentConfig({}, {
-    isolationCapabilities: MOCK_DOCKER_ISO,
-    isContainerEnv: () => false,
-    builtinSkillsDirExists: true,
-  });
+const VALID_PG_URL = 'postgresql://carmen:strong_pg_pass@localhost:5432/carmen';
+
+test('Valid PostgreSQL DATABASE_URL startup succeeds with 0 fatal errors and never requires Redis', () => {
+  const summary = validateEnvironmentConfig(
+    { DATABASE_URL: VALID_PG_URL },
+    {
+      isolationCapabilities: MOCK_DOCKER_ISO,
+      isContainerEnv: () => false,
+      builtinSkillsDirExists: true,
+    }
+  );
   assert.equal(summary.profile, 'development');
-  assert.equal(summary.database.driver, 'sqlite');
+  assert.equal(summary.database.driver, 'postgres');
+  assert.equal(summary.database.postgresConfigured, true);
   assert.equal(summary.redis.mode, 'memory-single-instance');
   assert.equal(summary.secrets.demoEnabled, false);
   assert.equal(summary.fatalErrors.length, 0);
   assert.equal(summary.sandbox.osIsolationAvailable, true);
 });
 
-test('Unused or invalid PostgreSQL env vars do NOT break SQLite startup when CARMEN_DB_DRIVER is sqlite/unset', () => {
-  const summary = validateEnvironmentConfig(
+test('Missing DATABASE_URL or legacy CARMEN_DB_DRIVER=sqlite fails closed with actionable fatal error', () => {
+  const missingUrl = validateEnvironmentConfig(
+    {},
+    { isolationCapabilities: MOCK_DOCKER_ISO, isContainerEnv: () => false, builtinSkillsDirExists: true }
+  );
+  assert.equal(missingUrl.database.driver, 'postgres');
+  assert.ok(missingUrl.fatalErrors.some((e) => e.code === 'POSTGRES_CONFIG_INVALID'));
+
+  const sqliteLegacy = validateEnvironmentConfig(
     {
       CARMEN_DB_DRIVER: 'sqlite',
-      DATABASE_URL: 'not-a-valid-pg-url',
-      PGSSLMODE: 'invalid-mode',
+      DATABASE_URL: VALID_PG_URL,
     },
     { isolationCapabilities: MOCK_DOCKER_ISO, isContainerEnv: () => false, builtinSkillsDirExists: true }
   );
-  assert.equal(summary.database.driver, 'sqlite');
-  assert.equal(summary.fatalErrors.length, 0);
+  assert.ok(sqliteLegacy.fatalErrors.some((e) => e.code === 'DB_DRIVER_INVALID'));
 });
 
-test('Explicit CARMEN_DB_DRIVER=postgres without valid DATABASE_URL or invalid REDIS_URL fails fast', () => {
-  const pgMissing = validateEnvironmentConfig(
-    { CARMEN_DB_DRIVER: 'postgres' },
+test('Invalid DATABASE_URL or invalid REDIS_URL fails fast', () => {
+  const pgBad = validateEnvironmentConfig(
+    { CARMEN_DB_DRIVER: 'postgres', DATABASE_URL: 'not-a-valid-pg-url', PGSSLMODE: 'invalid-mode' },
     { isolationCapabilities: MOCK_DOCKER_ISO, isContainerEnv: () => false, builtinSkillsDirExists: true }
   );
-  assert.ok(pgMissing.fatalErrors.some((e) => e.code === 'POSTGRES_CONFIG_INVALID'));
+  assert.ok(pgBad.fatalErrors.some((e) => e.code === 'POSTGRES_CONFIG_INVALID'));
 
   const badRedis = validateEnvironmentConfig(
-    { REDIS_URL: 'http://not-redis:6379' },
+    { DATABASE_URL: VALID_PG_URL, REDIS_URL: 'http://not-redis:6379' },
     { isolationCapabilities: MOCK_DOCKER_ISO, isContainerEnv: () => false, builtinSkillsDirExists: true }
   );
   assert.ok(badRedis.fatalErrors.some((e) => e.code === 'REDIS_URL_INVALID'));
@@ -120,6 +131,7 @@ test('Production profile detects placeholder secrets, missing Redis multi-instan
   const summary = validateEnvironmentConfig(
     {
       NODE_ENV: 'production',
+      DATABASE_URL: VALID_PG_URL,
       CARMEN_DOMAIN: 'carmen.example.com',
       ENCRYPTION_SECRET: strongSecret,
       ENCRYPTION_SECRET_PREVIOUS: prevSecret,
@@ -159,6 +171,7 @@ test('Group 2 regression: whitespace ENCRYPTION_SECRET falls back, restricted-ho
   const summary = validateEnvironmentConfig(
     {
       NODE_ENV: 'production',
+      DATABASE_URL: VALID_PG_URL,
       CARMEN_DOMAIN: 'carmen.example.com',
       ENCRYPTION_SECRET: '   ',
       CARMEN_MASTER_KEY: strongKey,

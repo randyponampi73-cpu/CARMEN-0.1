@@ -19,6 +19,7 @@ import {
   type IsolatedSpawnHandle,
   type SandboxIsolationDriver,
 } from './isolation';
+import { runtimeManager } from './runtimeAdapter';
 import {
   buildSanitizedChildEnvAsync,
   ensureProjectDependenciesInstalled,
@@ -265,7 +266,7 @@ async function prepareExecutableEntry(
 
   // Optional custom backend build script (e.g. build:server)
   if (pkgJson?.scripts && typeof pkgJson.scripts['build:server'] === 'string' && pkgJson.scripts['build:server'].trim()) {
-    const buildRes = await projectRuntime.runCommandAsync(projectId, 'npm run build:server', { timeoutMs: 60_000 });
+    const buildRes = await runtimeManager.runCommandAsync(projectId, 'npm run build:server', { timeoutMs: 60_000, caller: 'deploy' });
     if (!buildRes.ok) {
       return {
         ok: false,

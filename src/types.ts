@@ -348,11 +348,25 @@ export interface DatabaseTableInfo {
   rowCount: number;
 }
 
+export interface RuntimeOverviewSummary {
+  activeAdapterId: string;
+  capabilities?: {
+    id: string;
+    displayName: string;
+    mode: string;
+    available: boolean;
+    reason?: string | null;
+  };
+}
+
 export interface DatabaseIsolationInfo {
   engine: 'sqlite-isolated-file' | 'postgres-tenant-schema';
+  platformDatabase?: 'postgres';
   tenantSchema: string;
+  tenantSchemaReserved?: string;
   isolated: boolean;
   coreTablesSeparated: boolean;
+  note?: string;
 }
 
 export interface ProjectArchitectureInfo {

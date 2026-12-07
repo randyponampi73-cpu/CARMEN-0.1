@@ -62,4 +62,13 @@ describe('Pluggable RuntimeAdapter & RuntimeAdapterRegistry', () => {
     assert.match(res.stderr, /REMOTE_RUNTIME_INVALID_URL/);
     assert.ok(!res.stderr.includes('secret-token'), 'Must never leak auth token in error output');
   });
+
+  it('exposes factual WEBCONTAINER_FEASIBILITY metadata in RuntimeAdapterRegistry overview', () => {
+    const overview = runtimeAdapterRegistry.getOverview({});
+    assert.ok(overview.webContainerFeasibility);
+    assert.equal(overview.webContainerFeasibility.supported, false);
+    assert.equal(overview.webContainerFeasibility.status, 'not-integrated');
+    assert.equal(overview.webContainerFeasibility.evaluatedPackage, '@webcontainer/api');
+    assert.ok(overview.webContainerFeasibility.reasons.length >= 2);
+  });
 });

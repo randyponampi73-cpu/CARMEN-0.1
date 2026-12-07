@@ -528,7 +528,10 @@ export const api = {
     request<{ health: Array<{ key: string; consecutiveFailures: number; cooldownUntil: number; lastErrorCode?: string }> }>(
       '/api/system/provider-health'
     ),
-  getSandboxStatus: () => request<{ sandbox: SandboxIsolationStatus }>('/api/system/sandbox-status'),
+  getSandboxStatus: () =>
+    request<{ sandbox: SandboxIsolationStatus; runtime?: import('../types').RuntimeOverviewSummary }>(
+      '/api/system/sandbox-status'
+    ),
 
   // Dynamic Skill Intelligence System
   listSkills: (params?: {

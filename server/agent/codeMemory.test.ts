@@ -5,10 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-codemem-test-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'codemem-scale.db');
+import { setupPostgresTestEnv } from '../testing/postgresTestEnv';
 
-const { asyncDb, db, initDatabaseAsync } = await import('../db');
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-codemem-test-'));
+const pgEnv = await setupPostgresTestEnv('codemem');
+process.env.CARMEN_DATA_DIR = tempDir;
+
+const { asyncDb, closeDatabaseAsync, initDatabaseAsync } = await import('../db');
 const {
   computeFileIndexPriority,
   indexProjectFiles,
@@ -19,12 +22,9 @@ const {
   retrieveTaskContext,
 } = await import('./codeMemory');
 
-test.after(() => {
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
+test.after(async () => {
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   try {
     fs.rmSync(tempDir, { recursive: true, force: true });
   } catch {

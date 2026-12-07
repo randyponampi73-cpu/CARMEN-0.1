@@ -6,14 +6,17 @@ import os from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
 
+import { setupPostgresTestEnv } from './testing/postgresTestEnv';
+
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-api-test-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'carmen-test.db');
+const pgEnv = await setupPostgresTestEnv('api_int');
+process.env.CARMEN_DATA_DIR = tempDir;
 process.env.CARMEN_DISABLE_AUTO_START = '1';
 process.env.CARMEN_MASTER_KEY = 'integration-test-master-key-secret-value-1234';
 delete process.env.SMTP_HOST;
 
 const { app, resetRateLimitsForTest } = await import('../server');
-const { db } = await import('./db');
+const { asyncDb, closeDatabaseAsync, initDatabaseAsync } = await import('./db');
 const { projectRuntime } = await import('./runtime/sandbox');
 const { hashSessionToken } = await import('./security');
 const { hydrateVersionSnapshotAsync } = await import('./agent/orchestrator');
@@ -22,6 +25,7 @@ let server: http.Server;
 let baseUrl = '';
 
 test.before(async () => {
+  await initDatabaseAsync();
   await new Promise<void>((resolve) => {
     server = app.listen(0, '127.0.0.1', () => {
       const addr = server.address();
@@ -36,11 +40,8 @@ test.before(async () => {
 test.after(async () => {
   projectRuntime.stopAllProcesses();
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   try {
     fs.rmSync(tempDir, { recursive: true, force: true });
   } catch {
@@ -139,18 +140,17 @@ test('Auth security: register, login, logout invalidation, magic-link no-takeove
   assert.equal(csrfAllowed.status, 201);
 
   // Session token is stored as SHA-256 hash (never plaintext) and legacy plaintext rows are rejected
-  const rawCount = db.prepare('SELECT COUNT(*) AS c FROM sessions WHERE token = ?').get(tokenA) as { c: number };
-  assert.equal(rawCount.c, 0, 'sessions table must never store plaintext token');
+  const rawCount = await asyncDb.get<{ c: number | string }>('SELECT COUNT(*) AS c FROM sessions WHERE token = ?', tokenA);
+  assert.equal(Number(rawCount?.c ?? 0), 0, 'sessions table must never store plaintext token');
   const expectedDigest = hashSessionToken(tokenA);
   assert.equal(expectedDigest.length, 64, 'session token digest must be full 256-bit (64 hex chars)');
-  const hashedCount = db.prepare('SELECT COUNT(*) AS c FROM sessions WHERE token = ?').get(expectedDigest) as {
-    c: number;
-  };
-  assert.equal(hashedCount.c, 1, 'sessions table must store full 256-bit SHA-256 digest of session token');
+  const hashedCount = await asyncDb.get<{ c: number | string }>('SELECT COUNT(*) AS c FROM sessions WHERE token = ?', expectedDigest);
+  assert.equal(Number(hashedCount?.c ?? 0), 1, 'sessions table must store full 256-bit SHA-256 digest of session token');
 
   const userIdA = String((regA.json.user as { id: string }).id);
   const legacyPlaintextToken = 'legacy_plaintext_session_token_999';
-  db.prepare(`INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, datetime('now', '+1 day'))`).run(
+  await asyncDb.run(
+    `INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, datetime('now', '+1 day'))`,
     legacyPlaintextToken,
     userIdA
   );
@@ -460,10 +460,12 @@ test('Dedicated Coarena AI provider CRUD, sandbox-status, and preview-error repo
   assert.equal(coaKey.keyLast4, 'cdef');
   assert.equal(coaKey.label, 'Coarena AI Main');
 
-  // Verify stored encrypted in SQLite (never plaintext!)
-  const dbRow = db
-    .prepare('SELECT encrypted_key FROM provider_keys WHERE id = ?')
-    .get(coaKey.id) as { encrypted_key: string };
+  // Verify stored encrypted in PostgreSQL (never plaintext!)
+  const dbRow = await asyncDb.get<{ encrypted_key: string }>(
+    'SELECT encrypted_key FROM provider_keys WHERE id = ?',
+    coaKey.id
+  );
+  assert.ok(dbRow);
   assert.equal(dbRow.encrypted_key.includes('coa_secret_key'), false);
 
   // Clean up test Coarena key
@@ -512,14 +514,14 @@ test('Demo login is disabled by default, opt-in via CARMEN_ENABLE_DEMO=1 with ra
   assert.equal(demoBlocked.status, 403);
 
   process.env.SMTP_HOST = 'smtp.example.com';
-  const beforeTokenCount = (db.prepare('SELECT COUNT(*) AS cnt FROM magic_link_tokens').get() as { cnt: number }).cnt;
+  const beforeTokenCount = Number((await asyncDb.get<{ cnt: number | string }>('SELECT COUNT(*) AS cnt FROM magic_link_tokens'))?.cnt ?? 0);
   const magicWithSmtp = await apiJson('/api/auth/magic-link', {
     method: 'POST',
     body: { email: 'alice@example.com' },
   });
   assert.equal(magicWithSmtp.status, 501);
   assert.equal(magicWithSmtp.json.code, 'EMAIL_TRANSPORT_UNAVAILABLE');
-  const afterTokenCount = (db.prepare('SELECT COUNT(*) AS cnt FROM magic_link_tokens').get() as { cnt: number }).cnt;
+  const afterTokenCount = Number((await asyncDb.get<{ cnt: number | string }>('SELECT COUNT(*) AS cnt FROM magic_link_tokens'))?.cnt ?? 0);
   assert.equal(afterTokenCount, beforeTokenCount, '501 fail-closed must create zero magic_link_tokens rows');
   delete process.env.SMTP_HOST;
 
@@ -665,12 +667,18 @@ test('Version restore creates an automatic pre-restore backup snapshot before ov
   const filesAfter = wsAfter.json.files as Array<{ path: string }>;
   assert.equal(filesAfter.some((f) => f.path === 'pre-restore-marker.txt'), false);
 
-  const backupRow = db
-    .prepare('SELECT label, snapshot_json FROM project_versions WHERE id = ? AND project_id = ?')
-    .get(backupVersionId, projectId) as { label: string; snapshot_json: string } | undefined;
+  const backupRow = await asyncDb.get<{ label: string; snapshot_json: string | Record<string, unknown> }>(
+    'SELECT label, snapshot_json FROM project_versions WHERE id = ? AND project_id = ?',
+    backupVersionId,
+    projectId
+  );
   assert.ok(backupRow);
   assert.ok(backupRow.label.includes(`Sebelum pulihkan: ${v1Label}`));
-  const backupFiles = await hydrateVersionSnapshotAsync(projectId, backupRow.snapshot_json);
+  const snapshotStr =
+    typeof backupRow.snapshot_json === 'string'
+      ? backupRow.snapshot_json
+      : JSON.stringify(backupRow.snapshot_json);
+  const backupFiles = await hydrateVersionSnapshotAsync(projectId, snapshotStr);
   assert.ok(backupFiles, 'Backup snapshot must hydrate cleanly');
   assert.equal(backupFiles['pre-restore-marker.txt'], 'UNSAVED_WORK_KEEP_IN_BACKUP');
 });
@@ -1321,7 +1329,7 @@ test('Automatic dependency installation selects npm/bun, deduplicates runs, and 
   });
 
   const wsDir = getProjectWorkspaceDir(projectId);
-  projectRuntime.syncWorkspaceToDisk(projectId);
+  await projectRuntime.syncWorkspaceToDiskAsync(projectId);
 
   // 1) Missing package detection & npm vs bun package manager selection
   const npmCheck = inspectMissingDependencies(wsDir, { checkBunAvailable: () => false });
@@ -1443,16 +1451,18 @@ test('Group E audit fixes: corrupt DB JSON resilience, disk binary ZIP export, t
   assert.equal(exportedZip.file('.env'), null, '.env must never be exported');
   assert.equal(exportedZip.file('escape-passwd.txt'), null, 'Symlinks must never be exported');
 
-  // 2) Corrupt persisted JSON rows must degrade safely instead of throwing 500
-  db.prepare(`UPDATE projects SET apk_config_json = '{corrupt-json' WHERE id = ?`).run(projectId);
-  db.prepare(
+  // 2) Corrupt persisted JSON rows (TEXT column) and non-object JSONB payloads must degrade safely instead of throwing 500
+  await asyncDb.run(`UPDATE projects SET apk_config_json = '[]'::jsonb WHERE id = ?`, projectId);
+  await asyncDb.run(
     `INSERT INTO provider_keys (id, user_id, provider, label, encrypted_key, key_last4, custom_models_json, is_server_env)
-     VALUES ('key_corrupt_e', ?, 'custom', 'Corrupt Key', 'dummy', '9999', '{not-valid-json', 1)`
-  ).run(userId);
-  db.prepare(
+     VALUES ('key_corrupt_e', ?, 'custom', 'Corrupt Key', 'dummy', '9999', '{not-valid-json', TRUE)`,
+    userId
+  );
+  await asyncDb.run(
     `INSERT INTO deployments (id, project_id, target, status, deployment_url, external_id, project_name, logs_json)
-     VALUES ('dep_corrupt_e', ?, 'self-hosted', 'ready', NULL, NULL, 'app', '{bad-deploy-logs')`
-  ).run(projectId);
+     VALUES ('dep_corrupt_e', ?, 'self-hosted', 'ready', NULL, NULL, 'app', '{}'::jsonb)`,
+    projectId
+  );
 
   const projListRes = await apiJson('/api/projects', { token });
   assert.equal(projListRes.status, 200);
@@ -1461,9 +1471,9 @@ test('Group E audit fixes: corrupt DB JSON resilience, disk binary ZIP export, t
   const keysRes = await apiJson('/api/providers/keys', { token });
   assert.equal(keysRes.status, 200);
 
-  const { getDeploymentById, listProjectDeployments } = await import('./deploy/adapters');
-  assert.deepEqual(getDeploymentById('dep_corrupt_e')?.logs, []);
-  assert.equal(listProjectDeployments(projectId).length, 1);
+  const { getDeploymentByIdAsync, listProjectDeploymentsAsync } = await import('./deploy/adapters');
+  assert.deepEqual((await getDeploymentByIdAsync('dep_corrupt_e'))?.logs, []);
+  assert.equal((await listProjectDeploymentsAsync(projectId)).length, 1);
 
   // 3) Templates escape HTML when rendering user-entered items
   const { PROJECT_TEMPLATES } = await import('./templates/projectTemplates');
@@ -1797,10 +1807,11 @@ test('Session cookie defaults to SameSite=Lax (no Partitioned/sessionToken), ena
   assert.equal(projARes.status, 201);
   const projAId = String((projARes.json.project as { id: string }).id);
 
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO deployments (id, project_id, target, status, deployment_url, project_name, logs_json)
-     VALUES ('dep_act_a', ?, 'self-hosted', 'ready', 'https://alpha.example.com', 'alpha-tracker', '[]')`
-  ).run(projAId);
+     VALUES ('dep_act_a', ?, 'self-hosted', 'ready', 'https://alpha.example.com', 'alpha-tracker', '[]')`,
+    projAId
+  );
 
   const userBReg = await apiJson('/api/auth/register', {
     method: 'POST',
@@ -1888,7 +1899,7 @@ test('ZIP importer rejects symlinks and oversized file counts without creating o
   assert.equal(manyRes.status, 400);
   assert.match(String(manyRes.json.error || ''), /2000/);
 
-  const userProjects = db.prepare('SELECT id FROM projects WHERE user_id = ?').all(userId) as Array<{ id: string }>;
+  const userProjects = await asyncDb.all<{ id: string }>('SELECT id FROM projects WHERE user_id = ?', userId);
   assert.equal(userProjects.length, 0, 'Failed ZIP imports must leave zero project rows behind');
 });
 
@@ -1947,7 +1958,7 @@ test('Full-stack project (client/index.html + server/index.ts + schema.sql) reso
   const healthRes = await apiJson('/api/health', { token });
   assert.equal(healthRes.status, 200);
   const dbInfo = healthRes.json.database as Record<string, unknown>;
-  assert.equal(dbInfo.driver, 'sqlite');
+  assert.equal(dbInfo.driver, 'postgres');
   assert.equal(dbInfo.postgresSchemaReady, true);
   assert.equal(dbInfo.postgresCompatibilityReady, true);
   assert.equal(dbInfo.pgDriverInstalled, true);
@@ -2356,7 +2367,7 @@ test('FASE 4 (F-13, F-14): ephemeral local-only models endpoint and shared-key d
     assert.equal(ephModels[0].tier, 'paid');
 
     // Confirm ephemeral key was NOT stored in server provider_keys table
-    const storedKeys = db.prepare('SELECT id FROM provider_keys WHERE user_id = ?').all(userId) as Array<{ id: string }>;
+    const storedKeys = await asyncDb.all<{ id: string }>('SELECT id FROM provider_keys WHERE user_id = ?', userId);
     assert.equal(storedKeys.length, 0);
 
     // 2) GET /api/providers/shared-quota returns configured limits & usage
@@ -2580,7 +2591,7 @@ test('Audit Hardening: /api/health exposes rateLimiter & DB TLS metadata to auth
     database?: { driver?: string; sslMode?: string; sslVerified?: boolean; directUrlConfigured?: boolean };
     rateLimiter?: { mode?: string; degraded?: boolean };
   };
-  assert.equal(healthJson.database?.driver, 'sqlite');
+  assert.equal(healthJson.database?.driver, 'postgres');
   assert.equal(typeof healthJson.rateLimiter?.mode, 'string');
   assert.equal(healthJson.rateLimiter?.degraded, false);
 
@@ -3151,7 +3162,7 @@ test('Phase 3 Hardening (S2/S3/S5/G5/G6/G8/H2): password policy, login throttle,
   });
   assert.equal(addKey.status, 201);
   const corruptKeyId = String((addKey.json.key as { id: string }).id);
-  db.prepare(`UPDATE provider_keys SET encrypted_key = 'v3:deadbeef:invalid_ciphertext' WHERE id = ?`).run(corruptKeyId);
+  await asyncDb.run(`UPDATE provider_keys SET encrypted_key = 'v3:deadbeef:invalid_ciphertext' WHERE id = ?`, corruptKeyId);
   const keysList = await apiJson('/api/providers/keys', { token: tokenP3 });
   assert.equal(keysList.status, 200);
   assert.ok(Array.isArray(keysList.json.undecryptableKeyIds) && (keysList.json.undecryptableKeyIds as string[]).includes(corruptKeyId));

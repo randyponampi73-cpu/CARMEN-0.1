@@ -6,14 +6,17 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+import { setupPostgresTestEnv } from '../testing/postgresTestEnv';
+
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-browser-verify-'));
-process.env.CARMEN_DB_PATH = path.join(tempDir, 'verify.db');
+const pgEnv = await setupPostgresTestEnv('browser_verify');
+process.env.CARMEN_DATA_DIR = tempDir;
 process.env.CARMEN_SANDBOX_ROOT = path.join(tempDir, 'sandboxes');
 process.env.CARMEN_MASTER_KEY = 'browser-verifier-test-master-key-32-chars!!';
 process.env.NODE_ENV = 'test';
 
-const { db, initDatabase } = await import('../db');
-initDatabase();
+const { asyncDb, closeDatabaseAsync, initDatabaseAsync } = await import('../db');
+await initDatabaseAsync();
 
 const { sha256 } = await import('../security');
 const {
@@ -28,34 +31,46 @@ const {
 } = await import('./browserVerifier');
 const { executeTool } = await import('../agent/orchestrator');
 
-function seedProject(name: string, files: Record<string, string>): string {
+async function seedProject(name: string, files: Record<string, string>): Promise<string> {
   const suffix = crypto.randomBytes(5).toString('hex');
   const userId = `usr_bv_${suffix}`;
   const projectId = `prj_bv_${suffix}`;
   const now = new Date().toISOString();
-  db.prepare(
+  await asyncDb.run(
     `INSERT INTO users (id, email, email_canonical, password_hash, name, locale, theme, created_at)
-     VALUES (?, ?, ?, 'hash', 'Browser Verifier', 'en', 'dark', ?)`
-  ).run(userId, `${userId}@example.com`, `${userId}@example.com`, now);
-  db.prepare(
+     VALUES (?, ?, ?, 'hash', 'Browser Verifier', 'en', 'dark', ?)`,
+    userId,
+    `${userId}@example.com`,
+    `${userId}@example.com`,
+    now
+  );
+  await asyncDb.run(
     `INSERT INTO projects (id, user_id, name, type, stack, rules, apk_config_json, created_at, updated_at)
-     VALUES (?, ?, ?, 'web', 'HTML/CSS/JS', '', '{}', ?, ?)`
-  ).run(projectId, userId, name, now, now);
+     VALUES (?, ?, ?, 'web', 'HTML/CSS/JS', '', '{}', ?, ?)`,
+    projectId,
+    userId,
+    name,
+    now,
+    now
+  );
   for (const [filePath, content] of Object.entries(files)) {
-    db.prepare(
+    await asyncDb.run(
       `INSERT INTO project_files (id, project_id, path, content, hash, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(crypto.randomUUID(), projectId, filePath, content, sha256(content), now);
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      crypto.randomUUID(),
+      projectId,
+      filePath,
+      content,
+      sha256(content),
+      now
+    );
   }
   return projectId;
 }
 
-test.after(() => {
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
+test.after(async () => {
+  await closeDatabaseAsync().catch(() => {});
+  await pgEnv.drop().catch(() => {});
   try {
     fs.rmSync(tempDir, { recursive: true, force: true });
   } catch {
@@ -64,7 +79,7 @@ test.after(() => {
 });
 
 test('verifyProjectInBrowserAsync returns honest BLOCKED (never PASS) when Chromium executable is unavailable', async () => {
-  const projectId = seedProject('Blocked Test', {
+  const projectId = await seedProject('Blocked Test', {
     'index.html': '<!doctype html><html><body><h1>Hello</h1></body></html>',
   });
   const report = await verifyProjectInBrowserAsync(projectId, {
@@ -201,7 +216,7 @@ test(
   'C-01/C-06: verifyProjectInBrowserAsync verifies healthy generated app with native Chromium sandbox, WARN on blocked external requests, interactive_smoke PASS, and zero carmen_session cookies',
   { skip: !CHROMIUM_BIN },
   async () => {
-    const projectId = seedProject('Healthy App', {
+    const projectId = await seedProject('Healthy App', {
       'index.html': `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Healthy Todo</title></head>
@@ -280,7 +295,7 @@ test(
   'C-06: verifyProjectInBrowserAsync detects uncaught pageerror triggered during interactive_smoke click -> FAIL',
   { skip: !CHROMIUM_BIN },
   async () => {
-    const clickCrashProjectId = seedProject('Click Crash App', {
+    const clickCrashProjectId = await seedProject('Click Crash App', {
       'index.html': `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Click Crash</title></head>
@@ -315,7 +330,7 @@ test(
   'verifyProjectInBrowserAsync detects uncaught pageerror and blank root -> FAIL with structured diagnosis',
   { skip: !CHROMIUM_BIN },
   async () => {
-    const brokenProjectId = seedProject('Broken JS App', {
+    const brokenProjectId = await seedProject('Broken JS App', {
       'index.html': `<!doctype html>
 <html>
 <head><title>Broken App</title></head>

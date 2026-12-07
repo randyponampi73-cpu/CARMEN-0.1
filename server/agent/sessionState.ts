@@ -1,4 +1,4 @@
-import { asyncDb, db } from '../db';
+import { asyncDb } from '../db';
 import { backendRuntimeManager } from '../runtime/backendRuntime';
 import { projectRuntime } from '../runtime/sandbox';
 import { normalizeProjectPath, sha256 } from '../security';
@@ -103,15 +103,6 @@ export function stopAllAgentSessions(): number {
     count += 1;
   }
   return count;
-}
-
-export function captureWorkspaceSnapshotMap(projectId: string): Record<string, string> {
-  const rows = db
-    .prepare('SELECT path, content FROM project_files WHERE project_id = ? ORDER BY path')
-    .all(projectId) as Array<{ path: string; content: string }>;
-  const map: Record<string, string> = {};
-  for (const r of rows) map[r.path] = r.content;
-  return map;
 }
 
 export async function captureWorkspaceSnapshotMapAsync(projectId: string): Promise<Record<string, string>> {

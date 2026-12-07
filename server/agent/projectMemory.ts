@@ -1,17 +1,10 @@
-import { asyncDb, db } from '../db';
+import { asyncDb } from '../db';
 import { scrubSecrets } from '../security';
 
 /** Max characters of permanent project notes injected into every agent turn. */
 export const MAX_PROJECT_MEMORY_CHARS = 4000;
 
 /** Returns the stored project notes ('' when none). */
-export function getProjectMemory(projectId: string): string {
-  const row = db.prepare('SELECT content FROM project_memory WHERE project_id = ?').get(projectId) as
-    | { content: string }
-    | undefined;
-  return row?.content ?? '';
-}
-
 export async function getProjectMemoryAsync(projectId: string): Promise<string> {
   const row = await asyncDb.get<{ content: string }>(
     'SELECT content FROM project_memory WHERE project_id = ?',
@@ -25,37 +18,6 @@ export async function getProjectMemoryAsync(projectId: string): Promise<string> 
  * MAX_PROJECT_MEMORY_CHARS are rejected (so the agent summarizes instead of silently losing the tail).
  * Empty content clears the notes.
  */
-export function setProjectMemory(
-  projectId: string,
-  rawContent: string,
-  activeSecrets: string[] = []
-): { ok: boolean; result: string } {
-  const rawTrimmed = String(rawContent ?? '').replace(/\r\n/g, '\n').trim();
-  const text = scrubSecrets(rawTrimmed, activeSecrets);
-  const wasRedacted = text !== rawTrimmed;
-  if (!text) {
-    db.prepare('DELETE FROM project_memory WHERE project_id = ?').run(projectId);
-    return { ok: true, result: 'Catatan proyek dikosongkan.' };
-  }
-  if (text.length > MAX_PROJECT_MEMORY_CHARS) {
-    return {
-      ok: false,
-      result: `Catatan terlalu panjang (${text.length} > ${MAX_PROJECT_MEMORY_CHARS} karakter). Ringkas lalu panggil update_project_memory lagi.`,
-    };
-  }
-  db.prepare(
-    `INSERT INTO project_memory (project_id, content, updated_at) VALUES (?, ?, datetime('now'))
-     ON CONFLICT(project_id) DO UPDATE SET content = excluded.content, updated_at = datetime('now')`
-  ).run(projectId, text);
-  const redactionNote = wasRedacted
-    ? ' Peringatan: pola rahasia/API key terdeteksi dan otomatis disamarkan menjadi [REDACTED_KEY].'
-    : '';
-  return {
-    ok: true,
-    result: `Catatan proyek diperbarui (${text.length}/${MAX_PROJECT_MEMORY_CHARS} karakter).${redactionNote}`,
-  };
-}
-
 export async function setProjectMemoryAsync(
   projectId: string,
   rawContent: string,
@@ -121,17 +83,6 @@ export interface DeterministicHandoffInput {
 }
 
 /** Returns stored deterministic handoff summary ('' when none). */
-export function getProjectHandoff(projectId: string): string {
-  try {
-    const row = db.prepare('SELECT content FROM project_handoff WHERE project_id = ?').get(projectId) as
-      | { content: string }
-      | undefined;
-    return row?.content ?? '';
-  } catch {
-    return '';
-  }
-}
-
 export async function getProjectHandoffAsync(projectId: string): Promise<string> {
   try {
     const row = await asyncDb.get<{ content: string }>(
@@ -145,26 +96,6 @@ export async function getProjectHandoffAsync(projectId: string): Promise<string>
 }
 
 /** Persists scrubbed, length-bounded deterministic handoff state for a project. */
-export function setProjectHandoff(
-  projectId: string,
-  rawContent: string,
-  activeSecrets: string[] = []
-): void {
-  const scrubbed = scrubSecrets(String(rawContent ?? ''), activeSecrets).replace(/\r\n/g, '\n').trim();
-  if (!scrubbed) return;
-  const bounded = scrubbed.length > MAX_PROJECT_HANDOFF_CHARS
-    ? `${scrubbed.slice(0, MAX_PROJECT_HANDOFF_CHARS - 16).trimEnd()}\n...(terpotong)`
-    : scrubbed;
-  try {
-    db.prepare(
-      `INSERT INTO project_handoff (project_id, content, updated_at) VALUES (?, ?, datetime('now'))
-       ON CONFLICT(project_id) DO UPDATE SET content = excluded.content, updated_at = datetime('now')`
-    ).run(projectId, bounded);
-  } catch {
-    // Ignore if project was concurrently deleted or table unavailable
-  }
-}
-
 export async function setProjectHandoffAsync(
   projectId: string,
   rawContent: string,

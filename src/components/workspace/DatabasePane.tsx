@@ -53,7 +53,13 @@ export function DatabasePane({ projectId, locale, reloadKey }: DatabasePaneProps
   }, [loadTables, reloadKey]);
 
   const active = tables.find((tbl) => tbl.name === selectedTable) ?? tables[0] ?? null;
-  const dbEngineLabel = isolation?.engine === 'postgres-tenant-schema' ? 'PostgreSQL' : 'SQLite';
+  const dbEngineLabel =
+    isolation?.engine === 'postgres-tenant-schema'
+      ? 'PostgreSQL'
+      : locale === 'id'
+        ? 'SQLite Sandbox'
+        : 'SQLite Sandbox';
+  const platformDbLabel = isolation?.platformDatabase === 'postgres' ? 'Platform: PostgreSQL' : null;
 
   return (
     <div className="h-full flex flex-col sm:flex-row bg-[var(--bg)] min-w-0">
@@ -106,9 +112,21 @@ export function DatabasePane({ projectId, locale, reloadKey }: DatabasePaneProps
             {active ? `${active.name} (${active.rowCount} ${t.dbRows})` : `${dbEngineLabel} Inspector`}
           </span>
           <div className="flex items-center gap-2 shrink-0">
+            {platformDbLabel && (
+              <span
+                title={
+                  locale === 'id'
+                    ? 'Database platform CARMEN berjalan di PostgreSQL; aplikasi proyek menggunakan sandbox SQLite terisolasi.'
+                    : 'CARMEN platform database runs on PostgreSQL; generated project apps use an isolated per-project SQLite sandbox.'
+                }
+                className="px-2 py-0.5 rounded-[4px] border border-[var(--success)] bg-[var(--surface-2)] font-mono text-[11px] text-[var(--success-text)] hidden sm:inline"
+              >
+                {platformDbLabel}
+              </span>
+            )}
             {isolation?.tenantSchema && (
               <span
-                title={t.dbIsolatedSchema}
+                title={isolation.note || t.dbIsolatedSchema}
                 className="px-2 py-0.5 rounded-[4px] border border-[var(--border)] bg-[var(--surface-2)] font-mono text-[11px] text-[var(--text-muted)] truncate max-w-[200px]"
               >
                 {isolation.tenantSchema}

@@ -36,9 +36,11 @@
 
 ---
 
-## 3. Selected Architecture: Pluggable `RuntimeAdapter` Boundary
+## 3. Selected Architecture: Unified `RuntimeManager` & Pluggable `RuntimeAdapter` Boundary
 
-`[FAKTA]` Instead of locking CARMEN to WebContainer or a single server engine, CARMEN now implements a clean pluggable runtime boundary in `server/runtime/runtimeAdapter.ts`:
-1. **`IsolatedSandboxRuntimeAdapter` (`id: 'isolated-sandbox'`, Default & Active)**: Wraps CARMEN's proven OS-isolated Docker/Podman/Linux-namespace sandbox with full Node.js, `npm`, Express backend lifecycle, tenant SQLite, real terminal, and isolated Chromium `verify_browser`.
-2. **`RemoteRuntimeAdapter` (`id: 'remote-runner'`, Opt-in)**: Delegates execution to any user-owned or managed HTTPS runner (`CARMEN_REMOTE_RUNTIME_URL` + `CARMEN_REMOTE_RUNTIME_TOKEN`), protected by CARMEN's SSRF-pinned `safeOutboundFetch` and failing closed honestly (`REMOTE_RUNTIME_NOT_CONFIGURED`) when unconfigured — **never faking or simulating terminal execution**.
-3. **Zero Lock-In**: Future adapters (e.g. Kubernetes Job runner, Firecracker/Fly Machines runner, or opt-in client-side static previewer) can register into `RuntimeAdapterRegistry` without modifying routes, orchestrator, or UI.
+`[FAKTA]` Instead of locking CARMEN to WebContainer or a single server engine, CARMEN enforces a unified runtime execution architecture in `server/runtime/runtimeAdapter.ts` and `server/runtime/remoteRunnerServer.ts`:
+1. **`RuntimeManager` (`runtimeManager`)**: Centralizes all command execution and process stop/cancel paths across Terminal routes (`workspaceRoutes.ts`), AI Agent tools (`toolExecutor.ts`), Workflow verification (`workflowEngine.ts`), Deployment builds (`deploy/adapters.ts`), and custom Backend builds (`backendRuntime.ts`) — zero direct `projectRuntime.runCommandAsync()` bypasses remain.
+2. **`IsolatedSandboxRuntimeAdapter` (`id: 'isolated-sandbox'`, Default & Active)**: Wraps CARMEN's proven OS-isolated Docker/Podman/Linux-namespace sandbox with full Node.js, `npm`, Express backend lifecycle, per-project sandbox SQLite, real terminal, and isolated Chromium `verify_browser`.
+3. **`RemoteRuntimeAdapter` (`id: 'remote-runner'`, Opt-in) + Real `RemoteRunnerServer` (`server/runtime/remoteRunnerServer.ts`)**: Delegates execution to a real, hardened HTTP runner (`npm run remote-runner`) exposing `GET /health`, `POST /v1/projects/:projectId/exec`, and `POST /v1/projects/:projectId/stop` with timing-safe Bearer authentication (`>=16` chars), strict `projectId`/command validation, secret scrubbing, SSRF-pinned `safeOutboundFetch`, and fail-closed `REMOTE_RUNTIME_NOT_CONFIGURED` behavior when unconfigured.
+4. **Runtime Conformance Suite (`server/runtime/runtimeConformance.test.ts`, `npm run test:runtime`)**: Verifies both `IsolatedSandboxRuntimeAdapter` and live `RemoteRunnerServer` + `RemoteRuntimeAdapter` against the same contract (capabilities, healthCheck, workspace sync, command execution, destructive-command rejection, cancellation/stop, secret scrubbing, and `RuntimeManager` routing).
+5. **Honest WebContainer Feasibility (`WEBCONTAINER_FEASIBILITY`)**: Exposed programmatically in `GET /api/system/sandbox-status` (`supported: false`, `status: 'not-integrated'`) with explicit commercial licensing, COOP/COEP cross-origin isolation conflict, and native workload rationale.

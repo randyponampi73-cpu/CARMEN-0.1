@@ -1,12 +1,19 @@
-import { AlertCircle, Loader2, Play, RotateCw, Server, Square } from 'lucide-react';
+import { AlertCircle, Loader2, Play, Plus, RotateCw, Server, Square, Trash2, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { COPY } from '../../i18n';
-import type { BackendRuntimeStatus, Locale, SandboxIsolationStatus, TerminalLogEntry } from '../../types';
+import type {
+  BackendRuntimeStatus,
+  Locale,
+  RuntimeOverviewSummary,
+  SandboxIsolationStatus,
+  TerminalLogEntry,
+} from '../../types';
 
 interface TerminalPaneProps {
   locale: Locale;
   logs: TerminalLogEntry[];
   sandboxStatus?: SandboxIsolationStatus | null;
+  runtimeOverview?: RuntimeOverviewSummary | null;
   backendStatus?: BackendRuntimeStatus | null;
   hasCustomBackend?: boolean;
   missingPackages?: string[];
@@ -17,12 +24,22 @@ interface TerminalPaneProps {
   onStopBackend?: () => Promise<void>;
 }
 
+interface TerminalSessionState {
+  id: string;
+  label: string;
+  procFilter: 'all' | 'dev' | 'install' | 'build';
+  clearedCount: number;
+  cmdHistory: string[];
+  lastExitCode: number | null;
+}
+
 const QUICK_COMMANDS = ['ls', 'db:sync', 'node -v', 'npm --version', 'npm run build', 'npm test'];
 
 export function TerminalPane({
   locale,
   logs,
   sandboxStatus,
+  runtimeOverview,
   backendStatus,
   hasCustomBackend = false,
   missingPackages = [],
@@ -34,17 +51,58 @@ export function TerminalPane({
 }: TerminalPaneProps) {
   const t = COPY[locale];
   const isId = locale === 'id';
-  const [procFilter, setProcFilter] = useState<'all' | 'dev' | 'install' | 'build'>('all');
+  const [sessions, setSessions] = useState<TerminalSessionState[]>([
+    { id: 'shell-1', label: 'Shell 1', procFilter: 'all', clearedCount: 0, cmdHistory: [], lastExitCode: null },
+  ]);
+  const [activeSessionId, setActiveSessionId] = useState('shell-1');
+  const sessionSeqRef = useRef(1);
   const [cmd, setCmd] = useState('');
-  const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [running, setRunning] = useState(false);
   const [backendBusy, setBackendBusy] = useState<'start' | 'restart' | 'stop' | null>(null);
-  const [lastExitCode, setLastExitCode] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const logsEndRef = useRef<HTMLDivElement>(null);
 
-  const visible = procFilter === 'all' ? logs : logs.filter((l) => l.process === procFilter);
+  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
+  const procFilter = activeSession.procFilter;
+  const cmdHistory = activeSession.cmdHistory;
+  const lastExitCode = activeSession.lastExitCode;
+  const effectiveClearedCount = activeSession.clearedCount > logs.length ? 0 : activeSession.clearedCount;
+  const slicedLogs = effectiveClearedCount > 0 ? logs.slice(effectiveClearedCount) : logs;
+  const visible = procFilter === 'all' ? slicedLogs : slicedLogs.filter((l) => l.process === procFilter);
+
+  function updateActiveSession(updater: (session: TerminalSessionState) => TerminalSessionState) {
+    setSessions((prev) => prev.map((s) => (s.id === activeSession.id ? updater(s) : s)));
+  }
+
+  function handleAddSession() {
+    if (sessions.length >= 4) return;
+    const nextNum = ++sessionSeqRef.current;
+    const nextId = `shell-${nextNum}`;
+    setSessions((prev) => [
+      ...prev,
+      {
+        id: nextId,
+        label: `Shell ${nextNum}`,
+        procFilter: 'all',
+        clearedCount: logs.length,
+        cmdHistory: [],
+        lastExitCode: null,
+      },
+    ]);
+    setActiveSessionId(nextId);
+    setHistoryIdx(-1);
+  }
+
+  function handleCloseSession(id: string) {
+    if (sessions.length <= 1) return;
+    const remaining = sessions.filter((s) => s.id !== id);
+    setSessions(remaining);
+    if (activeSessionId === id) {
+      setActiveSessionId(remaining[remaining.length - 1].id);
+      setHistoryIdx(-1);
+    }
+  }
 
   useEffect(() => {
     logsEndRef.current?.scrollIntoView({ behavior: 'auto' });
@@ -55,14 +113,19 @@ export function TerminalPane({
     if (!clean || running) return;
     setErrorMsg(null);
     setRunning(true);
-    setCmdHistory((prev) => (prev[0] === clean ? prev : [clean, ...prev].slice(0, 40)));
+    updateActiveSession((s) => ({
+      ...s,
+      cmdHistory: s.cmdHistory[0] === clean ? s.cmdHistory : [clean, ...s.cmdHistory].slice(0, 40),
+    }));
     setHistoryIdx(-1);
     try {
       const res = await onRunCommand(clean);
       if (res && typeof res.exitCode === 'number') {
-        setLastExitCode(res.exitCode);
+        const exitCode = res.exitCode;
+        updateActiveSession((s) => ({ ...s, lastExitCode: exitCode }));
       } else if (res && typeof res.ok === 'boolean') {
-        setLastExitCode(res.ok ? 0 : 1);
+        const exitCode = res.ok ? 0 : 1;
+        updateActiveSession((s) => ({ ...s, lastExitCode: exitCode }));
       }
       if (clearInput) {
         setCmd('');
@@ -133,10 +196,84 @@ export function TerminalPane({
           ? t.sandboxNamespace
           : t.sandboxRestrictedHost;
 
+  const activeAdapterLabel = runtimeOverview?.activeAdapterId ?? null;
   const showBackendStrip = hasCustomBackend || Boolean(backendStatus && backendStatus.status !== 'stopped');
 
   return (
     <div className="h-full flex flex-col bg-[var(--bg)]">
+      {/* Session tabs bar */}
+      <div className="h-8 px-2 border-b border-[var(--border)] bg-[var(--surface-2)] flex items-center justify-between gap-2 shrink-0 overflow-x-auto no-scrollbar">
+        <div role="tablist" aria-label={isId ? 'Sesi terminal' : 'Terminal sessions'} className="flex items-center gap-1 shrink-0">
+          {sessions.map((sess) => {
+            const isActive = sess.id === activeSession.id;
+            return (
+              <div
+                key={sess.id}
+                className={`h-6 pl-2 pr-1 rounded-[5px] text-[11px] font-mono flex items-center gap-1 ${
+                  isActive
+                    ? 'bg-[var(--surface)] text-[var(--text)] border border-[var(--border-strong)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                }`}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={() => {
+                    setActiveSessionId(sess.id);
+                    setHistoryIdx(-1);
+                  }}
+                  className="cursor-pointer pr-1"
+                >
+                  {sess.label}
+                </button>
+                {sessions.length > 1 && (
+                  <button
+                    type="button"
+                    aria-label={isId ? `Tutup ${sess.label}` : `Close ${sess.label}`}
+                    onClick={() => handleCloseSession(sess.id)}
+                    className="h-4 w-4 rounded flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] cursor-pointer"
+                  >
+                    <X className="w-2.5 h-2.5" strokeWidth={1.6} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          {sessions.length < 4 && (
+            <button
+              type="button"
+              onClick={handleAddSession}
+              title={isId ? 'Sesi terminal baru' : 'New terminal session'}
+              aria-label={isId ? 'Tambah sesi terminal' : 'Add terminal session'}
+              className="h-6 w-6 rounded-[5px] text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface)] flex items-center justify-center cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" strokeWidth={1.6} />
+            </button>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {activeAdapterLabel && (
+            <span
+              title={runtimeOverview?.capabilities?.displayName || activeAdapterLabel}
+              className="px-1.5 py-0.5 rounded-[5px] border border-[var(--border-strong)] bg-[var(--surface)] text-[11px] font-mono text-[var(--text-muted)]"
+            >
+              {activeAdapterLabel}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => updateActiveSession((s) => ({ ...s, clearedCount: logs.length }))}
+            title={isId ? 'Bersihkan tampilan terminal' : 'Clear terminal display'}
+            aria-label={isId ? 'Bersihkan tampilan terminal' : 'Clear terminal display'}
+            className="h-6 px-2 rounded-[5px] border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--text-muted)] text-[11px] text-[var(--text-muted)] hover:text-[var(--text)] flex items-center gap-1 cursor-pointer"
+          >
+            <Trash2 className="w-3 h-3" strokeWidth={1.6} />
+            <span className="hidden sm:inline">{isId ? 'Bersihkan' : 'Clear'}</span>
+          </button>
+        </div>
+      </div>
+
       <div className="h-9 px-3 border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-2 shrink-0 overflow-x-auto no-scrollbar">
         <div role="group" aria-label={t.terminalFilterAria} className="inline-flex items-center gap-1 shrink-0">
           {(['all', 'dev', 'install', 'build'] as const).map((tab) => (
@@ -144,7 +281,7 @@ export function TerminalPane({
               key={tab}
               type="button"
               aria-pressed={procFilter === tab}
-              onClick={() => setProcFilter(tab)}
+              onClick={() => updateActiveSession((s) => ({ ...s, procFilter: tab }))}
               className={`h-7 px-2 rounded-[6px] text-[12px] font-mono cursor-pointer ${
                 procFilter === tab
                   ? 'bg-[var(--surface-2)] text-[var(--text)] border border-[var(--border)]'

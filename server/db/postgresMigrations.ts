@@ -1,7 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AsyncDbClient } from './client';
-import type { DbMigration, MigrationRunResult } from './migrations';
+
+export interface DbMigration {
+  version: string;
+  name: string;
+  upSql: string;
+  downSql: string;
+}
+
+export interface MigrationRunResult {
+  applied: string[];
+  alreadyApplied: string[];
+  integrityOk: boolean;
+}
 
 export const POSTGRES_MIGRATIONS: DbMigration[] = [
   {

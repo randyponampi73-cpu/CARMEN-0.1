@@ -1,5 +1,5 @@
 # CARMEN Multi-Stage Production Web Application Image
-# Target: Web Full-Stack AI App Builder (Node.js 22 + built-in node:sqlite / PostgreSQL + Vite SPA bundle)
+# Target: Web Full-Stack AI App Builder (Node.js 22 + PostgreSQL platform DB + Vite SPA bundle)
 
 # ── Stage 1: Build Vite frontend production bundle ────────────────────────────
 FROM node:22-bookworm-slim AS builder
@@ -32,7 +32,8 @@ FROM node:22-bookworm-slim AS runner
 ENV NODE_ENV=production \
     PORT=8080 \
     HOST=0.0.0.0 \
-    CARMEN_DB_PATH=/app/data/carmen.db \
+    CARMEN_DB_DRIVER=postgres \
+    CARMEN_DATA_DIR=/app/data \
     CHROMIUM_PATH=/usr/bin/chromium
 
 WORKDIR /app
@@ -45,6 +46,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/public/logos ./public/logos
 
 COPY package.json package-lock.json tsconfig.json server.ts ./
 COPY server ./server
@@ -54,9 +56,10 @@ COPY src/types.ts ./src/types.ts
 
 RUN find /app/server -name '*.test.ts' -delete \
     && test -d /app/skills/development \
+    && test -d /app/public/logos \
     && mkdir -p /app/data/sandboxes /app/data/artifacts \
     && chown -R root:root /app \
-    && chmod -R u=rwX,go=rX /app/skills \
+    && chmod -R u=rwX,go=rX /app/skills /app/public/logos \
     && chown -R node:node /app/data \
     && chmod 750 /app/data /app/data/sandboxes /app/data/artifacts
 

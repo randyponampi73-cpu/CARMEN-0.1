@@ -3,11 +3,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { after, before, describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import {
   PostgresAsyncDbClient,
-  SqliteAsyncDbClient,
   testPostgresConnection,
   type PgPoolClientLike,
   type PgPoolLike,
@@ -20,7 +18,6 @@ import {
   toIsoTimestamp,
   translateSqliteToPostgres,
 } from './dialect';
-import { runSqliteMigrations } from './migrations';
 import {
   buildTenantSchemaProvisionSql,
   getDatabaseDriverStatus,
@@ -35,62 +32,6 @@ import {
 import { createRepositories } from './repositories';
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-pg-compat-'));
-
-function initSqliteTestDb(dbPath: string): DatabaseSync {
-  const database = new DatabaseSync(dbPath);
-  database.exec('PRAGMA foreign_keys = ON;');
-  database.exec(`
-    CREATE TABLE users (
-      id TEXT PRIMARY KEY,
-      email TEXT UNIQUE NOT NULL,
-      password_hash TEXT NOT NULL,
-      name TEXT NOT NULL,
-      locale TEXT NOT NULL DEFAULT 'id',
-      theme TEXT NOT NULL DEFAULT 'dark',
-      default_provider_key_id TEXT,
-      default_model_id TEXT,
-      fallback_provider_key_id TEXT,
-      fallback_model_id TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    CREATE TABLE sessions (
-      token TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      expires_at TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    CREATE TABLE projects (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      name TEXT NOT NULL,
-      type TEXT NOT NULL DEFAULT 'web',
-      stack TEXT NOT NULL,
-      rules TEXT NOT NULL DEFAULT '',
-      apk_config_json TEXT NOT NULL,
-      archived INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    CREATE TABLE project_files (
-      id TEXT PRIMARY KEY,
-      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-      path TEXT NOT NULL,
-      content TEXT NOT NULL,
-      hash TEXT NOT NULL,
-      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-      UNIQUE(project_id, path)
-    );
-    CREATE TABLE messages (
-      id TEXT PRIMARY KEY,
-      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-      role TEXT NOT NULL,
-      content TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-  `);
-  runSqliteMigrations(database);
-  return database;
-}
 
 /**
  * In-memory stateful PostgreSQL pool double verifying real `$1..$n` parameter binding,
@@ -331,19 +272,8 @@ function createStatefulMockPgPool() {
   return { pool, executedSql, txLogs, getReleasedCount: () => releasedCount, appliedMigrations };
 }
 
-describe('PostgreSQL Compatibility Layer & Dual-Mode Repositories', () => {
-  let sqliteDb: DatabaseSync;
-
-  before(() => {
-    sqliteDb = initSqliteTestDb(path.join(tempDir, 'compat.db'));
-  });
-
+describe('PostgreSQL Compatibility Layer & Repositories', () => {
   after(() => {
-    try {
-      sqliteDb.close();
-    } catch {
-      // ignore
-    }
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -430,13 +360,12 @@ describe('PostgreSQL Compatibility Layer & Dual-Mode Repositories', () => {
     await pgClient.close();
   });
 
-  it('delivers identical repository semantics across SQLite and PostgreSQL (JSONB, booleans, pagination, transactions, 23505)', async () => {
-    const sqliteClient = new SqliteAsyncDbClient(sqliteDb);
+  it('delivers consistent PostgreSQL repository semantics (JSONB, booleans, pagination, transactions, 23505)', async () => {
     const mock = createStatefulMockPgPool();
     const cfg = parsePostgresConfig({ DATABASE_URL: 'postgresql://carmen:pw@localhost:5432/carmen', PGSSLMODE: 'disable' })!;
     const pgClient = new PostgresAsyncDbClient(cfg, { poolFactory: () => mock.pool });
 
-    for (const client of [sqliteClient, pgClient]) {
+    for (const client of [pgClient]) {
       const repos = createRepositories(client);
 
       const u1 = await repos.users.create({
@@ -520,10 +449,12 @@ describe('PostgreSQL Compatibility Layer & Dual-Mode Repositories', () => {
   });
 
   it('reports transaction rollback honestly and testPostgresConnection never fabricates PG connectivity', async () => {
-    const sqliteClient = new SqliteAsyncDbClient(sqliteDb);
+    const mock = createStatefulMockPgPool();
+    const cfg = parsePostgresConfig({ DATABASE_URL: 'postgresql://carmen:pw@localhost:5432/carmen', PGSSLMODE: 'disable' })!;
+    const pgClient = new PostgresAsyncDbClient(cfg, { poolFactory: () => mock.pool });
     await assert.rejects(
       () =>
-        sqliteClient.transaction(async (tx) => {
+        pgClient.transaction(async (tx) => {
           await tx.run(
             `INSERT INTO users (id, email, password_hash, name) VALUES (?, ?, ?, ?)`,
             'usr_rollback_1',
@@ -535,10 +466,13 @@ describe('PostgreSQL Compatibility Layer & Dual-Mode Repositories', () => {
         }),
       /simulated failure/
     );
-    const rolledBackUser = await sqliteClient.get('SELECT id FROM users WHERE id = ?', 'usr_rollback_1');
-    assert.equal(rolledBackUser, undefined);
+    assert.ok(mock.txLogs.includes('BEGIN'));
+    assert.ok(mock.txLogs.includes('ROLLBACK'));
+    await pgClient.close();
 
     const status = getDatabaseDriverStatus({});
+    assert.equal(status.activeDriver, 'postgres');
+    assert.equal(status.ready, false);
     assert.equal(status.compatibilityLayerReady, true);
     assert.equal(status.pgPackageInstalled, true);
 
@@ -885,12 +819,13 @@ describe('PostgreSQL Compatibility Layer & Dual-Mode Repositories', () => {
     }
 
     const pgStatusHigh = getDatabaseDriverStatus({
-      CARMEN_DB_DRIVER: 'sqlite',
+      CARMEN_DB_DRIVER: 'postgres',
       PG_POOL_MAX: '999999',
       PG_IDLE_TIMEOUT_MS: '-5',
     });
     assert.equal(pgStatusHigh.poolMax, 200);
     assert.equal(pgStatusHigh.idleTimeoutMs, 1000);
+    assert.throws(() => getDatabaseDriverStatus({ CARMEN_DB_DRIVER: 'sqlite' }), /sqlite tidak lagi didukung/i);
 
     const parsedCfg = parsePostgresConfig({
       DATABASE_URL: 'postgresql://user:pass@localhost:5432/carmen',
