@@ -11,7 +11,7 @@ import {
 import { DEFAULT_MAX_WEB_CALLS_PER_STATE } from './webTools';
 import type { ProviderHealthMonitor, RouteCandidate } from './router';
 import { makeCredentialFingerprint, providerHealthMonitor } from './router';
-import type { EngineeringWorkflowState, WorkflowClassification } from './workflowStateMachine';
+import type { EngineeringWorkflowState, WorkflowClassification } from './workflowTypes';
 
 export type EngineeringRole =
   | 'product_architect'

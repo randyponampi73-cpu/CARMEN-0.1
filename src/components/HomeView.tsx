@@ -240,13 +240,13 @@ export function HomeView({
   }
 
   return (
-    <main className="flex-1 overflow-y-auto px-4 sm:px-8 py-8 sm:py-10">
-      <div className="mx-auto max-w-[960px] space-y-8">
+    <main className="flex-1 overflow-y-auto carmen-hero-glow px-4 sm:px-8 py-7 sm:py-10">
+      <div className="mx-auto max-w-[980px] space-y-8 carmen-fade-in">
         {/* Hero heading & Home Dashboard Tabs */}
         <section>
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h1 className="text-[20px] sm:text-[28px] font-semibold tracking-tight text-[var(--text)] leading-tight">
+              <h1 className="text-[22px] sm:text-[30px] font-bold tracking-tight text-[var(--text)] leading-tight">
                 {t.heroTitle}
               </h1>
               <p className="mt-1.5 text-[14px] text-[var(--text-muted)] max-w-[62ch]">{t.heroSub}</p>
@@ -255,7 +255,7 @@ export function HomeView({
             <div
               role="tablist"
               aria-label={t.homeTabsAria}
-              className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] p-0.5 shrink-0"
+              className="inline-flex items-center gap-1 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-xs)] shrink-0"
             >
               {(
                 [
@@ -269,10 +269,10 @@ export function HomeView({
                   type="button"
                   aria-selected={homeTab === tabId}
                   onClick={() => setHomeTab(tabId)}
-                  className={`h-7 px-3 rounded-[5px] text-[12px] font-medium whitespace-nowrap cursor-pointer ${
+                  className={`h-7 px-3 rounded-[var(--radius-sm)] text-[12px] font-medium whitespace-nowrap cursor-pointer ${
                     homeTab === tabId
-                      ? 'bg-[var(--surface-2)] text-[var(--text)] border border-[var(--border)]'
-                      : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text)] border border-transparent'
                   }`}
                 >
                   {label}
@@ -281,29 +281,65 @@ export function HomeView({
             </div>
           </div>
 
+          {/* Compact Workspace Telemetry Strip */}
+          <div className="mt-5 grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
+            <div className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 shadow-[var(--shadow-xs)]">
+              <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                {locale === 'id' ? 'Proyek Aktif' : 'Active Projects'}
+              </div>
+              <div className="mt-0.5 text-[18px] font-semibold text-[var(--text)] tabular-nums">
+                {projects.filter((p) => !p.archived).length}
+              </div>
+            </div>
+            <div className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 shadow-[var(--shadow-xs)]">
+              <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                {locale === 'id' ? 'Provider Terhubung' : 'Connected Providers'}
+              </div>
+              <div className="mt-0.5 text-[18px] font-semibold text-[var(--text)] tabular-nums">
+                {keys.length}
+              </div>
+            </div>
+            <div className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 shadow-[var(--shadow-xs)]">
+              <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                {locale === 'id' ? 'Model Tersedia' : 'Models Ready'}
+              </div>
+              <div className="mt-0.5 text-[18px] font-semibold text-[var(--text)] tabular-nums">
+                {models.length}
+              </div>
+            </div>
+            <div className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 shadow-[var(--shadow-xs)]">
+              <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                {locale === 'id' ? 'Dibuat (14 Hari)' : 'Created (14d)'}
+              </div>
+              <div className="mt-0.5 text-[18px] font-semibold text-[var(--accent-text)] tabular-nums">
+                {totalCreated14d}
+              </div>
+            </div>
+          </div>
+
           {homeTab === 'overview' && (
             <>
               {!hasValidKey && (
                 <div
                   role="status"
-                  className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-[var(--warning)] bg-[var(--surface)] px-4 py-3 text-[13px]"
+                  className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-4 py-3 text-[13px]"
                 >
                   <div className="flex items-center gap-2 text-[var(--text)]">
-                    <Lock className="w-4 h-4 text-[var(--warning-text)] shrink-0" strokeWidth={1.5} />
+                    <Lock className="w-4 h-4 text-[var(--warning-text)] shrink-0" strokeWidth={1.6} />
                     <span>{t.noKeyBanner}</span>
                   </div>
                   <button
                     type="button"
                     onClick={onOpenSettings}
-                    className="h-8 px-3 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium whitespace-nowrap cursor-pointer"
+                    className="h-8 px-3.5 rounded-[var(--radius-sm)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium whitespace-nowrap cursor-pointer shadow-[var(--shadow-xs)]"
                   >
                     {t.connectProvider}
                   </button>
                 </div>
               )}
 
-              {/* Rectangular Prompt Box — 1px border, 2px accent focus ring, no glow */}
-              <div className="mt-5 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] focus-within:ring-2 focus-within:ring-[var(--accent)] focus-within:border-[var(--accent)]">
+              {/* Elevated Prompt Composer — 1px border, crisp focus ring, subtle shadow */}
+              <div className="mt-5 rounded-[var(--radius-xl)] border border-[var(--border-strong)] bg-[var(--surface)] shadow-[var(--shadow-sm)] focus-within:ring-2 focus-within:ring-[var(--accent)] focus-within:border-[var(--accent)] focus-within:shadow-[var(--shadow-md)] transition-shadow">
                 <label htmlFor="home-prompt" className="sr-only">
                   {t.heroTitle}
                 </label>

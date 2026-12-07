@@ -85,7 +85,7 @@ export function AppHeader({
 
         {/* Zone 2: Desktop & Tablet clean horizontal nav (mobile uses thumb-zone bottom bar for zero overflow at 320px) */}
         {!isMobile && (
-          <nav aria-label={t.navMainAria} className="flex items-center gap-1 md:gap-2 text-[13px] font-medium">
+          <nav aria-label={t.navMainAria} className="flex items-center gap-1 md:gap-1.5 text-[13px] font-medium">
             {(['home', 'projects', 'skills', 'settings'] as MainRoute[]).map((item) => {
               const label =
                 item === 'home'
@@ -102,16 +102,16 @@ export function AppHeader({
                   type="button"
                   onClick={() => onNavigate(item)}
                   aria-current={active ? 'page' : undefined}
-                  className={`relative h-12 px-3 transition-colors whitespace-nowrap shrink-0 cursor-pointer flex items-center ${
+                  className={`relative h-8 px-3 rounded-[var(--radius-sm)] transition-colors whitespace-nowrap shrink-0 cursor-pointer flex items-center ${
                     active
-                      ? 'text-[var(--text)] font-semibold'
-                      : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                      ? 'bg-[var(--accent-soft)] text-[var(--text)] font-semibold'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)]'
                   }`}
                 >
                   <span>{label}</span>
                   {active && (
                     <span
-                      className="absolute bottom-0 inset-x-2 h-[2px] bg-[var(--accent)] rounded-t-full"
+                      className="absolute -bottom-[8px] inset-x-2.5 h-[2px] bg-[var(--accent)] rounded-t-full"
                       aria-hidden="true"
                     />
                   )}

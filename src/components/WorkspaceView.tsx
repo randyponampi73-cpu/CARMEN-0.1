@@ -1,46 +1,25 @@
 import {
   Activity,
   AlertCircle,
-  ArrowLeft,
-  CheckCircle2,
-  ChevronDown,
-  Circle,
   Code2,
-  Cpu,
   Database,
-  Download,
   Eye,
-  FileText,
-  GitBranch,
-  History,
-  KeyRound,
-  Loader2,
-  MessageSquare,
-  PanelLeft,
-  Rocket,
   Terminal as TerminalIcon,
   X,
 } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useViewportBreakpoints } from '../hooks/useMediaQuery';
-import { COPY, formatDateTime } from '../i18n';
-import { api, getAuthHeaders, loadLocalOnlyKeys, notifyUnauthorized, type WorkspacePayload } from '../lib/api';
-import { streamBrowserLocalChat } from '../lib/browserLocalOllama';
+import { useWorkspaceChat } from '../hooks/useWorkspaceChat';
+import { COPY } from '../i18n';
+import { api, type WorkspacePayload } from '../lib/api';
 import { classifyInfrastructureError } from '../../shared/infraErrors';
 import type {
-  AgentPlanSummary,
-  AgentTaskState,
-  FallbackEvent,
   Locale,
   PreviewHealthReport,
   ProviderModel,
   SandboxIsolationStatus,
   SkillMetadataItem,
-  SkillPermission,
-  SkillTurnTraceItem,
   ThemeMode,
-  ToolActionEvent,
-  VerificationGateSummary,
   VisualSelectedElement,
 } from '../types';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -49,6 +28,8 @@ import { ChatPanel } from './workspace/ChatPanel';
 import { DatabasePane } from './workspace/DatabasePane';
 import { PreviewPane } from './workspace/PreviewPane';
 import { TerminalPane } from './workspace/TerminalPane';
+import { WorkspaceHeader, type WorkspaceModalKind } from './workspace/WorkspaceHeader';
+import { WorkspaceMobileNav } from './workspace/WorkspaceMobileNav';
 import { DiffModal, EnvVarsModal, ProjectRulesModal } from './workspace/WorkspaceModals';
 
 const CodePane = lazy(() =>
@@ -130,57 +111,17 @@ export function WorkspaceView({
   const [hasUnsavedFiles, setHasUnsavedFiles] = useState(false);
   const [confirmExitOpen, setConfirmExitOpen] = useState(false);
 
-  const [modal, setModal] = useState<'none' | 'env' | 'rules' | 'deploy' | 'git' | 'workflow'>('none');
+  const [modal, setModal] = useState<WorkspaceModalKind>('none');
   const [diffVersionId, setDiffVersionId] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(1);
 
-  // Streaming chat state
-  const [chatInput, setChatInput] = useState('');
-  const [mode, setMode] = useState<'build' | 'discuss'>('build');
-  const [streaming, setStreaming] = useState(false);
-  const [streamingText, setStreamingText] = useState('');
-  const [streamingActions, setStreamingActions] = useState<ToolActionEvent[]>([]);
-  const [streamingPlan, setStreamingPlan] = useState<AgentPlanSummary | null>(null);
-  const [fallbackNotice, setFallbackNotice] = useState<FallbackEvent | null>(null);
-  const [streamWarning, setStreamWarning] = useState<string | null>(null);
-  const [streamError, setStreamError] = useState<string | null>(null);
-  const [lastPrompt, setLastPrompt] = useState<{
-    prompt: string;
-    imageBase64?: string;
-    imageMimeType?: string;
-  } | null>(null);
-  const [attachedImage, setAttachedImage] = useState<{
-    base64: string;
-    mimeType: string;
-    previewUrl: string;
-    label?: string;
-  } | null>(null);
   const [availableSkills, setAvailableSkills] = useState<SkillMetadataItem[]>([]);
-  const [skillModeOption, setSkillModeOption] = useState<'auto' | 'manual' | 'builtin'>('auto');
-  const [streamingSkillTrace, setStreamingSkillTrace] = useState<SkillTurnTraceItem[]>([]);
-  const [lastTurnSkillTrace, setLastTurnSkillTrace] = useState<SkillTurnTraceItem[]>([]);
-  const [builtinOnlyTurnNotice, setBuiltinOnlyTurnNotice] = useState(false);
-  const [streamingTaskState, setStreamingTaskState] = useState<AgentTaskState>('idle');
-  const [streamingStageTarget, setStreamingStageTarget] = useState<string | null>(null);
-  const [lastVerificationGate, setLastVerificationGate] = useState<VerificationGateSummary | null>(null);
-  const [streamingUsage, setStreamingUsage] = useState<{
-    tokensIn: number;
-    tokensOut: number;
-    estimatedCostUsd?: number;
-  } | null>(null);
 
-  const autoRanRef = useRef(false);
   const isMountedRef = useRef(true);
-  const chatAbortRef = useRef<AbortController | null>(null);
-  const activeStreamIdRef = useRef(0);
-  const userStoppedRef = useRef(false);
   const previewTokenIssuedAtRef = useRef<number>(0);
-  const fileSyncTimerRef = useRef<number | null>(null);
-  const previewReloadTimerRef = useRef<number | null>(null);
 
   const activeSelectedModel =
     models.find((m) => `${m.providerKeyId}::${m.id}` === selectedModelKey) ?? models[0] ?? null;
-  const effectiveAttachedImage = activeSelectedModel?.vision === 'no' ? null : attachedImage;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -264,39 +205,6 @@ export function WorkspaceView({
       }
     }
   }, [projectId, t.workspaceLoadFail]);
-
-  // A3: If an agent turn is still running on the server after reload/reconnect, poll until it completes
-  useEffect(() => {
-    if (!data?.agentActive || streaming) return;
-    let cancelled = false;
-    const timer = window.setInterval(() => {
-      const seq = ++workspaceSeqRef.current;
-      void api
-        .getWorkspace(projectId)
-        .then((ws) => {
-          if (cancelled || !isMountedRef.current || workspaceSeqRef.current !== seq) return;
-          setData(ws);
-          previewTokenIssuedAtRef.current = Date.now();
-          if (!ws.agentActive) {
-            setReloadKey((k) => k + 1);
-            const hSeq = ++healthSeqRef.current;
-            api
-              .getPreviewHealth(projectId)
-              .then((res) => {
-                if (!cancelled && isMountedRef.current && healthSeqRef.current === hSeq) {
-                  setPreviewHealth(res.health);
-                }
-              })
-              .catch(() => {});
-          }
-        })
-        .catch(() => {});
-    }, 2500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [data?.agentActive, streaming, projectId]);
 
   const refreshPreviewTokenIfNeeded = useCallback(async (force = false): Promise<string | null> => {
     if (!force && Date.now() - previewTokenIssuedAtRef.current <= 55 * 60_000) return null;
@@ -557,567 +465,83 @@ export function WorkspaceView({
     };
   }, []);
 
-  const clearDebounceTimers = useCallback(() => {
-    if (fileSyncTimerRef.current !== null) {
-      window.clearTimeout(fileSyncTimerRef.current);
-      fileSyncTimerRef.current = null;
-    }
-    if (previewReloadTimerRef.current !== null) {
-      window.clearTimeout(previewReloadTimerRef.current);
-      previewReloadTimerRef.current = null;
-    }
-  }, []);
+  const {
+    chatInput,
+    setChatInput,
+    mode,
+    setMode,
+    streaming,
+    streamingText,
+    streamingActions,
+    streamingPlan,
+    fallbackNotice,
+    streamWarning,
+    streamError,
+    setStreamError,
+    lastPrompt,
+    attachedImage,
+    setAttachedImage,
+    skillModeOption,
+    setSkillModeOption,
+    streamingSkillTrace,
+    lastTurnSkillTrace,
+    builtinOnlyTurnNotice,
+    streamingTaskState,
+    streamingStageTarget,
+    lastVerificationGate,
+    streamingUsage,
+    handleSendPrompt,
+    handleStopStream,
+  } = useWorkspaceChat({
+    projectId,
+    locale,
+    models,
+    selectedModelKey,
+    data,
+    setData,
+    loading,
+    isMountedRef,
+    previewTokenIssuedAtRef,
+    initialPromptToRun,
+    onConsumedInitialPrompt,
+    loadWorkspace,
+    handleRefreshPreview,
+  });
 
+  // A3: If an agent turn is still running on the server after reload/reconnect, poll until it completes
   useEffect(() => {
+    if (!data?.agentActive || streaming) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      const seq = ++workspaceSeqRef.current;
+      void api
+        .getWorkspace(projectId)
+        .then((ws) => {
+          if (cancelled || !isMountedRef.current || workspaceSeqRef.current !== seq) return;
+          setData(ws);
+          previewTokenIssuedAtRef.current = Date.now();
+          if (!ws.agentActive) {
+            setReloadKey((k) => k + 1);
+            const hSeq = ++healthSeqRef.current;
+            api
+              .getPreviewHealth(projectId)
+              .then((res) => {
+                if (!cancelled && isMountedRef.current && healthSeqRef.current === hSeq) {
+                  setPreviewHealth(res.health);
+                }
+              })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }, 2500);
     return () => {
-      chatAbortRef.current?.abort();
-      clearDebounceTimers();
+      cancelled = true;
+      window.clearInterval(timer);
     };
-  }, [clearDebounceTimers]);
+  }, [data?.agentActive, streaming, projectId]);
 
-  const handleSendPrompt = useCallback(
-    async (promptText: string, img?: { base64?: string; mimeType?: string }) => {
-      const activeModel =
-        models.find((m) => `${m.providerKeyId}::${m.id}` === selectedModelKey) ?? models[0] ?? null;
-
-      if (!activeModel) {
-        setStreamError(
-          locale === 'id'
-            ? 'Belum ada provider/model yang aktif. Tambahkan API key di Pengaturan > Provider.'
-            : 'No active provider/model. Add an API key in Settings > Providers.'
-        );
-        return;
-      }
-
-      const myStreamId = activeStreamIdRef.current + 1;
-      activeStreamIdRef.current = myStreamId;
-      let usedBrowserDirectFallback = false;
-
-      setLastPrompt({ prompt: promptText, imageBase64: img?.base64, imageMimeType: img?.mimeType });
-      setStreaming(true);
-      setStreamingText('');
-      setStreamingActions([]);
-      setStreamingPlan(null);
-      setFallbackNotice(null);
-      setStreamWarning(null);
-      setStreamError(null);
-      setStreamingUsage(null);
-      setStreamingSkillTrace([]);
-      setLastTurnSkillTrace([]);
-      setBuiltinOnlyTurnNotice(false);
-      setStreamingTaskState('planning');
-      setStreamingStageTarget(null);
-      setLastVerificationGate(null);
-
-      // Optimistically append user message
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              messages: [
-                ...prev.messages,
-                {
-                  id: `temp_${Date.now()}`,
-                  projectId,
-                  role: 'user',
-                  content: promptText,
-                  mode,
-                  toolEvents: [],
-                  createdAt: new Date().toISOString(),
-                },
-              ],
-            }
-          : prev
-      );
-
-      chatAbortRef.current?.abort();
-      clearDebounceTimers();
-      const abortController = new AbortController();
-      chatAbortRef.current = abortController;
-      userStoppedRef.current = false;
-
-      let timedOut = false;
-      let idleTimeoutId: number | null = null;
-      let pendingFilesMutated = false;
-      const isUnrestrictedLocalOllama = activeModel.provider === 'ollama';
-
-      const resetIdleTimeout = () => {
-        if (isUnrestrictedLocalOllama) return;
-        if (idleTimeoutId !== null) window.clearTimeout(idleTimeoutId);
-        idleTimeoutId = window.setTimeout(() => {
-          timedOut = true;
-          abortController.abort();
-        }, 120_000);
-      };
-
-      const scheduleFilesSync = () => {
-        if (fileSyncTimerRef.current !== null) return;
-        fileSyncTimerRef.current = window.setTimeout(() => {
-          fileSyncTimerRef.current = null;
-          void api
-            .getWorkspace(projectId)
-            .then((ws) => {
-              if (!isMountedRef.current) return;
-              previewTokenIssuedAtRef.current = Date.now();
-              setData((prev) => (prev ? { ...prev, files: ws.files } : ws));
-            })
-            .catch(() => {});
-        }, 800);
-      };
-
-      const schedulePreviewReload = () => {
-        if (previewReloadTimerRef.current !== null) {
-          window.clearTimeout(previewReloadTimerRef.current);
-        }
-        previewReloadTimerRef.current = window.setTimeout(() => {
-          previewReloadTimerRef.current = null;
-          if (!isMountedRef.current) return;
-          void handleRefreshPreview();
-        }, 1500);
-      };
-
-      resetIdleTimeout();
-
-      try {
-        const localKey = loadLocalOnlyKeys().find((k) => k.id === activeModel.providerKeyId);
-        const ollamaOptionsForTurn =
-          activeModel.provider === 'ollama' ? localKey?.ollamaOptions : undefined;
-        const res = await fetch(`/api/projects/${projectId}/chat`, {
-          method: 'POST',
-          credentials: 'include',
-          signal: abortController.signal,
-          headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-          body: JSON.stringify({
-            prompt: promptText,
-            mode,
-            providerKeyId: activeModel.providerKeyId,
-            modelId: activeModel.id,
-            imageBase64: img?.base64,
-            imageMimeType: img?.mimeType,
-            skillMode: skillModeOption === 'manual' ? 'manual' : 'auto',
-            disableAllSkills: skillModeOption === 'builtin',
-            ...(ollamaOptionsForTurn ? { ollamaOptions: ollamaOptionsForTurn } : {}),
-            ...(localKey
-              ? {
-                  localProviderConfig: {
-                    provider: localKey.provider,
-                    label: localKey.label,
-                    apiKey: localKey.apiKey,
-                    tierDeclared: localKey.tierDeclared,
-                    baseUrl: localKey.baseUrl,
-                    authHeader: localKey.authHeader,
-                    chatPath: localKey.chatPath,
-                    customModels: localKey.customModels,
-                    ...(localKey.extraHeaders ? { extraHeaders: localKey.extraHeaders } : {}),
-                    supportsTools: localKey.supportsTools,
-                    supportsVision: localKey.supportsVision,
-                    ...(localKey.ollamaOptions ? { ollamaOptions: localKey.ollamaOptions } : {}),
-                  },
-                }
-              : {}),
-          }),
-        });
-
-        resetIdleTimeout();
-
-        if (!res.ok || !res.body) {
-          const errText = await res.text();
-          let msg = errText;
-          let errCode = '';
-          try {
-            const parsedErr = JSON.parse(errText) as { error?: string; code?: string };
-            msg = parsedErr.error || msg;
-            errCode = parsedErr.code || '';
-          } catch {
-            // Keep raw text
-          }
-          // When CARMEN is hosted remotely and local providers are disabled on the server,
-          // seamlessly fall back to Browser-Direct Ollama/LM Studio streaming from the user's machine.
-          const isLocalDisabled =
-            localKey &&
-            (localKey.provider === 'ollama' || localKey.provider === 'lmstudio') &&
-            (errCode === 'LOCAL_PROVIDER_DISABLED' ||
-              /dinonaktifkan|disabled|enable_local_providers/i.test(msg));
-          if (isLocalDisabled) {
-            usedBrowserDirectFallback = true;
-            const localBase =
-              (localKey.baseUrl || '').trim() ||
-              (localKey.provider === 'ollama' ? 'http://localhost:11434' : 'http://localhost:1234');
-            setStreamWarning(
-              locale === 'id'
-                ? 'Mode Browser-Direct: streaming langsung dari Ollama/LM Studio lokal Anda (tanpa batas CARMEN; chat tanpa tool workspace server).'
-                : 'Browser-Direct mode: streaming directly from your local Ollama/LM Studio (unrestricted local generation; plain chat without server workspace tools).'
-            );
-            setStreamingTaskState('executing');
-            const priorMsgs = (data?.messages || []).map((m) => ({
-              role: (m.role === 'assistant' ? 'assistant' : 'user') as 'assistant' | 'user',
-              content: m.content,
-            }));
-            let directAcc = '';
-            let directIn = 0;
-            let directOut = 0;
-            for await (const chunk of streamBrowserLocalChat({
-              baseUrl: localBase,
-              model: activeModel.id,
-              messages: [
-                ...priorMsgs,
-                {
-                  role: 'user',
-                  content: promptText,
-                  ...(img?.base64 ? { images: [img.base64] } : {}),
-                },
-              ],
-              options: localKey.ollamaOptions,
-              signal: abortController.signal,
-            })) {
-              resetIdleTimeout();
-              if (chunk.thinking) {
-                setStreamingTaskState('planning');
-              }
-              if (chunk.text) {
-                setStreamingTaskState('executing');
-                directAcc += chunk.text;
-                setStreamingText(directAcc);
-              }
-              if (chunk.tokensIn || chunk.tokensOut) {
-                directIn = chunk.tokensIn || directIn;
-                directOut = chunk.tokensOut || directOut;
-                setStreamingUsage({ tokensIn: directIn, tokensOut: directOut, estimatedCostUsd: 0 });
-              }
-            }
-            if (isMountedRef.current && directAcc.trim()) {
-              setData((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      messages: [
-                        ...prev.messages,
-                        {
-                          id: `local_${Date.now()}`,
-                          projectId,
-                          role: 'assistant',
-                          content: directAcc,
-                          mode,
-                          toolEvents: [],
-                          provider: localKey.provider,
-                          model: activeModel.id,
-                          tokensIn: directIn || null,
-                          tokensOut: directOut || null,
-                          estimatedCostUsd: 0,
-                          createdAt: new Date().toISOString(),
-                        },
-                      ],
-                    }
-                  : prev
-              );
-            }
-            return;
-          }
-          if (res.status === 401) {
-            notifyUnauthorized(msg || t.sessionMissing);
-          }
-          setStreamError(
-            msg || (locale === 'id' ? 'Permintaan AI gagal.' : 'AI request failed.')
-          );
-          return;
-        }
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let currentEvent = '';
-        let dataLines: string[] = [];
-        let streamDone = false;
-
-        const dispatchSsePayload = (eventName: string, payloadStr: string) => {
-          if (!payloadStr) return;
-          try {
-            const payload = JSON.parse(payloadStr);
-            if (eventName === 'thinking_delta' && payload.text) {
-              setStreamingTaskState('planning');
-            } else if (eventName === 'text_delta' && payload.text) {
-              setStreamingText((prev) => prev + payload.text);
-            } else if (eventName === 'text_reset') {
-              setStreamingText(typeof payload.text === 'string' ? payload.text : '');
-            } else if (eventName === 'plan' && payload.steps) {
-              setStreamingPlan(payload as AgentPlanSummary);
-            } else if (eventName === 'usage') {
-              setStreamingUsage({
-                tokensIn: Number(payload.tokensIn) || 0,
-                tokensOut: Number(payload.tokensOut) || 0,
-                estimatedCostUsd:
-                  typeof payload.estimatedCostUsd === 'number' ? payload.estimatedCostUsd : undefined,
-              });
-            } else if (eventName === 'fallback' && payload.toModel) {
-              setStreamingText('');
-              setFallbackNotice(payload as FallbackEvent);
-            } else if (eventName === 'tool_event') {
-              const act = payload as ToolActionEvent;
-              setStreamingActions((prev) => {
-                const idx = prev.findIndex((x) => x.id === act.id);
-                if (idx >= 0) {
-                  const next = [...prev];
-                  next[idx] = act;
-                  return next;
-                }
-                return [...prev, act];
-              });
-              if (
-                (act.tool === 'write_file' ||
-                  act.tool === 'edit_file' ||
-                  act.tool === 'delete_file' ||
-                  act.tool === 'rollback_checkpoint') &&
-                act.status === 'success'
-              ) {
-                pendingFilesMutated = true;
-                scheduleFilesSync();
-                schedulePreviewReload();
-              }
-            } else if (eventName === 'skill_discovery') {
-              if (payload.disabled || payload.selectedCount === 0) {
-                setBuiltinOnlyTurnNotice(true);
-              }
-            } else if (eventName === 'skill_selected' && payload.skillName) {
-              const nextItem: SkillTurnTraceItem = {
-                skillName: String(payload.skillName),
-                reason: String(payload.reason || ''),
-                confidence: typeof payload.confidence === 'number' ? payload.confidence : undefined,
-                explicit: Boolean(payload.explicit),
-                status: 'running',
-              };
-              setStreamingSkillTrace((prev) => {
-                const exists = prev.some((x) => x.skillName === nextItem.skillName);
-                return exists
-                  ? prev.map((x) => (x.skillName === nextItem.skillName ? nextItem : x))
-                  : [...prev, nextItem];
-              });
-            } else if (eventName === 'skill_permission_required' && payload.skillName) {
-              const deniedItem: SkillTurnTraceItem = {
-                skillName: String(payload.skillName),
-                reason: String(payload.reason || ''),
-                status: 'denied',
-                missingPermissions: Array.isArray(payload.missingPermissions)
-                  ? (payload.missingPermissions as SkillPermission[])
-                  : [],
-              };
-              setStreamingSkillTrace((prev) => {
-                const exists = prev.some((x) => x.skillName === deniedItem.skillName);
-                return exists
-                  ? prev.map((x) => (x.skillName === deniedItem.skillName ? deniedItem : x))
-                  : [...prev, deniedItem];
-              });
-              setLastTurnSkillTrace((prev) => {
-                const exists = prev.some((x) => x.skillName === deniedItem.skillName);
-                return exists
-                  ? prev.map((x) => (x.skillName === deniedItem.skillName ? deniedItem : x))
-                  : [...prev, deniedItem];
-              });
-            } else if (eventName === 'skill_execution' && payload.skillName) {
-              const status: SkillTurnTraceItem['status'] =
-                payload.status === 'success'
-                  ? 'success'
-                  : payload.status === 'denied'
-                    ? 'denied'
-                    : payload.status === 'fallback' || payload.fallbackUsed
-                      ? 'fallback'
-                      : 'running';
-              const execItem: SkillTurnTraceItem = {
-                skillName: String(payload.skillName),
-                reason: String(payload.reason || ''),
-                status,
-                fallbackUsed: Boolean(payload.fallbackUsed),
-              };
-              setStreamingSkillTrace((prev) => {
-                const exists = prev.some((x) => x.skillName === execItem.skillName);
-                return exists
-                  ? prev.map((x) => (x.skillName === execItem.skillName ? { ...x, ...execItem } : x))
-                  : [...prev, execItem];
-              });
-              setLastTurnSkillTrace((prev) => {
-                const exists = prev.some((x) => x.skillName === execItem.skillName);
-                return exists
-                  ? prev.map((x) => (x.skillName === execItem.skillName ? { ...x, ...execItem } : x))
-                  : [...prev, execItem];
-              });
-            } else if (eventName === 'task_state' && payload.state) {
-              setStreamingTaskState(payload.state as AgentTaskState);
-              if (typeof payload.detail === 'string' && payload.detail.trim()) {
-                setStreamingStageTarget(payload.detail.trim());
-              }
-            } else if (eventName === 'verification_gate' && payload.status) {
-              setLastVerificationGate({
-                status: payload.status as VerificationGateSummary['status'],
-                passedChecks: Array.isArray(payload.passedChecks) ? payload.passedChecks.map(String) : [],
-                failedChecks: Array.isArray(payload.failedChecks) ? payload.failedChecks.map(String) : [],
-                stages:
-                  payload.stages && typeof payload.stages === 'object'
-                    ? {
-                        codeWritten: Boolean(payload.stages.codeWritten),
-                        compiled: Boolean(payload.stages.compiled),
-                        testsPassed: Boolean(payload.stages.testsPassed),
-                        previewRunning: Boolean(payload.stages.previewRunning),
-                        runtimeVerified: Boolean(payload.stages.runtimeVerified),
-                        deployed: Boolean(payload.stages.deployed),
-                      }
-                    : undefined,
-              });
-            } else if (eventName === 'status') {
-              if (payload.warning) {
-                setStreamWarning(payload.warning);
-              }
-              if (typeof payload.stage === 'string' && payload.stage) {
-                const stageMap: Record<string, AgentTaskState> = {
-                  thinking: 'planning',
-                  inspecting: 'planning',
-                  planning: 'planning',
-                  coding: 'executing',
-                  executing: 'executing',
-                  verifying: 'verifying',
-                  repairing: 'repairing',
-                  completed: 'completed',
-                  failed: 'failed',
-                  cancelled: 'cancelled',
-                };
-                const mappedStage = stageMap[payload.stage.toLowerCase()];
-                if (mappedStage) {
-                  setStreamingTaskState(mappedStage);
-                }
-              }
-              if (typeof payload.target === 'string' && payload.target.trim()) {
-                setStreamingStageTarget(payload.target.trim());
-              }
-            } else if (eventName === 'error' && payload.message) {
-              setStreamError(payload.message);
-            } else if (eventName === 'done') {
-              if (payload.filesMutated) {
-                pendingFilesMutated = true;
-              }
-            }
-          } catch {
-            // Ignore incomplete SSE chunks
-          }
-        };
-
-        try {
-          while (true) {
-            const { value, done } = await reader.read();
-            let lines: string[];
-            if (done) {
-              streamDone = true;
-              buffer += decoder.decode();
-              if (!buffer.trim()) break;
-              lines = buffer.split('\n');
-              buffer = '';
-            } else {
-              resetIdleTimeout();
-              buffer += decoder.decode(value, { stream: true });
-              lines = buffer.split('\n');
-              buffer = lines.pop() ?? '';
-            }
-
-            for (const rawLine of lines) {
-              const line = rawLine.trimEnd();
-              if (line === '') {
-                if (dataLines.length > 0) {
-                  dispatchSsePayload(currentEvent, dataLines.join('\n'));
-                  dataLines = [];
-                }
-                currentEvent = '';
-              } else if (line.startsWith('event:')) {
-                currentEvent = line.slice(6).trim();
-              } else if (line.startsWith('data:')) {
-                dataLines.push(line.slice(5).trimStart());
-              }
-            }
-            if (done) {
-              if (dataLines.length > 0) {
-                dispatchSsePayload(currentEvent, dataLines.join('\n'));
-                dataLines = [];
-              }
-              break;
-            }
-          }
-        } finally {
-          if (!streamDone) {
-            await reader.cancel().catch(() => {});
-          }
-          reader.releaseLock();
-        }
-      } catch (err) {
-        if (!isMountedRef.current || activeStreamIdRef.current !== myStreamId) return;
-        if (timedOut) {
-          setStreamError(
-            locale === 'id'
-              ? 'Tidak ada respons dari model AI selama 120 detik. Coba lagi atau ganti model.'
-              : 'No response from AI model for 120 seconds. Try again or switch models.'
-          );
-        } else if (userStoppedRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
-          // User explicitly clicked Stop
-        } else {
-          setStreamError(
-            err instanceof Error
-              ? err.message
-              : locale === 'id'
-                ? 'Koneksi terputus saat streaming.'
-                : 'Connection dropped while streaming.'
-          );
-        }
-      } finally {
-        if (idleTimeoutId !== null) window.clearTimeout(idleTimeoutId);
-        if (chatAbortRef.current === abortController) {
-          chatAbortRef.current = null;
-        }
-        if (isMountedRef.current && activeStreamIdRef.current === myStreamId) {
-          clearDebounceTimers();
-          if (!usedBrowserDirectFallback) {
-            await loadWorkspace();
-          }
-          if (isMountedRef.current && activeStreamIdRef.current === myStreamId) {
-            if (pendingFilesMutated) {
-              void handleRefreshPreview();
-            }
-            setStreaming(false);
-            setStreamingText('');
-            setStreamingActions([]);
-            setStreamingPlan(null);
-            setStreamingUsage(null);
-            setStreamingTaskState('idle');
-            setStreamingStageTarget(null);
-          }
-        }
-      }
-    },
-    [models, selectedModelKey, projectId, mode, skillModeOption, locale, t.sessionMissing, data?.messages, clearDebounceTimers, handleRefreshPreview, loadWorkspace]
-  );
-
-  const handleStopStream = useCallback(() => {
-    userStoppedRef.current = true;
-    const hadActiveClientStream = Boolean(chatAbortRef.current);
-    chatAbortRef.current?.abort();
-    chatAbortRef.current = null;
-    void api
-      .stopChat(projectId)
-      .catch(() => {})
-      .finally(() => {
-        if (!isMountedRef.current) return;
-        if (!hadActiveClientStream) {
-          void loadWorkspace();
-          setStreaming(false);
-        }
-      });
-  }, [projectId, loadWorkspace]);
-
-  // Auto-run prompt if navigated directly from Home prompt box
-  useEffect(() => {
-    if (!loading && data && initialPromptToRun && !autoRanRef.current) {
-      autoRanRef.current = true;
-      onConsumedInitialPrompt?.();
-      void handleSendPrompt(initialPromptToRun.prompt, {
-        base64: initialPromptToRun.imageBase64,
-        mimeType: initialPromptToRun.imageMimeType,
-      });
-    }
-  }, [loading, data, initialPromptToRun, onConsumedInitialPrompt, handleSendPrompt]);
+  const effectiveAttachedImage = activeSelectedModel?.vision === 'no' ? null : attachedImage;
 
   async function handleRenameSave() {
     if (renameSubmittingRef.current) return;
@@ -1550,259 +974,59 @@ export function WorkspaceView({
 
   return (
     <div className="h-dvh w-full flex flex-col bg-[var(--bg)] text-[var(--text)] overflow-hidden">
-      {/* WORKSPACE TOP BAR */}
-      <header className="min-h-11 pt-safe px-2 sm:px-3 border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-1.5 sm:gap-3 shrink-0">
-        <div className="flex items-center gap-1 sm:gap-2 min-w-0">
-          <button
-            type="button"
-            onClick={handleBackClick}
-            aria-label={t.backToProjectsAria}
-            className="h-8 w-8 sm:h-7 sm:w-7 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] flex items-center justify-center shrink-0 cursor-pointer"
-          >
-            <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
-          </button>
-
-          {!isMobile && (
-            <button
-              type="button"
-              onClick={() => {
-                setTabletChatOpen((o) => !o);
-                setDesktopChatOpen((o) => !o);
-              }}
-              title={t.toggleChatAria}
-              aria-label={t.toggleChatAria}
-              className="h-7 w-7 rounded-[6px] border border-[var(--border-strong)] text-[var(--text-muted)] hover:text-[var(--text)] flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              <PanelLeft className="w-4 h-4" strokeWidth={1.5} />
-            </button>
-          )}
-
-          {editingName ? (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void handleRenameSave();
-              }}
-            >
-              <input
-                autoFocus
-                value={nameDraft}
-                onChange={(e) => setNameDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') {
-                    e.preventDefault();
-                    renameSubmittingRef.current = true;
-                    setNameDraft(data.project.name);
-                    setEditingName(false);
-                    window.setTimeout(() => {
-                      renameSubmittingRef.current = false;
-                    }, 0);
-                  }
-                }}
-                onBlur={() => {
-                  if (!renameSubmittingRef.current) {
-                    void handleRenameSave();
-                  }
-                }}
-                aria-label={t.editProjectNameAria}
-                className="h-7 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-2 text-[13px] font-medium text-[var(--text)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
-              />
-            </form>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setNameDraft(data.project.name);
-                setEditingName(true);
-              }}
-              title={t.clickToRenameProject}
-              className="text-[13px] font-semibold text-[var(--text)] hover:underline truncate max-w-[84px] min-[360px]:max-w-[116px] min-[412px]:max-w-[148px] sm:max-w-[240px] cursor-pointer"
-            >
-              {data.project.name}
-            </button>
-          )}
-
-          {/* Version History Dropdown (accessible on mobile + desktop) */}
-          <div className="relative shrink-0" ref={versionsMenuRef}>
-            <button
-              type="button"
-              onClick={() => {
-                setProjectMenuOpen(false);
-                setVersionsOpen((o) => !o);
-              }}
-              aria-expanded={versionsOpen}
-              aria-haspopup="menu"
-              aria-label={t.versionsButtonAria}
-              className="h-8 sm:h-7 px-1.5 sm:px-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:border-[var(--text-muted)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text)] flex items-center gap-1 whitespace-nowrap cursor-pointer"
-            >
-              <History className="w-3.5 h-3.5" strokeWidth={1.5} />
-              <span className="font-mono tabular-nums">v{data.versions.length}</span>
-              <ChevronDown className="w-3 h-3 hidden min-[375px]:inline" strokeWidth={1.5} />
-            </button>
-
-            {versionsOpen && (
-              <div
-                role="menu"
-                aria-label={t.versions}
-                className="absolute left-0 top-9 z-40 w-[min(300px,calc(100vw-24px))] rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-1.5 space-y-0.5"
-                style={{ boxShadow: 'var(--shadow-float)' }}
-              >
-                <div className="px-2 py-1 text-[12px] font-medium text-[var(--text-muted)]">{t.versions}</div>
-                <div className="max-h-60 overflow-y-auto">
-                  {data.versions.map((ver) => (
-                    <div
-                      key={ver.id}
-                      className="px-2 py-1.5 rounded-[6px] hover:bg-[var(--surface-2)] flex items-center justify-between gap-2 text-[12px]"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-[var(--text)] truncate">{ver.label}</div>
-                        <div className="text-[12px] font-mono text-[var(--text-muted)] tabular-nums">
-                          {formatDateTime(ver.createdAt, locale)} · {ver.fileCount} file
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setVersionsOpen(false);
-                          setRestoreVersionError(null);
-                          setPendingRestoreVersionId(ver.id);
-                        }}
-                        className="h-7 px-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] text-[12px] text-[var(--text)] shrink-0 cursor-pointer"
-                      >
-                        {t.restoreConfirmButton}
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Runtime status indicator */}
-          <div className="hidden md:flex items-center gap-1.5 text-[12px] pl-1 shrink-0">
-            {effectiveStatus === 'installing' ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)]" strokeWidth={1.5} />
-            ) : effectiveStatus === 'error' ? (
-              <AlertCircle className="w-3.5 h-3.5 text-[var(--error-text)]" strokeWidth={1.5} />
-            ) : effectiveStatus === 'empty' ? (
-              <Circle className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
-            ) : (
-              <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success-text)]" strokeWidth={1.5} />
-            )}
-            <span className={effectiveStatus === 'error' ? 'text-[var(--error-text)]' : 'text-[var(--text-muted)]'}>
-              {runtimeLabel}
-            </span>
-          </div>
-        </div>
-
-        {/* Right Actions */}
-        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-          <div className="relative" ref={projectMenuRef}>
-            <button
-              type="button"
-              onClick={() => {
-                setVersionsOpen(false);
-                setProjectMenuOpen((o) => !o);
-              }}
-              aria-expanded={projectMenuOpen}
-              aria-haspopup="menu"
-              className="h-8 sm:h-7 px-2 sm:px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:border-[var(--text-muted)] text-[12px] font-medium text-[var(--text)] flex items-center gap-1 whitespace-nowrap cursor-pointer"
-            >
-              <span>{t.projectMenu}</span>
-              <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
-            </button>
-
-            {projectMenuOpen && (
-              <div
-                role="menu"
-                aria-label={t.projectMenu}
-                className="absolute right-0 top-9 z-40 w-[220px] rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-1 space-y-0.5 text-[12px]"
-                style={{ boxShadow: 'var(--shadow-float)' }}
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => void handleExportZip()}
-                  className="w-full px-2.5 h-8 rounded-[6px] hover:bg-[var(--surface-2)] text-[var(--text)] flex items-center gap-2 text-left cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
-                  <span>{t.exportZip}</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setProjectMenuOpen(false);
-                    setModal('env');
-                  }}
-                  className="w-full px-2.5 h-8 rounded-[6px] hover:bg-[var(--surface-2)] text-[var(--text)] flex items-center gap-2 text-left cursor-pointer"
-                >
-                  <KeyRound className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
-                  <span>
-                    {t.envVars} ({data.envVars.length})
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setProjectMenuOpen(false);
-                    setModal('git');
-                  }}
-                  className="w-full px-2.5 h-8 rounded-[6px] hover:bg-[var(--surface-2)] text-[var(--text)] flex items-center gap-2 text-left cursor-pointer"
-                >
-                  <GitBranch className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
-                  <span>Git &amp; GitHub</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setProjectMenuOpen(false);
-                    setModal('workflow');
-                  }}
-                  className="w-full px-2.5 h-8 rounded-[6px] hover:bg-[var(--surface-2)] text-[var(--text)] flex items-center gap-2 text-left cursor-pointer"
-                >
-                  <Cpu className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
-                  <span>Workflows &amp; AST</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setProjectMenuOpen(false);
-                    setModal('rules');
-                  }}
-                  className="w-full px-2.5 h-8 rounded-[6px] hover:bg-[var(--surface-2)] text-[var(--text)] flex items-center gap-2 text-left cursor-pointer"
-                >
-                  <FileText className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
-                  <span>{t.projectRules}</span>
-                </button>
-              </div>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setModal('git')}
-            title="Git & GitHub"
-            className="hidden sm:flex h-7 px-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:border-[var(--text-muted)] text-[12px] font-medium text-[var(--text)] items-center gap-1 whitespace-nowrap cursor-pointer"
-          >
-            <GitBranch className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
-            <span>Git</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setModal('deploy')}
-            className="h-8 sm:h-7 px-2 sm:px-3 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium flex items-center gap-1 sm:gap-1.5 whitespace-nowrap cursor-pointer"
-          >
-            <Rocket className="w-3.5 h-3.5" strokeWidth={1.5} />
-            <span>{t.deploy}</span>
-          </button>
-        </div>
-      </header>
+      <WorkspaceHeader
+        locale={locale}
+        isMobile={isMobile}
+        projectName={data.project.name}
+        versions={data.versions}
+        envVarsCount={data.envVars.length}
+        effectiveStatus={effectiveStatus}
+        runtimeLabel={runtimeLabel}
+        editingName={editingName}
+        nameDraft={nameDraft}
+        renameSubmittingRef={renameSubmittingRef}
+        versionsOpen={versionsOpen}
+        projectMenuOpen={projectMenuOpen}
+        versionsMenuRef={versionsMenuRef}
+        projectMenuRef={projectMenuRef}
+        onBackClick={handleBackClick}
+        onToggleChatPane={() => {
+          setTabletChatOpen((o) => !o);
+          setDesktopChatOpen((o) => !o);
+        }}
+        onStartRename={() => {
+          setNameDraft(data.project.name);
+          setEditingName(true);
+        }}
+        onNameDraftChange={setNameDraft}
+        onCancelRename={() => {
+          renameSubmittingRef.current = true;
+          setNameDraft(data.project.name);
+          setEditingName(false);
+          window.setTimeout(() => {
+            renameSubmittingRef.current = false;
+          }, 0);
+        }}
+        onSaveRename={handleRenameSave}
+        onToggleVersionsMenu={() => {
+          setProjectMenuOpen(false);
+          setVersionsOpen((o) => !o);
+        }}
+        onToggleProjectMenu={() => {
+          setVersionsOpen(false);
+          setProjectMenuOpen((o) => !o);
+        }}
+        onRequestRestoreVersion={(versionId) => {
+          setVersionsOpen(false);
+          setRestoreVersionError(null);
+          setPendingRestoreVersionId(versionId);
+        }}
+        onExportZip={handleExportZip}
+        onOpenModal={(nextModal) => {
+          setProjectMenuOpen(false);
+          setModal(nextModal);
+        }}
+      />
 
       {actionError && (
         <div
@@ -2022,40 +1246,7 @@ export function WorkspaceView({
             </div>
           </div>
 
-          <nav
-            aria-label={t.mobileNavAria}
-            className="border-t border-[var(--border)] bg-[var(--surface)] grid grid-cols-5 shrink-0 pb-safe"
-          >
-            {(
-              [
-                ['chat', MessageSquare, 'Chat'],
-                ['preview', Eye, t.preview],
-                ['code', Code2, t.code],
-                ['database', Database, 'Data'],
-                ['activity', Activity, t.activity],
-              ] as const
-            ).map(([id, Icon, label]) => {
-              const active = mobileTab === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => {
-                    setMobileTab(id);
-                  }}
-                  aria-current={active ? 'page' : undefined}
-                  className={`min-h-[50px] px-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium border-t-2 cursor-pointer transition-colors ${
-                    active
-                      ? 'border-t-[var(--accent)] text-[var(--accent-text)]'
-                      : 'border-t-transparent text-[var(--text-muted)]'
-                  }`}
-                >
-                  <Icon className="w-4 h-4 shrink-0" strokeWidth={active ? 1.85 : 1.5} />
-                  <span className="truncate max-w-full">{label}</span>
-                </button>
-              );
-            })}
-          </nav>
+          <WorkspaceMobileNav locale={locale} activeTab={mobileTab} onSelectTab={setMobileTab} />
         </div>
       )}
 

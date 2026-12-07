@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { ProjectAstGraph } from './astGraph';
-import type { IndexedFileEntry } from './codeMemory';
+import type { IndexedFileEntry } from './codeMemoryTypes';
 import { findOwningPackage, type MonorepoTopology, type PackageRole } from './monorepo';
 
 export interface DirectorySummary {

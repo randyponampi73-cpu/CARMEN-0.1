@@ -1,4 +1,4 @@
-import { AlertCircle, Camera, ExternalLink, Loader2, Monitor, MousePointerClick, RefreshCw, ShieldCheck, Smartphone, Sparkles, Tablet, Wrench, X } from 'lucide-react';
+import { AlertCircle, Loader2, RefreshCw, Wrench, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { COPY } from '../../i18n';
 import { api } from '../../lib/api';
@@ -18,6 +18,9 @@ import {
 } from '../../lib/previewState';
 import type { BrowserVerificationReport, Locale, VisualSelectedElement } from '../../types';
 import { classifyInfrastructureError } from '../../../shared/infraErrors';
+import { BrowserVerifyPanel } from './BrowserVerifyPanel';
+import { PreviewToolbar, type ViewportPreset } from './PreviewToolbar';
+import { VisualInspectorPanel } from './VisualInspectorPanel';
 
 interface PreviewPaneProps {
   projectId: string;
@@ -49,8 +52,6 @@ interface PreviewPaneProps {
   onTokenExpired?: () => Promise<string | null | void> | string | null | void;
   onPreviewStatusChange?: (status: 'ready' | 'error' | 'installing', errorMessage?: string) => void;
 }
-
-type ViewportPreset = 'desktop' | 'tablet' | 'mobile';
 
 const PREVIEW_HTML_TIMEOUT_MS = 15_000;
 const PREVIEW_IFRAME_LOAD_TIMEOUT_MS = 10_000;
@@ -994,235 +995,49 @@ export function PreviewPane({
   return (
     <div data-preview-state={effectiveInstalling ? 'installing' : isEmptyApp ? 'empty' : stage} className="h-full flex flex-col bg-[var(--bg)]">
       {/* Preview Toolbar */}
-      <div className="h-10 sm:h-9 px-2.5 sm:px-3 border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <button
-            type="button"
-            onClick={onRefresh}
-            aria-label={t.refreshPreviewAria}
-            title={t.refreshPreviewTitle}
-            className="h-8 w-8 sm:h-7 sm:w-7 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] flex items-center justify-center shrink-0 cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
-          </button>
-          <div
-            title={t.previewIsolationTooltip}
-            className="h-7 px-2 sm:px-2.5 rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] text-[12px] font-mono text-[var(--text-muted)] flex items-center gap-1.5 truncate max-w-[200px] sm:max-w-[320px]"
-          >
-            <ShieldCheck className="w-3.5 h-3.5 text-[var(--success-text)] shrink-0" strokeWidth={1.5} />
-            <span className="truncate">/preview/{projectId}/</span>
-          </div>
-          {lifecycleState === 'sleeping' && (
-            <span className="hidden md:inline-flex h-6 px-2 items-center rounded-[4px] border border-[var(--border)] bg-[var(--surface-2)] text-[11px] text-[var(--text-muted)]">
-              {t.previewSleepingBadge}
-            </span>
-          )}
-        </div>
+      <PreviewToolbar
+        projectId={projectId}
+        locale={locale}
+        previewBasePath={previewBasePath}
+        lifecycleState={lifecycleState}
+        stage={stage}
+        isEmptyApp={isEmptyApp}
+        effectiveInstalling={effectiveInstalling}
+        verifyingBrowser={verifyingBrowser}
+        verifyReport={verifyReport}
+        canInspect={Boolean(onApplyVisualEdit || onVisualEditWithAi)}
+        inspectMode={inspectMode}
+        canCaptureScreenshot={Boolean(onCaptureScreenshot)}
+        supportsVision={supportsVision}
+        capturingScreenshot={capturingScreenshot}
+        viewport={viewport}
+        onRefresh={onRefresh}
+        onVerifyBrowser={() => void handleVerifyBrowser()}
+        onToggleInspect={() => setInspectMode((v) => !v)}
+        onCaptureScreenshot={handleTriggerScreenshotCapture}
+        onViewportChange={setViewport}
+        onOpenNewTab={() => {
+          const activeToken = previewTokenRef.current;
+          if (activeToken) {
+            void fetch(`${previewBasePath}session`, {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'X-Carmen-Preview-Token': activeToken },
+            }).catch(() => {});
+          }
+        }}
+      />
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {!isEmptyApp && !effectiveInstalling && (
-            <button
-              type="button"
-              disabled={verifyingBrowser}
-              aria-label={locale === 'id' ? 'Uji Browser' : 'Verify App'}
-              onClick={() => void handleVerifyBrowser()}
-              title={
-                locale === 'id'
-                  ? 'Uji aplikasi secara terisolasi di Headless Chromium (console, pageerror, blank root, responsif)'
-                  : 'Verify app in isolated Headless Chromium (console, pageerror, blank root, responsive)'
-              }
-              className={`h-7 px-2 rounded-[6px] border text-[12px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
-                verifyReport?.status === 'PASS'
-                  ? 'border-[var(--success)] bg-[var(--surface-2)] text-[var(--success-text)]'
-                  : verifyReport?.status === 'FAIL'
-                    ? 'border-[var(--error)] bg-[var(--surface-2)] text-[var(--error-text)]'
-                    : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-muted)] hover:text-[var(--text)]'
-              }`}
-            >
-              {verifyingBrowser ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.6} />
-              ) : (
-                <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.6} />
-              )}
-              <span className="hidden md:inline">
-                {locale === 'id' ? 'Uji Browser' : 'Verify App'}
-              </span>
-            </button>
-          )}
-          {(onApplyVisualEdit || onVisualEditWithAi) && stage === 'ready' && !isEmptyApp && (
-            <button
-              type="button"
-              aria-pressed={inspectMode}
-              aria-label={locale === 'id' ? 'Inspeksi elemen visual' : 'Inspect visual element'}
-              onClick={() => setInspectMode((v) => !v)}
-              title={locale === 'id' ? 'Pilih elemen di pratinjau untuk edit visual' : 'Select element in preview for visual editing'}
-              className={`h-7 px-2 rounded-[6px] border text-[12px] font-medium flex items-center gap-1.5 cursor-pointer ${
-                inspectMode
-                  ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
-                  : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-muted)] hover:text-[var(--text)]'
-              }`}
-            >
-              <MousePointerClick className="w-3.5 h-3.5" strokeWidth={1.6} />
-              <span className="hidden md:inline">{locale === 'id' ? 'Inspeksi' : 'Inspect'}</span>
-            </button>
-          )}
-          {onCaptureScreenshot && stage === 'ready' && !isEmptyApp && (
-            <button
-              type="button"
-              aria-disabled={!supportsVision}
-              aria-label={t.capturePreviewLabel}
-              disabled={capturingScreenshot}
-              onClick={handleTriggerScreenshotCapture}
-              title={supportsVision ? t.capturePreviewTitle : t.capturePreviewNoVision}
-              className={`h-7 px-2 rounded-[6px] border text-[12px] font-medium flex items-center gap-1.5 ${
-                supportsVision
-                  ? 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer disabled:opacity-50'
-                  : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-muted)] opacity-55 cursor-not-allowed'
-              }`}
-            >
-              {capturingScreenshot ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.6} />
-              ) : (
-                <Camera className="w-3.5 h-3.5" strokeWidth={1.6} />
-              )}
-              <span className="hidden md:inline">{t.capturePreviewLabel}</span>
-            </button>
-          )}
-          <div
-            role="group"
-            aria-label={t.previewViewportAria}
-            className="hidden sm:inline-flex items-center rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] p-0.5"
-          >
-            {(
-              [
-                ['desktop', Monitor, 'Desktop'],
-                ['tablet', Tablet, 'Tablet'],
-                ['mobile', Smartphone, 'Mobile'],
-              ] as const
-            ).map(([id, Icon, label]) => (
-              <button
-                key={id}
-                type="button"
-                aria-label={label}
-                title={label}
-                aria-pressed={viewport === id}
-                onClick={() => setViewport(id)}
-                className={`h-7 w-7 rounded-[6px] flex items-center justify-center cursor-pointer ${
-                  viewport === id
-                    ? 'bg-[var(--surface)] text-[var(--text)] border border-[var(--border)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text)]'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" strokeWidth={1.5} />
-              </button>
-            ))}
-          </div>
-
-          <a
-            href={previewBasePath}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={() => {
-              const activeToken = previewTokenRef.current;
-              if (activeToken) {
-                void fetch(`${previewBasePath}session`, {
-                  method: 'POST',
-                  credentials: 'include',
-                  headers: { 'X-Carmen-Preview-Token': activeToken },
-                }).catch(() => {});
-              }
-            }}
-            aria-label={t.openPreviewNewTabAria}
-            title={t.openPreviewNewTabTitle}
-            className="h-8 w-8 sm:h-7 sm:w-7 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] flex items-center justify-center"
-          >
-            <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.5} />
-          </a>
-        </div>
-      </div>
-
-      {(verifyReport || verifyError) && (
-        <div
-          role={verifyReport?.status === 'FAIL' || verifyError ? 'alert' : 'status'}
-          className={`px-3 py-2 border-b text-[12px] shrink-0 space-y-1.5 ${
-            verifyError || verifyReport?.status === 'FAIL'
-              ? 'border-[var(--error)] bg-[var(--surface)]'
-              : verifyReport?.status === 'BLOCKED'
-                ? 'border-[var(--warning)] bg-[var(--surface-2)]'
-                : 'border-[var(--success)] bg-[var(--surface-2)]'
-          }`}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <span
-                className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold border shrink-0 ${
-                  verifyError || verifyReport?.status === 'FAIL'
-                    ? 'border-[var(--error)] text-[var(--error-text)]'
-                    : verifyReport?.status === 'BLOCKED'
-                      ? 'border-[var(--warning)] text-[var(--warning-text)]'
-                      : 'border-[var(--success)] text-[var(--success-text)]'
-                }`}
-              >
-                {verifyError ? 'ERROR' : verifyReport?.status}
-              </span>
-              <span className="text-[var(--text)] truncate">
-                {verifyError || verifyReport?.summary}
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              {verifyReport?.status === 'FAIL' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const details = [
-                      verifyReport.summary,
-                      ...verifyReport.pageErrors.map((e) => `pageerror: ${e}`),
-                      ...verifyReport.consoleErrors.map((e) => `console.error: ${e}`),
-                      ...verifyReport.failedRequests.map((r) => `HTTP ${r.status} ${r.url}`),
-                    ].join('\n');
-                    onFixWithAi(details);
-                  }}
-                  className="h-6 px-2 rounded-[5px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer"
-                >
-                  <Wrench className="w-3 h-3" strokeWidth={1.6} />
-                  <span>{t.fixWithAi}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setVerifyReport(null);
-                  setVerifyError(null);
-                }}
-                aria-label={t.close}
-                className="h-6 w-6 rounded text-[var(--text-muted)] hover:text-[var(--text)] flex items-center justify-center cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" strokeWidth={1.5} />
-              </button>
-            </div>
-          </div>
-          {verifyReport && verifyReport.checks.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
-              {verifyReport.checks.map((c) => (
-                <span
-                  key={c.name}
-                  title={c.detail}
-                  className={`px-1.5 py-0.5 rounded border ${
-                    c.status === 'PASS'
-                      ? 'border-[var(--border)] text-[var(--success-text)] bg-[var(--bg)]'
-                      : c.status === 'WARN'
-                        ? 'border-[var(--warning)] text-[var(--warning-text)] bg-[var(--bg)]'
-                        : 'border-[var(--error)] text-[var(--error-text)] bg-[var(--bg)]'
-                  }`}
-                >
-                  {c.name}: {c.status}
-                </span>
-              ))}
-              <span className="text-[var(--text-muted)]">{verifyReport.durationMs}ms</span>
-            </div>
-          )}
-        </div>
-      )}
+      <BrowserVerifyPanel
+        locale={locale}
+        verifyReport={verifyReport}
+        verifyError={verifyError}
+        onFixWithAi={onFixWithAi}
+        onClose={() => {
+          setVerifyReport(null);
+          setVerifyError(null);
+        }}
+      />
 
       {captureNotice && (
         <div
@@ -1243,102 +1058,23 @@ export function PreviewPane({
 
       {/* Visual Element Inspector Bar (Source-Synced Direct Edit + AI Handoff) */}
       {selectedElement && (
-        <form
+        <VisualInspectorPanel
+          locale={locale}
+          selectedElement={selectedElement}
+          editTextDraft={editTextDraft}
+          editClassDraft={editClassDraft}
+          applyingVisualEdit={applyingVisualEdit}
+          visualEditFeedback={visualEditFeedback}
+          canApplyDirectEdit={Boolean(onApplyVisualEdit)}
+          onTextDraftChange={setEditTextDraft}
+          onClassDraftChange={setEditClassDraft}
           onSubmit={handleSaveVisualEdit}
-          className="px-3 py-2 border-b border-[var(--border-strong)] bg-[var(--surface-2)] space-y-2 text-[12px] shrink-0"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="px-1.5 py-0.5 rounded bg-[var(--accent)] text-white font-mono text-[11px] shrink-0">
-                &lt;{selectedElement.tagName}&gt;
-              </span>
-              <span className="font-mono text-[11px] text-[var(--text-muted)] truncate">
-                {selectedElement.selector}
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              {onVisualEditWithAi && (
-                <button
-                  type="button"
-                  onClick={() => onVisualEditWithAi(selectedElement)}
-                  className="h-7 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] hover:bg-[var(--bg)] text-[11px] font-medium text-[var(--text)] flex items-center gap-1 cursor-pointer"
-                >
-                  <Sparkles className="w-3 h-3 text-[var(--accent-text)]" />
-                  <span>{locale === 'id' ? 'Edit dengan AI' : 'Edit with AI'}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedElement(null);
-                  setVisualEditFeedback(null);
-                }}
-                aria-label={t.close}
-                className="h-7 w-7 rounded-[6px] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-
-          {selectedElement.computedStyles && (
-            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-[var(--text-muted)]">
-              {selectedElement.computedStyles.color && (
-                <span className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)]">
-                  color: {selectedElement.computedStyles.color}
-                </span>
-              )}
-              {selectedElement.computedStyles.backgroundColor && (
-                <span className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)]">
-                  bg: {selectedElement.computedStyles.backgroundColor}
-                </span>
-              )}
-              {selectedElement.computedStyles.fontSize && (
-                <span className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)]">
-                  font: {selectedElement.computedStyles.fontSize}
-                </span>
-              )}
-              {selectedElement.computedStyles.padding && (
-                <span className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)]">
-                  pad: {selectedElement.computedStyles.padding}
-                </span>
-              )}
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
-            <input
-              type="text"
-              aria-label={locale === 'id' ? 'Teks elemen' : 'Element text'}
-              value={editTextDraft}
-              onChange={(e) => setEditTextDraft(e.target.value)}
-              placeholder={locale === 'id' ? 'Teks elemen...' : 'Element text...'}
-              className="sm:col-span-2 h-7 px-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg)] text-[12px] text-[var(--text)]"
-            />
-            <input
-              type="text"
-              aria-label={locale === 'id' ? 'Kelas CSS / Tailwind' : 'CSS / Tailwind classes'}
-              value={editClassDraft}
-              onChange={(e) => setEditClassDraft(e.target.value)}
-              placeholder="className / Tailwind classes..."
-              className="sm:col-span-2 h-7 px-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg)] text-[12px] font-mono text-[var(--text)]"
-            />
-            <button
-              type="submit"
-              disabled={
-                applyingVisualEdit ||
-                !onApplyVisualEdit ||
-                (editTextDraft === selectedElement.text && editClassDraft === selectedElement.className)
-              }
-              className="h-7 px-2.5 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium cursor-pointer disabled:opacity-40"
-            >
-              {applyingVisualEdit ? '...' : locale === 'id' ? 'Simpan ke Kode' : 'Sync to Code'}
-            </button>
-          </div>
-          {visualEditFeedback && (
-            <div className="text-[11px] text-[var(--text-muted)]">{visualEditFeedback}</div>
-          )}
-        </form>
+          onVisualEditWithAi={onVisualEditWithAi}
+          onClose={() => {
+            setSelectedElement(null);
+            setVisualEditFeedback(null);
+          }}
+        />
       )}
 
       {/* Auto-fix Error Banner (WS-9) — shown only when live preview is visible alongside an error */}

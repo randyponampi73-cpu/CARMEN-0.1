@@ -1,48 +1,107 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* CARMEN Design Tokens — Refined Technical SaaS System */
+/* ============================================================================
+   CARMEN Design System Tokens — Refined Technical Engineering Workspace
+   ============================================================================ */
 :root {
+  /* Surface Hierarchy */
   --bg: #F8F9FB;
   --surface: #FFFFFF;
-  --surface-2: #F2F4F7;
+  --surface-2: #F0F2F6;
+  --surface-elevated: #FFFFFF;
+  --surface-hover: #E8ECF3;
+
+  /* Borders */
   --border: #E2E6EE;
-  --border-strong: #B6BFCE;
+  --border-strong: #B8C1D1;
+
+  /* Typography */
   --text: #0F131A;
   --text-muted: #555E6F;
+
+  /* Brand Accent (synchronized with src/lib/theme.ts presets) */
   --accent: #B52A42;
   --accent-text: #A8223A;
   --accent-hover: #961E34;
+  --accent-soft: color-mix(in srgb, var(--accent) 10%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 28%, transparent);
+
+  /* Semantic Status Tokens */
   --success: #1F7A4D;
   --success-text: #16633D;
+  --success-soft: rgba(31, 122, 77, 0.10);
   --warning: #B57B14;
   --warning-text: #8A5B09;
+  --warning-soft: rgba(181, 123, 20, 0.11);
   --error: #CE2C31;
   --error-text: #B52328;
   --error-fill: #B52328;
-  --shadow-float: 0 12px 32px rgba(15, 19, 26, 0.10), 0 2px 6px rgba(15, 19, 26, 0.05);
+  --error-soft: rgba(206, 44, 49, 0.10);
+  --info: #2563EB;
+  --info-text: #1D4ED8;
+  --info-soft: rgba(37, 99, 235, 0.10);
+
+  /* Radius Scale */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+
+  /* Elevation Shadows */
+  --shadow-xs: 0 1px 2px rgba(15, 19, 26, 0.04);
+  --shadow-sm: 0 2px 6px rgba(15, 19, 26, 0.06), 0 1px 2px rgba(15, 19, 26, 0.03);
+  --shadow-md: 0 8px 20px rgba(15, 19, 26, 0.08), 0 2px 6px rgba(15, 19, 26, 0.04);
+  --shadow-float: 0 14px 36px rgba(15, 19, 26, 0.12), 0 2px 8px rgba(15, 19, 26, 0.06);
+
   color-scheme: light;
 }
 
 .dark {
+  /* Surface Hierarchy */
   --bg: #0E0F11;
-  --surface: #15171B;
-  --surface-2: #1C1F26;
-  --border: #262A34;
-  --border-strong: #3C4252;
-  --text: #EFF1F5;
-  --text-muted: #949CAE;
+  --surface: #14161B;
+  --surface-2: #1B1E26;
+  --surface-elevated: #1E222B;
+  --surface-hover: #242834;
+
+  /* Borders */
+  --border: #252934;
+  --border-strong: #3C4355;
+
+  /* Typography */
+  --text: #EFF1F6;
+  --text-muted: #939BAE;
+
+  /* Brand Accent */
   --accent: #C8324B;
   --accent-text: #EE667B;
   --accent-hover: #B02840;
+  --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 36%, transparent);
+
+  /* Semantic Status Tokens */
   --success: #34A466;
   --success-text: #4CC381;
+  --success-soft: rgba(52, 164, 102, 0.14);
   --warning: #D89E36;
   --warning-text: #E9B655;
+  --warning-soft: rgba(216, 158, 54, 0.14);
   --error: #E5484D;
   --error-text: #F47074;
   --error-fill: #C22E33;
-  --shadow-float: 0 16px 36px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35);
+  --error-soft: rgba(229, 72, 77, 0.14);
+  --info: #3B82F6;
+  --info-text: #60A5FA;
+  --info-soft: rgba(59, 130, 246, 0.14);
+
+  /* Elevation Shadows */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow-md: 0 10px 24px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.28);
+  --shadow-float: 0 18px 40px rgba(0, 0, 0, 0.58), 0 4px 10px rgba(0, 0, 0, 0.36);
+
   color-scheme: dark;
 }
 
@@ -67,7 +126,7 @@
   }
 
   button, a, input, textarea, select {
-    transition-property: color, background-color, border-color, opacity, box-shadow;
+    transition-property: color, background-color, border-color, opacity, box-shadow, transform;
     transition-duration: 150ms;
     transition-timing-function: ease-out;
   }
@@ -78,8 +137,23 @@
 
   :focus-visible {
     outline: 2px solid var(--accent);
-    outline-offset: 1px;
+    outline-offset: 2px;
   }
+}
+
+@keyframes carmenFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.carmen-fade-in {
+  animation: carmenFadeIn 180ms ease-out both;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -134,4 +208,13 @@
 }
 .no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+/* Subtle architectural grid/ambient header accent */
+.carmen-hero-glow {
+  background-image: radial-gradient(
+    ellipse 70% 45% at 50% 0%,
+    var(--accent-soft),
+    transparent 70%
+  );
 }

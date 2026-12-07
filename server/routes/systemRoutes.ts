@@ -5,6 +5,7 @@ import { validateEnvironmentConfig } from '../config/envConfig';
 import { getActiveSessionCount } from '../agent/orchestrator';
 import { providerHealthMonitor } from '../agent/router';
 import { inspectRuntimeCapacitySnapshot } from '../runtime/resourceBudget';
+import { runtimeAdapterRegistry } from '../runtime/runtimeAdapter';
 import { projectRuntime } from '../runtime/sandbox';
 
 export interface SystemRoutesDeps {
@@ -105,6 +106,7 @@ export function registerSystemRoutes(app: Express, deps: SystemRoutesDeps): void
     return res.json({
       sandbox: projectRuntime.getIsolationCapabilities(),
       resources: inspectRuntimeCapacitySnapshot(getActiveSessionCount()),
+      runtime: runtimeAdapterRegistry.getOverview(),
     });
   });
 }

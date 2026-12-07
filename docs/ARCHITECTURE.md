@@ -9,13 +9,13 @@
 ```mermaid
 flowchart TD
   UI["React 19 + Vite Workspace UI<br/>ChatPanel · Monaco CodePane · PreviewPane + Visual Inspector · Terminal · Database · GitModal · WorkflowModal · DeployModal"]
-  API["Express API Server (server.ts)<br/>Auth · Rate Limiter · CSRF · Quotas · SSE Streaming"]
-  ORCH["AI Agent Orchestrator (server/agent/orchestrator.ts)<br/>Plan/Build Modes · 23 Canonical Tools · Locked-Paths Guard · Auto-Verify & Rollback-on-Regression"]
+  API["Express API Server (server.ts + server/middleware/* + server/routes/*)<br/>Auth · Rate Limiter · CSRF · Quotas · 12 Domain Route Modules · SSE Streaming"]
+  ORCH["AI Agent Orchestrator (server/agent/orchestrator.ts + policy/session/snapshot/compaction/toolExecutor)<br/>Plan/Build Modes · 23 Canonical Tools · Locked-Paths Guard · Auto-Verify & Rollback-on-Regression"]
   WF["Engineering Workflow Engine (server/agent/workflowEngine.ts)<br/>DAG Scheduler · CAS State Machine · 12 Roles · Checkpoints · Cancellation"]
   AST["AST Project Intelligence (server/agent/codeMemory.ts, astIndexer.ts, astGraph.ts)<br/>TS Compiler API · Symbols · Imports · Routes · SQL Tables · Budgeted Context"]
   PROV["Multi-Provider Adapter & Router (server/providers/*, router.ts)<br/>9 Providers (incl. Coarena & Local Ollama/LM Studio) · BYOK Vault · Fallback Circuit Breaker"]
   MCP["Project MCP Subsystem (server/mcp/*)<br/>Streamable HTTP/SSE + OS-Sandboxed Stdio · Approval Gates · Encrypted Vault"]
-  SAND["Isolated Sandbox & Runtime (server/runtime/sandbox.ts, backendRuntime.ts)<br/>Docker/Podman/Namespace Driver · Tenant SQLite DB · Backend Lifecycle Controls"]
+  SAND["Pluggable Runtime & Sandbox (server/runtime/runtimeAdapter.ts, sandbox.ts, backendRuntime.ts)<br/>IsolatedSandbox (Docker/Podman/Namespace) · RemoteRunner · Tenant SQLite DB"]
   PREV["Sandboxed Live Preview & Browser Verifier (server/runtime/preview.ts, browserVerifier.ts)<br/>Opaque-Origin iframe · Nonce Bridge · Visual Inspector · Isolated Headless Chromium Verify"]
   GIT["Workspace Git & GitHub Engine (server/git/gitService.ts)<br/>Confined git CLI · Pre-Commit Review · Encrypted PAT Vault · Branch/Diff/Commit/Rollback/PR"]
   DEP["Deployment Adapters (server/deploy/adapters.ts)<br/>Vercel · Netlify · Cloudflare Pages · Self-Hosted Docker (Persisted Artifacts)"]
@@ -45,7 +45,8 @@ flowchart TD
 
 ## 2. Core Engineering Subsystems
 
-### 2.1 AI Agent Orchestrator (`server/agent/orchestrator.ts`)
+### 2.1 AI Agent Orchestrator & Security Core (`server/agent/*`, `server/security/*`)
+- **Modular Agent Core**: `orchestrator.ts` coordinates the turn loop while delegating cleanly to `orchestratorPolicy.ts`, `sessionState.ts`, `versionSnapshots.ts`, `contextCompaction.ts`, and `toolExecutor.ts` (0 circular dependencies). Security primitives are organized into `server/security/{vault,ssrf,redaction,paths,tokens,csrf}.ts` behind the `server/security.ts` barrel.
 - **Modes**: `build` (full tool calling + structured fallback parser) and `discuss` (read-only analysis).
 - **23 Canonical Tools (`server/agent/toolRegistry.ts`)**: `list_files`, `read_file`, `search_files`, `write_file`, `edit_file`, `delete_file`, `create_directory`, `update_project_memory`, `inspect_dependencies`, `workspace_diff`, `validate_project`, `build_project`, `run_tests`, `read_logs`, `run_command`, `install_dependencies`, `rollback_checkpoint`, `query_code_index`, `inspect_runtime`, `verify_browser`, `check_migrations`, `web_search`, `web_fetch` (plus approved dynamic `mcp__<server>__<tool>` tools).
 - **Persisted File Lock Guard**: `checkProjectPathLockedAsync()` enforces `projects.locked_paths_json` on `write_file`, `edit_file`, and `delete_file`, returning `FILE_LOCKED` on exact or parent-directory lock matches.

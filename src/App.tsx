@@ -5,6 +5,7 @@ import { isModelNonChat } from './components/CustomSelect';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { HomeView } from './components/HomeView';
 import { ToastContainer } from './components/ToastContainer';
+import { OfflineBanner, Skeleton } from './components/ui';
 import { COPY } from './i18n';
 import { useViewportBreakpoints } from './hooks/useMediaQuery';
 import {
@@ -674,6 +675,8 @@ export default function App() {
         onLogout={() => void handleLogout()}
       />
 
+      <OfflineBanner locale={user.locale} />
+
       {route === 'home' && (
         <HomeView
           locale={user.locale}
@@ -707,8 +710,13 @@ export default function App() {
       {route === 'projects' && (
         <Suspense
           fallback={
-            <div className="flex-1 flex items-center justify-center p-6 text-[13px] text-[var(--text-muted)]">
-              {COPY[user.locale].loadingApp}
+            <div className="flex-1 mx-auto w-full max-w-[1120px] p-6 space-y-4">
+              <Skeleton className="h-8 w-48" />
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <Skeleton className="h-32" />
+                <Skeleton className="h-32" />
+                <Skeleton className="h-32" />
+              </div>
             </div>
           }
         >
@@ -735,8 +743,9 @@ export default function App() {
       {route === 'skills' && (
         <Suspense
           fallback={
-            <div className="flex-1 flex items-center justify-center p-6 text-[13px] text-[var(--text-muted)]">
-              {COPY[user.locale].loadingApp}
+            <div className="flex-1 mx-auto w-full max-w-[1120px] p-6 space-y-4">
+              <Skeleton className="h-8 w-56" />
+              <Skeleton className="h-44 w-full" />
             </div>
           }
         >
@@ -747,8 +756,9 @@ export default function App() {
       {route === 'settings' && (
         <Suspense
           fallback={
-            <div className="flex-1 flex items-center justify-center p-6 text-[13px] text-[var(--text-muted)]">
-              {COPY[user.locale].loadingApp}
+            <div className="flex-1 mx-auto w-full max-w-[1040px] p-6 space-y-4">
+              <Skeleton className="h-8 w-44" />
+              <Skeleton className="h-56 w-full" />
             </div>
           }
         >

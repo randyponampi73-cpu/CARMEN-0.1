@@ -185,6 +185,14 @@ export function TerminalPane({
         </div>
       </div>
 
+      <div className="sm:hidden px-3 py-1.5 border-b border-[var(--border)] bg-[var(--accent-soft)] text-[11px] text-[var(--text-muted)] flex items-center justify-between gap-2 shrink-0">
+        <span>
+          {isId
+            ? 'Perintah berjalan langsung di sandbox server CARMEN (tidak memerlukan Docker/terminal lokal di HP).'
+            : 'Commands run directly inside CARMEN’s isolated server sandbox (no local Docker or phone terminal required).'}
+        </span>
+      </div>
+
       {showBackendStrip && (
         <div className="px-3 py-1.5 border-b border-[var(--border)] bg-[var(--surface-2)] flex flex-wrap items-center justify-between gap-2 text-[12px] shrink-0">
           <div className="flex items-center gap-2 min-w-0 font-mono text-[11px]">

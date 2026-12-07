@@ -622,5 +622,70 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
       await context.close();
     }
   });
+
+  it('Scenario 7 (UI/UX & Mobile Responsive): Verifies design tokens, Settings sub-tabs, Offline banner, and zero 390px overflow across Home/Projects/Skills/Settings/Workspace', async () => {
+    assert.ok(browser);
+    const { context, page, pageErrors, fatalConsoleErrors } = await openTrackedPage(browser);
+    try {
+      await registerAndSkipOnboarding(page, baseUrl, 'e2e-responsive@example.com', 'Responsive UI Tester');
+
+      // Verify upgraded design system tokens exist in computed styles
+      const tokens = await page.evaluate(() => {
+        const st = getComputedStyle(document.documentElement);
+        return {
+          accentSoft: st.getPropertyValue('--accent-soft').trim(),
+          radiusLg: st.getPropertyValue('--radius-lg').trim(),
+          shadowSm: st.getPropertyValue('--shadow-sm').trim(),
+        };
+      });
+      assert.ok(tokens.accentSoft.length > 0, 'Expected --accent-soft design token');
+      assert.equal(tokens.radiusLg, '12px', 'Expected --radius-lg token = 12px');
+      assert.ok(tokens.shadowSm.length > 0, 'Expected --shadow-sm design token');
+
+      // Switch to mobile viewport 390x844 and verify zero horizontal overflow across all main routes
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(200);
+
+      const assertNoOverflow = async (label: string) => {
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+        assert.equal(overflow, false, `${label}: 390px mobile viewport must not horizontally overflow`);
+      };
+
+      await assertNoOverflow('Home');
+
+      // Navigate via MobileBottomNav: Projects -> Skills -> Settings
+      const bottomNav = page.locator('nav').last();
+      await bottomNav.getByRole('button', { name: /Proyek|Projects/i }).click();
+      await page.waitForTimeout(250);
+      await assertNoOverflow('Projects');
+
+      await bottomNav.getByRole('button', { name: /Skill/i }).click();
+      await page.waitForTimeout(250);
+      await assertNoOverflow('Skills');
+
+      await bottomNav.getByRole('button', { name: /Pengaturan|Settings/i }).click();
+      await page.waitForTimeout(250);
+      await assertNoOverflow('Settings (Providers)');
+
+      // Test modularized Settings tabs on mobile: Models, Appearance, Account
+      for (const tabRegex of [/Model/i, /Tampilan|Appearance/i, /Akun|Account/i]) {
+        await page.locator('[role="tab"]', { hasText: tabRegex }).first().click();
+        await page.waitForTimeout(150);
+        await assertNoOverflow(`Settings tab ${tabRegex.source}`);
+      }
+
+      // Verify OfflineBanner reacts to browser offline/online state
+      await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+      await page.getByText(/Koneksi internet terputus|You appear to be offline/i).waitFor({ state: 'visible', timeout: 3000 });
+      await page.evaluate(() => window.dispatchEvent(new Event('online')));
+      await page.getByText(/Koneksi internet terputus|You appear to be offline/i).waitFor({ state: 'hidden', timeout: 3000 });
+
+      assert.deepEqual(pageErrors, [], `Unexpected pageerror(s): ${pageErrors.join(' | ')}`);
+      assert.deepEqual(fatalConsoleErrors, [], `Unexpected console.error(s): ${fatalConsoleErrors.join(' | ')}`);
+    } finally {
+      await context.close();
+    }
+  });
 });
+
 
