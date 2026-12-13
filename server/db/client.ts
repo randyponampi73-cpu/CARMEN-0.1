@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { Pool, type PoolConfig, type QueryResult } from 'pg';
 import { translateSqliteToPostgres } from './dialect';
 import {
+  buildTenantSchemaDropSql,
   buildTenantSchemaProvisionSql,
   getRequestedDbDriver,
   getTenantSchemaName,
@@ -29,6 +30,14 @@ export interface DbExecutor {
 
 export interface AsyncDbClient extends DbExecutor {
   transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T>;
+  ensureTenantSchema(projectId: string): Promise<string>;
+  dropTenantSchema(projectId: string): Promise<void>;
+  queryTenant<T = Record<string, unknown>>(
+    projectId: string,
+    sql: string,
+    params?: unknown[]
+  ): Promise<{ rows: T[]; rowCount: number; tenantSchema: string }>;
+  execTenantSql(projectId: string, sql: string): Promise<{ tenantSchema: string }>;
   healthCheck(): Promise<{ ok: boolean; dialect: DbDialect; detail: string; latencyMs?: number }>;
   close(): Promise<void>;
 }
@@ -98,6 +107,8 @@ export function buildPgPoolConfig(
     max: options?.useDirectUrl ? Math.min(cfg.maxConnections, 4) : cfg.maxConnections,
     idleTimeoutMillis: cfg.idleTimeoutMs,
     connectionTimeoutMillis: cfg.connectionTimeoutMs,
+    statement_timeout: cfg.statementTimeoutMs,
+    query_timeout: cfg.queryTimeoutMs,
     ssl,
   };
 }
@@ -245,8 +256,18 @@ export class PostgresAsyncDbClient implements AsyncDbClient {
   }
 
   /**
+   * Drops a project's isolated PostgreSQL tenant schema (`tenant_<project>`) when the project is deleted.
+   */
+  async dropTenantSchema(projectId: string): Promise<void> {
+    const ddl = buildTenantSchemaDropSql(projectId);
+    await this.transaction(async (tx) => {
+      await tx.exec(ddl);
+    });
+  }
+
+  /**
    * Executes validated SQL strictly scoped to a project's `tenant_<project>` schema using `SET LOCAL search_path`
-   * (safe under PgBouncer transaction pooling).
+   * (safe under PgBouncer transaction pooling) with bounded statement and lock timeouts.
    */
   async queryTenant<T = Record<string, unknown>>(
     projectId: string,
@@ -264,6 +285,8 @@ export class PostgresAsyncDbClient implements AsyncDbClient {
       );
     }
     return await this.transaction(async (tx) => {
+      await tx.exec(`SET LOCAL statement_timeout = '10000'`);
+      await tx.exec(`SET LOCAL lock_timeout = '5000'`);
       await tx.exec(`SET LOCAL search_path TO "${check.tenantSchema}"`);
       if (tenantRole) {
         await tx.exec(`SET LOCAL ROLE "${tenantRole}"`);
@@ -271,6 +294,32 @@ export class PostgresAsyncDbClient implements AsyncDbClient {
       const rows = await tx.all<T>(sql, ...params);
       return { rows, rowCount: rows.length, tenantSchema: check.tenantSchema };
     });
+  }
+
+  /**
+   * Executes validated multi-statement DDL/DML strictly inside a project's `tenant_<project>` schema.
+   */
+  async execTenantSql(projectId: string, sql: string): Promise<{ tenantSchema: string }> {
+    const check = validateTenantQuerySql(sql, projectId);
+    if (!check.safe) {
+      throw new Error(check.reason || 'Skema SQL tenant ditolak oleh kebijakan isolasi skema.');
+    }
+    const tenantRole = resolveTenantDbRole();
+    if (!tenantRole && isTenantDbRoleRequired()) {
+      throw new Error(
+        'CARMEN_PG_REQUIRE_TENANT_ROLE=1 aktif tetapi CARMEN_PG_TENANT_ROLE belum diatur; eksekusi SQL tenant ditolak (fail-closed).'
+      );
+    }
+    await this.transaction(async (tx) => {
+      await tx.exec(`SET LOCAL statement_timeout = '15000'`);
+      await tx.exec(`SET LOCAL lock_timeout = '5000'`);
+      await tx.exec(`SET LOCAL search_path TO "${check.tenantSchema}"`);
+      if (tenantRole) {
+        await tx.exec(`SET LOCAL ROLE "${tenantRole}"`);
+      }
+      await tx.exec(sql);
+    });
+    return { tenantSchema: check.tenantSchema };
   }
 
   async healthCheck(): Promise<{ ok: boolean; dialect: DbDialect; detail: string; latencyMs?: number }> {
@@ -360,6 +409,26 @@ export class LazyPostgresAsyncDbClient implements AsyncDbClient {
 
   async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
     return await this.ensureClient().transaction(fn);
+  }
+
+  async ensureTenantSchema(projectId: string): Promise<string> {
+    return await this.ensureClient().ensureTenantSchema(projectId);
+  }
+
+  async dropTenantSchema(projectId: string): Promise<void> {
+    return await this.ensureClient().dropTenantSchema(projectId);
+  }
+
+  async queryTenant<T = Record<string, unknown>>(
+    projectId: string,
+    sql: string,
+    params: unknown[] = []
+  ): Promise<{ rows: T[]; rowCount: number; tenantSchema: string }> {
+    return await this.ensureClient().queryTenant<T>(projectId, sql, params);
+  }
+
+  async execTenantSql(projectId: string, sql: string): Promise<{ tenantSchema: string }> {
+    return await this.ensureClient().execTenantSql(projectId, sql);
   }
 
   async healthCheck(): Promise<{ ok: boolean; dialect: DbDialect; detail: string; latencyMs?: number }> {

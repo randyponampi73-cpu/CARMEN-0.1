@@ -411,9 +411,33 @@ export async function computeProjectSourceHashAsync(projectId: string): Promise<
 function isSensitivePreviewPath(normPath: string): boolean {
   const lower = normPath.toLowerCase();
   const base = path.posix.basename(lower);
-  if (SENSITIVE_PREVIEW_BASENAMES.has(base) || base.startsWith('.env.')) return true;
+  if (
+    SENSITIVE_PREVIEW_BASENAMES.has(base) ||
+    base.startsWith('.env.') ||
+    base === '.npmrc' ||
+    base === '.netrc' ||
+    base === '.pypirc' ||
+    base === '.htpasswd' ||
+    base === '.yarnrc' ||
+    base === '.yarnrc.yml' ||
+    base === 'credentials.json' ||
+    /^id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$/.test(base) ||
+    /service[-_]?account.*\.json$/.test(base) ||
+    /\.(?:pem|key|p12|pfx|jks|keystore)$/.test(base)
+  ) {
+    return true;
+  }
   const segments = lower.split('/');
-  if (segments.some((seg) => seg === '.git' || seg === 'node_modules' || seg === '.carmen-runtime')) {
+  if (
+    segments.some(
+      (seg) =>
+        seg === '.git' ||
+        seg === 'node_modules' ||
+        seg === '.carmen-runtime' ||
+        seg === '.carmen-tmp' ||
+        seg === '.carmen-home'
+    )
+  ) {
     return true;
   }
   if (/\.(?:db|sqlite\d*)(?:-(?:wal|shm|journal))?$/.test(lower)) return true;

@@ -28,7 +28,8 @@ const COMMAND_DENYLIST: RegExp[] = [
   /\/etc\/|\/proc\/|\/sys\/|\/app\/|\/var\/run\/|docker\.sock|carmen\.db/i,
   /(?:^|[\s/'"])\.env(?!\.example\b)(?:\.[a-z0-9_-]+)?(?=$|[\s'"])/i,
   /\.\.\//,
-  /[;`]|&&|\|\||\$\(/,
+  /[;`|<>]|&&|\|\||\$\(/,
+  /^node\s+(?:.*\s)?(?:-(?:e|p|r)\b|--(?:eval|print|require|import|loader|experimental-loader|inspect|env-file)\b)/i,
 ];
 
 /**
@@ -139,7 +140,7 @@ export function validateTenantWorkspacePath(
   candidatePath: string,
   sandboxesRoot?: string
 ): { valid: boolean; resolvedPath?: string; reason?: string } {
-  if (!candidatePath || typeof candidatePath !== 'string' || candidatePath.includes('\0')) {
+  if (!candidatePath || typeof candidatePath !== 'string' || hasControlOrBidiChars(candidatePath)) {
     return { valid: false, reason: 'Path tidak valid.' };
   }
   if (isSensitiveHostResourcePath(candidatePath)) {
@@ -177,14 +178,10 @@ export function validateTenantWorkspacePath(
     }
     const workspaceInRoot =
       realWorkspace === realSandboxesRoot || realWorkspace.startsWith(realSandboxesRoot + path.sep);
-    if (
-      workspaceInRoot &&
-      normalizedTarget !== realWorkspace &&
-      !normalizedTarget.startsWith(realWorkspace + path.sep)
-    ) {
+    if (!workspaceInRoot) {
       return {
         valid: false,
-        reason: 'Akses lintas direktori workspace tenant lain ditolak.',
+        reason: 'Direktori workspace berada di luar batas root sandbox tenant dan ditolak.',
       };
     }
   }
@@ -197,14 +194,23 @@ export function validateTenantWorkspacePath(
 
   const parts = rel ? rel.split(path.sep).filter(Boolean) : [];
   let probe = realWorkspace;
-  for (const part of parts) {
+  let canonicalPath = realWorkspace;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
     probe = path.join(probe, part);
     let lstat: fs.Stats;
     try {
       lstat = fs.lstatSync(probe);
     } catch {
-      // Segment does not yet exist on disk; lexical containment above guarantees it stays inside workspace
-      break;
+      // Remaining segments do not yet exist on disk; join them onto canonical existing prefix
+      canonicalPath = path.resolve(canonicalPath, ...parts.slice(i));
+      if (
+        (canonicalPath !== realWorkspace && !canonicalPath.startsWith(realWorkspace + path.sep)) ||
+        isSensitiveHostResourcePath(canonicalPath)
+      ) {
+        return { valid: false, reason: 'Path keluar dari direktori workspace tenant dan ditolak.' };
+      }
+      return { valid: true, resolvedPath: canonicalPath };
     }
     if (lstat.isSymbolicLink()) {
       let realLink: string;
@@ -227,8 +233,11 @@ export function validateTenantWorkspacePath(
         };
       }
       probe = realLink;
+      canonicalPath = realLink;
+    } else {
+      canonicalPath = probe;
     }
   }
 
-  return { valid: true, resolvedPath: normalizedTarget };
+  return { valid: true, resolvedPath: canonicalPath };
 }

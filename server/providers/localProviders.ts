@@ -851,6 +851,7 @@ export class LocalProviderAdapter implements ProviderAdapter {
     const nativeToolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
     let nextUnindexedSlot = 0;
     let sawTruncatedFinish = false;
+    let receivedStreamEnd = false;
     let latestTokensIn = 0;
     let latestTokensOut = 0;
 
@@ -859,7 +860,11 @@ export class LocalProviderAdapter implements ProviderAdapter {
       const line = rawLine.trim();
       if (!line || !line.startsWith('data:')) return events;
       const dataStr = line.slice(5).trim();
-      if (!dataStr || dataStr === '[DONE]') return events;
+      if (!dataStr) return events;
+      if (dataStr === '[DONE]') {
+        receivedStreamEnd = true;
+        return events;
+      }
       let chunk: {
         error?: { message?: string };
         choices?: Array<{
@@ -1042,6 +1047,9 @@ export class LocalProviderAdapter implements ProviderAdapter {
       if (typeof chunk.eval_count === 'number' && chunk.eval_count > 0) {
         latestTokensOut = Math.max(latestTokensOut, chunk.eval_count);
       }
+      if (chunk.done === true) {
+        receivedStreamEnd = true;
+      }
       return events;
     };
 
@@ -1068,18 +1076,23 @@ export class LocalProviderAdapter implements ProviderAdapter {
             yield evt;
             if (evt.type === 'error') return;
           }
+          if (receivedStreamEnd) break;
         }
+        if (receivedStreamEnd) break;
       }
       if (req.signal?.aborted) {
         yield { type: 'done' };
         return;
       }
-      buffer += decoder.decode();
-      if (buffer.trim()) {
-        for (const rawLine of buffer.split(/\r?\n/)) {
-          for (const evt of processLine(rawLine)) {
-            yield evt;
-            if (evt.type === 'error') return;
+      if (!receivedStreamEnd) {
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const rawLine of buffer.split(/\r?\n/)) {
+            for (const evt of processLine(rawLine)) {
+              yield evt;
+              if (evt.type === 'error') return;
+            }
+            if (receivedStreamEnd) break;
           }
         }
       }

@@ -424,6 +424,20 @@ export const POSTGRES_MIGRATIONS: DbMigration[] = [
       DROP TABLE IF EXISTS workflow_execution_leases;
     `,
   },
+  {
+    version: '015_security_and_session_hardening',
+    name: 'Add users.sessions_revoked_at for global session/preview revocation, project_mcp_servers.approved_tool_hashes_json for MCP rug-pull defense, and deployments ordering index',
+    upSql: `
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS sessions_revoked_at TIMESTAMPTZ;
+      ALTER TABLE project_mcp_servers ADD COLUMN IF NOT EXISTS approved_tool_hashes_json TEXT NOT NULL DEFAULT '{}';
+      CREATE INDEX IF NOT EXISTS idx_deployments_project_created ON deployments(project_id, created_at DESC);
+    `,
+    downSql: `
+      DROP INDEX IF EXISTS idx_deployments_project_created;
+      ALTER TABLE project_mcp_servers DROP COLUMN IF EXISTS approved_tool_hashes_json;
+      ALTER TABLE users DROP COLUMN IF EXISTS sessions_revoked_at;
+    `,
+  },
 ];
 
 export async function runPostgresMigrations(

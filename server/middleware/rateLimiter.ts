@@ -43,9 +43,10 @@ function getRateBucket(category: string): Map<string, { count: number; resetAt: 
   return bucket;
 }
 
-// S2: Per-account + IP failed login throttle (bounded map, 10 failures / 15 min)
+// S2: Per-account + IP failed login throttle (10 failures / 15 min) plus distributed per-email cap (25 / 15 min)
 const LOGIN_FAILURE_WINDOW_MS = 15 * 60_000;
 const LOGIN_FAILURE_MAX_ATTEMPTS = 10;
+const LOGIN_EMAIL_GLOBAL_MAX_ATTEMPTS = 25;
 const loginFailureBuckets = new Map<string, { count: number; resetAt: number }>();
 
 function getLoginFailureKey(req: Request, canonicalEmail: string): string {
@@ -53,21 +54,11 @@ function getLoginFailureKey(req: Request, canonicalEmail: string): string {
   return `${ip}::${canonicalEmail}`;
 }
 
-export function isLoginThrottled(req: Request, canonicalEmail: string): boolean {
-  const key = getLoginFailureKey(req, canonicalEmail);
-  const now = Date.now();
-  const entry = loginFailureBuckets.get(key);
-  if (!entry) return false;
-  if (entry.resetAt <= now) {
-    loginFailureBuckets.delete(key);
-    return false;
-  }
-  return entry.count >= LOGIN_FAILURE_MAX_ATTEMPTS;
+function getEmailFailureKey(canonicalEmail: string): string {
+  return `email::${canonicalEmail}`;
 }
 
-export function recordLoginFailure(req: Request, canonicalEmail: string): void {
-  const key = getLoginFailureKey(req, canonicalEmail);
-  const now = Date.now();
+function incrementThrottleBucket(key: string, now: number): void {
   const entry = loginFailureBuckets.get(key);
   if (!entry || entry.resetAt <= now) {
     if (loginFailureBuckets.size >= MAX_RATE_BUCKET_ENTRIES) {
@@ -85,8 +76,31 @@ export function recordLoginFailure(req: Request, canonicalEmail: string): void {
   }
 }
 
+export function isLoginThrottled(req: Request, canonicalEmail: string): boolean {
+  const now = Date.now();
+  const ipEntry = loginFailureBuckets.get(getLoginFailureKey(req, canonicalEmail));
+  if (ipEntry) {
+    if (ipEntry.resetAt <= now) loginFailureBuckets.delete(getLoginFailureKey(req, canonicalEmail));
+    else if (ipEntry.count >= LOGIN_FAILURE_MAX_ATTEMPTS) return true;
+  }
+  const emailKey = getEmailFailureKey(canonicalEmail);
+  const emailEntry = loginFailureBuckets.get(emailKey);
+  if (emailEntry) {
+    if (emailEntry.resetAt <= now) loginFailureBuckets.delete(emailKey);
+    else if (emailEntry.count >= LOGIN_EMAIL_GLOBAL_MAX_ATTEMPTS) return true;
+  }
+  return false;
+}
+
+export function recordLoginFailure(req: Request, canonicalEmail: string): void {
+  const now = Date.now();
+  incrementThrottleBucket(getLoginFailureKey(req, canonicalEmail), now);
+  incrementThrottleBucket(getEmailFailureKey(canonicalEmail), now);
+}
+
 export function clearLoginFailures(req: Request, canonicalEmail: string): void {
   loginFailureBuckets.delete(getLoginFailureKey(req, canonicalEmail));
+  loginFailureBuckets.delete(getEmailFailureKey(canonicalEmail));
 }
 
 export function resetRateLimitsForTest(): void {
@@ -344,4 +358,20 @@ export const previewRateLimiter = createCategoryRateLimiter({
   getMax: () => readRateLimitNumber('CARMEN_PREVIEW_RATE_LIMIT_PER_MIN', 600, 60, 10_000),
   keyBy: 'ip',
   errorMessage: 'Terlalu banyak permintaan ke endpoint pratinjau. Coba lagi dalam satu menit.',
+});
+
+export const deployRateLimiter = createCategoryRateLimiter({
+  category: 'deploy',
+  windowMs: 5 * 60_000,
+  getMax: () => readRateLimitNumber('CARMEN_DEPLOY_RATE_LIMIT_PER_5M', 20, 5, 500),
+  keyBy: 'userOrIp',
+  errorMessage: 'Batas permintaan deployment tercapai. Tunggu beberapa menit sebelum mencoba lagi.',
+});
+
+export const mcpRateLimiter = createCategoryRateLimiter({
+  category: 'mcp',
+  windowMs: 60_000,
+  getMax: () => readRateLimitNumber('CARMEN_MCP_RATE_LIMIT_PER_MIN', 60, 10, 1_000),
+  keyBy: 'userOrIp',
+  errorMessage: 'Terlalu banyak operasi konfigurasi/uji MCP dalam satu menit.',
 });

@@ -6,7 +6,7 @@ version: 1.0.0
 tags: [serverless, edge, s3, r2, gcs, object-storage, cdn]
 frameworks: [cloudflare, aws, gcp]
 tools: [list_files, read_file, search_files, write_file, edit_file, run_tests]
-permissions: [READ, WRITE, NETWORK]
+permissions: [READ, WRITE, NETWORK, EXECUTE]
 triggers: ["serverless", "edge runtime", "lambda", "cloudflare workers", "s3", "r2", "gcs", "presigned url", "object storage"]
 dependencies: []
 conflicts: []

@@ -5,11 +5,22 @@ import JSZip from 'jszip';
 import type { BuildLogEntry, DeploymentRecord, DeploymentTarget, ProjectArchitectureInfo } from '../../src/types';
 import { asyncDb } from '../db';
 import { parseJsonColumn, toIsoTimestamp } from '../db/dialect';
-import { collectProjectFilesForDistribution, type CollectedProjectFile } from '../export/zipExporter';
+import {
+  collectProjectFilesForDistribution,
+  isSensitiveExportFilename,
+  type CollectedProjectFile,
+} from '../export/zipExporter';
 import { detectProjectArchitectureAsync } from '../runtime/preview';
 import { runtimeManager } from '../runtime/runtimeAdapter';
 import { ensureProjectDependenciesInstalled, getWorkspacePaths } from '../runtime/sandbox';
-import { normalizeProjectPath, readResponseTextWithLimit, safeOutboundFetch, scrubSecrets, sha256 } from '../security';
+import {
+  normalizeProjectPath,
+  readResponseTextWithLimit,
+  safeOutboundFetch,
+  scrubSecrets,
+  sha256,
+  validateCustomBaseUrl,
+} from '../security';
 
 export interface DeployRequest {
   projectId: string;
@@ -146,7 +157,7 @@ export function generateSelfHostedArtifacts(
     dockerfile = [
       'FROM nginxinc/nginx-unprivileged:1.27-alpine',
       'COPY --chown=nginx:nginx . /usr/share/nginx/html',
-      'RUN rm -f /usr/share/nginx/html/.env /usr/share/nginx/html/.env.* /usr/share/nginx/html/package*.json || true',
+      'RUN rm -rf /usr/share/nginx/html/.env /usr/share/nginx/html/.env.* /usr/share/nginx/html/package*.json /usr/share/nginx/html/Dockerfile /usr/share/nginx/html/docker-compose.yml /usr/share/nginx/html/docker-compose.yaml /usr/share/nginx/html/.dockerignore /usr/share/nginx/html/.gitignore /usr/share/nginx/html/.npmrc /usr/share/nginx/html/.git || true',
       'USER 101',
       'EXPOSE 8080',
       'HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD wget -qO- http://127.0.0.1:8080/ >/dev/null 2>&1 || exit 1',
@@ -169,13 +180,32 @@ export function generateSelfHostedArtifacts(
       '      NODE_ENV: production',
       '      HOST: 0.0.0.0',
       '      PORT: 8080',
-      '      SQLITE_DB_PATH: /app/data/app.db',
+      `      DATABASE_URL: \${DATABASE_URL:-postgresql://app:changeme@postgres:5432/${slug.replace(/-/g, '_')}}`,
+      '    depends_on:',
+      '      postgres:',
+      '        condition: service_healthy',
       '    volumes:',
       `      - ${slug}_data:/app/data`,
       '    restart: unless-stopped',
       '',
+      '  postgres:',
+      '    image: postgres:16-alpine',
+      '    environment:',
+      '      POSTGRES_USER: ${POSTGRES_USER:-app}',
+      '      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}',
+      `      POSTGRES_DB: \${POSTGRES_DB:-${slug.replace(/-/g, '_')}}`,
+      '    volumes:',
+      `      - ${slug}_pgdata:/var/lib/postgresql/data`,
+      '    healthcheck:',
+      '      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-app}"]',
+      '      interval: 10s',
+      '      timeout: 5s',
+      '      retries: 5',
+      '    restart: unless-stopped',
+      '',
       'volumes:',
-      `  ${slug}_data:`
+      `  ${slug}_data:`,
+      `  ${slug}_pgdata:`
     );
   } else {
     composeLines.push('    restart: unless-stopped');
@@ -278,6 +308,20 @@ function projectRequiresBuild(packageJsonContent: string | null): boolean {
   }
 }
 
+export function normalizeSafeDeploymentUrl(rawUrl?: string | null): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`;
+  const check = validateCustomBaseUrl(candidate);
+  if (!check.valid || !check.normalized) return null;
+  return check.normalized;
+}
+
+function isFatalPollStatus(status: number): boolean {
+  return status === 401 || status === 403 || status === 404;
+}
+
 function collectBuiltOutputFiles(
   workspaceDir: string,
   preferredOutDirs: string[],
@@ -319,7 +363,7 @@ function collectBuiltOutputFiles(
         }
         if (!entry.isFile()) continue;
         const base = entry.name.toLowerCase();
-        if (base === '.env' || base.startsWith('.env.') || /\.(pem|key|p12|pfx|jks|keystore)$/i.test(base)) {
+        if (isSensitiveExportFilename(base)) {
           continue;
         }
         let stat: fs.Stats;
@@ -625,9 +669,11 @@ export async function executeDeployment(
       }
 
       const json = JSON.parse(text) as { id?: string; url?: string; readyState?: string };
-      let deployUrl = json.url ? (json.url.startsWith('http') ? json.url : `https://${json.url}`) : null;
+      let rawDeployUrl: string | null = json.url || null;
+      let deployUrl = normalizeSafeDeploymentUrl(rawDeployUrl);
       let readyState = (json.readyState || '').toUpperCase();
       const vercelDeployId = json.id || null;
+      let pollFatalError: string | null = null;
 
       // Poll Vercel deployment status whenever state is non-terminal (QUEUED/INITIALIZING/BUILDING)
       if (vercelDeployId && readyState && readyState !== 'READY' && readyState !== 'ERROR' && readyState !== 'CANCELED') {
@@ -644,12 +690,17 @@ export async function executeDeployment(
             );
             if (!pollRes.ok) {
               await pollRes.body?.cancel().catch(() => {});
+              if (isFatalPollStatus(pollRes.status)) {
+                pollFatalError = `Vercel polling gagal permanen (HTTP ${pollRes.status}).`;
+                break;
+              }
               continue;
             }
             const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
             const pollJson = JSON.parse(pollText) as { url?: string; readyState?: string; errorMessage?: string };
             if (pollJson.url) {
-              deployUrl = pollJson.url.startsWith('http') ? pollJson.url : `https://${pollJson.url}`;
+              rawDeployUrl = pollJson.url;
+              deployUrl = normalizeSafeDeploymentUrl(pollJson.url);
             }
             if (pollJson.readyState) {
               readyState = pollJson.readyState.toUpperCase();
@@ -667,7 +718,13 @@ export async function executeDeployment(
       }
 
       let finalStatus: DeploymentRecord['status'];
-      if (readyState === 'ERROR' || readyState === 'CANCELED') {
+      if (pollFatalError) {
+        finalStatus = 'failed';
+        logs.push(makeLog('error', pollFatalError));
+      } else if (rawDeployUrl && !deployUrl) {
+        finalStatus = 'failed';
+        logs.push(makeLog('error', 'URL deployment yang dikembalikan Vercel tidak memenuhi kebijakan keamanan HTTPS publik.'));
+      } else if (readyState === 'ERROR' || readyState === 'CANCELED') {
         finalStatus = 'failed';
         logs.push(makeLog('error', `Deployment Vercel berakhir dengan status ${readyState}.`));
       } else if (readyState && readyState !== 'READY') {
@@ -755,9 +812,11 @@ export async function executeDeployment(
       }
 
       const json = JSON.parse(text) as { id?: string; state?: string; ssl_url?: string; deploy_ssl_url?: string; url?: string; error_message?: string };
-      let deployUrl = json.ssl_url || json.deploy_ssl_url || json.url || null;
+      let rawDeployUrl: string | null = json.ssl_url || json.deploy_ssl_url || json.url || null;
+      let deployUrl = normalizeSafeDeploymentUrl(rawDeployUrl);
       let state = (json.state || '').toLowerCase();
       const nfDeployId = json.id || null;
+      let pollFatalError: string | null = null;
 
       if (nfDeployId && state && state !== 'ready' && state !== 'error' && state !== 'failed') {
         logs.push(makeLog('info', `Deployment Netlify id=${nfDeployId} berstatus "${state}"; menunggu hingga ready/error...`));
@@ -772,11 +831,19 @@ export async function executeDeployment(
             );
             if (!pollRes.ok) {
               await pollRes.body?.cancel().catch(() => {});
+              if (isFatalPollStatus(pollRes.status)) {
+                pollFatalError = `Netlify polling gagal permanen (HTTP ${pollRes.status}).`;
+                break;
+              }
               continue;
             }
             const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
             const pollJson = JSON.parse(pollText) as { state?: string; ssl_url?: string; deploy_ssl_url?: string; url?: string; error_message?: string };
-            deployUrl = pollJson.ssl_url || pollJson.deploy_ssl_url || pollJson.url || deployUrl;
+            const polledRaw = pollJson.ssl_url || pollJson.deploy_ssl_url || pollJson.url || null;
+            if (polledRaw) {
+              rawDeployUrl = polledRaw;
+              deployUrl = normalizeSafeDeploymentUrl(polledRaw);
+            }
             if (pollJson.state) state = pollJson.state.toLowerCase();
             if (state === 'ready' || state === 'error' || state === 'failed') {
               if (pollJson.error_message && state !== 'ready') {
@@ -791,7 +858,13 @@ export async function executeDeployment(
       }
 
       let finalStatus: DeploymentRecord['status'];
-      if (state === 'error' || state === 'failed') {
+      if (pollFatalError) {
+        finalStatus = 'failed';
+        logs.push(makeLog('error', pollFatalError));
+      } else if (rawDeployUrl && !deployUrl) {
+        finalStatus = 'failed';
+        logs.push(makeLog('error', 'URL deployment yang dikembalikan Netlify tidak memenuhi kebijakan keamanan HTTPS publik.'));
+      } else if (state === 'error' || state === 'failed') {
         finalStatus = 'failed';
         logs.push(makeLog('error', `Deployment Netlify gagal (state=${state}).`));
       } else if (state && state !== 'ready') {
@@ -913,19 +986,26 @@ export async function executeDeployment(
       }
 
       const json = JSON.parse(deployText) as {
+        success?: boolean;
+        errors?: Array<{ message?: string }>;
         result?: { id?: string; url?: string; latest_stage?: { name?: string; status?: string } };
       };
-      let deployUrl = json.result?.url || null;
+      let rawDeployUrl: string | null = json.result?.url || null;
+      let deployUrl = normalizeSafeDeploymentUrl(rawDeployUrl);
       const cfDeployId = json.result?.id || null;
       let stageName = (json.result?.latest_stage?.name || '').toLowerCase();
       let stageStatus = (json.result?.latest_stage?.status || '').toLowerCase();
+      let pollFatalError: string | null =
+        json.success === false
+          ? `Cloudflare Pages API melaporkan kegagalan: ${scrubSecrets(json.errors?.[0]?.message || 'success=false', secretList)}`
+          : null;
 
       const isCfDone = () =>
         stageStatus === 'failure' ||
         stageStatus === 'canceled' ||
         (stageStatus === 'success' && (!stageName || stageName === 'deploy'));
 
-      if (cfDeployId && stageStatus && !isCfDone()) {
+      if (!pollFatalError && cfDeployId && stageStatus && !isCfDone()) {
         logs.push(
           makeLog('info', `Deployment Cloudflare id=${cfDeployId} pada tahap ${stageName || 'queued'}:${stageStatus}; menunggu...`)
         );
@@ -940,13 +1020,25 @@ export async function executeDeployment(
             );
             if (!pollRes.ok) {
               await pollRes.body?.cancel().catch(() => {});
+              if (isFatalPollStatus(pollRes.status)) {
+                pollFatalError = `Cloudflare Pages polling gagal permanen (HTTP ${pollRes.status}).`;
+                break;
+              }
               continue;
             }
             const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
             const pollJson = JSON.parse(pollText) as {
+              success?: boolean;
               result?: { url?: string; latest_stage?: { name?: string; status?: string } };
             };
-            if (pollJson.result?.url) deployUrl = pollJson.result.url;
+            if (pollJson.success === false) {
+              pollFatalError = 'Cloudflare Pages polling melaporkan success=false.';
+              break;
+            }
+            if (pollJson.result?.url) {
+              rawDeployUrl = pollJson.result.url;
+              deployUrl = normalizeSafeDeploymentUrl(pollJson.result.url);
+            }
             if (pollJson.result?.latest_stage) {
               stageName = (pollJson.result.latest_stage.name || '').toLowerCase();
               stageStatus = (pollJson.result.latest_stage.status || '').toLowerCase();
@@ -959,7 +1051,13 @@ export async function executeDeployment(
       }
 
       let finalStatus: DeploymentRecord['status'];
-      if (stageStatus === 'failure' || stageStatus === 'canceled') {
+      if (pollFatalError) {
+        finalStatus = 'failed';
+        logs.push(makeLog('error', pollFatalError));
+      } else if (rawDeployUrl && !deployUrl) {
+        finalStatus = 'failed';
+        logs.push(makeLog('error', 'URL deployment yang dikembalikan Cloudflare Pages tidak memenuhi kebijakan keamanan HTTPS publik.'));
+      } else if (stageStatus === 'failure' || stageStatus === 'canceled') {
         finalStatus = 'failed';
         logs.push(makeLog('error', `Deployment Cloudflare Pages gagal (stage=${stageName || 'unknown'}, status=${stageStatus}).`));
       } else if (stageStatus && !isCfDone()) {

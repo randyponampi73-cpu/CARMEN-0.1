@@ -109,6 +109,9 @@ export function resolveEffectiveProviderConfig(opts: {
       if (byokForSameProvider) return byokForSameProvider;
       return buildPlatformFallbackAdapterConfig(platProvider, env);
     }
+
+    // Fail closed when caller explicitly requested an unknown/unowned/undecryptable BYOK key ID
+    return null;
   }
 
   if (opts.userByokConfigs.length > 0) {

@@ -1,11 +1,11 @@
 ---
 name: migration-management
-description: Mengelola evolusi skema database secara idempoten dengan skrip migrasi naik/turun yang aman untuk SQLite dan PostgreSQL.
+description: Mengelola evolusi skema database PostgreSQL 16+ secara idempoten dengan skrip migrasi naik/turun yang aman.
 category: database
 version: 1.0.0
-tags: [migration, schema, ddl, rollback, sqlite, postgres]
+tags: [migration, schema, ddl, rollback, postgres, postgresql]
 tools: [list_files, read_file, search_files, write_file, edit_file, validate_project, run_tests]
-permissions: [READ, WRITE, DATABASE]
+permissions: [READ, WRITE, DATABASE, EXECUTE]
 triggers: [migrasi, migration, alter table, tambah kolom, skema baru]
 dependencies: []
 conflicts: []
@@ -14,18 +14,18 @@ verification: [validate_project, run_tests]
 ---
 
 ## Purpose
-Menjamin setiap perubahan struktur tabel database dijalankan secara berurutan, idempoten, terdokumentasi di kedua dialek (SQLite dan PostgreSQL bila tersedia), serta dilengkapi jalur rollback yang jelas.
+Menjamin setiap perubahan struktur tabel database PostgreSQL 16+ dijalankan secara berurutan, idempoten, terdokumentasi di `postgresMigrations.ts` dan `postgres-schema.sql`, serta dilengkapi jalur rollback yang jelas.
 
 ## When to use
-Gunakan ketika menambah tabel, mengubah constraint, menambah kolom pada skema eksisting, atau menyelaraskan berkas migrasi dual-dialect.
+Gunakan ketika menambah tabel, mengubah constraint, menambah kolom pada skema eksisting, atau menyelaraskan berkas migrasi PostgreSQL.
 
 ## Required context
-- File migrasi/skema eksisting (`schema.sql`, `migrations.ts`, `postgresMigrations.ts`, atau `postgres-schema.sql`).
+- File migrasi/skema eksisting (`schema.sql`, `postgresMigrations.ts`, atau `postgres-schema.sql`).
 
 ## Workflow
 1. Inspeksi versi migrasi terbaru dan struktur tabel saat ini menggunakan `list_files` dan `read_file`.
 2. Susun definisi migrasi baru dengan nomor versi berurutan dan `IF NOT EXISTS` bila relevan agar aman dijalankan ulang.
-3. Pastikan definisi `down` / rollback tersedia dan tipe kolom konsisten antar dialek (mis. `BOOLEAN`/`INTEGER`, `JSONB`/`TEXT`).
+3. Pastikan definisi `down` / rollback tersedia dan tipe kolom konsisten di PostgreSQL 16+ (mis. `BOOLEAN`, `TIMESTAMPTZ`, `JSONB`).
 4. Jalankan `validate_project` dan `run_tests` untuk memastikan migrasi naik maupun rollback berjalan mulus.
 
 ## Tool mapping
@@ -58,7 +58,7 @@ Gunakan ketika menambah tabel, mengubah constraint, menambah kolom pada skema ek
 - Hindari lock tabel berkepanjangan saat menambah indeks atau melakukan backfill besar; pecah backfill data besar menjadi batch kecil jika diperlukan.
 
 ## Checklist
-- [ ] Migrasi idempoten dan kompatibel dengan SQLite serta PostgreSQL (bila didukung).
+- [ ] Migrasi idempoten dan terverifikasi pada PostgreSQL 16+.
 - [ ] Data eksisting tetap utuh setelah migrasi diterapkan.
 - [ ] Pengujian migrasi/skema lulus tanpa error.
 

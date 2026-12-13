@@ -289,19 +289,21 @@ jobs:
             -e ENCRYPTION_SECRET=ci_smoke_test_encryption_secret_32bytes_min \
             -e SESSION_SECRET=ci_smoke_test_session_secret_32bytes_min \
             carmen-ci:latest
+          bash -n scripts/pg-backup-restore.sh
           READY=0
           for i in $(seq 1 30); do
             if BODY="$(curl -sf http://127.0.0.1:8080/api/health 2>/dev/null)"; then
               echo "Health response: $BODY"
               echo "$BODY" | grep -q '"ok":true'
-              READY_BODY="$(curl -sf http://127.0.0.1:8080/api/ready 2>/dev/null || true)"
-              echo "Ready response: $READY_BODY"
-              READY=1
-              break
+              if READY_BODY="$(curl -sf http://127.0.0.1:8080/api/ready 2>/dev/null)" && echo "$READY_BODY" | grep -q '"ok":true'; then
+                echo "Ready response: $READY_BODY"
+                READY=1
+                break
+              fi
             fi
             sleep 1
           done
           if [ "$READY" -ne 1 ]; then
-            echo "Container failed /api/health check within 30s" >&2
+            echo "Container failed /api/health + /api/ready check within 30s" >&2
             exit 1
           fi

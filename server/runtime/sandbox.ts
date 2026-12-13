@@ -2,9 +2,13 @@ import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import type { DatabaseTableInfo, TerminalLogEntry } from '../../src/types';
 import { asyncDb, SANDBOX_DIR } from '../db';
+import {
+  getTenantSchemaName,
+  normalizeLegacyProjectSchemaSql,
+  validateTenantQuerySql,
+} from '../db/postgres';
 import {
   decryptSecret,
   isMasterKeyConfigured,
@@ -60,12 +64,7 @@ const FORBIDDEN_NPMRC_DIRECTIVES = new Set([
 
 const DISALLOWED_DEP_SPEC_PATTERN = /^(?:file:|git\+|git:\/\/|https?:\/\/|ssh:\/\/|github:|bitbucket:|gitlab:|link:|portal:|workspace:)/i;
 
-/**
- * Validates project .npmrc (if present) and rejects any directives that could redirect
- * package downloads, disable TLS/script protections, or hijack npm execution.
- */
-export function validateProjectNpmrc(workspaceDir: string): { ok: true } | { ok: false; reason: string } {
-  const npmrcPath = path.join(workspaceDir, '.npmrc');
+function validateSingleNpmrcFile(npmrcPath: string, displayName: string): { ok: true } | { ok: false; reason: string } {
   let stat: fs.Stats;
   try {
     stat = fs.lstatSync(npmrcPath);
@@ -73,7 +72,7 @@ export function validateProjectNpmrc(workspaceDir: string): { ok: true } | { ok:
     return { ok: true };
   }
   if (stat.isSymbolicLink()) {
-    return { ok: false, reason: 'File .npmrc berbentuk symlink ditolak oleh kebijakan keamanan sandbox.' };
+    return { ok: false, reason: `File ${displayName} berbentuk symlink ditolak oleh kebijakan keamanan sandbox.` };
   }
   if (!stat.isFile()) {
     return { ok: true };
@@ -82,7 +81,7 @@ export function validateProjectNpmrc(workspaceDir: string): { ok: true } | { ok:
   try {
     raw = fs.readFileSync(npmrcPath, 'utf8');
   } catch {
-    return { ok: false, reason: 'Gagal membaca .npmrc untuk validasi keamanan.' };
+    return { ok: false, reason: `Gagal membaca ${displayName} untuk validasi keamanan.` };
   }
   const lines = raw.split(/\r?\n/);
   for (const line of lines) {
@@ -99,7 +98,7 @@ export function validateProjectNpmrc(workspaceDir: string): { ok: true } | { ok:
     ) {
       return {
         ok: false,
-        reason: `Direktif "${key}" di .npmrc proyek ditolak oleh kebijakan keamanan sandbox.`,
+        reason: `Direktif "${key}" di ${displayName} proyek ditolak oleh kebijakan keamanan sandbox.`,
       };
     }
   }
@@ -107,8 +106,38 @@ export function validateProjectNpmrc(workspaceDir: string): { ok: true } | { ok:
 }
 
 /**
- * Validates package-lock.json, npm-shrinkwrap.json, and package.json dependency sources so
- * every `resolved` URL points strictly to an allowlisted public HTTPS npm registry.
+ * Validates project .npmrc files (root and nested subdirectories) and rejects any directives
+ * that could redirect package downloads, disable TLS/script protections, or hijack npm execution.
+ */
+export function validateProjectNpmrc(workspaceDir: string): { ok: true } | { ok: false; reason: string } {
+  const walk = (dir: string, relPrefix: string, depth: number): { ok: true } | { ok: false; reason: string } => {
+    if (depth > 8) return { ok: true };
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return { ok: true };
+    }
+    for (const ent of entries) {
+      if (ent.name === 'node_modules' || ent.name === '.git' || ent.name === 'dist') continue;
+      const full = path.join(dir, ent.name);
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (ent.name.toLowerCase() === '.npmrc') {
+        const res = validateSingleNpmrcFile(full, rel);
+        if (!res.ok) return res;
+      } else if (ent.isDirectory() && !ent.isSymbolicLink()) {
+        const res = walk(full, rel, depth + 1);
+        if (!res.ok) return res;
+      }
+    }
+    return { ok: true };
+  };
+  return walk(workspaceDir, '', 0);
+}
+
+/**
+ * Validates package-lock.json, npm-shrinkwrap.json, and package.json dependency sources
+ * (including nested overrides/resolutions) so every resolved URL points strictly to an allowlisted HTTPS npm registry.
  */
 export function validatePackageLockRegistryUrls(
   workspaceDir: string,
@@ -190,17 +219,30 @@ export function validatePackageLockRegistryUrls(
   if (fs.existsSync(pkgPath)) {
     try {
       const parsedPkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as Record<string, unknown>;
-      for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
-        const map = parsedPkg[field];
-        if (!map || typeof map !== 'object') continue;
-        for (const [depName, spec] of Object.entries(map as Record<string, unknown>)) {
-          if (typeof spec === 'string' && DISALLOWED_DEP_SPEC_PATTERN.test(spec.trim())) {
-            return {
-              ok: false,
-              reason: `Sumber dependensi non-registry "${spec}" untuk "${depName}" di package.json ditolak.`,
-            };
+      const checkDepSpecRecursive = (node: unknown, fieldLabel: string, depth = 0): string | null => {
+        if (!node || typeof node !== 'object' || depth > 16) return null;
+        for (const [depName, spec] of Object.entries(node as Record<string, unknown>)) {
+          if (typeof spec === 'string') {
+            if (DISALLOWED_DEP_SPEC_PATTERN.test(spec.trim())) {
+              return `Sumber dependensi non-registry "${spec}" untuk "${depName}" di package.json (${fieldLabel}) ditolak.`;
+            }
+          } else if (spec && typeof spec === 'object') {
+            const nested = checkDepSpecRecursive(spec, `${fieldLabel}.${depName}`, depth + 1);
+            if (nested) return nested;
           }
         }
+        return null;
+      };
+      for (const field of [
+        'dependencies',
+        'devDependencies',
+        'optionalDependencies',
+        'peerDependencies',
+        'overrides',
+        'resolutions',
+      ]) {
+        const err = checkDepSpecRecursive(parsedPkg[field], field);
+        if (err) return { ok: false, reason: err };
       }
     } catch {
       // package.json JSON syntax handled by npm/validate_project
@@ -228,17 +270,16 @@ export interface CommandExecutionResult {
 }
 
 export interface SandboxDatabaseIsolationStatus {
-  engine: 'sqlite-isolated-file' | 'postgres-tenant-schema';
+  engine: 'postgres-tenant-schema';
   tenantSchema: string;
   isolated: boolean;
   coreTablesSeparated: boolean;
 }
 
 export function getSandboxDatabaseIsolationStatus(projectId: string): SandboxDatabaseIsolationStatus {
-  const safe = String(projectId || '').replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase() || 'default';
   return {
-    engine: 'sqlite-isolated-file',
-    tenantSchema: `tenant_${safe}`,
+    engine: 'postgres-tenant-schema',
+    tenantSchema: getTenantSchemaName(projectId),
     isolated: true,
     coreTablesSeparated: true,
   };
@@ -278,7 +319,6 @@ export interface ProjectRuntime {
   deleteRowAsync(projectId: string, table: string, id: string): Promise<void>;
 }
 
-const sandboxDbs = new Map<string, DatabaseSync>();
 const sandboxLogs = new Map<string, TerminalLogEntry[]>();
 const lastRuntimeErrors = new Map<string, string | null>();
 const lastSyncedSchemaHash = new Map<string, string>();
@@ -420,41 +460,6 @@ export function getWorkspacePaths(projectId: string): {
   const npmCacheDir = path.join(rootDir, 'npm-cache');
   const dbFile = path.join(SANDBOX_DIR, `${safeId}.db`);
   return { rootDir, workspaceDir, tmpDir, npmCacheDir, dbFile };
-}
-
-const MAX_OPEN_SANDBOX_DBS = 32;
-
-function getSandboxDb(projectId: string): DatabaseSync {
-  const existing = sandboxDbs.get(projectId);
-  if (existing) {
-    // Refresh LRU recency
-    sandboxDbs.delete(projectId);
-    sandboxDbs.set(projectId, existing);
-    return existing;
-  }
-  while (sandboxDbs.size >= MAX_OPEN_SANDBOX_DBS) {
-    const oldestKey = sandboxDbs.keys().next().value;
-    if (oldestKey === undefined) break;
-    const oldestDb = sandboxDbs.get(oldestKey);
-    sandboxDbs.delete(oldestKey);
-    try {
-      oldestDb?.close();
-    } catch {
-      // Best-effort close on LRU eviction
-    }
-  }
-  const { dbFile } = getWorkspacePaths(projectId);
-  const instance = new DatabaseSync(dbFile);
-  try {
-    instance.exec('PRAGMA journal_mode = WAL;');
-    instance.exec('PRAGMA synchronous = NORMAL;');
-    instance.exec('PRAGMA foreign_keys = ON;');
-  } catch {
-    // Fallback cleanly
-  }
-  instance.exec('PRAGMA busy_timeout = 5000;');
-  sandboxDbs.set(projectId, instance);
-  return instance;
 }
 
 function isSafeIdentifier(name: string): boolean {
@@ -651,6 +656,21 @@ const DISALLOWED_NPM_FLAGS = new Set([
   '--prefix',
   '-g',
   '--global',
+  '--noproxy',
+  '--proxy',
+  '--https-proxy',
+  '--http-proxy',
+  '--strict-ssl',
+  '--no-strict-ssl',
+  '--no-proxy',
+  '--no-https-proxy',
+  '--ca',
+  '--cafile',
+  '--onload-script',
+  '--shell',
+  '--init-module',
+  '--before',
+  '--cache',
 ]);
 
 const DISALLOWED_NPX_FLAGS = new Set([
@@ -662,11 +682,24 @@ const DISALLOWED_NPX_FLAGS = new Set([
   '--shell-auto-fallback',
   '--registry',
   '--userconfig',
+  '--noproxy',
+  '--proxy',
+  '--https-proxy',
 ]);
 
 function normalizeFlagName(arg: string): string {
   const eq = arg.indexOf('=');
   return (eq === -1 ? arg : arg.slice(0, eq)).toLowerCase();
+}
+
+function isDisallowedIgnoreScriptsArg(arg: string): boolean {
+  const lower = arg.trim().toLowerCase();
+  if (lower === '--no-ignore-scripts') return true;
+  if (lower.startsWith('--ignore-scripts=')) {
+    const val = lower.slice('--ignore-scripts='.length).trim();
+    return val !== 'true';
+  }
+  return false;
 }
 
 function hasDisallowedPackageSource(arg: string): boolean {
@@ -718,20 +751,20 @@ export function validateParsedCommand(tokens: string[]): { allowed: boolean; bin
         reason: `Subperintah npm "${sub}" tidak diizinkan. Gunakan install, ci, run, test, ls, atau --version.`,
       };
     }
+    const isInstallSub = sub === 'install' || sub === 'i' || sub === 'ci';
     for (const arg of args.slice(1)) {
-      const lower = arg.toLowerCase();
       const flagName = normalizeFlagName(arg);
       if (
         DISALLOWED_NPM_FLAGS.has(flagName) ||
-        lower === '--ignore-scripts=false' ||
-        lower === '--no-ignore-scripts'
+        isDisallowedIgnoreScriptsArg(arg) ||
+        (isInstallSub && arg === '--')
       ) {
         return {
           allowed: false,
           reason: `Flag npm "${flagName}" ditolak oleh kebijakan keamanan sandbox.`,
         };
       }
-      if ((sub === 'install' || sub === 'i' || sub === 'ci') && hasDisallowedPackageSource(arg)) {
+      if (isInstallSub && hasDisallowedPackageSource(arg)) {
         return {
           allowed: false,
           reason: `Sumber paket tidak tepercaya "${arg}" ditolak di sandbox. Gunakan nama paket registry standar.`,
@@ -779,14 +812,15 @@ export function validateParsedCommand(tokens: string[]): { allowed: boolean; bin
       };
     }
     for (const arg of args.slice(1)) {
-      const lower = arg.toLowerCase();
       const flagName = normalizeFlagName(arg);
       if (
         DISALLOWED_NPM_FLAGS.has(flagName) ||
         flagName === '--config' ||
         flagName === '-c' ||
-        lower === '--ignore-scripts=false' ||
-        lower === '--no-ignore-scripts' ||
+        flagName === '--backend' ||
+        flagName === '--cache-dir' ||
+        arg === '--' ||
+        isDisallowedIgnoreScriptsArg(arg) ||
         hasDisallowedPackageSource(arg)
       ) {
         return {
@@ -1093,10 +1127,13 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     return copiedBytes;
   }
 
-  private applySchemaContent(projectId: string, schemaContent?: string): { ok: boolean; error?: string } {
+  private async applySchemaContentAsync(
+    projectId: string,
+    schemaContent?: string
+  ): Promise<{ ok: boolean; error?: string }> {
     if (!schemaContent || !schemaContent.trim()) {
       lastSyncedSchemaHash.delete(projectId);
-      if (lastRuntimeErrors.get(projectId)?.startsWith('SQLite ')) {
+      if (lastRuntimeErrors.get(projectId)?.startsWith('PostgreSQL ')) {
         lastRuntimeErrors.set(projectId, null);
       }
       return { ok: true };
@@ -1105,30 +1142,39 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     const safety = validateSqlSchemaSafe(schemaContent);
     if (!safety.safe) {
       const errMsg = safety.reason || 'Skema SQL ditolak oleh kebijakan keamanan.';
-      lastRuntimeErrors.set(projectId, `SQLite security error: ${errMsg}`);
+      lastRuntimeErrors.set(projectId, `PostgreSQL security error: ${errMsg}`);
       this.appendLog(projectId, 'dev', 'error', errMsg);
       return { ok: false, error: errMsg };
     }
 
-    const schemaHash = crypto.createHash('sha256').update(schemaContent).digest('hex');
+    const normalizedSql = normalizeLegacyProjectSchemaSql(schemaContent);
+    const tenantSafety = validateTenantQuerySql(normalizedSql, projectId);
+    if (!tenantSafety.safe) {
+      const errMsg = tenantSafety.reason || 'Skema SQL ditolak oleh kebijakan isolasi skema PostgreSQL.';
+      lastRuntimeErrors.set(projectId, `PostgreSQL security error: ${errMsg}`);
+      this.appendLog(projectId, 'dev', 'error', errMsg);
+      return { ok: false, error: errMsg };
+    }
+
+    const schemaHash = crypto.createHash('sha256').update(normalizedSql).digest('hex');
     const prevErr = lastRuntimeErrors.get(projectId);
-    if (lastSyncedSchemaHash.get(projectId) === schemaHash && (!prevErr || !prevErr.startsWith('SQLite '))) {
+    if (lastSyncedSchemaHash.get(projectId) === schemaHash && (!prevErr || !prevErr.startsWith('PostgreSQL '))) {
       return { ok: true };
     }
 
     try {
-      const sdb = getSandboxDb(projectId);
-      sdb.exec(schemaContent);
+      await asyncDb.ensureTenantSchema(projectId);
+      await asyncDb.execTenantSql(projectId, normalizedSql);
       lastSyncedSchemaHash.set(projectId, schemaHash);
-      if (lastRuntimeErrors.get(projectId)?.startsWith('SQLite ')) {
+      if (lastRuntimeErrors.get(projectId)?.startsWith('PostgreSQL ')) {
         lastRuntimeErrors.set(projectId, null);
       }
-      this.appendLog(projectId, 'dev', 'success', 'SQLite schema.sql berhasil disinkronkan.');
+      this.appendLog(projectId, 'dev', 'success', 'Skema PostgreSQL (schema.sql) berhasil disinkronkan.');
       return { ok: true };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       lastSyncedSchemaHash.delete(projectId);
-      lastRuntimeErrors.set(projectId, `SQLite schema error: ${message}`);
+      lastRuntimeErrors.set(projectId, `PostgreSQL schema error: ${message}`);
       this.appendLog(projectId, 'dev', 'error', `Gagal sinkronisasi schema.sql: ${message}`);
       return { ok: false, error: message };
     }
@@ -1140,7 +1186,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
       projectId,
       'schema.sql'
     );
-    return this.applySchemaContent(projectId, schemaRow?.content);
+    return await this.applySchemaContentAsync(projectId, schemaRow?.content);
   }
 
   async ensureReadyAsync(projectId: string): Promise<{ status: 'running' | 'error'; error?: string }> {
@@ -1223,20 +1269,12 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
 
   cleanupProjectSandbox(projectId: string): void {
     this.stopRunningProcess(projectId);
-    const sdb = sandboxDbs.get(projectId);
-    if (sdb) {
-      try {
-        sdb.close();
-      } catch {
-        // Ignore
-      }
-      sandboxDbs.delete(projectId);
-    }
     sandboxLogs.delete(projectId);
     lastRuntimeErrors.delete(projectId);
     lastSyncedSchemaHash.delete(projectId);
     announcedReadyProjects.delete(projectId);
     invalidateDependencyInstallState(projectId);
+    void asyncDb.dropTenantSchema(projectId).catch(() => {});
 
     try {
       const { rootDir, dbFile } = getWorkspacePaths(projectId);
@@ -1406,7 +1444,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     // Prevent untrusted lifecycle scripts (preinstall/postinstall) from running unless explicitly allowed
     if (isPkgInstall && process.env.CARMEN_SANDBOX_ALLOW_NPM_SCRIPTS !== '1') {
       if (!finalArgs.includes('--ignore-scripts')) {
-        finalArgs.push('--ignore-scripts');
+        finalArgs.splice(1, 0, '--ignore-scripts');
       }
     }
 
@@ -1450,13 +1488,15 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     if (isPkgInstall) {
       effectiveEnv.npm_config_registry = forcedRegistry;
       effectiveEnv.npm_config_userconfig = '/dev/null';
+      effectiveEnv.npm_config_strict_ssl = 'true';
+      effectiveEnv.npm_config_noproxy = '';
       effectiveEnv.npm_config_ignore_scripts = process.env.CARMEN_SANDBOX_ALLOW_NPM_SCRIPTS === '1' ? 'false' : 'true';
       if (isNpmInstall) {
-        if (!finalArgs.some((a) => a.startsWith('--registry'))) {
-          finalArgs.push(`--registry=${forcedRegistry}`);
-        }
         if (!finalArgs.some((a) => a.startsWith('--userconfig'))) {
-          finalArgs.push('--userconfig=/dev/null');
+          finalArgs.splice(1, 0, '--userconfig=/dev/null');
+        }
+        if (!finalArgs.some((a) => a.startsWith('--registry'))) {
+          finalArgs.splice(1, 0, `--registry=${forcedRegistry}`);
         }
       }
       if (allowNetwork) {
@@ -1482,6 +1522,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
         } catch {
           // ignore malformed proxy URL
         }
+        // Pass egress proxy credentials strictly via env (--env-file in containers), NEVER in argv (`ps` / `docker inspect`).
         effectiveEnv.HTTP_PROXY = egressProxy.url;
         effectiveEnv.HTTPS_PROXY = egressProxy.url;
         effectiveEnv.http_proxy = egressProxy.url;
@@ -1490,9 +1531,6 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
         effectiveEnv.no_proxy = '';
         effectiveEnv.npm_config_proxy = egressProxy.url;
         effectiveEnv.npm_config_https_proxy = egressProxy.url;
-        if (isNpmInstall) {
-          finalArgs.push(`--proxy=${egressProxy.url}`, `--https-proxy=${egressProxy.url}`);
-        }
       }
     }
 
@@ -1810,57 +1848,40 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     return changed;
   }
 
-  private readDatabaseInspection(projectId: string): DatabaseTableInfo[] {
-    const sdb = getSandboxDb(projectId);
-    const tables = sdb
-      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-      .all() as Array<{ name: string }>;
-
-    return tables.map((t) => {
-      if (!isSafeIdentifier(t.name)) {
-        return { name: t.name, columns: [], rows: [], rowCount: 0 };
-      }
-      const pragma = sdb.prepare(`PRAGMA table_info("${t.name}")`).all() as Array<{ name: string }>;
-      const columns = pragma.map((c) => c.name);
-      let rows: Record<string, unknown>[];
-      try {
-        rows = sdb.prepare(`SELECT * FROM "${t.name}" ORDER BY rowid DESC LIMIT 100`).all() as Record<
-          string,
-          unknown
-        >[];
-      } catch {
-        // Fallback for WITHOUT ROWID tables
-        rows = sdb.prepare(`SELECT * FROM "${t.name}" LIMIT 100`).all() as Record<string, unknown>[];
-      }
-      const countRow = sdb.prepare(`SELECT COUNT(*) as c FROM "${t.name}"`).get() as { c: number };
-      return {
-        name: t.name,
-        columns,
-        rows,
-        rowCount: countRow.c,
-      };
-    });
+  private async getTenantTableColumnsAsync(
+    tenantSchema: string,
+    table: string
+  ): Promise<Array<{ column_name: string; data_type: string }>> {
+    return await asyncDb.all<{ column_name: string; data_type: string }>(
+      `SELECT column_name, data_type
+       FROM information_schema.columns
+       WHERE table_schema = ? AND table_name = ?
+       ORDER BY ordinal_position ASC`,
+      tenantSchema,
+      table
+    );
   }
 
-  async inspectDatabaseAsync(projectId: string): Promise<DatabaseTableInfo[]> {
-    const sync = await this.syncSchemaAsync(projectId);
-    if (!sync.ok) {
-      throw new Error(sync.error || 'Skema SQLite gagal disinkronkan.');
-    }
-    return this.readDatabaseInspection(projectId);
-  }
-
-  private executeTableQuery(projectId: string, table: string): Record<string, unknown>[] {
-    const sdb = getSandboxDb(projectId);
-    const pragma = sdb.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
-    const hasId = pragma.some((col) => col.name === 'id');
-    const orderExpr = hasId ? 'id DESC' : 'rowid DESC';
-    return sdb.prepare(`SELECT * FROM "${table}" ORDER BY ${orderExpr} LIMIT 200`).all() as Record<string, unknown>[];
-  }
-
-  private toSafeSqliteValue(v: unknown): string | number | null {
+  private toSafePostgresValue(v: unknown, dataType?: string): string | number | boolean | null {
+    const dt = (dataType || '').toLowerCase();
     if (v === undefined || v === null) return null;
-    if (typeof v === 'boolean') return v ? 1 : 0;
+    if (dt === 'boolean') {
+      if (typeof v === 'boolean') return v;
+      if (typeof v === 'number') return v !== 0;
+      if (typeof v === 'string') return v.toLowerCase() === 'true' || v === '1';
+      return Boolean(v);
+    }
+    if (dt.includes('int') || dt === 'numeric' || dt === 'real' || dt === 'double precision') {
+      if (typeof v === 'boolean') return v ? 1 : 0;
+      if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+      if (typeof v === 'bigint') return Number(v);
+      if (typeof v === 'string' && v.trim() !== '') {
+        const num = Number(v);
+        return Number.isFinite(num) ? num : null;
+      }
+      return null;
+    }
+    if (typeof v === 'boolean') return v ? 'true' : 'false';
     if (typeof v === 'number') return Number.isFinite(v) ? v : null;
     if (typeof v === 'string') return v;
     if (typeof v === 'bigint') return Number(v);
@@ -1871,57 +1892,121 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     }
   }
 
-  private executeTableInsert(projectId: string, table: string, body: Record<string, unknown>): { id: number | bigint } {
-    const sdb = getSandboxDb(projectId);
-    const pragma = sdb.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
-    const validCols = new Set(pragma.map((c) => c.name));
-    const entries = Object.entries(body).filter(([k]) => validCols.has(k) && k !== 'id');
-    if (entries.length === 0) throw new Error('Tidak ada kolom valid untuk dimasukkan.');
-    const cols = entries.map(([k]) => `"${k}"`).join(', ');
-    const placeholders = entries.map(() => '?').join(', ');
-    const values = entries.map(([, v]) => this.toSafeSqliteValue(v));
-    const info = sdb.prepare(`INSERT INTO "${table}" (${cols}) VALUES (${placeholders})`).run(...values);
-    return { id: info.lastInsertRowid };
+  private async readDatabaseInspectionAsync(projectId: string): Promise<DatabaseTableInfo[]> {
+    const tenantSchema = await asyncDb.ensureTenantSchema(projectId);
+    const tables = await asyncDb.all<{ table_name: string }>(
+      `SELECT table_name
+       FROM information_schema.tables
+       WHERE table_schema = ? AND table_type = 'BASE TABLE'
+       ORDER BY table_name ASC`,
+      tenantSchema
+    );
+
+    const results: DatabaseTableInfo[] = [];
+    for (const t of tables) {
+      const tableName = t.table_name;
+      if (!isSafeIdentifier(tableName)) {
+        results.push({ name: tableName, columns: [], rows: [], rowCount: 0 });
+        continue;
+      }
+      const colMeta = await this.getTenantTableColumnsAsync(tenantSchema, tableName);
+      const columns = colMeta.map((c) => c.column_name);
+      const hasId = columns.includes('id');
+      const orderClause = hasId ? ' ORDER BY "id" DESC' : '';
+      const rowRes = await asyncDb.queryTenant<Record<string, unknown>>(
+        projectId,
+        `SELECT * FROM "${tableName}"${orderClause} LIMIT 100`
+      );
+      const countRes = await asyncDb.queryTenant<{ c: number | string }>(
+        projectId,
+        `SELECT COUNT(*)::int AS c FROM "${tableName}"`
+      );
+      results.push({
+        name: tableName,
+        columns,
+        rows: rowRes.rows,
+        rowCount: Number(countRes.rows[0]?.c || 0),
+      });
+    }
+    return results;
+  }
+
+  async inspectDatabaseAsync(projectId: string): Promise<DatabaseTableInfo[]> {
+    const sync = await this.syncSchemaAsync(projectId);
+    if (!sync.ok) {
+      throw new Error(sync.error || 'Skema PostgreSQL gagal disinkronkan.');
+    }
+    return await this.readDatabaseInspectionAsync(projectId);
   }
 
   async queryTableAsync(projectId: string, table: string): Promise<Record<string, unknown>[]> {
     if (!isSafeIdentifier(table)) throw new Error('Nama tabel tidak valid.');
     const sync = await this.syncSchemaAsync(projectId);
     if (!sync.ok) throw new Error(sync.error || 'Skema database tidak valid.');
-    return this.executeTableQuery(projectId, table);
+    const tenantSchema = await asyncDb.ensureTenantSchema(projectId);
+    const colMeta = await this.getTenantTableColumnsAsync(tenantSchema, table);
+    if (colMeta.length === 0) throw new Error(`Tabel "${table}" tidak ditemukan.`);
+    const hasId = colMeta.some((col) => col.column_name === 'id');
+    const orderClause = hasId ? ' ORDER BY "id" DESC' : '';
+    const res = await asyncDb.queryTenant<Record<string, unknown>>(
+      projectId,
+      `SELECT * FROM "${table}"${orderClause} LIMIT 200`
+    );
+    return res.rows;
   }
 
   async insertRowAsync(projectId: string, table: string, body: Record<string, unknown>): Promise<{ id: number | bigint }> {
     if (!isSafeIdentifier(table)) throw new Error('Nama tabel tidak valid.');
     const sync = await this.syncSchemaAsync(projectId);
     if (!sync.ok) throw new Error(sync.error || 'Skema database tidak valid.');
-    return this.executeTableInsert(projectId, table, body);
-  }
-
-  private executeTableUpdate(projectId: string, table: string, id: string, body: Record<string, unknown>): void {
-    const sdb = getSandboxDb(projectId);
-    const pragma = sdb.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
-    const validCols = new Set(pragma.map((c) => c.name));
-    const entries = Object.entries(body).filter(([k]) => validCols.has(k) && k !== 'id');
-    if (entries.length === 0) return;
-    const setSql = entries.map(([k]) => `"${k}" = ?`).join(', ');
-    const values = entries.map(([, v]) => this.toSafeSqliteValue(v));
-    sdb.prepare(`UPDATE "${table}" SET ${setSql} WHERE id = ?`).run(...values, id);
+    const tenantSchema = await asyncDb.ensureTenantSchema(projectId);
+    const colMeta = await this.getTenantTableColumnsAsync(tenantSchema, table);
+    if (colMeta.length === 0) throw new Error(`Tabel "${table}" tidak ditemukan.`);
+    const colTypeByName = new Map(colMeta.map((c) => [c.column_name, c.data_type]));
+    const entries = Object.entries(body).filter(([k]) => colTypeByName.has(k) && k !== 'id');
+    if (entries.length === 0) throw new Error('Tidak ada kolom valid untuk dimasukkan.');
+    const cols = entries.map(([k]) => `"${k}"`).join(', ');
+    const placeholders = entries.map(() => '?').join(', ');
+    const values = entries.map(([k, v]) => this.toSafePostgresValue(v, colTypeByName.get(k)));
+    const hasId = colTypeByName.has('id');
+    const res = await asyncDb.queryTenant<{ id?: number | string }>(
+      projectId,
+      `INSERT INTO "${table}" (${cols}) VALUES (${placeholders})${hasId ? ' RETURNING id' : ''}`,
+      values
+    );
+    const insertedId = res.rows[0]?.id;
+    return { id: insertedId !== undefined && insertedId !== null ? Number(insertedId) : 0 };
   }
 
   async updateRowAsync(projectId: string, table: string, id: string, body: Record<string, unknown>): Promise<void> {
     if (!isSafeIdentifier(table)) throw new Error('Nama tabel tidak valid.');
     const sync = await this.syncSchemaAsync(projectId);
     if (!sync.ok) throw new Error(sync.error || 'Skema database tidak valid.');
-    this.executeTableUpdate(projectId, table, id, body);
+    const tenantSchema = await asyncDb.ensureTenantSchema(projectId);
+    const colMeta = await this.getTenantTableColumnsAsync(tenantSchema, table);
+    if (colMeta.length === 0) throw new Error(`Tabel "${table}" tidak ditemukan.`);
+    const colTypeByName = new Map(colMeta.map((c) => [c.column_name, c.data_type]));
+    const entries = Object.entries(body).filter(([k]) => colTypeByName.has(k) && k !== 'id');
+    if (entries.length === 0) return;
+    const setSql = entries.map(([k]) => `"${k}" = ?`).join(', ');
+    const values = entries.map(([k, v]) => this.toSafePostgresValue(v, colTypeByName.get(k)));
+    await asyncDb.queryTenant(projectId, `UPDATE "${table}" SET ${setSql} WHERE "id" = ?`, [
+      ...values,
+      this.toSafePostgresValue(id, colTypeByName.get('id')),
+    ]);
   }
 
   async deleteRowAsync(projectId: string, table: string, id: string): Promise<void> {
     if (!isSafeIdentifier(table)) throw new Error('Nama tabel tidak valid.');
     const sync = await this.syncSchemaAsync(projectId);
     if (!sync.ok) throw new Error(sync.error || 'Skema database tidak valid.');
-    const sdb = getSandboxDb(projectId);
-    sdb.prepare(`DELETE FROM "${table}" WHERE id = ?`).run(id);
+    const tenantSchema = await asyncDb.ensureTenantSchema(projectId);
+    const colMeta = await this.getTenantTableColumnsAsync(tenantSchema, table);
+    if (colMeta.length === 0) throw new Error(`Tabel "${table}" tidak ditemukan.`);
+    const idType = colMeta.find((c) => c.column_name === 'id')?.data_type;
+    await asyncDb.queryTenant(projectId, `DELETE FROM "${table}" WHERE "id" = ?`, [
+      this.toSafePostgresValue(id, idType),
+    ]);
   }
 }
 
@@ -1978,6 +2063,7 @@ const HOST_PROVIDED_PREVIEW_PACKAGES = new Set([
   'lucide-react',
   'motion',
   'express',
+  'pg',
   '@monaco-editor/react',
   'monaco-editor',
 ]);
@@ -2278,13 +2364,7 @@ function triggerInstallFromWorkspaceDir(
 }
 
 export function closeAllSandboxDbs(): void {
-  for (const [projectId, sdb] of Array.from(sandboxDbs.entries())) {
-    try {
-      sdb.close();
-    } catch {
-      // Best effort on shutdown
-    }
-    sandboxDbs.delete(projectId);
-  }
+  // Per-project databases run on PostgreSQL tenant_<id> schemas managed by the shared platform pool.
+  lastSyncedSchemaHash.clear();
 }
 

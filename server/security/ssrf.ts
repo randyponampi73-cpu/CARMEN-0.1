@@ -247,7 +247,7 @@ export function isCloudMetadataOrLinkLocalIp(rawIp: string): boolean {
     const octets = ip.split('.').map(Number);
     if (octets.length !== 4 || octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
     const [a, b] = octets;
-    return a === 0 || (a === 169 && b === 254) || a >= 224;
+    return a === 0 || (a === 169 && b === 254) || a >= 224 || ip === '100.100.100.200';
   }
   if (ipType === 6) {
     if (ip === '::') return true;
@@ -265,6 +265,10 @@ export function isCloudMetadataOrLinkLocalIp(rawIp: string): boolean {
       const embeddedIpv4 = `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`;
       return isCloudMetadataOrLinkLocalIp(embeddedIpv4);
     }
+    // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215)
+    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true;
+    // IPv6 ULA fc00::/7 (includes AWS IMDS IPv6 fd00:ec2::254)
+    if ((g0 & 0xfe00) === 0xfc00) return true;
     // Link-local fe80::/10 or multicast ff00::/8
     if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xff00) === 0xff00) {
       return true;
@@ -700,7 +704,16 @@ export function validateProviderChatPath(rawPath: string): {
   if (/[\r\n\0\s]/.test(trimmed) || trimmed.length > 256) {
     return { valid: false, error: 'Chat path mengandung karakter terlarang atau terlalu panjang.' };
   }
-  if (!trimmed.startsWith('/') || trimmed.includes('://') || trimmed.includes('..') || trimmed.includes('\\')) {
+  if (
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('://') ||
+    trimmed.includes('..') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('#') ||
+    trimmed.includes('@') ||
+    /%2e|%2f|%5c/i.test(trimmed)
+  ) {
     return { valid: false, error: 'Chat path harus berupa path relatif yang diawali "/" tanpa traversal.' };
   }
   return { valid: true, normalized: trimmed };
@@ -769,10 +782,12 @@ async function defaultPinnedTransport(ctx: PinnedRequestContext): Promise<Respon
       return;
     }
 
-    const reqHeaders: Record<string, string> = { ...ctx.headers };
-    if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'host')) {
-      reqHeaders.host = parsed.host;
+    const reqHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(ctx.headers)) {
+      if (k.toLowerCase() === 'host') continue;
+      reqHeaders[k] = v;
     }
+    reqHeaders.host = parsed.host;
     if (ctx.body && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-length')) {
       reqHeaders['content-length'] = String(ctx.body.byteLength);
     }

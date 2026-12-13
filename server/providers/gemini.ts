@@ -388,23 +388,47 @@ export class GeminiAdapter implements ProviderAdapter {
         if (rawParts && rawParts.length > 0) {
           for (const part of rawParts) {
             const fc = part.functionCall!;
+            const toolName = typeof fc.name === 'string' ? fc.name.trim() : '';
+            if (!toolName) {
+              yield {
+                type: 'error',
+                code: 'TOOL_ARGS_TRUNCATED',
+                message: 'Gemini mengembalikan pemanggilan tool tanpa nama fungsi yang valid.',
+              };
+              return;
+            }
             emittedOutput = true;
             yield {
               type: 'tool_call',
               id: fc.id || `gem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              name: fc.name || '',
-              arguments: (fc.args as Record<string, unknown>) || {},
+              name: toolName,
+              arguments:
+                fc.args && typeof fc.args === 'object' && !Array.isArray(fc.args)
+                  ? (fc.args as Record<string, unknown>)
+                  : {},
               ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {}),
             };
           }
         } else if (chunk.functionCalls && chunk.functionCalls.length > 0) {
           for (const fc of chunk.functionCalls) {
+            const toolName = typeof fc.name === 'string' ? fc.name.trim() : '';
+            if (!toolName) {
+              yield {
+                type: 'error',
+                code: 'TOOL_ARGS_TRUNCATED',
+                message: 'Gemini mengembalikan pemanggilan tool tanpa nama fungsi yang valid.',
+              };
+              return;
+            }
             emittedOutput = true;
             yield {
               type: 'tool_call',
               id: fc.id || `gem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              name: fc.name || '',
-              arguments: (fc.args as Record<string, unknown>) || {},
+              name: toolName,
+              arguments:
+                fc.args && typeof fc.args === 'object' && !Array.isArray(fc.args)
+                  ? (fc.args as Record<string, unknown>)
+                  : {},
             };
           }
         }

@@ -6,7 +6,7 @@ version: 1.0.0
 tags: [vercel, netlify, cloudflare-pages, deployment, release]
 frameworks: [vite, nextjs, cloudflare]
 tools: [list_files, read_file, search_files, write_file, edit_file, build_project, validate_project]
-permissions: [READ, WRITE, DEPLOY]
+permissions: [READ, WRITE, DEPLOY, EXECUTE]
 triggers: ["vercel", "netlify", "cloudflare pages", "spa rewrite", "preview deploy", "static deploy"]
 dependencies: []
 conflicts: []

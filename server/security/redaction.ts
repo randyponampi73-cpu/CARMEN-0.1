@@ -19,6 +19,11 @@ const RUNTIME_SECRET_ENV_KEYS = [
   'OPENROUTER_API_KEY',
   'GROQ_API_KEY',
   'COARENA_API_KEY',
+  'GITHUB_TOKEN',
+  'VERCEL_TOKEN',
+  'NETLIFY_AUTH_TOKEN',
+  'CLOUDFLARE_API_TOKEN',
+  'AWS_SECRET_ACCESS_KEY',
 ] as const;
 
 function collectRuntimeEnvSecrets(): string[] {
@@ -64,16 +69,24 @@ export function scrubSecrets(text: string, activeSecrets: string[] = []): string
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_KEY]')
     .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, '[REDACTED_KEY]')
     .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED_KEY]')
-    .replace(/(Bearer\s+)[A-Za-z0-9._-]{12,}/gi, '$1[REDACTED_KEY]')
+    .replace(/(Bearer\s+)[^\s,;'"<>]{12,}/gi, '$1[REDACTED_KEY]')
     .replace(/(Authorization\s*[:=]\s*Basic\s+)[A-Za-z0-9+/=]{8,}/gi, '$1[REDACTED_KEY]')
     .replace(/((?:X-API-Key|X-Goog-API-Key)\s*[:=]\s*)[^\s,;'"<>]{6,}/gi, '$1[REDACTED_KEY]')
     .replace(/(postgres(?:ql)?:\/\/[^:@/\s]+:)([^@/\s]+)(@)/gi, '$1[REDACTED_KEY]$3')
     .replace(/(rediss?:\/\/[^:@/\s]*:)([^@/\s]+)(@)/gi, '$1[REDACTED_KEY]$3')
+    .replace(
+      /((?:https?|mysql|mariadb|mongodb(?:\+srv)?|amqps?|ftps?|sftp|ssh):\/\/[^:@/\s]+:)([^@/\s]+)(@)/gi,
+      '$1[REDACTED_KEY]$3'
+    )
+    .replace(
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+      '[REDACTED_PRIVATE_KEY]'
+    )
     .replace(/(carmen_session=)[^\s;,'"]+/gi, '$1[REDACTED_SESSION]')
     .replace(/(X-Carmen-Preview-Token\s*[:=]\s*)[A-Za-z0-9._-]+/gi, '$1[REDACTED_PREVIEW_TOKEN]')
     .replace(/(\/preview\/[^/\s?#]+\/t\/)[A-Za-z0-9._-]+/gi, '$1[REDACTED_PREVIEW_TOKEN]')
     .replace(/([?&]pt=)[A-Za-z0-9._-]+/gi, '$1[REDACTED_PREVIEW_TOKEN]')
     .replace(/(carmen_preview_[A-Za-z0-9_-]+=)[^\s;,'"]+/gi, '$1[REDACTED_PREVIEW_TOKEN]')
-    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_PREVIEW_TOKEN]');
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]*)?/g, '[REDACTED_PREVIEW_TOKEN]');
   return clean;
 }

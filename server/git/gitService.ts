@@ -157,8 +157,36 @@ function getAuthSecretsToScrub(token?: string | null): string[] {
   ];
 }
 
-const DANGEROUS_GIT_CONFIG_RE =
-  /^\s*(?:(?:fsmonitor|sshcommand|pager|editor|askpass|hooksPath|external|textconv|command|clean|smudge|driver|proxy|gitproxy|insteadof|pushinsteadof|helper|uploadpack|receivepack|include(?:\.path)?|gpgsign|program|worktree|attributesfile|excludesfile|cookiefile|sharedrepository|alternates)\s*=|bare\s*=\s*(?:true|yes|1)\b)/im;
+const ALLOWED_GIT_CONFIG_KEYS: Record<string, Set<string>> = {
+  core: new Set([
+    'repositoryformatversion',
+    'filemode',
+    'bare',
+    'logallrefupdates',
+    'ignorecase',
+    'precomposeunicode',
+    'autocrlf',
+    'safecrlf',
+    'eol',
+    'quotepath',
+    'symlinks',
+    'hidedotfiles',
+  ]),
+  init: new Set(['defaultbranch']),
+  user: new Set(['name', 'email']),
+  branch: new Set(['remote', 'merge', 'rebase', 'description', 'vscode-merge-base']),
+  remote: new Set(['url', 'fetch', 'pushurl', 'tagopt', 'promisor', 'partialclonefilter']),
+  extensions: new Set(['objectformat', 'partialclone']),
+};
+
+const FORBIDDEN_GIT_INTERNAL_RELPATHS = new Set([
+  'config.worktree',
+  'objects/info/alternates',
+  'info/attributes',
+  'info/grafts',
+]);
+
+const DANGEROUS_GITATTRIBUTES_RE = /(?:^|\s)(?:filter|diff|merge|textconv|clean|smudge)\s*=/i;
 
 function lstatIfPresent(targetPath: string): fs.Stats | null {
   try {
@@ -173,13 +201,187 @@ function lstatIfPresent(targetPath: string): fs.Stats | null {
   }
 }
 
+function assertNoSymlinksOrForbiddenFilesInGitDir(gitDirPath: string): void {
+  const walk = (dir: string, relPrefix: string, depth: number) => {
+    if (depth > 10) {
+      throw new Error('Struktur direktori .git terlalu dalam dan diblokir demi keamanan host.');
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      throw new Error(
+        `Gagal membaca isi direktori .git (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err }
+      );
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      const st = lstatIfPresent(full);
+      if (!st) continue;
+      if (ent.isSymbolicLink() || st.isSymbolicLink()) {
+        throw new Error(`Symlink terdeteksi di dalam direktori .git ("${rel}") dan diblokir demi keamanan host.`);
+      }
+      if (FORBIDDEN_GIT_INTERNAL_RELPATHS.has(rel.toLowerCase())) {
+        throw new Error(`File internal Git berbahaya (".git/${rel}") terdeteksi dan diblokir demi keamanan host.`);
+      }
+      if (st.isDirectory()) {
+        walk(full, rel, depth + 1);
+      }
+    }
+  };
+  walk(gitDirPath, '', 0);
+}
+
+function stripGitConfigComment(line: string): string {
+  let inQuotes = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (!inQuotes && (ch === '#' || ch === ';')) {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function validateGitConfigAllowlist(cfgText: string): void {
+  const rawLines = cfgText.replace(/\r\n/g, '\n').split('\n');
+  const logicalLines: string[] = [];
+  let acc = '';
+  for (const rawLine of rawLines) {
+    if (rawLine.endsWith('\\') && !rawLine.endsWith('\\\\')) {
+      acc += rawLine.slice(0, -1);
+    } else {
+      logicalLines.push(acc + rawLine);
+      acc = '';
+    }
+  }
+  if (acc) logicalLines.push(acc);
+
+  let currentSection = '';
+
+  const validateKeyValue = (section: string, rawKey: string, rawVal: string) => {
+    const key = rawKey.trim().toLowerCase();
+    const val = rawVal.trim().replace(/^"(.*)"$/, '$1').trim();
+    if (!section || !ALLOWED_GIT_CONFIG_KEYS[section]) {
+      throw new Error(`Konfigurasi .git/config mengandung section tidak diizinkan ("[${section || 'unknown'}]") dan diblokir.`);
+    }
+    if (!ALLOWED_GIT_CONFIG_KEYS[section].has(key)) {
+      throw new Error(`Konfigurasi .git/config mengandung direktif eksekusi/proxy berbahaya ("${section}.${key}") dan diblokir.`);
+    }
+    if (section === 'core' && (key === 'bare' || key === 'symlinks')) {
+      if (!/^(?:false|no|0)$/i.test(val)) {
+        throw new Error(`Konfigurasi .git/config mengandung nilai berbahaya pada "core.${key}" dan diblokir.`);
+      }
+    }
+    if (section === 'remote' && (key === 'url' || key === 'pushurl')) {
+      if (!/^https:\/\/[a-zA-Z0-9.-]+(?:\/|$)/.test(val)) {
+        throw new Error(`URL remote non-HTTPS pada .git/config ("remote.${key}") diblokir demi keamanan host.`);
+      }
+    }
+    if (section === 'extensions') {
+      if (key === 'objectformat' && !/^(?:sha1|sha256)$/i.test(val)) {
+        throw new Error('Konfigurasi extensions.objectformat tidak valid dan diblokir.');
+      }
+      if (key === 'partialclone' && !/^[a-zA-Z0-9._-]+$/.test(val)) {
+        throw new Error('Konfigurasi extensions.partialclone tidak valid dan diblokir.');
+      }
+    }
+  };
+
+  for (const line of logicalLines) {
+    let rest = stripGitConfigComment(line).trim();
+    while (rest.length > 0) {
+      if (rest.startsWith('[')) {
+        const closeIdx = rest.indexOf(']');
+        if (closeIdx === -1) {
+          throw new Error('Header section .git/config tidak valid dan diblokir.');
+        }
+        const headerBody = rest.slice(1, closeIdx).trim();
+        const sectionMatch = headerBody.match(/^([a-zA-Z0-9-]+)(?:\s+"(?:[^"\\]|\\.)*"|\.[a-zA-Z0-9._-]+)?$/);
+        if (!sectionMatch) {
+          throw new Error(`Header section .git/config berbahaya ("[${headerBody}]") dan diblokir.`);
+        }
+        currentSection = sectionMatch[1].toLowerCase();
+        if (!ALLOWED_GIT_CONFIG_KEYS[currentSection]) {
+          throw new Error(`Konfigurasi .git/config mengandung section berbahaya ("[${currentSection}]") dan diblokir.`);
+        }
+        rest = rest.slice(closeIdx + 1).trim();
+        continue;
+      }
+      const eqIdx = rest.indexOf('=');
+      if (eqIdx === -1) {
+        // Boolean shorthand key without '=' (e.g. `[core] bare`)
+        validateKeyValue(currentSection, rest, 'true');
+        break;
+      }
+      const key = rest.slice(0, eqIdx);
+      const val = rest.slice(eqIdx + 1);
+      validateKeyValue(currentSection, key, val);
+      break;
+    }
+  }
+}
+
+function assertSafeWorkspaceGitAttributes(workspaceDir: string): void {
+  const walk = (dir: string, depth: number) => {
+    if (depth > 8) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name === '.git' || ent.name === 'node_modules' || ent.name === 'dist') continue;
+      const full = path.join(dir, ent.name);
+      if (ent.name === '.gitattributes') {
+        const st = lstatIfPresent(full);
+        if (!st) continue;
+        if (ent.isSymbolicLink() || st.isSymbolicLink() || !st.isFile()) {
+          throw new Error('File .gitattributes berbentuk symlink atau tidak valid dan diblokir demi keamanan host.');
+        }
+        const text = fs.readFileSync(full, 'utf8');
+        for (const rawLine of text.split(/\r?\n/)) {
+          const trimmed = rawLine.trim();
+          if (!trimmed || trimmed.startsWith('#')) continue;
+          if (DANGEROUS_GITATTRIBUTES_RE.test(trimmed)) {
+            throw new Error('File .gitattributes mengandung direktif filter/diff/merge berbahaya dan diblokir demi keamanan host.');
+          }
+        }
+      } else if (ent.isDirectory() && !ent.isSymbolicLink()) {
+        walk(full, depth + 1);
+      }
+    }
+  };
+  walk(workspaceDir, 0);
+}
+
 function assertSafeWorkspaceGitConfig(workspaceDir: string): void {
+  assertSafeWorkspaceGitAttributes(workspaceDir);
+
   const gitDirPath = path.join(workspaceDir, '.git');
   const gitStat = lstatIfPresent(gitDirPath);
   if (!gitStat) return;
   if (gitStat.isSymbolicLink() || !gitStat.isDirectory()) {
     throw new Error('Direktori .git harus berupa direktori nyata (bukan symlink atau file gitdir pointer) demi keamanan host.');
   }
+  assertNoSymlinksOrForbiddenFilesInGitDir(gitDirPath);
+
   const cfgPath = path.join(gitDirPath, 'config');
   const cfgStat = lstatIfPresent(cfgPath);
   if (!cfgStat) return;
@@ -187,12 +389,7 @@ function assertSafeWorkspaceGitConfig(workspaceDir: string): void {
     throw new Error('File .git/config tidak valid atau berupa symlink dan diblokir.');
   }
   const cfgText = fs.readFileSync(cfgPath, 'utf8');
-  if (
-    DANGEROUS_GIT_CONFIG_RE.test(cfgText) ||
-    /\[\s*(?:filter|diff|merge|gpg|credential|include|includeIf|url|alias|submodule|http|https|core\.fsmonitor)\b/i.test(cfgText)
-  ) {
-    throw new Error('Konfigurasi .git/config mengandung direktif eksekusi/proxy berbahaya dan diblokir.');
-  }
+  validateGitConfigAllowlist(cfgText);
 }
 
 async function execConfinedGit(
@@ -202,7 +399,14 @@ async function execConfinedGit(
 ): Promise<{ stdout: string; stderr: string }> {
   assertSafeWorkspaceGitConfig(workspaceDir);
 
+  const subcommand = args[0] || '';
+  const hasGitDir = fs.existsSync(path.join(workspaceDir, '.git'));
   const securityPrefixArgs = [
+    ...(hasGitDir && subcommand !== 'clone' && subcommand !== 'init'
+      ? ['-c', `core.worktree=${path.resolve(workspaceDir)}`]
+      : []),
+    '-c',
+    'extensions.worktreeConfig=false',
     '-c',
     'core.hooksPath=/dev/null',
     '-c',
@@ -228,6 +432,14 @@ async function execConfinedGit(
     '-c',
     'core.excludesFile=',
     '-c',
+    'diff.external=',
+    '-c',
+    'merge.tool=false',
+    '-c',
+    'filter.lfs.smudge=',
+    '-c',
+    'filter.lfs.clean=',
+    '-c',
     'commit.gpgSign=false',
     '-c',
     'tag.gpgSign=false',
@@ -241,6 +453,10 @@ async function execConfinedGit(
     'http.proxy=',
     '-c',
     'https.proxy=',
+    '-c',
+    'protocol.allow=never',
+    '-c',
+    'protocol.https.allow=always',
     '-c',
     'protocol.file.allow=never',
     '-c',
@@ -316,6 +532,25 @@ function isTextFilePath(relPath: string): boolean {
   return !binaryExts.has(ext);
 }
 
+const ALLOWED_GITIGNORE_NEGATIONS = new Set([
+  '!.env.example',
+  '!.env.sample',
+  '!.env.template',
+]);
+
+function isDangerousGitignoreNegation(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('!')) return false;
+  const lower = trimmed.toLowerCase();
+  if (ALLOWED_GITIGNORE_NEGATIONS.has(lower)) return false;
+  const target = lower.slice(1).trim().replace(/^(\*\*\/|\.?\/)+/, '');
+  if (!target) return false;
+  if (target === '.env' || target.startsWith('.env.') || target.startsWith('.env*')) return true;
+  if (target.startsWith('.carmen-')) return true;
+  if (/\.(?:pem|key|p12|pfx|jks|keystore|db|db-wal|db-shm|sqlite|sqlite3)\*?$/.test(target)) return true;
+  return false;
+}
+
 function ensureSafeGitignore(workspaceDir: string): void {
   const gitignorePath = path.join(workspaceDir, '.gitignore');
   const requiredEntries = [
@@ -350,10 +585,23 @@ function ensureSafeGitignore(workspaceDir: string): void {
   } catch {
     current = '';
   }
-  const existingLines = new Set(current.split(/\r?\n/).map((l) => l.trim()));
+  const rawLines = current ? current.split(/\r?\n/) : [];
+  let strippedAny = false;
+  const sanitizedLines = rawLines.filter((l) => {
+    if (isDangerousGitignoreNegation(l)) {
+      strippedAny = true;
+      return false;
+    }
+    return true;
+  });
+  const sanitizedText = sanitizedLines.join('\n');
+  const existingLines = new Set(sanitizedLines.map((l) => l.trim()));
   const missing = requiredEntries.filter((e) => !existingLines.has(e));
-  if (missing.length > 0) {
-    const next = `${current.trimEnd()}${current.trim() ? '\n' : ''}${missing.join('\n')}\n`;
+  if (strippedAny || missing.length > 0) {
+    const body = sanitizedText.trimEnd();
+    const next = missing.length > 0
+      ? `${body}${body ? '\n' : ''}${missing.join('\n')}\n`
+      : `${body}${body ? '\n' : ''}`;
     fs.writeFileSync(gitignorePath, next, 'utf8');
   }
 }
@@ -987,6 +1235,31 @@ export async function getProjectGitLogAsync(projectId: string, limit = 30): Prom
   }
 }
 
+export async function abortProjectGitMergeAsync(projectId: string): Promise<{
+  aborted: boolean;
+  syncedFiles: number;
+  message: string;
+}> {
+  return await withProjectGitLock(projectId, async () => {
+    const { workspaceDir } = getWorkspacePaths(projectId);
+    const mergeHeadPath = path.join(workspaceDir, '.git', 'MERGE_HEAD');
+    if (!fs.existsSync(mergeHeadPath)) {
+      return {
+        aborted: false,
+        syncedFiles: 0,
+        message: 'Tidak ada proses merge aktif untuk dibatalkan.',
+      };
+    }
+    await execConfinedGit(workspaceDir, ['merge', '--abort']);
+    const syncedFiles = await syncDiskWorkspaceBackToDbAsync(projectId, workspaceDir);
+    return {
+      aborted: true,
+      syncedFiles,
+      message: `Merge dibatalkan dan ${syncedFiles} file disinkronkan ulang.`,
+    };
+  });
+}
+
 export async function commitProjectChangesAsync(params: {
   projectId: string;
   message: string;
@@ -1006,10 +1279,74 @@ export async function commitProjectChangesAsync(params: {
   return await withProjectGitLock(projectId, async () => {
     const workspaceDir = await ensureProjectGitRepoAsync(projectId);
     const currentStatus = await getProjectGitStatusAsync(projectId);
-    if (currentStatus.conflicted.length > 0 || fs.existsSync(path.join(workspaceDir, '.git', 'MERGE_HEAD'))) {
-      throw new Error(
-        `Tidak dapat commit saat masih terdapat konflik merge yang belum diselesaikan (${currentStatus.conflicted.slice(0, 5).join(', ') || 'MERGE_HEAD'}).`
-      );
+    const mergeHeadPath = path.join(workspaceDir, '.git', 'MERGE_HEAD');
+    const mergeHeadStat = lstatIfPresent(mergeHeadPath);
+    const hasMergeInProgress = Boolean(mergeHeadStat);
+
+    if (currentStatus.conflicted.length > 0 || hasMergeInProgress) {
+      if (!hasMergeInProgress || currentStatus.conflicted.length === 0) {
+        // Check if any tracked/unmerged file still has conflict markers
+        const conflictPreview = currentStatus.conflicted.slice(0, 5).join(', ') || 'MERGE_HEAD';
+        if (currentStatus.conflicted.length > 0) {
+          throw new Error(
+            `Tidak dapat commit saat masih terdapat konflik merge yang belum diselesaikan (${conflictPreview}).`
+          );
+        }
+      } else {
+        // Verify whether all conflicted files have been explicitly resolved and saved in DB after MERGE_HEAD creation
+        const dbRows = await asyncDb.all<{ path: string; content: string; updated_at: string }>(
+          'SELECT path, content, updated_at FROM project_files WHERE project_id = ?',
+          projectId
+        );
+        const dbMap = new Map(dbRows.map((r) => [r.path, r]));
+        const unresolved: string[] = [];
+        const resolvedToWrite: Array<{ relPath: string; content: string }> = [];
+        const resolvedBase = fs.realpathSync(workspaceDir);
+
+        for (const conflictPath of currentStatus.conflicted) {
+          const norm = normalizeProjectPath(conflictPath);
+          const dbRow = norm ? dbMap.get(norm) : undefined;
+          if (!norm || !dbRow) {
+            unresolved.push(conflictPath);
+            continue;
+          }
+          const updatedMs = Date.parse(toIsoTimestamp(dbRow.updated_at));
+          if (
+            CONFLICT_MARKER_RE.test(dbRow.content) ||
+            !Number.isFinite(updatedMs) ||
+            updatedMs <= mergeHeadStat!.mtimeMs
+          ) {
+            unresolved.push(conflictPath);
+            continue;
+          }
+          resolvedToWrite.push({ relPath: norm, content: dbRow.content });
+        }
+
+        if (unresolved.length > 0) {
+          throw new Error(
+            `Tidak dapat commit saat masih terdapat konflik merge yang belum diselesaikan (${unresolved.slice(0, 5).join(', ') || 'MERGE_HEAD'}).`
+          );
+        }
+
+        // Write resolved files back into workspace and mark them resolved in Git index
+        for (const item of resolvedToWrite) {
+          const target = path.resolve(resolvedBase, item.relPath);
+          if (target !== resolvedBase && !target.startsWith(`${resolvedBase}${path.sep}`)) {
+            throw new Error(`Path resolusi konflik tidak valid: ${item.relPath}`);
+          }
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.writeFileSync(target, item.content, 'utf8');
+          await execConfinedGit(workspaceDir, ['add', '--', item.relPath]);
+        }
+
+        const remainingConflicts = await execConfinedGit(workspaceDir, ['diff', '--name-only', '--diff-filter=U', '-z']);
+        const stillUnmerged = remainingConflicts.stdout.split('\0').filter(Boolean);
+        if (stillUnmerged.length > 0) {
+          throw new Error(
+            `Tidak dapat commit saat masih terdapat konflik merge yang belum diselesaikan (${stillUnmerged.slice(0, 5).join(', ')}).`
+          );
+        }
+      }
     }
 
     const stripCtl = (v: string) =>
@@ -1026,21 +1363,41 @@ export async function commitProjectChangesAsync(params: {
       await execConfinedGit(workspaceDir, ['config', '--', 'user.email', safeAuthorEmail]);
     }
 
-    // Stage workspace files while explicitly unstaging any .env secret files (works on both unborn HEAD and existing HEAD)
+    // Stage workspace files while explicitly unstaging any sensitive secret files or symlinks (mode 120000)
     await execConfinedGit(workspaceDir, ['add', '-A']);
-    try {
-      const staged = await execConfinedGit(workspaceDir, ['diff', '--cached', '--name-only', '-z']);
-      for (const file of staged.stdout.split('\0')) {
-        if (file && isSensitiveEnvFilename(file)) {
-          await execConfinedGit(workspaceDir, ['rm', '--cached', '--ignore-unmatch', '--', file]).catch(() => {});
-        }
+    const parseIndexEntries = (raw: string): Array<{ mode: string; filePath: string }> => {
+      const out: Array<{ mode: string; filePath: string }> = [];
+      for (const entry of raw.split('\0')) {
+        if (!entry) continue;
+        const tabIdx = entry.indexOf('\t');
+        if (tabIdx === -1) continue;
+        const mode = entry.slice(0, tabIdx).split(/\s+/)[0] || '';
+        const filePath = entry.slice(tabIdx + 1);
+        if (filePath) out.push({ mode, filePath });
       }
-    } catch {
-      // Ignore
+      return out;
+    };
+
+    const indexBefore = parseIndexEntries((await execConfinedGit(workspaceDir, ['ls-files', '--stage', '-z'])).stdout);
+    for (const item of indexBefore) {
+      if (isSensitiveEnvFilename(item.filePath) || item.mode === '120000') {
+        await execConfinedGit(workspaceDir, ['rm', '--cached', '--ignore-unmatch', '--', item.filePath]);
+      }
+    }
+
+    // Fail-closed re-verification: refuse to commit if any sensitive file or symlink remains in the index
+    const indexAfter = parseIndexEntries((await execConfinedGit(workspaceDir, ['ls-files', '--stage', '-z'])).stdout);
+    for (const item of indexAfter) {
+      if (item.mode === '120000') {
+        throw new Error(`Symlink "${item.filePath}" masih berada di staging index dan diblokir demi keamanan.`);
+      }
+      if (isSensitiveEnvFilename(item.filePath)) {
+        throw new Error(`File sensitif "${item.filePath}" masih berada di staging index dan diblokir demi keamanan.`);
+      }
     }
 
     const stagedAfter = await execConfinedGit(workspaceDir, ['diff', '--cached', '--name-only', '-z']);
-    if (!stagedAfter.stdout.split('\0').some(Boolean)) {
+    if (!hasMergeInProgress && !stagedAfter.stdout.split('\0').some(Boolean)) {
       const st = await getProjectGitStatusAsync(projectId);
       return {
         committed: false,
@@ -1175,12 +1532,13 @@ export async function pullProjectFromGitHubAsync(params: {
         conflictedFiles = [];
       }
       if (conflictedFiles.length > 0) {
+        const syncedFiles = await syncDiskWorkspaceBackToDbAsync(params.projectId, workspaceDir, token ? [token] : []);
         return {
           ok: false,
           branch: targetBranch,
           conflictedFiles,
-          syncedFiles: 0,
-          message: `Konflik merge terdeteksi pada ${conflictedFiles.length} file: ${conflictedFiles.join(', ')}. Selesaikan konflik atau batalkan merge sebelum melanjutkan.`,
+          syncedFiles,
+          message: `Konflik merge terdeteksi pada ${conflictedFiles.length} file: ${conflictedFiles.join(', ')}. Selesaikan konflik di editor lalu commit, atau batalkan merge.`,
         };
       }
       throw err;
@@ -1285,13 +1643,19 @@ export async function createGitHubPullRequestAsync(params: {
     { timeoutMs: 20_000, maxRedirects: 2 }
   );
 
-  const data = (await resp.json().catch(() => ({}))) as {
+  let data: {
     number?: number;
     html_url?: string;
     title?: string;
     state?: string;
     message?: string;
-  };
+  } = {};
+  try {
+    const rawBody = await readResponseTextWithLimit(resp, 256 * 1024);
+    data = JSON.parse(rawBody) as typeof data;
+  } catch {
+    data = {};
+  }
   if (!resp.ok || !data.html_url) {
     throw new Error(
       scrubSecrets(
@@ -1316,6 +1680,8 @@ export class GitStorageQuotaError extends Error {
     this.name = 'GitStorageQuotaError';
   }
 }
+
+const MAX_GITHUB_IMPORT_REPO_KB = 51_200; // 50 MB pre-clone guard
 
 export async function importGitHubRepositoryAsync(params: {
   userId: string;
@@ -1342,11 +1708,41 @@ export async function importGitHubRepositoryAsync(params: {
   }
 
   const token = params.useUserToken !== false ? await getDecryptedUserGitHubTokenAsync(params.userId).catch(() => null) : null;
+
+  // Pre-clone GitHub API size guard to prevent multi-GB repository disk/bandwidth exhaustion
+  try {
+    const metaHeaders: Record<string, string> = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'CARMEN-App-Builder',
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+    if (token) metaHeaders.Authorization = `Bearer ${token}`;
+    const metaResp = await safeOutboundFetch(
+      `https://api.github.com/repos/${parsed.owner}/${parsed.repoName}`,
+      { method: 'GET', headers: metaHeaders },
+      { timeoutMs: 10_000, maxRedirects: 2 }
+    );
+    if (metaResp.ok) {
+      const metaRaw = await readResponseTextWithLimit(metaResp, 128 * 1024);
+      const meta = JSON.parse(metaRaw) as { size?: unknown };
+      if (typeof meta.size === 'number' && meta.size > MAX_GITHUB_IMPORT_REPO_KB) {
+        throw new Error(
+          `Ukuran repositori GitHub (${Math.round(meta.size / 1024)} MB) melebihi batas impor aman 50 MB.`
+        );
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('melebihi batas impor aman')) {
+      throw err;
+    }
+    // Continue to git clone if GitHub metadata API is unreachable/rate-limited; blob filter still bounds download
+  }
+
   const cloneRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-gh-import-'));
   const cloneDir = path.join(cloneRoot, 'repo');
 
   try {
-    const cloneArgs = ['clone', '--depth', '1', '--single-branch'];
+    const cloneArgs = ['clone', '--depth', '1', '--single-branch', '--filter=blob:limit=524288'];
     if (cleanBranch) cloneArgs.push('--branch', cleanBranch);
     cloneArgs.push('--', parsed.normalizedUrl, cloneDir);
 

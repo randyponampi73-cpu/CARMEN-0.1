@@ -7,6 +7,7 @@ import {
   getDeploymentByIdAsync,
   listProjectDeploymentsAsync,
 } from '../deploy/adapters';
+import { deployRateLimiter } from '../middleware/rateLimiter';
 import { detectProjectArchitectureAsync } from '../runtime/preview';
 
 export interface DeploymentAuthedRequest extends Request {
@@ -30,7 +31,7 @@ export function registerDeploymentRoutes(app: Express, deps: DeploymentRoutesDep
     return res.json({ deployments: await listProjectDeploymentsAsync(req.params.id) });
   }));
 
-  app.post('/api/projects/:id/deployments', requireAuth, requireProjectOwner, asyncHandler(async (req, res) => {
+  app.post('/api/projects/:id/deployments', requireAuth, requireProjectOwner, deployRateLimiter, asyncHandler(async (req, res) => {
     const { target, projectName, apiToken, siteId, accountId, teamId, production } = req.body as {
       target?: DeploymentTarget;
       projectName?: string;

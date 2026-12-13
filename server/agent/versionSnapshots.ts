@@ -118,6 +118,9 @@ export async function createVersionSnapshotAsync(
   label: string
 ): Promise<string> {
   return await asyncDb.transaction(async (tx) => {
+    if (tx.dialect === 'postgres') {
+      await tx.get(`SELECT pg_advisory_xact_lock(hashtext(?))`, `project_version:${projectId}`);
+    }
     const fileRows = await tx.all<{ path: string; content: string }>(
       'SELECT path, content FROM project_files WHERE project_id = ? ORDER BY path',
       projectId

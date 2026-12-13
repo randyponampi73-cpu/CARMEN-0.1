@@ -18,6 +18,7 @@ import { listProjectDeploymentsAsync } from '../deploy/adapters';
 import { registerMcpRoutes } from '../mcp/routes';
 import type { AuthMiddleware, AuthedRequest } from '../middleware/auth';
 import { asyncHandler } from '../middleware/httpHelpers';
+import { mcpRateLimiter } from '../middleware/rateLimiter';
 import { backendRuntimeManager } from '../runtime/backendRuntime';
 import { verifyProjectInBrowserAsync } from '../runtime/browserVerifier';
 import {
@@ -247,7 +248,14 @@ export function registerWorkspaceRoutes(app: Express, deps: WorkspaceRoutesDeps)
     }
 
     await asyncDb.run(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`, req.params.id);
-    if (norm === 'package.json' || norm === 'bun.lock' || norm === 'bun.lockb') {
+    if (
+      norm === 'package.json' ||
+      norm === 'package-lock.json' ||
+      norm === 'yarn.lock' ||
+      norm === 'pnpm-lock.yaml' ||
+      norm === 'bun.lock' ||
+      norm === 'bun.lockb'
+    ) {
       invalidateDependencyInstallState(req.params.id);
     }
     await backendRuntimeManager.invalidateOnFilesChanged(req.params.id, [norm]);
@@ -266,7 +274,14 @@ export function registerWorkspaceRoutes(app: Express, deps: WorkspaceRoutesDeps)
     if (!norm) return res.status(400).json({ error: 'Path file tidak valid.' });
     await asyncDb.run('DELETE FROM project_files WHERE project_id = ? AND path = ?', req.params.id, norm);
     await asyncDb.run(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`, req.params.id);
-    if (norm === 'package.json' || norm === 'bun.lock' || norm === 'bun.lockb') {
+    if (
+      norm === 'package.json' ||
+      norm === 'package-lock.json' ||
+      norm === 'yarn.lock' ||
+      norm === 'pnpm-lock.yaml' ||
+      norm === 'bun.lock' ||
+      norm === 'bun.lockb'
+    ) {
       invalidateDependencyInstallState(req.params.id);
     }
     await backendRuntimeManager.invalidateOnFilesChanged(req.params.id, [norm]);
@@ -282,44 +297,50 @@ export function registerWorkspaceRoutes(app: Express, deps: WorkspaceRoutesDeps)
         code: 'AGENT_SESSION_ACTIVE',
       });
     }
-    const ver = await asyncDb.get<{ id: string; label: string; snapshot_json: unknown }>(
-      'SELECT id, label, snapshot_json FROM project_versions WHERE id = ? AND project_id = ?',
-      req.params.vid,
-      req.params.id
-    );
-    if (!ver) return res.status(404).json({ error: 'Versi tidak ditemukan.' });
+    chatAdmittingProjects.add(req.params.id);
+    try {
+      const ver = await asyncDb.get<{ id: string; label: string; snapshot_json: unknown }>(
+        'SELECT id, label, snapshot_json FROM project_versions WHERE id = ? AND project_id = ?',
+        req.params.vid,
+        req.params.id
+      );
+      if (!ver) return res.status(404).json({ error: 'Versi tidak ditemukan.' });
 
-    const snapshot = await hydrateVersionSnapshotAsync(req.params.id, ver.snapshot_json);
-    if (!snapshot) {
-      return res.status(500).json({ error: 'Data snapshot versi rusak atau tidak valid.' });
-    }
-
-    // Automatic backup snapshot of current files BEFORE overwriting
-    const backupVersionId = await createVersionSnapshotAsync(req.params.id, null, `Sebelum pulihkan: ${ver.label}`);
-
-    await asyncDb.transaction(async (tx) => {
-      await tx.run('DELETE FROM project_files WHERE project_id = ?', req.params.id);
-      for (const [filePath, content] of Object.entries(snapshot)) {
-        const norm = normalizeProjectPath(filePath);
-        if (!norm) continue;
-        await tx.run(
-          `INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)`,
-          crypto.randomUUID(),
-          req.params.id,
-          norm,
-          content,
-          sha256(content)
-        );
+      const snapshot = await hydrateVersionSnapshotAsync(req.params.id, ver.snapshot_json);
+      if (!snapshot) {
+        return res.status(500).json({ error: 'Data snapshot versi rusak atau tidak valid.' });
       }
-      await tx.run(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`, req.params.id);
-    });
 
-    const restoredId = await createVersionSnapshotAsync(req.params.id, null, `Pulihkan: ${ver.label}`);
-    backendRuntimeManager.stopBackend(req.params.id);
-    invalidateDependencyInstallState(req.params.id);
-    projectRuntime.clearError(req.params.id);
-    await projectRuntime.ensureReadyAsync(req.params.id);
-    return res.json({ ok: true, backupVersionId, restoredVersionId: restoredId });
+      // Automatic backup snapshot of current files BEFORE overwriting
+      const backupVersionId = await createVersionSnapshotAsync(req.params.id, null, `Sebelum pulihkan: ${ver.label}`);
+
+      await asyncDb.transaction(async (tx) => {
+        await tx.run('DELETE FROM project_files WHERE project_id = ?', req.params.id);
+        for (const [filePath, content] of Object.entries(snapshot)) {
+          const norm = normalizeProjectPath(filePath);
+          if (!norm) continue;
+          await tx.run(
+            `INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)`,
+            crypto.randomUUID(),
+            req.params.id,
+            norm,
+            content,
+            sha256(content)
+          );
+        }
+        await tx.run(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`, req.params.id);
+      });
+
+      const restoredId = await createVersionSnapshotAsync(req.params.id, null, `Pulihkan: ${ver.label}`);
+      backendRuntimeManager.stopBackend(req.params.id);
+      invalidateDependencyInstallState(req.params.id);
+      invalidatePreviewCache(req.params.id);
+      projectRuntime.clearError(req.params.id);
+      await projectRuntime.ensureReadyAsync(req.params.id);
+      return res.json({ ok: true, backupVersionId, restoredVersionId: restoredId });
+    } finally {
+      chatAdmittingProjects.delete(req.params.id);
+    }
   }));
 
   app.get('/api/projects/:id/versions/:vid/diff', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
@@ -374,26 +395,16 @@ export function registerWorkspaceRoutes(app: Express, deps: WorkspaceRoutesDeps)
     }
 
     const enc = encryptSecret(value);
-    const existing = await asyncDb.get<{ id: string }>(
-      'SELECT id FROM env_vars WHERE project_id = ? AND key = ?',
+    await asyncDb.run(
+      `INSERT INTO env_vars (id, project_id, key, encrypted_value)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (project_id, key)
+       DO UPDATE SET encrypted_value = excluded.encrypted_value, updated_at = datetime('now')`,
+      crypto.randomUUID(),
       req.params.id,
-      cleanKey
+      cleanKey,
+      enc
     );
-    if (existing) {
-      await asyncDb.run(
-        `UPDATE env_vars SET encrypted_value = ?, updated_at = datetime('now') WHERE id = ?`,
-        enc,
-        existing.id
-      );
-    } else {
-      await asyncDb.run(
-        `INSERT INTO env_vars (id, project_id, key, encrypted_value) VALUES (?, ?, ?, ?)`,
-        crypto.randomUUID(),
-        req.params.id,
-        cleanKey,
-        enc
-      );
-    }
     return res.status(201).json({ ok: true });
   }));
 
@@ -403,7 +414,7 @@ export function registerWorkspaceRoutes(app: Express, deps: WorkspaceRoutesDeps)
   }));
 
   // Project-scoped MCP server configuration & approval routes (Phase 3)
-  registerMcpRoutes(app, { requireAuth, requireProjectOwner, asyncHandler });
+  registerMcpRoutes(app, { requireAuth, requireProjectOwner, asyncHandler, mcpRateLimiter });
 
   // Terminal & Database Inspector (WS-4 & Database Tab) — ISOLATED PROCESS EXECUTION
   app.post('/api/projects/:id/terminal/run', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {

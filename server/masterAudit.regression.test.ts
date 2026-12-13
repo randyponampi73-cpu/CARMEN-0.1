@@ -163,6 +163,16 @@ test('P0-3: bootstrapPostgresDatabase skips postgres-schema.sql on existing upgr
     async healthCheck() {
       return { ok: true, dialect: 'postgres' as const, detail: 'ok' };
     },
+    async ensureTenantSchema(projectId: string) {
+      return `tenant_${projectId}`;
+    },
+    async dropTenantSchema() {},
+    async queryTenant<T = Record<string, unknown>>(projectId: string) {
+      return { rows: [] as T[], rowCount: 0, tenantSchema: `tenant_${projectId}` };
+    },
+    async execTenantSql(projectId: string) {
+      return { tenantSchema: `tenant_${projectId}` };
+    },
     async close() {},
   };
 

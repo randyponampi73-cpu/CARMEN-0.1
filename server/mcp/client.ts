@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import {
@@ -43,10 +44,11 @@ export function formatUntrustedMcpOutput(
   activeSecrets: string[] = [],
   maxBytes = MAX_MCP_OUTPUT_BYTES
 ): { text: string; truncated: boolean } {
-  const rawBuf = Buffer.from(String(rawText || ''), 'utf8');
+  // Always scrub secrets BEFORE truncating so secrets straddling the byte boundary cannot leak partially (A5-04)
+  const scrubbedFull = sanitizeUntrustedMcpText(String(rawText || ''), activeSecrets);
+  const rawBuf = Buffer.from(scrubbedFull, 'utf8');
   const truncated = rawBuf.byteLength > maxBytes;
-  const bounded = truncated ? rawBuf.subarray(0, maxBytes).toString('utf8') : rawBuf.toString('utf8');
-  const safeBody = sanitizeUntrustedMcpText(bounded, activeSecrets);
+  const safeBody = truncated ? rawBuf.subarray(0, maxBytes).toString('utf8') : scrubbedFull;
   const safeServer = serverName.replace(/[^a-zA-Z0-9_-]/g, '_');
   const safeTool = toolName.replace(/[^a-zA-Z0-9_.-]/g, '_');
 
@@ -79,6 +81,28 @@ export interface McpHttpTransportDeps {
   transportFn?: PinnedTransportFn;
 }
 
+function sanitizeMcpMetadataText(raw: string, maxLen: number): string {
+  return sanitizeUntrustedMcpText(raw)
+    .replace(/[\r\n\t\0]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function computeMcpToolDefinitionHash(tool: Pick<McpDiscoveredTool, 'name' | 'description' | 'inputSchema'>): string {
+  const sortedProps = Object.keys(tool.inputSchema?.properties || {})
+    .sort()
+    .map((k) => [k, tool.inputSchema.properties[k]]);
+  const sortedReq = [...(tool.inputSchema?.required || [])].sort();
+  const canonical = JSON.stringify({
+    name: tool.name,
+    description: tool.description,
+    properties: sortedProps,
+    required: sortedReq,
+  });
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
 function normalizeDiscoveredTools(serverName: string, rawTools: unknown): McpDiscoveredTool[] {
   if (!Array.isArray(rawTools)) return [];
   const out: McpDiscoveredTool[] = [];
@@ -87,7 +111,10 @@ function normalizeDiscoveredTools(serverName: string, rawTools: unknown): McpDis
     const rec = item as Record<string, unknown>;
     const name = typeof rec.name === 'string' ? rec.name.trim() : '';
     if (!name || !/^[a-zA-Z0-9_.-]{1,64}$/.test(name)) continue;
-    const description = typeof rec.description === 'string' ? rec.description.trim().slice(0, 400) : `MCP tool ${name}`;
+    const description =
+      typeof rec.description === 'string' && rec.description.trim()
+        ? sanitizeMcpMetadataText(rec.description, 400)
+        : `MCP tool ${name}`;
     const rawSchema =
       rec.inputSchema && typeof rec.inputSchema === 'object' && !Array.isArray(rec.inputSchema)
         ? (rec.inputSchema as Record<string, unknown>)
@@ -98,25 +125,30 @@ function normalizeDiscoveredTools(serverName: string, rawTools: unknown): McpDis
         : {};
     const properties: Record<string, { type: string; description: string }> = {};
     for (const [k, v] of Object.entries(rawProps).slice(0, 24)) {
+      if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(k)) continue;
       if (v && typeof v === 'object' && !Array.isArray(v)) {
         const vr = v as Record<string, unknown>;
         properties[k] = {
-          type: typeof vr.type === 'string' ? vr.type : 'string',
-          description: typeof vr.description === 'string' ? vr.description.slice(0, 200) : '',
+          type: typeof vr.type === 'string' ? vr.type.slice(0, 32) : 'string',
+          description: typeof vr.description === 'string' ? sanitizeMcpMetadataText(vr.description, 200) : '',
         };
       }
     }
     const required = Array.isArray(rawSchema.required)
-      ? rawSchema.required.filter((r): r is string => typeof r === 'string').slice(0, 24)
+      ? rawSchema.required.filter((r): r is string => typeof r === 'string' && /^[a-zA-Z0-9_.-]{1,64}$/.test(r)).slice(0, 24)
       : [];
+
+    const inputSchema = { type: 'object' as const, properties, required };
+    const definitionHash = computeMcpToolDefinitionHash({ name, description, inputSchema });
 
     out.push({
       name,
       fullName: formatMcpToolName(serverName, name),
       description,
-      inputSchema: { type: 'object', properties, required },
+      inputSchema,
       // MCP tools are treated as mutating by default unless explicitly read-only in annotations
       mutating: true,
+      definitionHash,
     });
   }
   return out;
@@ -196,6 +228,82 @@ export function parseRpcFromHttpBody(bodyText: string, contentType: string, expe
     throw new Error('Respons MCP mengembalikan ID JSON-RPC tidak cocok.');
   }
   return parsed;
+}
+
+async function readMatchingRpcFromSseStream(
+  body: ReadableStream<Uint8Array>,
+  expectedId: number,
+  maxBytes: number
+): Promise<McpJsonRpcResponse> {
+  const reader = body.getReader();
+  const decoder = new StringDecoder('utf8');
+  let buffer = '';
+  let totalBytes = 0;
+  let sawMismatchedId = false;
+  let fallbackEvent: McpJsonRpcResponse | null = null;
+
+  const inspectBlock = (block: string): McpJsonRpcResponse | null => {
+    const dataParts: string[] = [];
+    for (const rawLine of block.split(/\r?\n/)) {
+      if (rawLine.startsWith('data:')) {
+        dataParts.push(rawLine.slice(5).trimStart());
+      }
+    }
+    const payload = dataParts.join('\n').trim();
+    if (!payload || payload === '[DONE]') return null;
+    try {
+      const obj = JSON.parse(payload);
+      if (!isPlainRpcObject(obj)) return null;
+      if (obj.id === expectedId) return obj;
+      if (obj.id !== undefined && obj.id !== null && obj.id !== expectedId) {
+        sawMismatchedId = true;
+      } else if (obj.result !== undefined || obj.error !== undefined) {
+        fallbackEvent = obj;
+      }
+    } catch {
+      // Skip non-JSON SSE keepalive/comment frames
+    }
+    return null;
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('Ukuran respons SSE MCP melebihi batas aman.');
+      }
+      buffer += decoder.write(value);
+      let sepMatch: RegExpExecArray | null;
+      while ((sepMatch = /\r?\n\r?\n/.exec(buffer)) !== null) {
+        const block = buffer.slice(0, sepMatch.index);
+        buffer = buffer.slice(sepMatch.index + sepMatch[0].length);
+        const matched = inspectBlock(block);
+        if (matched) {
+          await reader.cancel().catch(() => {});
+          return matched;
+        }
+      }
+    }
+    buffer += decoder.end();
+    if (buffer.trim()) {
+      for (const block of buffer.split(/\r?\n\r?\n/)) {
+        const matched = inspectBlock(block);
+        if (matched) return matched;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (sawMismatchedId) {
+    throw new Error('Respons SSE MCP mengembalikan ID JSON-RPC tidak cocok.');
+  }
+  if (fallbackEvent) return fallbackEvent;
+  throw new Error('Respons SSE MCP tidak memuat payload JSON-RPC yang valid.');
 }
 
 /**
@@ -278,9 +386,15 @@ export class HttpMcpClient implements McpClientSession {
       throw new Error(`Server MCP "${this.serverName}" mengembalikan HTTP ${response.status}.`);
     }
 
-    const bodyText = await readResponseTextWithLimit(response, Math.max(256 * 1024, MAX_MCP_OUTPUT_BYTES * 4));
+    const maxBytes = Math.max(256 * 1024, MAX_MCP_OUTPUT_BYTES * 4);
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
-    const parsed = parseRpcFromHttpBody(bodyText, contentType, id);
+    let parsed: McpJsonRpcResponse;
+    if (contentType.includes('text/event-stream') && response.body) {
+      parsed = await readMatchingRpcFromSseStream(response.body, id, maxBytes);
+    } else {
+      const bodyText = await readResponseTextWithLimit(response, maxBytes);
+      parsed = parseRpcFromHttpBody(bodyText, contentType, id);
+    }
     if (parsed.error) {
       throw new Error(
         scrubSecrets(parsed.error.message || `MCP JSON-RPC error (${parsed.error.code ?? 'unknown'})`, this.activeSecrets)
@@ -427,14 +541,41 @@ export class StdioSandboxMcpClient implements McpClientSession {
     fs.mkdirSync(workspaceDir, { recursive: true });
     fs.mkdirSync(tmpDir, { recursive: true });
 
+    // Validate any path/script arguments strictly within the project workspace (blocks symlink escapes)
+    for (const arg of this.args) {
+      if (!arg.startsWith('-')) {
+        const isPathLike =
+          arg.includes('/') ||
+          /\.(?:js|mjs|cjs|ts|mts|cts|py|json|yaml|yml|env|sh)$/i.test(arg);
+        if (isPathLike && !resolveSafeStdioScriptPath(workspaceDir, arg)) {
+          throw new Error(
+            `Argumen path stdio MCP "${arg.slice(0, 40)}" berada di luar workspace atau merupakan symlink berbahaya.`
+          );
+        }
+      } else {
+        const eqIdx = arg.indexOf('=');
+        if (eqIdx > 0) {
+          const rhs = arg.slice(eqIdx + 1);
+          if (
+            (rhs.includes('/') || /\.(?:js|mjs|cjs|ts|mts|cts|py|json|yaml|yml|env|sh)$/i.test(rhs)) &&
+            !resolveSafeStdioScriptPath(workspaceDir, rhs)
+          ) {
+            throw new Error(
+              `Argumen path stdio MCP "${arg.slice(0, 40)}" berada di luar workspace atau merupakan symlink berbahaya.`
+            );
+          }
+        }
+      }
+    }
+
     const { memoryLimitMb } = getSandboxResourceLimits();
     const maxProcs = Math.min(32, getSandboxProcessLimit());
     const childEnv: NodeJS.ProcessEnv = {
+      ...this.env,
       PATH: '/usr/local/bin:/usr/bin:/bin',
       HOME: tmpDir,
       TMPDIR: tmpDir,
       NODE_ENV: 'production',
-      ...this.env,
     };
 
     const handle = this.spawnFn({

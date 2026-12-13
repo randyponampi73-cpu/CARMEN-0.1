@@ -52,7 +52,7 @@ const DANGEROUS_URI_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
   },
   {
     label: 'metadata-or-loopback-url',
-    pattern: /https?:\/\/(?:169\.254\.169\.254|metadata\.google\.internal|100\.100\.100\.200|127\.0\.0\.\d+|0\.0\.0\.0|\[::1\]|localhost(?::\d+)?(?:\/|$))/i,
+    pattern: /https?:\/\/(?:169\.254\.169\.254|metadata\.google\.internal|100\.100\.100\.200|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|\[::1\]|\[(?:0:){7}1\]|\[::ffff:(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|169\.254\.169\.254|7f00:1|a9fe:a9fe)\]|\[fd00:ec2::254\]|(?:[a-z0-9-]+\.)*localhost(?::\d+)?(?:\/|$)|(?:2130706433|0x7f000001|0177\.0\.0\.1)(?::\d+)?(?:\/|$))/i,
   },
 ];
 

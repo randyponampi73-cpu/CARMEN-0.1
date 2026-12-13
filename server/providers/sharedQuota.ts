@@ -413,11 +413,27 @@ export async function getSharedKeyQuotaStatus(
   const usageDate = getUtcUsageDate(now);
   const limits = getSharedKeyQuotaConfig(env);
   const usage = await repositories.sharedKeyUsage.getDailyUsage(userId, usageDate);
+  const globalRow = await asyncDb.get<{
+    total_requests?: number | string | null;
+    total_tokens?: number | string | null;
+    total_cost_usd?: number | string | null;
+  }>(
+    `SELECT
+       COALESCE(SUM(request_count), 0) AS total_requests,
+       COALESCE(SUM(tokens_used), 0) AS total_tokens,
+       COALESCE(SUM(estimated_cost_usd), 0) AS total_cost_usd
+     FROM shared_key_usage
+     WHERE usage_date = ?`,
+    usageDate
+  );
   return {
     usageDate,
     requestCount: usage.requestCount,
     tokensUsed: usage.tokensUsed,
     estimatedCostUsd: usage.estimatedCostUsd,
     limits,
+    globalRequestCount: Number(globalRow?.total_requests ?? 0),
+    globalTokensUsed: Number(globalRow?.total_tokens ?? 0),
+    globalEstimatedCostUsd: Number(globalRow?.total_cost_usd ?? 0),
   };
 }

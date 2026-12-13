@@ -763,6 +763,7 @@ export function registerProjectRoutes(app: Express, deps: ProjectRoutesDeps): vo
     previewLifecycleManager.removeProjectSession(req.params.id);
     projectRuntime.cleanupProjectSandbox(req.params.id);
     cleanupProjectArtifactsBestEffort(req.params.id);
+    await asyncDb.dropTenantSchema(req.params.id).catch(() => {});
     await asyncDb.run('DELETE FROM projects WHERE id = ? AND user_id = ?', req.params.id, req.user!.id);
     await pruneOrphanedVersionBlobsAsync().catch((err) => {
       console.warn('[CARMEN][CLEANUP] pruneOrphanedVersionBlobsAsync failed:', err instanceof Error ? err.message : String(err));

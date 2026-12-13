@@ -53,12 +53,7 @@ export function DatabasePane({ projectId, locale, reloadKey }: DatabasePaneProps
   }, [loadTables, reloadKey]);
 
   const active = tables.find((tbl) => tbl.name === selectedTable) ?? tables[0] ?? null;
-  const dbEngineLabel =
-    isolation?.engine === 'postgres-tenant-schema'
-      ? 'PostgreSQL'
-      : locale === 'id'
-        ? 'SQLite Sandbox'
-        : 'SQLite Sandbox';
+  const dbEngineLabel = 'PostgreSQL 16+';
   const platformDbLabel = isolation?.platformDatabase === 'postgres' ? 'Platform: PostgreSQL' : null;
 
   return (
@@ -116,8 +111,8 @@ export function DatabasePane({ projectId, locale, reloadKey }: DatabasePaneProps
               <span
                 title={
                   locale === 'id'
-                    ? 'Database platform CARMEN berjalan di PostgreSQL; aplikasi proyek menggunakan sandbox SQLite terisolasi.'
-                    : 'CARMEN platform database runs on PostgreSQL; generated project apps use an isolated per-project SQLite sandbox.'
+                    ? 'Database platform CARMEN dan seluruh tenant proyek berjalan di PostgreSQL 16+ dengan isolasi schema per proyek.'
+                    : 'CARMEN platform database and all project tenants run on PostgreSQL 16+ with isolated per-project schemas.'
                 }
                 className="px-2 py-0.5 rounded-[4px] border border-[var(--success)] bg-[var(--surface-2)] font-mono text-[11px] text-[var(--success-text)] hidden sm:inline"
               >
@@ -173,7 +168,18 @@ export function DatabasePane({ projectId, locale, reloadKey }: DatabasePaneProps
                       {active.columns.map((col) => {
                         const rawVal = row[col];
                         const isNull = rawVal === null || rawVal === undefined;
-                        const displayVal = isNull ? 'NULL' : String(rawVal);
+                        let displayVal: string;
+                        if (isNull) {
+                          displayVal = 'NULL';
+                        } else if (typeof rawVal === 'object') {
+                          try {
+                            displayVal = JSON.stringify(rawVal);
+                          } catch {
+                            displayVal = String(rawVal);
+                          }
+                        } else {
+                          displayVal = String(rawVal);
+                        }
                         return (
                           <td
                             key={col}

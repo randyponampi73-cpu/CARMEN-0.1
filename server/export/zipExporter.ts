@@ -17,6 +17,29 @@ export interface CollectedProjectFile {
   textContent?: string;
 }
 
+export function isSensitiveExportFilename(rawBase: string): boolean {
+  const base = rawBase.trim().toLowerCase();
+  if (!base) return true;
+  if (base === '.env' || (base.startsWith('.env.') && base !== '.env.example')) return true;
+  if (
+    base === '.npmrc' ||
+    base === '.netrc' ||
+    base === '.pypirc' ||
+    base === '.yarnrc' ||
+    base === '.yarnrc.yml' ||
+    base === '.htpasswd' ||
+    base === 'credentials.json' ||
+    /^id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$/i.test(base) ||
+    /(?:^|[-_.])service[-_]account.*\.json$/i.test(base)
+  ) {
+    return true;
+  }
+  if (/\.(jks|keystore|p12|pfx|pem|key)$/i.test(base)) {
+    return true;
+  }
+  return false;
+}
+
 export function isExcludedFromExport(filePath: string): boolean {
   const norm = normalizeProjectPath(filePath);
   if (!norm) return true;
@@ -26,6 +49,7 @@ export function isExcludedFromExport(filePath: string): boolean {
     segments.includes('node_modules') ||
     segments.includes('.git') ||
     segments[0] === 'data' ||
+    (segments.length >= 2 && (segments[0] === 'server' || segments[0] === 'backend') && segments[1] === 'data') ||
     segments.includes('.aistudio') ||
     segments.includes('.playwright-cli') ||
     segments.includes('.cache') ||
@@ -35,13 +59,9 @@ export function isExcludedFromExport(filePath: string): boolean {
     return true;
   }
   const base = segments[segments.length - 1] || '';
-  if (base === '.env' || (base.startsWith('.env.') && base !== '.env.example')) return true;
+  if (isSensitiveExportFilename(base)) return true;
   if (base === '.ds_store' || base === 'thumbs.db') return true;
-  if (
-    /\.(db|db-wal|db-shm|wal|shm|sqlite|sqlite3|log|tmp|bak|jks|keystore|p12|pfx|pem|key|apk|aab|zip)$/i.test(
-      base
-    )
-  ) {
+  if (/\.(db|db-wal|db-shm|wal|shm|sqlite|sqlite3|log|tmp|bak|apk|aab|zip)$/i.test(base)) {
     return true;
   }
   return false;

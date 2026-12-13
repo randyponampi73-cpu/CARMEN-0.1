@@ -226,6 +226,8 @@ function parseScryptHash(stored: string): {
     if (!Number.isInteger(r) || r < 4 || r > 32) return null;
     if (!Number.isInteger(p) || p < 1 || p > 8) return null;
     if (!salt || !/^[0-9a-f]+$/i.test(hashHex) || hashHex.length % 2 !== 0) return null;
+    if (128 * N * r > PASSWORD_SCRYPT_MAXMEM) return null;
+    if (hashHex.length < 32 || hashHex.length > 256) return null;
     return { format: 'v2', N, r, p, salt, hashHex };
   }
   const parts = stored.split(':');
@@ -249,7 +251,10 @@ export async function hashPasswordAsync(password: string): Promise<string> {
   return `${PASSWORD_SCRYPT_PREFIX}$${PASSWORD_SCRYPT_N}$${PASSWORD_SCRYPT_R}$${PASSWORD_SCRYPT_P}$${salt}$${derived.toString('hex')}`;
 }
 
+const MAX_VERIFY_PASSWORD_LENGTH = 1024;
+
 export async function verifyPasswordAsync(password: string, stored: string): Promise<boolean> {
+  if (typeof password !== 'string' || password.length > MAX_VERIFY_PASSWORD_LENGTH) return false;
   const parsed = parseScryptHash(stored);
   if (!parsed) return false;
   const expected = Buffer.from(parsed.hashHex, 'hex');
@@ -298,6 +303,7 @@ export function hashPassword(password: string): string {
 }
 
 export function verifyPassword(password: string, stored: string): boolean {
+  if (typeof password !== 'string' || password.length > MAX_VERIFY_PASSWORD_LENGTH) return false;
   const parsed = parseScryptHash(stored);
   if (!parsed) return false;
   const expected = Buffer.from(parsed.hashHex, 'hex');

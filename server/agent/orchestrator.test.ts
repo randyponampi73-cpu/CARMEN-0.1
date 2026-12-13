@@ -1314,7 +1314,7 @@ test('Group C (C1, C2, C3, C5, C6): safe edit_file, secret redaction warnings, b
 
     await asyncDb.run(`UPDATE projects SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?`, projectId);
     await executeTool(projectId, 'write_file', { path: 'schema.sql', content: 'CREATE TABLE bad (' }, []);
-    assert.ok(projectRuntime.getLastError(projectId)?.startsWith('SQLite '));
+    assert.ok(projectRuntime.getLastError(projectId)?.startsWith('PostgreSQL '));
 
     const delRes = await executeTool(projectId, 'delete_file', { path: 'schema.sql' }, []);
     assert.equal(delRes.ok, true);
@@ -2451,6 +2451,128 @@ test('Group 3 regression: normalizeMessagesForRoute flattens model-switched / pa
     500
   );
   assert.notEqual(compacted[1]?.role, 'tool', 'Compaction must never leave an orphan tool message at index 1');
+});
+
+test('Batch 4 regression: oscillation circuit breaker, fail-closed unknown providerKeyId, and local provider keep-alive termination', async () => {
+  // 1) Fail-closed resolveEffectiveProviderConfig on explicit unknown key ID
+  const { resolveEffectiveProviderConfig } = await import('../providers');
+  const unknownResolved = resolveEffectiveProviderConfig({
+    userByokConfigs: [
+      {
+        providerKeyId: 'key_owned_1',
+        provider: 'openai',
+        label: 'Owned Key',
+        apiKey: 'sk-owned-123456',
+        tierDeclared: 'paid',
+      },
+    ],
+    requestedProviderKeyId: 'key_does_not_exist_999',
+  });
+  assert.equal(unknownResolved, null, 'Unknown explicit requestedProviderKeyId must fail closed (return null)');
+
+  // 2) Oscillation circuit breaker stops A->B->A->B->A->B across mutations without hitting maxSteps
+  const { projectId, userId } = await seedTestProject('Oscillation Breaker Test');
+  let callIdx = 0;
+  const oscillatingAdapter: ProviderAdapter = {
+    id: 'openai',
+    capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 64_000, maxOutput: 4096 }),
+    async testConnection() {
+      return { ok: true, message: 'ok' };
+    },
+    async listModels() {
+      return [];
+    },
+    async *chatStream(): AsyncIterable<StreamEvent> {
+      callIdx += 1;
+      if (callIdx % 2 === 1) {
+        yield {
+          type: 'tool_call',
+          id: `osc_w_${callIdx}`,
+          name: 'write_file',
+          arguments: { path: 'src/osc.ts', content: 'export const x = 1;\n' },
+        };
+      } else {
+        yield {
+          type: 'tool_call',
+          id: `osc_e_${callIdx}`,
+          name: 'edit_file',
+          arguments: { path: 'src/osc.ts', search: 'NON_EXISTENT_NEEDLE', replace: 'x = 2' },
+        };
+      }
+      yield { type: 'done' };
+    },
+  };
+
+  const warnings: string[] = [];
+  await runAgentTurn({
+    projectId,
+    userId,
+    prompt: 'Ubah src/osc.ts',
+    mode: 'build',
+    adapterConfig: {
+      providerKeyId: 'key_osc_test',
+      provider: 'openai',
+      label: 'OscTest',
+      apiKey: 'sk-osc-test-123456',
+      tierDeclared: 'paid',
+    },
+    modelId: 'gpt-4o-mini',
+    maxSteps: 30,
+    autoVerifyAfterMutation: false,
+    forceEmptySkills: true,
+    adapterOverride: oscillatingAdapter,
+    emit: (ev, payload) => {
+      if (ev === 'status' && payload && typeof payload === 'object' && 'warning' in payload) {
+        warnings.push(String((payload as { warning?: unknown }).warning || ''));
+      }
+    },
+  });
+  assert.ok(callIdx <= 8, `Oscillation breaker should trip around 6 calls, got ${callIdx}`);
+  assert.ok(
+    warnings.some((w) => /osilasi/i.test(w)),
+    `Expected oscillation warning, got: ${warnings.join(' | ')}`
+  );
+
+  // 3) LocalProviderAdapter terminates immediately on native Ollama done:true even if HTTP keep-alive stream stays open
+  const { OllamaAdapter } = await import('../providers/localProviders');
+  const encoder = new TextEncoder();
+  const hangingKeepAliveTransport = async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"message":{"role":"assistant","content":"Halo "},"done":false}\n'));
+        controller.enqueue(encoder.encode('{"message":{"role":"assistant","content":"dunia"},"done":true,"eval_count":5}\n'));
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'application/x-ndjson' },
+    });
+  };
+  const ollama = new OllamaAdapter({
+    env: { CARMEN_LOCAL_PROVIDER_ALLOWLIST: '127.0.0.1:11434' },
+    lookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
+    transportFn: hangingKeepAliveTransport,
+  });
+  const collected: string[] = [];
+  let sawDone = false;
+  for await (const evt of ollama.chatStream({
+    config: {
+      providerKeyId: 'key_ollama_ka',
+      provider: 'ollama',
+      label: 'Ollama',
+      apiKey: 'ollama-local',
+      tierDeclared: 'free',
+      baseUrl: 'http://127.0.0.1:11434',
+    },
+    modelId: 'qwen2.5-coder:7b',
+    systemPrompt: 'test',
+    messages: [{ role: 'user', content: 'hi' }],
+  })) {
+    if (evt.type === 'text_delta') collected.push(evt.text);
+    if (evt.type === 'done') sawDone = true;
+  }
+  assert.equal(collected.join(''), 'Halo dunia');
+  assert.equal(sawDone, true);
 });
 
 

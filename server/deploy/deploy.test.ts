@@ -618,4 +618,56 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.equal(recoveredRec.status, 'ready');
     assert.equal(recoveredRec.deploymentUrl, 'https://ok.vercel.app');
   });
+
+  it('Batch 1.3 regression: A5-10 unsafe URL & 401 fast-fail poll, A5-16 Nginx strips Docker/dotfiles, A5-17 export excludes credentials/.npmrc/SSH keys', async () => {
+    const zipMod = await import('../export/zipExporter');
+
+    // A5-16: Strategy A strips Dockerfile, docker-compose.yml, .dockerignore, .npmrc
+    const staticArtifacts = deployMod.generateSelfHostedArtifacts('Static Site', false, { hasCustomBackend: false });
+    assert.match(staticArtifacts.Dockerfile, /\/usr\/share\/nginx\/html\/Dockerfile/);
+    assert.match(staticArtifacts.Dockerfile, /\/usr\/share\/nginx\/html\/docker-compose\.yml/);
+    assert.match(staticArtifacts.Dockerfile, /\/usr\/share\/nginx\/html\/\.npmrc/);
+
+    // A5-17: Sensitive filenames excluded from ZIP export
+    for (const sensitivePath of [
+      '.npmrc',
+      '.netrc',
+      'id_rsa',
+      'keys/id_ed25519',
+      'credentials.json',
+      'gcp-service-account-prod.json',
+      'server/data/local.json',
+    ]) {
+      assert.equal(zipMod.isExcludedFromExport(sensitivePath), true, `${sensitivePath} must be excluded from export`);
+    }
+    assert.equal(zipMod.isExcludedFromExport('src/data/products.ts'), false, 'Legitimate frontend src/data/ module stays included');
+
+    // A5-10: Reject javascript:/private deploymentUrl from provider
+    const badUrlRec = await deployMod.executeDeployment(
+      { projectId, target: 'vercel', projectName: 'My Store App', apiToken: 'vc_badurl_tok' },
+      async () =>
+        new Response(JSON.stringify({ id: 'dpl_xss', url: 'javascript:alert(1)', readyState: 'READY' }), {
+          status: 200,
+        })
+    );
+    assert.equal(badUrlRec.status, 'failed');
+    assert.equal(badUrlRec.deploymentUrl, null);
+
+    // A5-10: Fast-fail polling on HTTP 401 without looping until timeout
+    let pollCalls = 0;
+    const authFailRec = await deployMod.executeDeployment(
+      { projectId, target: 'vercel', projectName: 'My Store App', apiToken: 'vc_401_tok' },
+      async (_url, init) => {
+        if (init.method === 'POST') {
+          return new Response(JSON.stringify({ id: 'dpl_401', url: 'ok.vercel.app', readyState: 'QUEUED' }), { status: 200 });
+        }
+        pollCalls += 1;
+        return new Response('Unauthorized', { status: 401 });
+      },
+      { pollIntervalMs: 5, pollTimeoutMs: 5_000 }
+    );
+    assert.equal(authFailRec.status, 'failed');
+    assert.equal(pollCalls, 1, 'Polling must fail fast on 401 instead of spinning until timeout');
+  });
 });
+

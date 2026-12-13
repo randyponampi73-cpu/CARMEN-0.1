@@ -30,6 +30,7 @@ interface SettingsViewProps {
   onRefreshKeysAndModels: (forceRefresh?: boolean) => Promise<void>;
   onUpdateProfile: (patch: Partial<UserProfile>) => Promise<void>;
   onDeleteAccount: (password: string) => Promise<void>;
+  onLoggedOutAll?: () => void;
 }
 
 type SettingsTab = 'providers' | 'models' | 'appearance' | 'account';
@@ -46,6 +47,7 @@ export function SettingsView({
   onRefreshKeysAndModels,
   onUpdateProfile,
   onDeleteAccount,
+  onLoggedOutAll,
 }: SettingsViewProps) {
   const t = COPY[user.locale];
   const tabBaseId = useId();
@@ -262,6 +264,8 @@ export function SettingsView({
                 setDeleteAccountError(null);
                 setConfirmDeleteAccountOpen(true);
               }}
+              onUpdateProfile={onUpdateProfile}
+              onLoggedOutAll={onLoggedOutAll}
             />
           )}
         </div>

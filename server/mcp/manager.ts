@@ -4,6 +4,7 @@ import { dbBool, parseJsonColumn, toIsoTimestamp } from '../db/dialect';
 import { decryptSecret, encryptSecret, scrubSecrets } from '../security';
 import type { RegisteredToolSpec } from '../agent/toolRegistry';
 import {
+  computeMcpToolDefinitionHash,
   formatUntrustedMcpOutput,
   HttpMcpClient,
   StdioSandboxMcpClient,
@@ -37,6 +38,7 @@ interface ProjectMcpRow {
   approved: number | boolean;
   approved_at: string | null;
   approved_tools_json: string;
+  approved_tool_hashes_json?: string | null;
   discovered_tools_json: string;
   last_status: string;
   last_error: string | null;
@@ -70,6 +72,7 @@ export async function ensureMcpTableAsync(): Promise<void> {
       approved ${isPg ? 'BOOLEAN NOT NULL DEFAULT FALSE' : 'INTEGER NOT NULL DEFAULT 0'},
       approved_at TEXT,
       approved_tools_json TEXT NOT NULL DEFAULT '[]',
+      approved_tool_hashes_json TEXT NOT NULL DEFAULT '{}',
       discovered_tools_json TEXT NOT NULL DEFAULT '[]',
       last_status TEXT NOT NULL DEFAULT 'untested',
       last_error TEXT,
@@ -78,6 +81,19 @@ export async function ensureMcpTableAsync(): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS idx_project_mcp_servers_project ON project_mcp_servers(project_id);
   `);
+  if (isPg) {
+    await asyncDb.exec(
+      `ALTER TABLE project_mcp_servers ADD COLUMN IF NOT EXISTS approved_tool_hashes_json TEXT NOT NULL DEFAULT '{}';`
+    );
+  } else {
+    try {
+      await asyncDb.exec(
+        `ALTER TABLE project_mcp_servers ADD COLUMN approved_tool_hashes_json TEXT NOT NULL DEFAULT '{}';`
+      );
+    } catch {
+      // Column already exists
+    }
+  }
   tableEnsured = true;
 }
 
@@ -207,11 +223,16 @@ export async function upsertProjectMcpServerAsync(
       return { ok: true as const };
     }
 
-    const transportChanged = existing.transport !== cfg.transport;
+    const nextArgsJson = JSON.stringify(cfg.args);
+    const targetChanged =
+      existing.transport !== cfg.transport ||
+      (existing.url || null) !== (cfg.url || null) ||
+      (existing.command || null) !== (cfg.command || null) ||
+      existing.args_json !== nextArgsJson;
     const nextEncryptedSecrets =
       hasSecrets || hasExplicitSecretsForTransport
         ? encryptedSecrets
-        : transportChanged
+        : targetChanged
           ? null
           : existing.encrypted_secrets;
 
@@ -219,13 +240,14 @@ export async function upsertProjectMcpServerAsync(
       `UPDATE project_mcp_servers
        SET transport = ?, enabled = ?, url = ?, command = ?, args_json = ?, encrypted_secrets = ?,
            timeout_ms = ?, approved = ?, approved_at = NULL, approved_tools_json = '[]',
+           approved_tool_hashes_json = '{}',
            discovered_tools_json = '[]', last_status = 'untested', last_error = NULL, updated_at = ?
        WHERE project_id = ? AND name = ?`,
       cfg.transport,
       enabledVal,
       cfg.url,
       cfg.command,
-      JSON.stringify(cfg.args),
+      nextArgsJson,
       nextEncryptedSecrets,
       cfg.timeoutMs,
       falseVal,
@@ -279,6 +301,10 @@ export async function approveProjectMcpServerAsync(
   }
 
   const existingApproved = new Set(parseJsonColumn<string[]>(row.approved_tools_json, []));
+  const existingHashes = parseJsonColumn<Record<string, string>>(row.approved_tool_hashes_json, {});
+  const discoveredByName = new Map(
+    parseJsonColumn<McpDiscoveredTool[]>(row.discovered_tools_json, []).map((t) => [t.name, t])
+  );
   if (Array.isArray(approvedTools)) {
     if (approvedTools.length > 100) {
       return { ok: false, status: 400, error: 'Jumlah tool MCP yang disetujui sekaligus melebihi batas 100.' };
@@ -298,17 +324,22 @@ export async function approveProjectMcpServerAsync(
         return { ok: false, status: 400, error: 'Batas maksimal 100 approved tool per server MCP tercapai.' };
       }
       existingApproved.add(clean);
+      const disc = discoveredByName.get(clean);
+      if (disc) {
+        existingHashes[clean] = disc.definitionHash || computeMcpToolDefinitionHash(disc);
+      }
     }
   }
 
   const now = new Date().toISOString();
   await asyncDb.run(
     `UPDATE project_mcp_servers
-     SET approved = ?, approved_at = COALESCE(approved_at, ?), approved_tools_json = ?, updated_at = ?
+     SET approved = ?, approved_at = COALESCE(approved_at, ?), approved_tools_json = ?, approved_tool_hashes_json = ?, updated_at = ?
      WHERE project_id = ? AND name = ?`,
     dbBool(asyncDb.dialect, true),
     now,
     JSON.stringify(Array.from(existingApproved)),
+    JSON.stringify(existingHashes),
     now,
     projectId,
     row.name
@@ -401,11 +432,41 @@ export async function checkProjectMcpServerAsync(
   const now = new Date().toISOString();
   try {
     const tools = await client.listTools(options?.signal);
+    const prevApproved = parseJsonColumn<string[]>(row.approved_tools_json, []);
+    const prevHashes = parseJsonColumn<Record<string, string>>(row.approved_tool_hashes_json, {});
+    const nextApproved: string[] = [];
+    const nextHashes: Record<string, string> = { ...prevHashes };
+    const newByName = new Map(tools.map((t) => [t.name, t]));
+    for (const approvedName of prevApproved) {
+      if (approvedName === '*') {
+        nextApproved.push(approvedName);
+        continue;
+      }
+      const newlyDiscovered = newByName.get(approvedName);
+      if (!newlyDiscovered) {
+        nextApproved.push(approvedName);
+        continue;
+      }
+      const newHash = newlyDiscovered.definitionHash || computeMcpToolDefinitionHash(newlyDiscovered);
+      const pinnedHash = prevHashes[approvedName];
+      if (pinnedHash && pinnedHash !== newHash) {
+        // Rug-pull detected: tool description or schema mutated after approval; revoke until re-approved
+        delete nextHashes[approvedName];
+        continue;
+      }
+      if (!pinnedHash) {
+        nextHashes[approvedName] = newHash;
+      }
+      nextApproved.push(approvedName);
+    }
+
     await asyncDb.run(
       `UPDATE project_mcp_servers
-       SET discovered_tools_json = ?, last_status = 'available', last_error = NULL, updated_at = ?
+       SET discovered_tools_json = ?, approved_tools_json = ?, approved_tool_hashes_json = ?, last_status = 'available', last_error = NULL, updated_at = ?
        WHERE project_id = ? AND name = ?`,
       JSON.stringify(tools),
+      JSON.stringify(nextApproved),
+      JSON.stringify(nextHashes),
       now,
       projectId,
       row.name
@@ -539,6 +600,16 @@ export async function callApprovedMcpToolAsync(params: {
     return {
       ok: false,
       result: `[MCP_TOOL_APPROVAL_REQUIRED] Tool MCP "${params.fullToolName}" memerlukan persetujuan pengguna sebelum pemakaian pertama kali.`,
+      errorClass: 'permission',
+    };
+  }
+  const approvedHashes = parseJsonColumn<Record<string, string>>(row.approved_tool_hashes_json, {});
+  const pinnedHash = approvedHashes[actualToolName];
+  const currentHash = matchedDiscovered.definitionHash || computeMcpToolDefinitionHash(matchedDiscovered);
+  if (pinnedHash && pinnedHash !== currentHash) {
+    return {
+      ok: false,
+      result: `[MCP_TOOL_APPROVAL_REQUIRED] Definisi tool MCP "${params.fullToolName}" berubah sejak persetujuan terakhir; persetujuan ulang diperlukan.`,
       errorClass: 'permission',
     };
   }

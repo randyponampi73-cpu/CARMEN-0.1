@@ -36,9 +36,16 @@ export function createRemoteRunnerApp(options: RemoteRunnerServerOptions): expre
     throw new Error('RemoteRunnerServer requires authToken with at least 16 characters (fail-closed).');
   }
   const adapter = options.adapter ?? new IsolatedSandboxRuntimeAdapter(projectRuntime);
+  const activeProjects = new Set<string>();
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: options.maxBodyBytes ?? 256 * 1024 }));
+  (app as unknown as { __carmenStopAll?: () => Promise<void> }).__carmenStopAll = async () => {
+    await Promise.all(
+      Array.from(activeProjects).map((pid) => adapter.stopRunningProcessAsync(pid).catch(() => false))
+    );
+    activeProjects.clear();
+  };
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -90,6 +97,7 @@ export function createRemoteRunnerApp(options: RemoteRunnerServerOptions): expre
       if (!res.writableEnded) controller.abort();
     });
 
+    activeProjects.add(projectId);
     try {
       const result = await adapter.runCommandAsync(projectId, command, {
         signal: controller.signal,
@@ -109,6 +117,8 @@ export function createRemoteRunnerApp(options: RemoteRunnerServerOptions): expre
         const msg = scrubSecrets(err instanceof Error ? err.message : String(err), [token]);
         return res.status(500).json({ ok: false, error: msg });
       }
+    } finally {
+      activeProjects.delete(projectId);
     }
   });
 
@@ -118,6 +128,7 @@ export function createRemoteRunnerApp(options: RemoteRunnerServerOptions): expre
       return res.status(400).json({ error: 'Invalid projectId format.' });
     }
     const stopped = await adapter.stopRunningProcessAsync(projectId);
+    activeProjects.delete(projectId);
     return res.status(200).json({ ok: true, stopped });
   });
 
@@ -131,6 +142,9 @@ export async function startRemoteRunnerServer(
   const port = options.port ?? 0;
   const host = options.host ?? '127.0.0.1';
   const server = http.createServer(app);
+  server.headersTimeout = 15_000;
+  server.keepAliveTimeout = 60_000;
+  server.requestTimeout = 315_000;
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => resolve());
@@ -141,7 +155,11 @@ export async function startRemoteRunnerServer(
   return {
     server,
     url,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: async () => {
+      const stopAll = (app as unknown as { __carmenStopAll?: () => Promise<void> }).__carmenStopAll;
+      if (stopAll) await stopAll();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
   };
 }
 
@@ -151,8 +169,13 @@ if (isDirectRun) {
   const port = Number(process.env.CARMEN_REMOTE_RUNNER_PORT || 8787);
   const host = (process.env.CARMEN_REMOTE_RUNNER_HOST || '127.0.0.1').trim();
   startRemoteRunnerServer({ authToken, port, host })
-    .then(({ url }) => {
+    .then(({ url, close }) => {
       console.log(`[CARMEN Remote Runner] Listening on ${url}`);
+      const shutdown = () => {
+        void close().finally(() => process.exit(0));
+      };
+      process.once('SIGTERM', shutdown);
+      process.once('SIGINT', shutdown);
     })
     .catch((err) => {
       console.error('[CARMEN Remote Runner] Startup failed:', err instanceof Error ? err.message : String(err));

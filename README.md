@@ -9,7 +9,7 @@ CARMEN adalah platform pembuat **aplikasi web full-stack** (*web-only*) berbasis
 ## Arsitektur Singkat
 
 - **Frontend**: React 19 + Vite + Tailwind CSS + Monaco Editor (`src/`), lengkap dengan Workspace Command Palette (`Ctrl/Cmd+K`), multi-session Terminal, dan persistensi layout workspace.
-- **Backend**: Express + TypeScript (`server.ts`, `server/`) + **PostgreSQL 16+** sebagai satu-satunya database resmi platform (`server/db/postgres.ts`, `server/db/client.ts`, `server/db/postgresMigrations.ts`). Aplikasi web buatan pengguna tetap menggunakan sandbox SQLite terisolasi per proyek (`data/sandboxes/<id>.db`) di dalam sandbox eksekusi.
+- **Backend**: Express + TypeScript (`server.ts`, `server/`) + **PostgreSQL 16+** sebagai satu-satunya database resmi platform dan tenant proyek (`server/db/postgres.ts`, `server/db/client.ts`, `server/db/postgresMigrations.ts`). Setiap proyek menggunakan schema tenant PostgreSQL terisolasi (`tenant_<projectId>`) tanpa runtime SQLite aktif.
 - **Built-in Agent Skills**: 71 paket skill terverifikasi di `skills/` dengan progressive disclosure (`DISCOVERY → ACTIVATION → EXECUTION`), validasi keamanan ketat, dan mode skill-opsional.
 - **Secret Vault**: Enkripsi AES-256-GCM (`server/security.ts`) dengan `CARMEN_MASTER_KEY` (atau `ENCRYPTION_SECRET`) minimal 32 karakter serta dukungan rotasi kunci (`ENCRYPTION_SECRET_PREVIOUS`). Tersedia juga mode `KEY-8` penyimpanan key hanya di perangkat (terenkripsi WebCrypto AES-GCM pada IndexedDB) yang dikirim secara *ephemeral* ke `POST /api/providers/models/ephemeral` dan chat tanpa menulis kunci ke database server.
 - **Runtime Engine & Isolasi Eksekusi (`server/runtime/runtimeAdapter.ts`, `remoteRunnerServer.ts`, `isolation.ts`, `sandbox.ts`)**:
@@ -154,7 +154,7 @@ npm start
 ## Batasan yang Diketahui
 
 - Pengujian panggilan API *live* ke provider eksternal memerlukan API key valid milik pengguna; pengujian otomatis dalam repositori memverifikasi adapter secara deterministik.
-- Login *magic link* belum memiliki transport email sehingga `/api/auth/magic-link` dan `/api/auth/magic-link/verify` mengembalikan `501` dan tab *Magic Link* disembunyikan.
-- Alur lupa kata sandi (*forgot password*) dan ganti kata sandi (*change password*) belum diimplementasikan (keputusan pemilik produk, dicatat di `docs/AUDIT.md`).
+- Login *magic link* dan pemulihan kata sandi lewat email (*forgot password*) belum memiliki transport email SMTP sehingga `/api/auth/magic-link` dan `/api/auth/magic-link/verify` mengembalikan `501` dan tab *Magic Link* disembunyikan (keputusan penyedia email/SMTP pemilik produk).
+- Ganti kata sandi (`POST /api/auth/change-password`) dan keluar dari seluruh perangkat (`POST /api/auth/logout-all` dengan pencabutan token pratinjau) telah diimplementasikan pada backend serta tab Pengaturan > Akun.
 - Mode `KEY-8` ("Key hanya di perangkat") tersimpan terenkripsi di browser lokal (IndexedDB + WebCrypto AES-GCM) sehingga tidak tersinkronisasi lintas perangkat.
 

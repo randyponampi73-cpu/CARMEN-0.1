@@ -80,13 +80,14 @@ app.use((req, res, next) => {
   }
   return defaultJsonParser(req, res, next);
 });
-app.use(normalizeJsonBody);
+app.use('/api', normalizeJsonBody);
 app.use(cookieParser());
 
 // Baseline security headers
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   next();
 });
 
@@ -352,11 +353,16 @@ export function removeStyle(id) {
     const closeBackendsAndExit = () => {
       if (backendsClosing) return;
       backendsClosing = true;
+      const hardExitTimer = setTimeout(() => process.exit(0), 7_000);
+      hardExitTimer.unref();
       void Promise.allSettled([
         closeSharedQuotaRedis(),
         closeRateLimiterRedis(),
         closeDatabaseAsync(),
-      ]).finally(() => process.exit(0));
+      ]).finally(() => {
+        clearTimeout(hardExitTimer);
+        process.exit(0);
+      });
     };
     const forceTimer = setTimeout(closeBackendsAndExit, 8000);
     forceTimer.unref();

@@ -398,7 +398,10 @@ export function registerChatRoutes(app: Express, deps: ChatRoutesDeps): void {
       const exhausted =
         quotaStatus.requestCount >= quotaStatus.limits.maxRequestsPerDay ||
         quotaStatus.tokensUsed >= quotaStatus.limits.maxTokensPerDay ||
-        quotaStatus.estimatedCostUsd >= quotaStatus.limits.maxCostUsdPerDay;
+        quotaStatus.estimatedCostUsd >= quotaStatus.limits.maxCostUsdPerDay ||
+        (quotaStatus.globalRequestCount ?? 0) >= quotaStatus.limits.globalMaxRequestsPerDay ||
+        (quotaStatus.globalTokensUsed ?? 0) >= quotaStatus.limits.globalMaxTokensPerDay ||
+        (quotaStatus.globalEstimatedCostUsd ?? 0) >= quotaStatus.limits.globalMaxCostUsdPerDay;
       if (exhausted) {
         for (let idx = fallbackCandidates.length - 1; idx >= 0; idx -= 1) {
           if (fallbackCandidates[idx].adapterConfig.providerKeyId.startsWith('key_platform_')) {

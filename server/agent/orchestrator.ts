@@ -385,12 +385,10 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     }
   }
 
-  // Race-free session registration: abort any previous session, wait briefly for teardown, and bind a unique sessionId
+  // Race-free atomic session registration: abort any previous session, claim the slot immediately,
+  // then await teardown of the previous session before touching project workspace state.
   const previousSession = activeSessions.get(projectId);
   stopAgentSession(projectId);
-  if (previousSession) {
-    await Promise.race([previousSession.settled, new Promise<void>((r) => setTimeout(r, 1500))]);
-  }
   const turnStartedAtMs = Date.now();
   const abortController = new AbortController();
   let resolveSettled!: () => void;
@@ -413,6 +411,9 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     startedAt: turnStartedAtMs,
     settled,
   });
+  if (previousSession) {
+    await Promise.race([previousSession.settled, new Promise<void>((r) => setTimeout(r, 1500))]);
+  }
 
   // Capture pre-turn workspace checkpoint for safe rollback in build mode (bounded LRU + TTL)
   let turnCheckpointEntry: PreTurnCheckpointEntry | null = null;
@@ -752,6 +753,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   const READ_CACHE_MAX_STEP_DISTANCE = 3;
   const readCache = new Map<string, { step: number; mutationIdx: number }>();
   const repeatedReadCounts = new Map<string, number>();
+  const recentToolActionWindow: string[] = [];
   let consecutiveStagnantTruncations = 0;
 
   const setTaskState = (next: AgentTaskState, detail?: string) => {
@@ -1007,6 +1009,30 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       repeatedReadCounts.set(readSig, nextReadCount);
       if (nextReadCount >= 5) {
         loopBrokenReason = `Loop dihentikan otomatis karena pemanggilan baca "${tc.name}" diulang ${nextReadCount}x berturut-turut tanpa perubahan file.`;
+        emit('status', { warning: loopBrokenReason });
+        return false;
+      }
+    }
+
+    // Oscillation circuit breaker (not cleared on mutation): detects A->B->A->B->A->B or A->B->C repeating 3x identically
+    const actionFp = `${tc.name}:${crypto.createHash('sha256').update(JSON.stringify(tc.arguments)).digest('hex').slice(0, 12)}:${execRes.ok ? '1' : '0'}`;
+    recentToolActionWindow.push(actionFp);
+    if (recentToolActionWindow.length > 12) {
+      recentToolActionWindow.shift();
+    }
+    for (const period of [2, 3] as const) {
+      const needed = period * 3;
+      if (recentToolActionWindow.length < needed) continue;
+      const tail = recentToolActionWindow.slice(-needed);
+      let oscillating = true;
+      for (let i = 0; i < period; i += 1) {
+        if (tail[i] !== tail[i + period] || tail[i] !== tail[i + period * 2]) {
+          oscillating = false;
+          break;
+        }
+      }
+      if (oscillating) {
+        loopBrokenReason = `Loop osilasi terdeteksi (pola eksekusi tool berulang 3x identik tanpa progres). Dihentikan otomatis agar sesi tidak macet.`;
         emit('status', { warning: loopBrokenReason });
         return false;
       }

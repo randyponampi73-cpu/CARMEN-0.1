@@ -5,7 +5,7 @@ category: database
 version: 1.0.0
 tags: [sql, index, optimization, query, performance]
 tools: [search_files, read_file, edit_file, validate_project, run_tests]
-permissions: [READ, WRITE, DATABASE]
+permissions: [READ, WRITE, DATABASE, EXECUTE]
 triggers: [query lambat, optimasi sql, indeks, index, n+1, sql optimization]
 dependencies: []
 conflicts: []

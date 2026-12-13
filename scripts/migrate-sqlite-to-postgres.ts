@@ -179,15 +179,20 @@ export async function migrateSqliteToPostgres(options: {
   const dryRun = Boolean(options.dryRun);
 
   try {
-    await bootstrapPostgresDatabase(pgClient);
     const sqliteTables = getSqliteTables(sqlite);
     const reports: TableMigrationReport[] = [];
 
     if (dryRun) {
+      const existingPgTableRows = await pgClient.all<{ table_name: string }>(
+        `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`
+      );
+      const existingPgTables = new Set(existingPgTableRows.map((r) => r.table_name));
       for (const spec of PLATFORM_TABLE_MIGRATION_ORDER) {
         if (!sqliteTables.has(spec.table)) continue;
         const cnt = sqlite.prepare(`SELECT COUNT(*) AS c FROM "${spec.table}"`).get() as { c: number };
-        const pgCnt = await pgClient.get<{ c: string | number }>(`SELECT COUNT(*) AS c FROM "${spec.table}"`);
+        const pgCnt = existingPgTables.has(spec.table)
+          ? await pgClient.get<{ c: string | number }>(`SELECT COUNT(*) AS c FROM "${spec.table}"`)
+          : { c: 0 };
         reports.push({
           table: spec.table,
           sourceRows: Number(cnt?.c ?? 0),
@@ -204,6 +209,8 @@ export async function migrateSqliteToPostgres(options: {
         totalInsertedRows: 0,
       };
     }
+
+    await bootstrapPostgresDatabase(pgClient);
 
     await pgClient.transaction(async (tx) => {
       for (const spec of PLATFORM_TABLE_MIGRATION_ORDER) {

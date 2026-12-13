@@ -800,8 +800,12 @@ export async function approveSkillPermissions(params: {
 }): Promise<{ ok: boolean; error?: string; skill?: SkillMetadata }> {
   const { skillId, userId, permissions, projectId, promoteTrust = true } = params;
 
-  if ((permissions as string[]).some((p) => String(p).toUpperCase() === 'ADMIN')) {
-    return { ok: false, error: 'Izin ADMIN ditolak mutlak untuk seluruh Skill.' };
+  if (!Array.isArray(permissions)) {
+    return { ok: false, error: 'Daftar izin permission harus berupa array.' };
+  }
+
+  if ((permissions as string[]).some((p) => typeof p !== 'string' || String(p).toUpperCase() === 'ADMIN')) {
+    return { ok: false, error: 'Izin ADMIN atau tipe permission tidak valid ditolak mutlak untuk seluruh Skill.' };
   }
 
   const invalidPerm = permissions.find((p) => !PERM_SET.has(String(p).toUpperCase()));
@@ -821,7 +825,7 @@ export async function approveSkillPermissions(params: {
     new Set(permissions.map((p) => String(p).toUpperCase() as SkillPermission))
   );
 
-  if (pkg.ownerUserId === userId && promoteTrust && (pkg.trustLevel === 'DRAFT' || pkg.trustLevel === 'UNTRUSTED')) {
+  if (pkg.ownerUserId === userId && (pkg.trustLevel === 'DRAFT' || pkg.trustLevel === 'UNTRUSTED')) {
     const check = validateSkillPackage({
       expectedFolderName: pkg.slug,
       skillMd: pkg.skillMd,

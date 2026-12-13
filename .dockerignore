@@ -36,5 +36,14 @@ bun.lockb
 *.pfx
 *.pem
 *.key
+*.dump
+backups
+.npmrc
+.netrc
+.pypirc
+.htpasswd
+credentials.json
+id_rsa*
+id_ed25519*
 .DS_Store
 Thumbs.db

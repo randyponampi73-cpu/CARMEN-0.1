@@ -145,10 +145,10 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     responsibilities: [
       'Design normalized relational schemas with foreign keys, constraints, and indexes',
       'Author safe additive migrations (CREATE TABLE IF NOT EXISTS, idempotent alters)',
-      'Verify schema compatibility with node:sqlite and multi-tenant isolation keys',
+      'Verify schema compatibility with PostgreSQL 16+ (tenant_<projectId> schemas) and multi-tenant isolation keys',
     ],
     promptDirective:
-      'ROLE: Database Engineer. Rancang skema relasional yang bersih dengan foreign key, indeks, isolasi tenant_id bila multi-tenant, dan migrasi aditif aman tanpa DROP destruktif. Gunakan write_file hanya untuk file baru (pecah modul >~250 baris) dan WAJIB gunakan edit_file dengan patch minimal untuk file yang sudah ada. Verifikasi via check_migrations dan validate_project.',
+      'ROLE: Database Engineer. Rancang skema relasional PostgreSQL 16+ yang bersih dengan foreign key, indeks, isolasi tenant_id bila multi-tenant, dan migrasi aditif aman tanpa DROP destruktif. Gunakan write_file hanya untuk file baru (pecah modul >~250 baris) dan WAJIB gunakan edit_file dengan patch minimal untuk file yang sudah ada. Verifikasi via check_migrations dan validate_project.',
     preferredTools: ['read_file', 'write_file', 'edit_file', 'query_code_index', 'check_migrations', 'run_command', 'validate_project'],
     allowedTools: [
       'list_files',
@@ -189,7 +189,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
       'Use write_file for new modular files (~250 lines max) and edit_file for minimal surgical patches on existing files',
     ],
     promptDirective:
-      'ROLE: Backend Engineer. Implementasikan layanan bisnis dan endpoint REST modular di server/* memakai node:sqlite dan validasi input ketat. Gunakan write_file hanya untuk file baru (pecah modul bila >~250 baris) dan WAJIB gunakan edit_file dengan patch minimal untuk mengubah file yang sudah ada. Hindari native C++ addon. Pastikan /api/health aktif.',
+      'ROLE: Backend Engineer. Implementasikan layanan bisnis dan endpoint REST modular di server/* memakai PostgreSQL 16+ (`pg` Pool + `DATABASE_URL` + `PG_TENANT_SCHEMA`) dan validasi input ketat. Gunakan write_file hanya untuk file baru (pecah modul bila >~250 baris) dan WAJIB gunakan edit_file dengan patch minimal untuk mengubah file yang sudah ada. Hindari native C++ addon. Pastikan /api/health aktif.',
     preferredTools: ['list_files', 'read_file', 'edit_file', 'write_file', 'query_code_index', 'inspect_runtime', 'run_tests', 'build_project'],
     allowedTools: [
       'list_files',

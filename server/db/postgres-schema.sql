@@ -1,6 +1,5 @@
--- CARMEN Reference PostgreSQL Schema (Equivalent to SQLite local schema + migrations 001..003)
--- Note: CARMEN runtime executes against SQLite unless a PostgreSQL runtime driver is wired.
--- Apply reference DDL with: psql "$DATABASE_URL" -f server/db/postgres-schema.sql
+-- CARMEN Authoritative PostgreSQL 16+ Schema (platform tables + per-project tenant_<id> schemas)
+-- Apply baseline DDL with: psql "$DATABASE_URL" -f server/db/postgres-schema.sql
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version TEXT PRIMARY KEY,
@@ -20,6 +19,7 @@ CREATE TABLE IF NOT EXISTS users (
   default_model_id TEXT,
   fallback_provider_key_id TEXT,
   fallback_model_id TEXT,
+  sessions_revoked_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -358,6 +358,7 @@ CREATE TABLE IF NOT EXISTS project_mcp_servers (
   approved BOOLEAN NOT NULL DEFAULT FALSE,
   approved_at TEXT,
   approved_tools_json TEXT NOT NULL DEFAULT '[]',
+  approved_tool_hashes_json TEXT NOT NULL DEFAULT '{}',
   discovered_tools_json TEXT NOT NULL DEFAULT '[]',
   last_status TEXT NOT NULL DEFAULT 'untested',
   last_error TEXT,
@@ -380,6 +381,7 @@ CREATE INDEX IF NOT EXISTS idx_project_workflow_tasks_workflow ON project_workfl
 CREATE INDEX IF NOT EXISTS idx_project_workflow_tasks_project ON project_workflow_tasks(project_id);
 CREATE INDEX IF NOT EXISTS idx_project_mcp_servers_project ON project_mcp_servers(project_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_execution_leases_expires ON workflow_execution_leases(expires_at_ms);
+CREATE INDEX IF NOT EXISTS idx_deployments_project_created ON deployments(project_id, created_at DESC);
 
 INSERT INTO schema_migrations (version, name)
 VALUES
@@ -396,7 +398,8 @@ VALUES
   ('011_git_and_locked_paths', 'Add projects.locked_paths_json for AI file locking plus user_github_tokens and project_git_remotes tables'),
   ('012_project_mcp_servers', 'Add project_mcp_servers table and project index for persistent MCP server configs'),
   ('013_provider_key_ollama_options', 'Add provider_keys.ollama_options_json column to persist Ollama model parameters for server-saved keys'),
-  ('014_workflow_execution_leases', 'Add workflow_execution_leases table for cross-instance distributed workflow lease coordination and stale-lease recovery')
+  ('014_workflow_execution_leases', 'Add workflow_execution_leases table for cross-instance distributed workflow lease coordination and stale-lease recovery'),
+  ('015_security_and_session_hardening', 'Add users.sessions_revoked_at for global session/preview revocation, project_mcp_servers.approved_tool_hashes_json for MCP rug-pull defense, and deployments ordering index')
 ON CONFLICT (version) DO NOTHING;
 
 -- Core platform tables remain strictly in the platform schema (`users`, `sessions`, `projects`, `provider_keys`).

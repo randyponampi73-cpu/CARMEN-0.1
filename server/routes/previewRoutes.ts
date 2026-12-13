@@ -164,13 +164,25 @@ export function registerPreviewRoutes(app: Express, deps: PreviewRoutesDeps): vo
           error: 'Token pratinjau tidak valid, kedaluwarsa, atau bukan untuk proyek ini.',
         };
       }
-      const owned = await asyncDb.get<{ id: string }>(
-        'SELECT id FROM projects WHERE id = ? AND user_id = ?',
+      const owned = await asyncDb.get<{ id: string; sessions_revoked_at?: unknown }>(
+        'SELECT p.id, u.sessions_revoked_at FROM projects p JOIN users u ON u.id = p.user_id WHERE p.id = ? AND p.user_id = ?',
         projectId,
         verified.userId
       );
       if (!owned) {
         return { ok: false, status: 403, code: 'FORBIDDEN', error: 'Akses pratinjau proyek ditolak.' };
+      }
+      if (owned.sessions_revoked_at) {
+        const revokedMs = new Date(String(owned.sessions_revoked_at)).getTime();
+        const tokenIssuedMs = typeof verified.iat === 'number' ? verified.iat * 1000 : 0;
+        if (Number.isFinite(revokedMs) && tokenIssuedMs < revokedMs) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'TOKEN_REVOKED',
+            error: 'Token pratinjau telah dicabut setelah perubahan sesi/kata sandi. Muat ulang pratinjau.',
+          };
+        }
       }
       return { ok: true, status: 200, token: candidateToken, userId: verified.userId };
     }
@@ -276,7 +288,10 @@ export function registerPreviewRoutes(app: Express, deps: PreviewRoutesDeps): vo
     // Sec-Fetch-Site: same-origin is a browser-enforced forbidden header guaranteeing
     // the caller's window.location.origin is the exact external origin of this server behind any reverse proxy.
     const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
-    const isBrowserSameOrigin = secFetchSite === 'same-origin' && isSafeHttpOrigin(rawParentOrigin);
+    const rawOriginHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const originHeaderMatchesParent = !rawOriginHeader || rawOriginHeader === rawParentOrigin;
+    const isBrowserSameOrigin =
+      secFetchSite === 'same-origin' && isSafeHttpOrigin(rawParentOrigin) && originHeaderMatchesParent;
 
     const parentOrigin =
       rawParentOrigin && (trusted.has(rawParentOrigin) || isBrowserSameOrigin) ? rawParentOrigin : origin;

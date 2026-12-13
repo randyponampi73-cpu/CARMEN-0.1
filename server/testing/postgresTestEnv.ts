@@ -48,6 +48,7 @@ export async function setupPostgresTestEnv(label: string): Promise<PostgresTestE
 
   process.env.CARMEN_DB_DRIVER = 'postgres';
   process.env.DATABASE_URL = databaseUrl;
+  delete process.env.DIRECT_URL;
   delete process.env.DATABASE_DIRECT_URL;
   if (!process.env.PGSSLMODE) process.env.PGSSLMODE = 'disable';
 

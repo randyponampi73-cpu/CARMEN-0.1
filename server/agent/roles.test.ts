@@ -68,7 +68,7 @@ test.before(async () => {
     'pf_schema',
     projectId,
     'schema.sql',
-    'CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT NOT NULL);',
+    'CREATE TABLE IF NOT EXISTS app_users (id TEXT PRIMARY KEY, email TEXT NOT NULL);',
     'h2'
   );
 });

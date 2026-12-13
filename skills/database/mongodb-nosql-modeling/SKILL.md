@@ -6,7 +6,7 @@ version: 1.0.0
 tags: [mongodb, nosql, aggregation, indexes, document-db]
 frameworks: [mongodb, nodejs]
 tools: [list_files, read_file, search_files, write_file, edit_file, run_tests]
-permissions: [READ, WRITE, DATABASE]
+permissions: [READ, WRITE, DATABASE, EXECUTE]
 triggers: ["mongodb", "mongoose", "nosql", "aggregation pipeline", "document schema"]
 dependencies: []
 conflicts: []

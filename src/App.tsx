@@ -774,6 +774,11 @@ export default function App() {
             onRefreshKeysAndModels={(refresh) => loadKeysAndModels(refresh)}
             onUpdateProfile={handleUpdateProfile}
             onDeleteAccount={handleDeleteAccount}
+            onLoggedOutAll={() => {
+              setUser(null);
+              setActiveProjectId(null);
+              setRoute('home');
+            }}
           />
         </Suspense>
       )}

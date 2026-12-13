@@ -5,6 +5,7 @@ import type { Locale } from '../types';
 
 let openModalScrollLockCount = 0;
 let previousBodyOverflow = '';
+const openModalStack: symbol[] = [];
 
 interface ModalShellProps {
   open: boolean;
@@ -43,6 +44,8 @@ export function ModalShell({
   useEffect(() => {
     if (!open) return;
 
+    const modalToken = Symbol('modal');
+    openModalStack.push(modalToken);
     previousFocusRef.current = document.activeElement as HTMLElement | null;
 
     if (openModalScrollLockCount === 0) {
@@ -52,6 +55,7 @@ export function ModalShell({
     openModalScrollLockCount += 1;
 
     const frame = requestAnimationFrame(() => {
+      if (openModalStack[openModalStack.length - 1] !== modalToken) return;
       const panel = panelRef.current;
       if (!panel) return;
       const focusables = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
@@ -63,6 +67,7 @@ export function ModalShell({
     });
 
     function onKeyDown(e: KeyboardEvent) {
+      if (openModalStack[openModalStack.length - 1] !== modalToken) return;
       const panel = panelRef.current;
       if (!panel) return;
       if (e.key === 'Escape') {
@@ -105,6 +110,8 @@ export function ModalShell({
     return () => {
       cancelAnimationFrame(frame);
       document.removeEventListener('keydown', onKeyDown, true);
+      const stackIdx = openModalStack.lastIndexOf(modalToken);
+      if (stackIdx >= 0) openModalStack.splice(stackIdx, 1);
       openModalScrollLockCount = Math.max(0, openModalScrollLockCount - 1);
       if (openModalScrollLockCount === 0) {
         document.body.style.overflow = previousBodyOverflow;

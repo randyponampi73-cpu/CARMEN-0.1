@@ -48,7 +48,7 @@ Gunakan ketika merencanakan aplikasi kompleks baru, memecah layanan besar, atau 
 
 ## Best Practices
 - Mulai dari kebutuhan fungsional, batas skala, model data inti, kontrak antar-komponen, dan strategi kegagalan/pemulihan.
-- Selaraskan desain dengan kemampuan stack dan runtime proyek aktual (mis. SQLite default + opsi PostgreSQL, Express, Vite).
+- Selaraskan desain dengan kemampuan stack dan runtime proyek aktual (mis. PostgreSQL 16+, Express, Vite).
 
 ## Anti-Patterns
 - Over-engineering dengan microservice, broker pesan, atau infrastruktur tambahan yang tidak dibutuhkan oleh skala dan runtime saat ini.

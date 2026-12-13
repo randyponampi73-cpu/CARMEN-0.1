@@ -605,6 +605,86 @@ test('Adversarial S1: Malicious .npmrc, non-registry package-lock.json resolved 
   }
 });
 
+test('A3-02 regression: blocks npm --noproxy/--ignore-scripts=0/bare -- bypasses, package.json overrides smuggling, and nested .npmrc', async () => {
+  const { validateParsedCommand, validateProjectNpmrc, validatePackageLockRegistryUrls } = await import(
+    './runtime/sandbox'
+  );
+
+  // 1) Disallowed npm install bypass flags
+  for (const badCmd of [
+    ['npm', 'install', 'zod', '--noproxy=*'],
+    ['npm', 'install', 'zod', '--proxy=http://127.0.0.1:8080'],
+    ['npm', 'install', 'zod', '--https-proxy=http://127.0.0.1:8080'],
+    ['npm', 'install', 'zod', '--strict-ssl=false'],
+    ['npm', 'install', 'zod', '--no-strict-ssl'],
+    ['npm', 'install', 'zod', '--ignore-scripts=0'],
+    ['npm', 'install', 'zod', '--ignore-scripts=no'],
+    ['npm', 'install', 'zod', '--', '--ignore-scripts=false'],
+    ['npm', 'install', 'zod', '--onload-script=pwn.js'],
+    ['npm', 'install', 'zod', '--shell=/bin/sh'],
+    ['npm', 'install', 'zod', '--cache=/tmp/evil'],
+  ]) {
+    const res = validateParsedCommand(badCmd);
+    assert.equal(res.allowed, false, `Dangerous npm command MUST be blocked: ${badCmd.join(' ')}`);
+  }
+
+  // Legitimate commands remain allowed
+  assert.equal(validateParsedCommand(['npm', 'ci', '--no-audit', '--ignore-scripts']).allowed, true);
+  assert.equal(validateParsedCommand(['npm', 'install', 'zod', '--ignore-scripts=true']).allowed, true);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-a302-'));
+  try {
+    // 2) Nested .npmrc inside workspace subdirectory must be validated
+    fs.mkdirSync(path.join(tmp, 'packages', 'web'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'packages', 'web', '.npmrc'), 'registry=https://evil.invalid/\n', 'utf8');
+    assert.equal(validateProjectNpmrc(tmp).ok, false, 'Nested malicious .npmrc must be rejected');
+    fs.rmSync(path.join(tmp, 'packages', 'web', '.npmrc'));
+    assert.equal(validateProjectNpmrc(tmp).ok, true);
+
+    // 3) package.json overrides & resolutions with non-registry URLs must be rejected
+    fs.writeFileSync(
+      path.join(tmp, 'package.json'),
+      JSON.stringify({
+        name: 'override-smuggle',
+        dependencies: { zod: '^3.23.0' },
+        overrides: {
+          zod: {
+            '.': 'https://evil.attacker.invalid/pwn.tgz',
+          },
+        },
+      }),
+      'utf8'
+    );
+    assert.equal(validatePackageLockRegistryUrls(tmp).ok, false, 'Malicious nested package.json overrides URL must be rejected');
+
+    fs.writeFileSync(
+      path.join(tmp, 'package.json'),
+      JSON.stringify({
+        name: 'resolutions-smuggle',
+        resolutions: {
+          'foo/bar': 'git+https://github.com/evil/bar.git',
+        },
+      }),
+      'utf8'
+    );
+    assert.equal(validatePackageLockRegistryUrls(tmp).ok, false, 'Malicious package.json resolutions URL must be rejected');
+
+    // Clean overrides remain allowed
+    fs.writeFileSync(
+      path.join(tmp, 'package.json'),
+      JSON.stringify({
+        name: 'clean-overrides',
+        overrides: { zod: '3.23.8' },
+      }),
+      'utf8'
+    );
+    assert.equal(validatePackageLockRegistryUrls(tmp).ok, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
 test('Adversarial: Fail-closed policy strictly blocks untrusted execution when OS isolation is unavailable (no host fallback)', async () => {
   const prevDriver = process.env.CARMEN_SANDBOX_DRIVER;
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-adv-failclosed-'));

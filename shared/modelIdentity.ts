@@ -354,7 +354,42 @@ export const PROVIDER_BRANDS: Record<ProviderId, BrandMarkDefinition> = {
   },
 };
 
-const PRIVATE_OR_LOOPBACK_HOST = /^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.0\.0\.0|\[::1\]|172\.(1[6-9]|2\d|3[0-1])\.)/i;
+const PRIVATE_OR_LOOPBACK_HOST =
+  /^(localhost|ip6-localhost|ip6-loopback|metadata\.google\.internal|metadata\.goog|0\.|127\.|10\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[0-1])\.|2(?:2[4-9]|3\d|4\d|5[0-5])\.)/i;
+
+function isPrivateOrInternalLogoHost(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!host) return true;
+  if (PRIVATE_OR_LOOPBACK_HOST.test(host)) return true;
+  if (
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.arpa')
+  ) {
+    return true;
+  }
+  // IPv6 literals: block unspecified, loopback, ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8),
+  // NAT64 (64:ff9b::), and IPv4-mapped (::ffff:...)
+  if (host.includes(':')) {
+    if (
+      host === '::' ||
+      host === '::1' ||
+      /^0+:0*:0*:0*:0*:0*:0*:0*[01]$/.test(host) ||
+      /^f[cd][0-9a-f]{2}:/i.test(host) ||
+      /^fe[89ab][0-9a-f]:/i.test(host) ||
+      /^ff[0-9a-f]{2}:/i.test(host) ||
+      /^::ffff:/i.test(host) ||
+      /^64:ff9b:/i.test(host)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  // Reject single-label internal hostnames (e.g., https://redis/logo.png)
+  if (!host.includes('.')) return true;
+  return false;
+}
 
 /**
  * Validates an optional custom logo URL against XSS, data-URI injection, and internal-network SSRF.
@@ -381,7 +416,7 @@ export function validateSafeLogoUrl(rawUrl?: string | null): string | null {
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:') return null;
-    if (!parsed.hostname || PRIVATE_OR_LOOPBACK_HOST.test(parsed.hostname)) return null;
+    if (!parsed.hostname || isPrivateOrInternalLogoHost(parsed.hostname)) return null;
     if (parsed.username || parsed.password) return null;
     return parsed.toString();
   } catch {

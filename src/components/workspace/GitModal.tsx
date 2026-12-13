@@ -14,6 +14,7 @@ import {
   Trash2,
   UploadCloud,
   DownloadCloud,
+  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { api } from '../../lib/api';
@@ -348,9 +349,9 @@ export function GitModal({ projectId, locale, onWorkspaceChanged, onClose }: Git
             onClick={onClose}
             disabled={Boolean(busy)}
             aria-label={isId ? 'Tutup' : 'Close'}
-            className="h-7 px-2 rounded-[6px] border border-[var(--border-strong)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text)] disabled:opacity-50 cursor-pointer"
+            className="h-7 w-7 rounded-[6px] border border-[var(--border-strong)] text-[var(--text-muted)] hover:text-[var(--text)] disabled:opacity-50 flex items-center justify-center cursor-pointer"
           >
-            ✕
+            <X className="w-3.5 h-3.5" strokeWidth={1.7} aria-hidden="true" />
           </button>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-2.5">

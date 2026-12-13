@@ -10,6 +10,7 @@ const EXCLUDED_ROOT_DIRS = new Set([
   'data',
   'docs',
   'artifacts',
+  'backups',
   'build',
   'coverage',
   'dist',
@@ -30,9 +31,26 @@ function isExcludedRelPath(relPath: string): boolean {
   if (EXCLUDED_ROOT_DIRS.has(parts[0] || '')) return true;
   if (parts.some((p) => EXCLUDED_ANYWHERE_DIRS.has(p))) return true;
   const base = parts[parts.length - 1] || '';
-  if (base === 'bun.lock' || base === 'bun.lockb' || base === '.DS_Store' || base === 'Thumbs.db') return true;
-  if (base === '.env' || (base.startsWith('.env.') && base !== '.env.example')) return true;
-  if (/\.(db|db-wal|db-shm|wal|shm|sqlite|sqlite3|zip|apk|aab|jks|keystore|p12|pfx|pem|key|log|tmp|bak)$/i.test(base)) return true;
+  const lower = base.toLowerCase();
+  if (
+    lower === 'bun.lock' ||
+    lower === 'bun.lockb' ||
+    lower === '.ds_store' ||
+    lower === 'thumbs.db' ||
+    lower === '.npmrc' ||
+    lower === '.netrc' ||
+    lower === '.pypirc' ||
+    lower === '.htpasswd' ||
+    lower === '.yarnrc' ||
+    lower === '.yarnrc.yml' ||
+    lower === 'credentials.json' ||
+    /^id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$/.test(lower) ||
+    /service[-_]?account.*\.json$/.test(lower)
+  ) {
+    return true;
+  }
+  if (lower === '.env' || (lower.startsWith('.env.') && lower !== '.env.example')) return true;
+  if (/\.(db|db-wal|db-shm|wal|shm|sqlite|sqlite3|dump|zip|apk|aab|jks|keystore|p12|pfx|pem|key|log|tmp|bak)$/i.test(lower)) return true;
   return false;
 }
 

@@ -983,8 +983,7 @@ export class BackendRuntimeManager {
       ...baseEnv,
       PORT: String(port),
       HOST: '127.0.0.1',
-      SQLITE_DB_PATH: baseEnv.SQLITE_DB_PATH || './data/app.db',
-      DATABASE_PATH: baseEnv.DATABASE_PATH || './data/app.db',
+      PG_TENANT_SCHEMA: `tenant_${projectId.toLowerCase().replace(/[^a-z0-9_]/g, '_').replace(/^_+|_+$/g, '').slice(0, 48)}`,
     };
 
     rec.port = port;

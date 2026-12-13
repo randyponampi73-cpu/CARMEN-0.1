@@ -5,7 +5,7 @@ category: database
 version: 1.0.0
 tags: [integrity, constraints, foreign-key, transaction, audit, database]
 tools: [list_files, search_files, read_file, validate_project, run_tests]
-permissions: [READ, DATABASE]
+permissions: [READ, DATABASE, EXECUTE]
 triggers: [integritas data, data integrity, foreign key, orphan, constraint, transaksi]
 dependencies: []
 conflicts: []
@@ -31,7 +31,7 @@ Gunakan saat melakukan peninjauan keamanan/keandalan lapisan database atau menye
 ## Tool mapping
 - `read_file`: Memeriksa constraint dan relasi skema.
 - `search_files`: Menemukan operasi `INSERT`/`UPDATE`/`DELETE` tanpa transaksi atau filter kepemilikan.
-- `validate_project`: Memvalidasi skema terhadap SQLite.
+- `validate_project`: Memvalidasi skema terhadap PostgreSQL 16+ tenant schema.
 
 ## Verification
 - Laporan memuat temuan berbasis file:baris dan rekomendasi transaksi atau constraint yang terukur.

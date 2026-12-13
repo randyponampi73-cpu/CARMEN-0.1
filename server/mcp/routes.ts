@@ -11,10 +11,12 @@ export interface McpRouteDeps {
   requireAuth: RequestHandler;
   requireProjectOwner: RequestHandler;
   asyncHandler: (fn: (req: Request, res: Response) => Promise<unknown>) => RequestHandler;
+  mcpRateLimiter?: RequestHandler;
 }
 
 export function registerMcpRoutes(app: Express, deps: McpRouteDeps): void {
   const { requireAuth, requireProjectOwner, asyncHandler } = deps;
+  const rateLimit: RequestHandler = deps.mcpRateLimiter ?? ((_req, _res, next) => next());
 
   app.get(
     '/api/projects/:id/mcp',
@@ -31,6 +33,7 @@ export function registerMcpRoutes(app: Express, deps: McpRouteDeps): void {
     '/api/projects/:id/mcp/:name',
     requireAuth,
     requireProjectOwner,
+    rateLimit,
     asyncHandler(async (req, res) => {
       const projectId = String(req.params.id || '');
       const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
@@ -49,6 +52,7 @@ export function registerMcpRoutes(app: Express, deps: McpRouteDeps): void {
     '/api/projects/:id/mcp/:name',
     requireAuth,
     requireProjectOwner,
+    rateLimit,
     asyncHandler(async (req, res) => {
       const projectId = String(req.params.id || '');
       const deleted = await deleteProjectMcpServerAsync(projectId, String(req.params.name || ''));
@@ -63,6 +67,7 @@ export function registerMcpRoutes(app: Express, deps: McpRouteDeps): void {
     '/api/projects/:id/mcp/:name/approve',
     requireAuth,
     requireProjectOwner,
+    rateLimit,
     asyncHandler(async (req, res) => {
       const projectId = String(req.params.id || '');
       const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
@@ -81,6 +86,7 @@ export function registerMcpRoutes(app: Express, deps: McpRouteDeps): void {
     '/api/projects/:id/mcp/:name/check',
     requireAuth,
     requireProjectOwner,
+    rateLimit,
     asyncHandler(async (req, res) => {
       const projectId = String(req.params.id || '');
       const ac = new AbortController();

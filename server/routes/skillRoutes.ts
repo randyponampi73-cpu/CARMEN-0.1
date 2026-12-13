@@ -36,11 +36,15 @@ let builtinSkillsSyncPromise: Promise<void> | null = null;
 
 export async function ensureBuiltinSkillsSyncedAsync(force = false): Promise<void> {
   if (!builtinSkillsSyncPromise || force) {
-    builtinSkillsSyncPromise = syncBuiltinSkillsAsync()
+    const syncRun = syncBuiltinSkillsAsync()
       .then(() => undefined)
       .catch((err) => {
+        if (builtinSkillsSyncPromise === syncRun) {
+          builtinSkillsSyncPromise = null;
+        }
         console.warn('[CARMEN] Skill sync warning:', err instanceof Error ? err.message : String(err));
       });
+    builtinSkillsSyncPromise = syncRun;
   }
   await builtinSkillsSyncPromise;
 }

@@ -2,6 +2,7 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowUp,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -568,8 +569,9 @@ export function ChatPanel({
                     ['Runtime', lastVerificationGate.stages.runtimeVerified],
                   ] as const
                 ).map(([label, ok]) => (
-                  <span key={label} className={ok ? 'text-[var(--success-text)]' : 'text-[var(--text-muted)] opacity-60'}>
-                    {ok ? '✓' : '·'} {label}
+                  <span key={label} className={`inline-flex items-center gap-1 ${ok ? 'text-[var(--success-text)]' : 'text-[var(--text-muted)] opacity-60'}`}>
+                    {ok ? <Check className="w-3 h-3 shrink-0" strokeWidth={2} aria-hidden="true" /> : <span aria-hidden="true">·</span>}
+                    <span>{label}</span>
                   </span>
                 ))}
               </div>

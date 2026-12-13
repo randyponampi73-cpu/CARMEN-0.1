@@ -196,7 +196,16 @@ export function useWorkspaceChat({
             .then((ws) => {
               if (!isMountedRef.current) return;
               previewTokenIssuedAtRef.current = Date.now();
-              setData((prev) => (prev ? { ...prev, files: ws.files } : ws));
+              setData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      files: ws.files,
+                      ...(ws.previewToken ? { previewToken: ws.previewToken } : {}),
+                      ...(ws.previewOrigin ? { previewOrigin: ws.previewOrigin } : {}),
+                    }
+                  : ws
+              );
             })
             .catch(() => {});
         }, 800);

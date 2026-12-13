@@ -285,7 +285,7 @@ export function generateProjectPrd(prompt: string, existingFiles: string[] = [])
   ];
 
   const runtimeConstraints = [
-    'Node.js v22 LTS sandbox with built-in node:sqlite (DatabaseSync) — no native C/C++ npm addons',
+    'Node.js v22 LTS sandbox with PostgreSQL 16+ isolated tenant schemas (pg Pool) — no native C/C++ npm addons',
     'Offline code execution sandbox (network egress restricted to npm registry during install only)',
     'Custom backend listens on 127.0.0.1:${process.env.PORT} and exposes GET /api/health',
   ];
@@ -296,7 +296,7 @@ export function generateProjectPrd(prompt: string, existingFiles: string[] = [])
     scale: analysis.scale,
     goals: [
       `Deliver a modular, verified ${analysis.scale}-scale full-stack web application`,
-      ...(analysis.needsDatabase ? ['Persist all domain records cleanly in SQLite with safe additive migrations'] : []),
+      ...(analysis.needsDatabase ? ['Persist all domain records cleanly in PostgreSQL 16+ with safe additive migrations'] : []),
       ...(analysis.needsAuth ? ['Protect routes with real authentication and role-based access control'] : []),
       'Pass automated build, integration tests, and clean deployment artifact generation',
     ],
@@ -340,8 +340,8 @@ export function generateArchitecturePlan(prd: ProjectPrd, existingFiles: string[
       name: 'Database Schema & Migrations',
       layer: 'database',
       responsibilities: [
-        'Define normalized SQLite tables, foreign keys, and indexes in schema.sql',
-        'Provide additive migration helper using built-in node:sqlite',
+        'Define normalized PostgreSQL 16+ tables, foreign keys, and indexes in schema.sql',
+        'Provide additive migration helper using PostgreSQL 16+ (pg Pool + PG_TENANT_SCHEMA)',
       ],
       files: ['schema.sql', 'server/db.ts'],
       dependsOnModules: [],
@@ -469,14 +469,14 @@ export function generateArchitecturePlan(prd: ProjectPrd, existingFiles: string[
     ...(hasDb
       ? [{ area: 'Schema evolution', level: 'medium' as const, mitigation: 'Use additive CREATE TABLE IF NOT EXISTS migrations and verify via check_migrations.' }]
       : []),
-    { area: 'Sandbox runtime constraints', level: 'medium', mitigation: 'Use Node 22 built-in node:sqlite and node:test with zero native C++ addons.' },
+    { area: 'Sandbox runtime constraints', level: 'medium', mitigation: 'Use Node 22 with PostgreSQL 16+ (pg Pool) and node:test with zero native C++ addons.' },
   ];
 
   return {
     stack: {
       runtime: 'Node.js 22 LTS (CARMEN isolated sandbox)',
-      backend: hasBackend ? 'Node.js + Express / node:http REST API' : 'Static Web + Optional SQLite Auto-API',
-      database: hasDb ? 'SQLite (built-in node:sqlite DatabaseSync)' : 'None required',
+      backend: hasBackend ? 'Node.js + Express / node:http REST API' : 'Static Web + Optional PostgreSQL 16+ Auto-API',
+      database: hasDb ? 'PostgreSQL 16+ (isolated tenant schema via pg Pool)' : 'None required',
       frontend: 'HTML5 + Modern ES Modules / React + Tailwind CSS',
       testing: 'Node.js built-in test runner (node --test)',
       deployment: 'Self-Hosted Docker / Clean ZIP + Static Targets (when backend-free)',

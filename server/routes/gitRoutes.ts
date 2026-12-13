@@ -5,6 +5,7 @@ import { createVersionSnapshotAsync, hasActiveSession } from '../agent/orchestra
 import { asyncDb } from '../db';
 import { toBooleanFlag, toIsoTimestamp } from '../db/dialect';
 import {
+  abortProjectGitMergeAsync,
   commitProjectChangesAsync,
   connectProjectGitHubRemoteAsync,
   createGitHubPullRequestAsync,
@@ -163,7 +164,10 @@ export function registerGitRoutes(app: Express, deps: GitRoutesDeps): void {
       const result = await getProjectGitDiffAsync(req.params.id, targetPath);
       return res.json(result);
     } catch (err) {
-      return res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal membaca diff Git.' });
+      const userSecrets = await getAllUserSecrets(req.user!.id).catch(() => []);
+      return res.status(400).json({
+        error: scrubSecrets(err instanceof Error ? err.message : 'Gagal membaca diff Git.', userSecrets),
+      });
     }
   }));
 
@@ -213,7 +217,35 @@ export function registerGitRoutes(app: Express, deps: GitRoutesDeps): void {
       const status = await getProjectGitStatusAsync(req.params.id);
       return res.json({ ...result, status });
     } catch (err) {
-      return res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal membuat commit.' });
+      const userSecrets = await getAllUserSecrets(req.user!.id).catch(() => []);
+      return res.status(400).json({
+        error: scrubSecrets(err instanceof Error ? err.message : 'Gagal membuat commit.', userSecrets),
+      });
+    }
+  }));
+
+  app.post('/api/projects/:id/git/merge/abort', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+    if (hasActiveSession(req.params.id)) {
+      return res.status(409).json({
+        error: 'Sesi AI sedang berjalan untuk proyek ini. Tunggu hingga selesai sebelum membatalkan merge.',
+        code: 'AGENT_SESSION_ACTIVE',
+      });
+    }
+    try {
+      const result = await abortProjectGitMergeAsync(req.params.id);
+      if (result.aborted) {
+        invalidatePreviewCache(req.params.id);
+        await refreshProjectCodeIndexAsync(req.params.id).catch((err) => {
+          console.warn(`[CARMEN][INDEX] refreshProjectCodeIndexAsync failed (${req.params.id}):`, err instanceof Error ? err.message : String(err));
+        });
+      }
+      const status = await getProjectGitStatusAsync(req.params.id);
+      return res.json({ ...result, status });
+    } catch (err) {
+      const userSecrets = await getAllUserSecrets(req.user!.id).catch(() => []);
+      return res.status(400).json({
+        error: scrubSecrets(err instanceof Error ? err.message : 'Gagal membatalkan merge Git.', userSecrets),
+      });
     }
   }));
 
@@ -243,7 +275,10 @@ export function registerGitRoutes(app: Express, deps: GitRoutesDeps): void {
       const status = await getProjectGitStatusAsync(req.params.id);
       return res.json({ ...result, status });
     } catch (err) {
-      return res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal berpindah branch.' });
+      const userSecrets = await getAllUserSecrets(req.user!.id).catch(() => []);
+      return res.status(400).json({
+        error: scrubSecrets(err instanceof Error ? err.message : 'Gagal berpindah branch.', userSecrets),
+      });
     }
   }));
 
@@ -271,7 +306,10 @@ export function registerGitRoutes(app: Express, deps: GitRoutesDeps): void {
       const status = await getProjectGitStatusAsync(req.params.id);
       return res.json({ ok: true, ...result, status });
     } catch (err) {
-      return res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal rollback ke commit target.' });
+      const userSecrets = await getAllUserSecrets(req.user!.id).catch(() => []);
+      return res.status(400).json({
+        error: scrubSecrets(err instanceof Error ? err.message : 'Gagal rollback ke commit target.', userSecrets),
+      });
     }
   }));
 
@@ -291,7 +329,10 @@ export function registerGitRoutes(app: Express, deps: GitRoutesDeps): void {
       const status = await getProjectGitStatusAsync(req.params.id);
       return res.json({ remote, status });
     } catch (err) {
-      return res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menghubungkan remote GitHub.' });
+      const userSecrets = await getAllUserSecrets(req.user!.id).catch(() => []);
+      return res.status(400).json({
+        error: scrubSecrets(err instanceof Error ? err.message : 'Gagal menghubungkan remote GitHub.', userSecrets),
+      });
     }
   }));
 
@@ -310,6 +351,7 @@ export function registerGitRoutes(app: Express, deps: GitRoutesDeps): void {
         branch: typeof body.branch === 'string' && body.branch.trim() ? body.branch.trim() : undefined,
       });
       if (!result.ok && result.conflictedFiles.length > 0) {
+        invalidatePreviewCache(req.params.id);
         const status = await getProjectGitStatusAsync(req.params.id);
         return res.status(409).json({ ...result, status });
       }

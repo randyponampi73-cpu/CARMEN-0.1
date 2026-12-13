@@ -287,7 +287,7 @@ export const COPY = {
     authPromptNeedAccount: 'Belum punya akun?',
     authDemoErrorFallback: 'Gagal masuk akun demo. Pastikan mode demo aktif di server.',
     authDemoButton: 'Masuk dengan Akun Demo (dev@carmen.app)',
-    authDemoDesc: 'Sudah memuat contoh proyek Web SQLite siap uji.',
+    authDemoDesc: 'Sudah memuat contoh proyek Web PostgreSQL siap uji.',
     onboardingTitle: 'Hubungkan AI (BYOK)',
     onboardingSkip: 'Lewati dulu',
     onboardingSubtitle:
@@ -307,7 +307,7 @@ export const COPY = {
     // Home View
     heroTitle: 'Apa yang ingin kamu bangun hari ini?',
     heroSub: 'Deskripsikan aplikasi web fullstack. Semua panggilan LLM menggunakan API key milikmu sendiri.',
-    promptPlaceholder: 'Contoh: Buat aplikasi catatan transaksi UMKM dengan tabel SQLite, pencarian, dan ekspor CSV...',
+    promptPlaceholder: 'Contoh: Buat aplikasi catatan transaksi UMKM dengan tabel PostgreSQL, pencarian, dan ekspor CSV...',
     send: 'Kirim',
     stop: 'Hentikan',
     web: 'Web',
@@ -597,15 +597,15 @@ export const COPY = {
     sandboxNamespace: 'Linux Namespace',
     sandboxRestrictedHost: 'Host Terbatas',
     // DatabasePane
-    dbRefreshAria: 'Segarkan tabel SQLite',
+    dbRefreshAria: 'Segarkan tabel PostgreSQL',
     dbEmptyTables: 'Belum ada tabel di schema.sql.',
     dbRows: 'baris',
-    dbSourceBadge: 'Sumber: schema.sql (sandbox terisolasi)',
+    dbSourceBadge: 'Sumber: schema.sql (tenant PostgreSQL)',
     dbIsolatedSchema: 'Skema terisolasi',
     dbSchemaHint: 'Tambahkan definisi CREATE TABLE pada file schema.sql untuk melihat data di sini.',
     dbEmptyRows: 'Tabel masih kosong.',
     dbTableAria: 'Isi tabel {name}',
-    dbLoadFail: 'Gagal membaca database SQLite.',
+    dbLoadFail: 'Gagal membaca database PostgreSQL.',
     // WorkspaceModals & DeployModal
     envVarsDesc:
       'Nilai variabel disimpan terenkripsi dengan AES-256-GCM dan tidak disertakan dalam ekspor ZIP (.env.example hanya berisi nama kunci).',
@@ -805,7 +805,7 @@ export const COPY = {
     authPromptNeedAccount: 'Need an account?',
     authDemoErrorFallback: 'Failed to sign in with demo account. Ensure demo mode is enabled on the server.',
     authDemoButton: 'Continue with Demo Account (dev@carmen.app)',
-    authDemoDesc: 'Includes a preloaded Web SQLite starter project.',
+    authDemoDesc: 'Includes a preloaded Web PostgreSQL starter project.',
     onboardingTitle: 'Connect AI Provider (BYOK)',
     onboardingSkip: 'Skip for now',
     onboardingSubtitle:
@@ -825,7 +825,7 @@ export const COPY = {
     // Home View
     heroTitle: 'What do you want to build today?',
     heroSub: 'Describe a fullstack web app. All LLM calls run through your own provider API keys.',
-    promptPlaceholder: 'Example: Build an inventory tracker with SQLite tables, search filter, and CSV export...',
+    promptPlaceholder: 'Example: Build an inventory tracker with PostgreSQL tables, search filter, and CSV export...',
     send: 'Send',
     stop: 'Stop',
     web: 'Web',
@@ -1115,15 +1115,15 @@ export const COPY = {
     sandboxNamespace: 'Linux Namespace',
     sandboxRestrictedHost: 'Restricted Host',
     // DatabasePane
-    dbRefreshAria: 'Refresh SQLite tables',
+    dbRefreshAria: 'Refresh PostgreSQL tables',
     dbEmptyTables: 'No tables in schema.sql.',
     dbRows: 'rows',
-    dbSourceBadge: 'Source: schema.sql (isolated sandbox)',
+    dbSourceBadge: 'Source: schema.sql (PostgreSQL tenant)',
     dbIsolatedSchema: 'Isolated schema',
     dbSchemaHint: 'Add CREATE TABLE definitions in schema.sql to inspect rows here.',
     dbEmptyRows: 'Table has no rows.',
     dbTableAria: 'Rows in table {name}',
-    dbLoadFail: 'Failed to inspect SQLite database.',
+    dbLoadFail: 'Failed to inspect PostgreSQL database.',
     // WorkspaceModals & DeployModal
     envVarsDesc:
       'Values are stored encrypted with AES-256-GCM and excluded from ZIP exports (.env.example only contains key names).',
@@ -1260,35 +1260,35 @@ export const COPY = {
 export const PROMPT_SUGGESTIONS: Record<Locale, Array<{ label: string; prompt: string; type: 'web' }>> = {
   id: [
     {
-      label: 'Aplikasi todo dengan SQLite dan filter prioritas',
-      prompt: 'Buat aplikasi todo dengan database SQLite, filter prioritas tinggi/normal/rendah, dan status selesai.',
+      label: 'Aplikasi todo dengan PostgreSQL dan filter prioritas',
+      prompt: 'Buat aplikasi todo dengan database PostgreSQL, filter prioritas tinggi/normal/rendah, dan status selesai.',
       type: 'web',
     },
     {
       label: 'Dashboard kasir UMKM dengan ekspor CSV',
-      prompt: 'Buat dashboard inventaris dan kasir UMKM dengan tabel produk SQLite, kalkulasi stok, dan tombol ekspor CSV.',
+      prompt: 'Buat dashboard inventaris dan kasir UMKM dengan tabel produk PostgreSQL, kalkulasi stok, dan tombol ekspor CSV.',
       type: 'web',
     },
     {
       label: 'Catatan rapat tim dengan pencarian',
-      prompt: 'Buat aplikasi catatan rapat dengan daftar kategori, pencarian teks, dan database SQLite.',
+      prompt: 'Buat aplikasi catatan rapat dengan daftar kategori, pencarian teks, dan database PostgreSQL.',
       type: 'web',
     },
   ],
   en: [
     {
-      label: 'Fullstack todo app with SQLite & priority filter',
-      prompt: 'Build a fullstack todo app with SQLite database, priority filters, and completion toggle.',
+      label: 'Fullstack todo app with PostgreSQL & priority filter',
+      prompt: 'Build a fullstack todo app with PostgreSQL database, priority filters, and completion toggle.',
       type: 'web',
     },
     {
       label: 'SME inventory ledger with CSV export',
-      prompt: 'Build an SME inventory and POS ledger with SQLite products table, stock counter, and CSV export.',
+      prompt: 'Build an SME inventory and POS ledger with PostgreSQL products table, stock counter, and CSV export.',
       type: 'web',
     },
     {
       label: 'Team meeting notes with search',
-      prompt: 'Build a meeting notes web app with categories, text search, and SQLite storage.',
+      prompt: 'Build a meeting notes web app with categories, text search, and PostgreSQL storage.',
       type: 'web',
     },
   ],

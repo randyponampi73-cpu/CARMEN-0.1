@@ -6,7 +6,7 @@ version: 1.0.0
 tags: [multi-tenant, saas, rbac, isolation, metering]
 frameworks: [postgresql, nodejs, typescript]
 tools: [list_files, read_file, search_files, write_file, edit_file, run_tests]
-permissions: [READ, WRITE, DATABASE]
+permissions: [READ, WRITE, DATABASE, EXECUTE]
 triggers: ["multi-tenant", "saas", "tenant isolation", "rbac", "workspace permissions", "quota", "audit log"]
 dependencies: []
 conflicts: []

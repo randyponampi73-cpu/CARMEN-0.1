@@ -1285,3 +1285,80 @@ test('Group 4 regression: container env guard, forced podman probe, health probe
     fs.rmSync(previewWs, { recursive: true, force: true });
   }
 });
+
+test('A3-01 regression: Docker/Podman sandbox delivers sandbox HTTP_PROXY/NODE_OPTIONS via --env-file without leaking host process.env', async (t) => {
+  const skipReason = getOsIsolationSkipReason();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
+
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-a301-ws-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-a301-tmp-'));
+  const prevHostProxy = process.env.HTTP_PROXY;
+  const prevHostNodeOpts = process.env.NODE_OPTIONS;
+  const prevHostSecret = process.env.CARMEN_AUDIT_HOST_LEAK_CANARY;
+  process.env.HTTP_PROXY = 'http://host-secret-user:host-secret-pass@127.0.0.1:9999';
+  process.env.NODE_OPTIONS = '--max-old-space-size=1024';
+  process.env.CARMEN_AUDIT_HOST_LEAK_CANARY = 'HOST_ONLY_SECRET_DO_NOT_LEAK';
+
+  try {
+    fs.writeFileSync(
+      path.join(workDir, 'env_probe.mjs'),
+      `console.log(JSON.stringify({
+        httpProxy: process.env.HTTP_PROXY || '',
+        nodeOptions: process.env.NODE_OPTIONS || '',
+        hostCanary: process.env.CARMEN_AUDIT_HOST_LEAK_CANARY || '',
+        sandboxVar: process.env.SANDBOX_ONLY_VAR || '',
+      }));\n`,
+      'utf8'
+    );
+
+    const res = await runIsolated({
+      projectId: 'iso_a301_env',
+      bin: process.execPath,
+      args: ['env_probe.mjs'],
+      workspaceDir: workDir,
+      tmpDir,
+      env: {
+        PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+        HTTP_PROXY: 'http://sandbox-proxy-user:sandbox-proxy-pass@host.docker.internal:41234',
+        NODE_OPTIONS: '--max-old-space-size=256',
+        SANDBOX_ONLY_VAR: 'delivered-via-env-file',
+      },
+      allowNetwork: false,
+      timeoutMs: 15_000,
+    });
+
+    assert.equal(res.ok, true, `Isolated env probe failed: ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout.trim()) as {
+      httpProxy: string;
+      nodeOptions: string;
+      hostCanary: string;
+      sandboxVar: string;
+    };
+
+    assert.equal(parsed.hostCanary, '', 'Host-only env var must NEVER leak into container');
+    assert.equal(
+      parsed.httpProxy,
+      'http://sandbox-proxy-user:sandbox-proxy-pass@host.docker.internal:41234',
+      'Sandbox HTTP_PROXY from opts.env must be delivered (not overwritten by host process.env)'
+    );
+    assert.equal(
+      parsed.nodeOptions,
+      '--max-old-space-size=256',
+      'Sandbox NODE_OPTIONS from opts.env must be delivered (not overwritten by host process.env)'
+    );
+    assert.equal(parsed.sandboxVar, 'delivered-via-env-file');
+  } finally {
+    if (prevHostProxy === undefined) delete process.env.HTTP_PROXY;
+    else process.env.HTTP_PROXY = prevHostProxy;
+    if (prevHostNodeOpts === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = prevHostNodeOpts;
+    if (prevHostSecret === undefined) delete process.env.CARMEN_AUDIT_HOST_LEAK_CANARY;
+    else process.env.CARMEN_AUDIT_HOST_LEAK_CANARY = prevHostSecret;
+    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

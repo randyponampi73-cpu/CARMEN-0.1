@@ -409,7 +409,7 @@ export function resolveToolNamesForSkill(
     const clean = raw.trim();
     if (!clean || seen.has(clean)) continue;
     seen.add(clean);
-    const spec = REGISTERED_MAP.get(clean);
+    const spec = getRegisteredTool(clean);
     if (!spec) {
       unknownTools.push(clean);
       continue;
@@ -426,7 +426,7 @@ export function resolveToolNamesForSkill(
 export function getRequiredPermissionsForTools(toolNames: string[]): SkillToolPermission[] {
   const perms = new Set<SkillToolPermission>();
   for (const raw of toolNames) {
-    const spec = REGISTERED_MAP.get(raw.trim());
+    const spec = getRegisteredTool(raw.trim());
     if (spec) perms.add(spec.requiredPermission);
   }
   return Array.from(perms);

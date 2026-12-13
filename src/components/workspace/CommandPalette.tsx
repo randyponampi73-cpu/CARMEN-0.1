@@ -18,8 +18,9 @@ import {
   Terminal as TerminalIcon,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { Locale, ProjectFile } from '../../types';
+import { ModalShell } from '../ConfirmDialog';
 
 export type CommandPaletteActionId =
   | 'tab:preview'
@@ -260,117 +261,119 @@ function CommandPaletteDialog({
   }, [allItems, query]);
 
   const boundedIndex = filtered.length === 0 ? 0 : Math.min(selectedIndex, filtered.length - 1);
+  const listboxId = useId();
+  const activeOptionId = filtered[boundedIndex] ? `${listboxId}-opt-${filtered[boundedIndex].id}` : undefined;
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={isId ? 'Palet Perintah Workspace' : 'Workspace Command Palette'}
-      className="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] px-3 bg-black/55 backdrop-blur-[2px]"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <ModalShell
+      open
+      onClose={onClose}
+      ariaLabel={isId ? 'Palet Perintah Workspace' : 'Workspace Command Palette'}
+      maxWidthClass="max-w-[560px]"
+      className="!p-0 !overflow-hidden flex flex-col max-h-[70vh]"
     >
-      <div
-        className="w-full max-w-[560px] rounded-[var(--radius-md)] border border-[var(--border-strong)] bg-[var(--surface)] overflow-hidden flex flex-col max-h-[70vh]"
-        style={{ boxShadow: 'var(--shadow-float)' }}
-      >
-        <div className="px-3 h-11 border-b border-[var(--border)] flex items-center gap-2.5 shrink-0">
-          <Search className="w-4 h-4 text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
-          <input
-            ref={inputRef}
-            type="text"
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setSelectedIndex(0);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                e.preventDefault();
-                onClose();
-              } else if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                if (filtered.length > 0) setSelectedIndex((i) => (i + 1) % filtered.length);
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                if (filtered.length > 0) setSelectedIndex((i) => (i - 1 + filtered.length) % filtered.length);
-              } else if (e.key === 'Enter') {
-                e.preventDefault();
-                const target = filtered[boundedIndex];
-                if (target) target.onRun();
-              }
-            }}
-            placeholder={
-              isId
-                ? 'Cari file atau jalankan perintah (ketik nama file, layout, git, deploy...)'
-                : 'Jump to file or run a command (type filename, layout, git, deploy...)'
+      <div className="px-3 h-11 border-b border-[var(--border)] flex items-center gap-2.5 shrink-0">
+        <Search className="w-4 h-4 text-[var(--text-muted)] shrink-0" strokeWidth={1.6} />
+        <input
+          ref={inputRef}
+          type="text"
+          role="combobox"
+          aria-expanded="true"
+          aria-autocomplete="list"
+          aria-controls={listboxId}
+          aria-activedescendant={activeOptionId}
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setSelectedIndex(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              onClose();
+            } else if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              if (filtered.length > 0) setSelectedIndex((i) => (i + 1) % filtered.length);
+            } else if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              if (filtered.length > 0) setSelectedIndex((i) => (i - 1 + filtered.length) % filtered.length);
+            } else if (e.key === 'Enter') {
+              e.preventDefault();
+              const target = filtered[boundedIndex];
+              if (target) target.onRun();
             }
-            aria-label={isId ? 'Cari perintah atau file' : 'Search commands or files'}
-            className="flex-1 bg-transparent text-[13px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none"
-          />
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={isId ? 'Tutup palet perintah' : 'Close command palette'}
-            className="h-7 w-7 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] flex items-center justify-center cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" strokeWidth={1.6} />
-          </button>
-        </div>
-
-        <div
-          role="listbox"
-          aria-label={isId ? 'Hasil palet perintah' : 'Command palette results'}
-          className="flex-1 overflow-y-auto p-1.5 space-y-0.5"
+          }}
+          placeholder={
+            isId
+              ? 'Cari file atau jalankan perintah (ketik nama file, layout, git, deploy...)'
+              : 'Jump to file or run a command (type filename, layout, git, deploy...)'
+          }
+          aria-label={isId ? 'Cari perintah atau file' : 'Search commands or files'}
+          className="flex-1 bg-transparent text-[13px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none"
+        />
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label={isId ? 'Tutup palet perintah' : 'Close command palette'}
+          className="h-7 w-7 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] flex items-center justify-center cursor-pointer"
         >
-          {filtered.length === 0 ? (
-            <div className="px-3 py-8 text-center text-[13px] text-[var(--text-muted)]">
-              {isId ? 'Tidak ada file atau perintah yang cocok.' : 'No matching files or commands.'}
-            </div>
-          ) : (
-            filtered.map((item, idx) => {
-              const Icon = item.icon;
-              const isSelected = idx === boundedIndex;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  onMouseEnter={() => setSelectedIndex(idx)}
-                  onClick={item.onRun}
-                  className={`w-full px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center justify-between gap-2 text-left cursor-pointer ${
-                    isSelected
-                      ? 'bg-[var(--surface-2)] text-[var(--text)]'
-                      : 'text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    <Icon className="w-4 h-4 shrink-0 text-[var(--text-muted)]" strokeWidth={1.6} />
-                    <span className="min-w-0">
-                      <span className={`block text-[13px] truncate ${item.group === 'file' ? 'font-mono' : 'font-medium'} text-[var(--text)]`}>
-                        {item.label}
-                      </span>
-                      {item.subtitle && (
-                        <span className="block text-[11px] text-[var(--text-muted)] truncate">{item.subtitle}</span>
-                      )}
-                    </span>
-                  </span>
-                  <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--text-muted)] shrink-0">
-                    {item.group === 'file' ? (isId ? 'File' : 'File') : isId ? 'Aksi' : 'Action'}
-                  </span>
-                </button>
-              );
-            })
-          )}
-        </div>
-
-        <div className="px-3 py-1.5 border-t border-[var(--border)] bg-[var(--surface-2)] flex items-center justify-between text-[11px] text-[var(--text-muted)] shrink-0">
-          <span>↑↓ {isId ? 'Navigasi' : 'Navigate'} · ↵ {isId ? 'Pilih' : 'Select'} · Esc {isId ? 'Tutup' : 'Close'}</span>
-          <span className="font-mono">⌘K / Ctrl+K</span>
-        </div>
+          <X className="w-3.5 h-3.5" strokeWidth={1.6} />
+        </button>
       </div>
-    </div>
+
+      <div
+        id={listboxId}
+        role="listbox"
+        aria-label={isId ? 'Hasil palet perintah' : 'Command palette results'}
+        className="flex-1 overflow-y-auto p-1.5 space-y-0.5"
+      >
+        {filtered.length === 0 ? (
+          <div className="px-3 py-8 text-center text-[13px] text-[var(--text-muted)]">
+            {isId ? 'Tidak ada file atau perintah yang cocok.' : 'No matching files or commands.'}
+          </div>
+        ) : (
+          filtered.map((item, idx) => {
+            const Icon = item.icon;
+            const isSelected = idx === boundedIndex;
+            return (
+              <button
+                key={item.id}
+                id={`${listboxId}-opt-${item.id}`}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                onMouseEnter={() => setSelectedIndex(idx)}
+                onClick={item.onRun}
+                className={`w-full px-2.5 py-2 rounded-[var(--radius-sm)] flex items-center justify-between gap-2 text-left cursor-pointer ${
+                  isSelected
+                    ? 'bg-[var(--surface-2)] text-[var(--text)]'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Icon className="w-4 h-4 shrink-0 text-[var(--text-muted)]" strokeWidth={1.6} />
+                  <span className="min-w-0">
+                    <span className={`block text-[13px] truncate ${item.group === 'file' ? 'font-mono' : 'font-medium'} text-[var(--text)]`}>
+                      {item.label}
+                    </span>
+                    {item.subtitle && (
+                      <span className="block text-[11px] text-[var(--text-muted)] truncate">{item.subtitle}</span>
+                    )}
+                  </span>
+                </span>
+                <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--text-muted)] shrink-0">
+                  {item.group === 'file' ? 'File' : isId ? 'Aksi' : 'Action'}
+                </span>
+              </button>
+            );
+          })
+        )}
+      </div>
+
+      <div className="px-3 py-1.5 border-t border-[var(--border)] bg-[var(--surface-2)] flex items-center justify-between text-[11px] text-[var(--text-muted)] shrink-0">
+        <span>↑↓ {isId ? 'Navigasi' : 'Navigate'} · ↵ {isId ? 'Pilih' : 'Select'} · Esc {isId ? 'Tutup' : 'Close'}</span>
+        <span className="font-mono">⌘K / Ctrl+K</span>
+      </div>
+    </ModalShell>
   );
 }

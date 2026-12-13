@@ -20,7 +20,7 @@ Membimbing pembuatan paket Skill baru berformat kebab-case yang bersih, modular,
 Gunakan hanya ketika pengguna meminta membuat paket `SKILL.md` baru, merancang skill kustom tim, atau mengonversi SOP menjadi Skill CARMEN.
 
 ## Required context
-- Tujuan skill baru, kategori target (dari 8 kategori resmi), daftar tools CARMEN yang relevan, dan batas keamanannya.
+- Tujuan skill baru, kategori target (dari 15 kategori resmi: `development`, `frontend`, `backend`, `database`, `devops`, `cloud`, `testing`, `debugging`, `security`, `architecture`, `performance`, `design`, `release`, `agents`, `workflows`), daftar tools CARMEN yang relevan, dan batas keamanannya.
 
 ## Workflow
 1. Tentukan nama folder kebab-case (maks 64 karakter) dan pilih kategori yang sesuai.

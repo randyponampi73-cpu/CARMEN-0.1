@@ -33,7 +33,9 @@ import {
 import {
   checkAndReserveSharedKeyQuota,
   recordSharedKeyCompletionUsage,
+  releaseSharedKeyQuotaReservation,
 } from '../providers/sharedQuota';
+import { invalidatePreviewCache } from '../runtime/preview';
 import { computeRuntimeResourceBudget } from '../runtime/resourceBudget';
 import { scrubSecrets } from '../security';
 import {
@@ -141,7 +143,10 @@ export function registerWorkflowRoutes(app: Express, deps: WorkflowRoutesDeps): 
       });
     }
 
-    if (adapterConfig.providerKeyId.startsWith('key_platform_')) {
+    const usesPlatformSharedKey = adapterConfig.providerKeyId.startsWith('key_platform_');
+    let reservedSharedTasks = 0;
+    let executedSharedTasks = 0;
+    if (usesPlatformSharedKey) {
       const quotaCheck = await checkAndReserveSharedKeyQuota(req.user!.id);
       if (!quotaCheck.ok) {
         return res.status(429).json({
@@ -150,6 +155,7 @@ export function registerWorkflowRoutes(app: Express, deps: WorkflowRoutesDeps): 
           quota: quotaCheck.summary,
         });
       }
+      reservedSharedTasks = 1;
     }
 
     const projRow = await asyncDb.get<{ locked_paths_json?: unknown }>(
@@ -188,6 +194,24 @@ export function registerWorkflowRoutes(app: Express, deps: WorkflowRoutesDeps): 
         onCheckpoint: async (label) =>
           await createVersionSnapshotAsync(req.params.id, null, label.slice(0, 120)),
         taskExecutor: async ({ task, rolePromptContext, roleContext, signal }) => {
+          if (usesPlatformSharedKey) {
+            if (executedSharedTasks >= reservedSharedTasks) {
+              const taskQuota = await checkAndReserveSharedKeyQuota(req.user!.id);
+              if (!taskQuota.ok) {
+                return {
+                  ok: false,
+                  summary: '',
+                  error: taskQuota.error || 'Kuota harian key platform tercapai.',
+                  buildRan: false,
+                  buildOk: false,
+                  testRan: false,
+                  testOk: false,
+                };
+              }
+              reservedSharedTasks += 1;
+            }
+            executedSharedTasks += 1;
+          }
           const promptText = [
             rolePromptContext,
             `Selesaikan tugas: ${task.title}`,
@@ -329,6 +353,13 @@ export function registerWorkflowRoutes(app: Express, deps: WorkflowRoutesDeps): 
       return res.status(500).json({
         error: scrubSecrets(err instanceof Error ? err.message : 'Gagal menjalankan workflow.', [adapterConfig.apiKey]),
       });
+    } finally {
+      if (usesPlatformSharedKey && reservedSharedTasks > executedSharedTasks) {
+        const unused = reservedSharedTasks - executedSharedTasks;
+        for (let i = 0; i < unused; i += 1) {
+          await releaseSharedKeyQuotaReservation(req.user!.id).catch(() => {});
+        }
+      }
     }
     } finally {
       chatAdmittingProjects.delete(req.params.id);
@@ -383,6 +414,7 @@ export function registerWorkflowRoutes(app: Express, deps: WorkflowRoutesDeps): 
       if (!result) {
         return res.status(404).json({ error: 'Workflow proyek tidak ditemukan.' });
       }
+      invalidatePreviewCache(req.params.id);
       return res.json({
         ok: true,
         restoredFiles: result.restoredFiles,

@@ -34,6 +34,7 @@ export interface McpDiscoveredTool {
     required: string[];
   };
   mutating: boolean;
+  definitionHash?: string;
 }
 
 export interface PublicMcpServerRecord {
@@ -79,15 +80,27 @@ const FORBIDDEN_STDIO_ARG_FLAGS = new Set([
   '--print',
   '-r',
   '--require',
+  '-m',
   '--import',
   '--loader',
   '--experimental-loader',
+  '--experimental-policy',
+  '--experimental-vm-modules',
   '--inspect',
   '--inspect-brk',
   '--inspect-port',
   '--inspect-wait',
   '--env-file',
   '--env-file-if-exists',
+  '--openssl-config',
+  '--icu-data-dir',
+  '--redirect-warnings',
+  '--diagnostic-dir',
+  '--cpu-prof-dir',
+  '--heap-prof-dir',
+  '--watch',
+  '--test-reporter',
+  '--input-type',
   '--call',
   '-c',
   '--package',
@@ -95,11 +108,32 @@ const FORBIDDEN_STDIO_ARG_FLAGS = new Set([
   '--run',
 ]);
 
-const FORBIDDEN_STDIO_ENV_PREFIXES = ['LD_', 'NODE_', 'NPM_CONFIG_', 'DYLD_', 'PYTHON', 'BASH_', 'ENV', 'SHELL', 'IFS'];
+const FORBIDDEN_STDIO_ENV_PREFIXES = [
+  'LD_',
+  'NODE_',
+  'NPM_CONFIG_',
+  'DYLD_',
+  'PYTHON',
+  'BASH_',
+  'ENV',
+  'SHELL',
+  'IFS',
+  'GIT_',
+  'SSL_',
+  'OPENSSL_',
+  'XDG_',
+];
 const FORBIDDEN_STDIO_ENV_KEYS = new Set([
   'PATH',
   'HOME',
   'USER',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'GCONV_PATH',
+  'OPENSSL_CONF',
+  'REQUESTS_CA_BUNDLE',
+  'CURL_CA_BUNDLE',
   'CARMEN_MASTER_KEY',
   'ENCRYPTION_SECRET',
   'SESSION_SECRET',
@@ -185,15 +219,17 @@ export function validateMcpStdioConfig(params: {
     const rhsArg = eqIdx >= 0 ? normSlashArg.slice(eqIdx + 1).replace(/^\/+/, '/') : '';
     if (
       arg.includes('..') ||
+      normSlashArg.startsWith('/') ||
+      rhsArg.startsWith('/') ||
       /^\/(?:etc|proc|sys|dev|root|var\/run|home)\b/i.test(normSlashArg) ||
       isSensitiveHostResourcePath(normSlashArg) ||
       (rhsArg ? isSensitiveHostResourcePath(rhsArg) : false)
     ) {
-      return { valid: false, error: `Argumen stdio MCP "${arg.slice(0, 40)}" ditolak karena mencoba mengakses path host sensitif.` };
+      return { valid: false, error: `Argumen stdio MCP "${arg.slice(0, 40)}" ditolak karena mencoba mengakses path host sensitif atau path absolut.` };
     }
     const rawFlagHead = arg.split('=')[0];
     const flagHead = rawFlagHead.toLowerCase();
-    const isForbiddenShortCluster = /^-[a-zA-Z]*[eprcEPRC]/.test(rawFlagHead);
+    const isForbiddenShortCluster = /^-[a-zA-Z]*[eprcmEPRCM]/.test(rawFlagHead);
     if (FORBIDDEN_STDIO_ARG_FLAGS.has(flagHead) || isForbiddenShortCluster) {
       return { valid: false, error: `Flag stdio MCP "${flagHead}" dilarang demi keamanan sandbox.` };
     }

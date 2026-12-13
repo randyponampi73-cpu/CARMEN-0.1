@@ -2027,7 +2027,9 @@ test('Full-stack project (client/index.html + server/index.ts + schema.sql) reso
 
 test('F-09 Full-stack backend runtime executes TS backend in OS isolation, serves preview reverse proxy + SQLite DB, restarts, cleans up on delete, and isolates projects & secrets', async () => {
   resetRateLimitsForTest();
+  const prevMasterKey = process.env.CARMEN_MASTER_KEY;
   process.env.CARMEN_MASTER_KEY = 'carmen-test-master-key-32-chars-minimum-secret';
+  try {
 
   const isPidAlive = (pid: number): boolean => {
     try {
@@ -2316,6 +2318,10 @@ srv.listen(Number(process.env.PORT), '127.0.0.1');
   const delB = await apiJson(`/api/projects/${idB}`, { method: 'DELETE', token: tokenB });
   assert.equal(delB.status, 200);
   assert.equal(await waitForPidDead(backendB.pid), true, 'Deleting Project B must kill its backend process');
+  } finally {
+    if (prevMasterKey === undefined) delete process.env.CARMEN_MASTER_KEY;
+    else process.env.CARMEN_MASTER_KEY = prevMasterKey;
+  }
 });
 
 test('FASE 4 (F-13, F-14): ephemeral local-only models endpoint and shared-key daily request/token/cost quota metering', async () => {
@@ -4001,6 +4007,151 @@ test('Group 5 regression: /api/projects/:id/chat rejects forbidden or CRLF local
     },
   });
   assert.equal(crlfHeader.status, 400);
+});
+
+test('Batch 3 Security: change-password, logout-all + preview token revocation, demo gate, demo CSRF, preview Origin mismatch & Permissions-Policy', async () => {
+  resetRateLimitsForTest();
+
+  // 1) Permissions-Policy header present on API responses
+  const healthRes = await fetch(`${baseUrl}/api/health`);
+  assert.equal(healthRes.status, 200);
+  assert.equal(healthRes.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=()');
+
+  // 2) Register user + create second session + create project + mint preview token
+  const email = 'batch3-auth-sec@example.com';
+  const reg = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: { email, password: 'InitialPassword123!', name: 'Batch3 User' },
+  });
+  assert.equal(reg.status, 201);
+  const session1 = reg.cookieToken;
+
+  const login2 = await apiJson('/api/auth/login', {
+    method: 'POST',
+    body: { email, password: 'InitialPassword123!' },
+  });
+  assert.equal(login2.status, 200);
+  const session2 = login2.cookieToken;
+
+  const projRes = await apiJson('/api/projects', {
+    method: 'POST',
+    token: session1,
+    body: { name: 'Batch3 Preview Revocation', type: 'web' },
+  });
+  assert.equal(projRes.status, 201);
+  const projectId = String((projRes.json.project as { id: string }).id);
+
+  const tokRes = await apiJson(`/api/projects/${projectId}/preview-token`, { token: session1 });
+  assert.equal(tokRes.status, 200);
+  const oldPreviewToken = String(tokRes.json.token);
+
+  // Verify Origin mismatch with X-Carmen-Preview-Parent-Origin is rejected even when Sec-Fetch-Site is same-origin
+  const spoofedParent = 'https://spoofed-parent.example.net';
+  const mismatchRes = await fetch(`${baseUrl}/preview/${projectId}/`, {
+    headers: {
+      'X-Carmen-Preview-Token': oldPreviewToken,
+      'X-Carmen-Preview-Parent-Origin': spoofedParent,
+      Origin: 'https://actual-origin.example.com',
+      'Sec-Fetch-Site': 'same-origin',
+    },
+  });
+  assert.equal(mismatchRes.status, 200);
+  const mismatchHtml = await mismatchRes.text();
+  assert.equal(mismatchHtml.includes(spoofedParent), false, 'Mismatched Origin must prevent trusting X-Carmen-Preview-Parent-Origin');
+
+  // 3) change-password rejects wrong current password & identical password, succeeds with valid new password
+  const badCur = await apiJson('/api/auth/change-password', {
+    method: 'POST',
+    token: session1,
+    body: { currentPassword: 'WrongPassword!', newPassword: 'NewPassword456!' },
+  });
+  assert.equal(badCur.status, 403);
+
+  const samePw = await apiJson('/api/auth/change-password', {
+    method: 'POST',
+    token: session1,
+    body: { currentPassword: 'InitialPassword123!', newPassword: 'InitialPassword123!' },
+  });
+  assert.equal(samePw.status, 400);
+
+  // Wait 1.1s so sessions_revoked_at (epoch seconds) advances strictly past old token iat
+  await new Promise((r) => setTimeout(r, 1100));
+
+  const chgOk = await apiJson('/api/auth/change-password', {
+    method: 'POST',
+    token: session1,
+    body: { currentPassword: 'InitialPassword123!', newPassword: 'NewPassword456!' },
+  });
+  assert.equal(chgOk.status, 200);
+  const freshSession = chgOk.cookieToken;
+  assert.ok(freshSession && freshSession !== session1, 'change-password must rotate session cookie');
+
+  // Old sessions & pre-rotation preview token must now be invalid/revoked
+  const oldS1Me = await apiJson('/api/auth/me', { token: session1 });
+  assert.equal(oldS1Me.status, 401);
+  const oldS2Me = await apiJson('/api/auth/me', { token: session2 });
+  assert.equal(oldS2Me.status, 401);
+
+  const revokedPreview = await fetch(`${baseUrl}/preview/${projectId}/`, {
+    headers: { 'X-Carmen-Preview-Token': oldPreviewToken },
+  });
+  assert.equal(revokedPreview.status, 403);
+
+  // Fresh session works and new preview token works
+  const freshMe = await apiJson('/api/auth/me', { token: freshSession });
+  assert.equal(freshMe.status, 200);
+
+  const freshTokRes = await apiJson(`/api/projects/${projectId}/preview-token`, { token: freshSession });
+  assert.equal(freshTokRes.status, 200);
+  const freshPreviewToken = String(freshTokRes.json.token);
+  const freshPreview = await fetch(`${baseUrl}/preview/${projectId}/`, {
+    headers: { 'X-Carmen-Preview-Token': freshPreviewToken },
+  });
+  assert.equal(freshPreview.status, 200);
+
+  // 4) logout-all revokes current session + minted preview tokens
+  await new Promise((r) => setTimeout(r, 1100));
+  const logoutAllRes = await apiJson('/api/auth/logout-all', {
+    method: 'POST',
+    token: freshSession,
+  });
+  assert.equal(logoutAllRes.status, 200);
+
+  const afterLogoutAllMe = await apiJson('/api/auth/me', { token: freshSession });
+  assert.equal(afterLogoutAllMe.status, 401);
+  const afterLogoutAllPreview = await fetch(`${baseUrl}/preview/${projectId}/`, {
+    headers: { 'X-Carmen-Preview-Token': freshPreviewToken },
+  });
+  assert.equal(afterLogoutAllPreview.status, 403);
+
+  // 5) Demo login disabled gate blocks BOTH /api/auth/demo AND password login to demo@carmen.dev
+  const prevDemoEnv = process.env.CARMEN_ENABLE_DEMO;
+  try {
+    process.env.CARMEN_ENABLE_DEMO = '1';
+    const crossSiteDemo = await fetch(`${baseUrl}/api/auth/demo`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil-attacker.example.net',
+        'Sec-Fetch-Site': 'cross-site',
+      },
+    });
+    assert.equal(crossSiteDemo.status, 403);
+
+    // Seed usr_demo_carmen via legitimate demo login, then disable demo mode
+    const seedDemo = await apiJson('/api/auth/demo', { method: 'POST' });
+    assert.equal(seedDemo.status, 200);
+
+    process.env.CARMEN_ENABLE_DEMO = '0';
+    const demoPwAttempt = await apiJson('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'dev@carmen.app', password: 'any-password-123' },
+    });
+    assert.equal(demoPwAttempt.status, 403);
+    assert.equal(demoPwAttempt.json.code, 'DEMO_LOGIN_DISABLED');
+  } finally {
+    if (prevDemoEnv === undefined) delete process.env.CARMEN_ENABLE_DEMO;
+    else process.env.CARMEN_ENABLE_DEMO = prevDemoEnv;
+  }
 });
 
 

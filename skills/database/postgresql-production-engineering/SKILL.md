@@ -6,7 +6,7 @@ version: 1.0.0
 tags: [postgresql, postgres, sql, indexing, migrations]
 frameworks: [postgresql, sql]
 tools: [list_files, read_file, search_files, write_file, edit_file, run_tests]
-permissions: [READ, WRITE, DATABASE]
+permissions: [READ, WRITE, DATABASE, EXECUTE]
 triggers: ["postgresql", "postgres", "explain analyze", "gin index", "rls", "zero-downtime migration", "pg"]
 dependencies: []
 conflicts: []

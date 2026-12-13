@@ -81,8 +81,9 @@ function getPreviewSigningKey(): Buffer {
  * without requiring allow-same-origin or exposing main app cookies.
  */
 export function createPreviewToken(projectId: string, userId: string, ttlSeconds = 3600): string {
-  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
-  const payload = Buffer.from(JSON.stringify({ pid: projectId, uid: userId, exp }), 'utf8').toString('base64url');
+  const iat = Math.floor(Date.now() / 1000);
+  const exp = iat + ttlSeconds;
+  const payload = Buffer.from(JSON.stringify({ pid: projectId, uid: userId, iat, exp }), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', getPreviewSigningKey()).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
@@ -90,7 +91,7 @@ export function createPreviewToken(projectId: string, userId: string, ttlSeconds
 export function verifyPreviewToken(
   token: string | undefined | null,
   expectedProjectId: string
-): { valid: boolean; userId?: string; projectId?: string } {
+): { valid: boolean; userId?: string; projectId?: string; iat?: number } {
   if (!token || typeof token !== 'string') return { valid: false };
   const parts = token.trim().split('.');
   if (parts.length !== 2) return { valid: false };
@@ -108,12 +109,18 @@ export function verifyPreviewToken(
     const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
       pid?: string;
       uid?: string;
+      iat?: number;
       exp?: number;
     };
     if (!decoded.pid || !decoded.uid || typeof decoded.exp !== 'number') return { valid: false };
     if (decoded.pid !== expectedProjectId) return { valid: false };
     if (decoded.exp < Math.floor(Date.now() / 1000)) return { valid: false };
-    return { valid: true, userId: decoded.uid, projectId: decoded.pid };
+    return {
+      valid: true,
+      userId: decoded.uid,
+      projectId: decoded.pid,
+      iat: typeof decoded.iat === 'number' ? decoded.iat : undefined,
+    };
   } catch {
     return { valid: false };
   }

@@ -137,6 +137,18 @@ export function registerProviderRoutes(app: Express, deps: ProviderRoutesDeps): 
       ollamaOptions?: unknown;
     };
 
+    const MAX_PROVIDER_KEYS_PER_USER = 50;
+    const keyCountRow = await asyncDb.get<{ c: number | string }>(
+      'SELECT COUNT(*) AS c FROM provider_keys WHERE user_id = ?',
+      req.user!.id
+    );
+    if (Number(keyCountRow?.c ?? 0) >= MAX_PROVIDER_KEYS_PER_USER) {
+      return res.status(400).json({
+        error: `Batas maksimal ${MAX_PROVIDER_KEYS_PER_USER} provider key per akun telah tercapai. Hapus key lama terlebih dahulu.`,
+        code: 'PROVIDER_KEY_LIMIT_EXCEEDED',
+      });
+    }
+
     if (
       !provider ||
       !['anthropic', 'openai', 'openrouter', 'groq', 'gemini', 'coarena', 'ollama', 'lmstudio', 'custom'].includes(provider)

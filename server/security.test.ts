@@ -878,6 +878,68 @@ test('Group 1 regression: raw preview URL rejects CRLF/encoded bypass and relati
   }
 });
 
+test('Batch 1.3 regression: SSRF IPv6/Alibaba/chatPath, redaction PEM/JWT/URI, vault bounds, paths sandboxesRoot/bidi/pipes, and logoUrl IPv6', async () => {
+  const { isCloudMetadataOrLinkLocalIp, verifyPasswordAsync } = await import('./security');
+  const { validateSafeLogoUrl } = await import('../shared/modelIdentity');
+
+  // SSRF metadata & chatPath
+  assert.equal(isCloudMetadataOrLinkLocalIp('fd00:ec2::254'), true);
+  assert.equal(isCloudMetadataOrLinkLocalIp('fc00::1'), true);
+  assert.equal(isCloudMetadataOrLinkLocalIp('64:ff9b:1::169.254.169.254'), true);
+  assert.equal(isCloudMetadataOrLinkLocalIp('100.100.100.200'), true);
+  assert.equal(validateProviderChatPath('//evil.example/v1').valid, false);
+  assert.equal(validateProviderChatPath('/v1#fragment').valid, false);
+  assert.equal(validateProviderChatPath('/v1@evil.example').valid, false);
+  assert.equal(validateProviderChatPath('/v1/%2e%2e/admin').valid, false);
+
+  // Redaction: Bearer with symbols, 3-segment JWT, generic URI creds, PEM private key
+  const sample = [
+    'Authorization: Bearer tok+abc/def=123456',
+    'JWT: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.sig_part_9876543210',
+    'Mongo: mongodb+srv://admin:SuperMongoPass99@cluster0.example.net/db',
+    '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----',
+  ].join('\n');
+  const clean = scrubSecrets(sample);
+  assert.equal(clean.includes('tok+abc/def=123456'), false);
+  assert.equal(clean.includes('sig_part_9876543210'), false);
+  assert.equal(clean.includes('SuperMongoPass99'), false);
+  assert.equal(clean.includes('MIIEpAIBAAKCAQEAsecret'), false);
+  assert.match(clean, /\[REDACTED_PRIVATE_KEY\]/);
+
+  // Vault: oversized password & oversized scrypt N*r rejected cleanly without throwing
+  assert.equal(await verifyPasswordAsync('a'.repeat(1025), 'scrypt$32768$8$1$00$aa'), false);
+  const badMemHash = `scrypt$131072$32$1$${'0'.repeat(32)}$${'a'.repeat(128)}`;
+  assert.equal(await verifyPasswordAsync('pass', badMemHash), false);
+
+  // Paths: pipes, redirects, node -e, control/bidi, and workspace outside sandboxesRoot
+  assert.equal(validateSandboxCommand('ls | cat').allowed, false);
+  assert.equal(validateSandboxCommand('ls > out.txt').allowed, false);
+  assert.equal(validateSandboxCommand('node -e "process.exit(0)"').allowed, false);
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-b13-path-'));
+  try {
+    const sandboxesRoot = path.join(tmpBase, 'sandboxes');
+    const outsideWs = path.join(tmpBase, 'outside');
+    const insideWs = path.join(sandboxesRoot, 'prj_ok', 'workspace');
+    fs.mkdirSync(outsideWs, { recursive: true });
+    fs.mkdirSync(insideWs, { recursive: true });
+    assert.equal(validateTenantWorkspacePath(outsideWs, 'index.ts', sandboxesRoot).valid, false);
+    assert.equal(validateTenantWorkspacePath(insideWs, 'src/a\u202Eb.ts', sandboxesRoot).valid, false);
+    assert.equal(validateTenantWorkspacePath(insideWs, 'src/index.ts', sandboxesRoot).valid, true);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+
+  // Logo URL IPv6 / internal hosts
+  assert.equal(validateSafeLogoUrl('https://[::1]/logo.png'), null);
+  assert.equal(validateSafeLogoUrl('https://[fd00:ec2::254]/logo.png'), null);
+  assert.equal(validateSafeLogoUrl('https://[fe80::1]/logo.png'), null);
+  assert.equal(validateSafeLogoUrl('https://[::ffff:127.0.0.1]/logo.png'), null);
+  assert.equal(validateSafeLogoUrl('https://foo.localhost/logo.png'), null);
+  assert.equal(validateSafeLogoUrl('https://service.internal/logo.png'), null);
+  assert.equal(validateSafeLogoUrl('https://redis/logo.png'), null);
+  assert.equal(validateSafeLogoUrl('https://cdn.example.com/logo.png'), 'https://cdn.example.com/logo.png');
+});
+
 
 
 

@@ -32,6 +32,7 @@ import { backendRuntimeManager } from '../runtime/backendRuntime';
 import { previewLifecycleManager } from '../runtime/preview';
 import { projectRuntime } from '../runtime/sandbox';
 import {
+  evaluateCsrfOrigin,
   hashPasswordAsync,
   passwordNeedsRehash,
   verifyDummyPasswordAsync,
@@ -137,6 +138,12 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
       recordLoginFailure(req, emailCanonical);
       return res.status(401).json({ error: 'Email atau kata sandi salah.' });
     }
+    if (String(row.id) === 'usr_demo_carmen' && !isDemoLoginEnabled()) {
+      return res.status(403).json({
+        error: 'Masuk dengan akun demo dinonaktifkan pada server ini.',
+        code: 'DEMO_LOGIN_DISABLED',
+      });
+    }
     const storedHash = String(row.password_hash || '');
     const valid = await verifyPasswordAsync(password, storedHash);
     if (!valid) {
@@ -180,12 +187,50 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
     });
   });
 
+  const clearSessionCookieAllVariants = (req: import('express').Request, res: import('express').Response) => {
+    const opts = getSessionCookieOptions(req);
+    res.clearCookie(SESSION_COOKIE, {
+      path: '/',
+      sameSite: opts.sameSite,
+      secure: opts.secure,
+      partitioned: opts.partitioned,
+    });
+    res.clearCookie(SESSION_COOKIE, {
+      path: '/',
+      sameSite: opts.sameSite === 'none' ? 'lax' : 'none',
+      secure: opts.sameSite === 'none' ? opts.secure : true,
+      partitioned: !opts.partitioned,
+    });
+  };
 
   app.post('/api/auth/demo', authRateLimiter, asyncHandler(async (req, res) => {
     if (!isDemoLoginEnabled()) {
       return res.status(403).json({
         error: 'Masuk dengan akun demo dinonaktifkan pada server ini.',
       });
+    }
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer : '';
+    const secFetchSite = typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : '';
+    if (originHeader || refererHeader || secFetchSite) {
+      const csrfRes = evaluateCsrfOrigin({
+        originHeader,
+        refererHeader,
+        secFetchSite,
+        hostHeader: typeof req.headers.host === 'string' ? req.headers.host : '',
+        forwardedHostHeader: typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'] : '',
+        forwardedProtoHeader: typeof req.headers['x-forwarded-proto'] === 'string' ? req.headers['x-forwarded-proto'] : '',
+        forwardedHeader: typeof req.headers.forwarded === 'string' ? req.headers.forwarded : '',
+        isHttps: proxy.isHttpsRequest(req),
+        trustProxyEnabled: proxy.isTrustProxyEnabled(),
+        trustProxyHops: proxy.getTrustProxyHops(),
+        peerIsTrustedProxy: proxy.isSocketFromTrustedProxy(req),
+        localPort: req.socket?.localPort,
+        env: process.env,
+      });
+      if (!csrfRes.allowed) {
+        return res.status(403).json({ error: csrfRes.message, code: csrfRes.code });
+      }
     }
     const row = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE email = ?', 'dev@carmen.app');
     if (!row) {
@@ -204,14 +249,55 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
     if (token) {
       await deleteSessionByRawToken(token);
     }
-    const opts = getSessionCookieOptions(req);
-    res.clearCookie(SESSION_COOKIE, {
-      path: '/',
-      sameSite: opts.sameSite,
-      secure: opts.secure,
-      partitioned: opts.partitioned,
-    });
+    clearSessionCookieAllVariants(req, res);
     return res.json({ ok: true });
+  }));
+
+  app.post('/api/auth/logout-all', authRateLimiter, requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+    const u = req.user!;
+    const revokedAt = new Date().toISOString();
+    await asyncDb.transaction(async (tx) => {
+      await tx.run('UPDATE users SET sessions_revoked_at = ? WHERE id = ?', revokedAt, u.id);
+      await tx.run('DELETE FROM sessions WHERE user_id = ?', u.id);
+    });
+    clearSessionCookieAllVariants(req, res);
+    return res.json({ ok: true, revokedAt });
+  }));
+
+  app.post('/api/auth/change-password', authRateLimiter, requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+    const u = req.user!;
+    const { currentPassword, newPassword } = req.body as { currentPassword?: unknown; newPassword?: unknown };
+    if (typeof currentPassword !== 'string' || !currentPassword || currentPassword.length > 256) {
+      return res.status(400).json({ error: 'Kata sandi saat ini wajib diisi.' });
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 256) {
+      return res.status(400).json({ error: 'Kata sandi baru harus terdiri dari 8 hingga 256 karakter.' });
+    }
+    if (currentPassword === newPassword) {
+      return res.status(400).json({ error: 'Kata sandi baru harus berbeda dari kata sandi saat ini.' });
+    }
+    const userRow = await asyncDb.get<{ password_hash?: string }>('SELECT password_hash FROM users WHERE id = ?', u.id);
+    if (!userRow || !(await verifyPasswordAsync(currentPassword, String(userRow.password_hash || '')))) {
+      return res.status(403).json({
+        error: 'Kata sandi saat ini salah.',
+        code: 'INVALID_PASSWORD',
+      });
+    }
+    const newHash = await hashPasswordAsync(newPassword);
+    const revokedAt = new Date().toISOString();
+    await asyncDb.transaction(async (tx) => {
+      await tx.run(
+        'UPDATE users SET password_hash = ?, sessions_revoked_at = ? WHERE id = ?',
+        newHash,
+        revokedAt,
+        u.id
+      );
+      await tx.run('DELETE FROM sessions WHERE user_id = ?', u.id);
+    });
+    const sessionToken = await createSession(u.id, req, res);
+    const payload: Record<string, unknown> = { ok: true, revokedAt };
+    if (isEmbeddedMode(req)) payload.sessionToken = sessionToken;
+    return res.json(payload);
   }));
 
   app.get('/api/auth/session', asyncHandler(async (req, res) => {
@@ -342,18 +428,13 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
       previewLifecycleManager.removeProjectSession(p.id);
       projectRuntime.cleanupProjectSandbox(p.id);
       cleanupProjectArtifactsBestEffort(p.id);
+      await asyncDb.dropTenantSchema(p.id).catch(() => {});
     }
     await asyncDb.run('DELETE FROM users WHERE id = ?', u.id);
     await pruneOrphanedVersionBlobsAsync().catch((err) => {
       console.warn('[CARMEN][CLEANUP] pruneOrphanedVersionBlobsAsync failed:', err instanceof Error ? err.message : String(err));
     });
-    const opts = getSessionCookieOptions(req);
-    res.clearCookie(SESSION_COOKIE, {
-      path: '/',
-      sameSite: opts.sameSite,
-      secure: opts.secure,
-      partitioned: opts.partitioned,
-    });
+    clearSessionCookieAllVariants(req, res);
     return res.json({ ok: true });
   }));
 

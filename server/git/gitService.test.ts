@@ -461,3 +461,146 @@ test('Group 1 regression: parseGitHubRepoUrl rejects owner/.git and git status/c
     await asyncDb.run('DELETE FROM users WHERE id = ?', userId);
   }
 });
+
+test('A5-01 regression: blocks inline [core] worktree, extensions.worktreeConfig, config.worktree, alternates, nested .git symlinks, and malicious .gitattributes', async () => {
+  const { userId, projectId } = await createUserAndProject('Git Config Hardening');
+  await seedFile(projectId, 'README.md', '# Hello\n');
+  let workspaceDir = '';
+  try {
+    workspaceDir = await ensureProjectGitRepoAsync(projectId);
+    const gitDir = path.join(workspaceDir, '.git');
+    const cfgPath = path.join(gitDir, 'config');
+    const originalCfg = fs.readFileSync(cfgPath, 'utf8');
+
+    // 1. Inline [core] worktree = /etc on same line
+    fs.writeFileSync(cfgPath, `${originalCfg}\n[core] worktree = /etc\n`, 'utf8');
+    await assert.rejects(() => getProjectGitStatusAsync(projectId), /berbahaya|diblokir|tidak diizinkan|unsafe/i);
+
+    // 2. [extensions] worktreeConfig = true
+    fs.writeFileSync(cfgPath, `${originalCfg}\n[extensions]\n\tworktreeConfig = true\n`, 'utf8');
+    await assert.rejects(() => getProjectGitStatusAsync(projectId), /berbahaya|diblokir|tidak diizinkan|unsafe/i);
+
+    // 3. Inline [remote "origin"] uploadpack = /bin/sh
+    fs.writeFileSync(cfgPath, `${originalCfg}\n[remote "origin"] uploadpack = /bin/sh\n`, 'utf8');
+    await assert.rejects(() => getProjectGitStatusAsync(projectId), /berbahaya|diblokir|tidak diizinkan|unsafe/i);
+
+    // Restore clean config
+    fs.writeFileSync(cfgPath, originalCfg, 'utf8');
+
+    // 4. .git/config.worktree
+    fs.writeFileSync(path.join(gitDir, 'config.worktree'), '[core]\n\tworktree = /etc\n', 'utf8');
+    await assert.rejects(() => getProjectGitStatusAsync(projectId), /config\.worktree|berbahaya|diblokir/i);
+    fs.rmSync(path.join(gitDir, 'config.worktree'), { force: true });
+
+    // 5. .git/objects/info/alternates
+    fs.mkdirSync(path.join(gitDir, 'objects', 'info'), { recursive: true });
+    fs.writeFileSync(path.join(gitDir, 'objects', 'info', 'alternates'), '/etc\n', 'utf8');
+    await assert.rejects(() => getProjectGitStatusAsync(projectId), /alternates|berbahaya|diblokir/i);
+    fs.rmSync(path.join(gitDir, 'objects', 'info', 'alternates'), { force: true });
+
+    // 6. Nested symlink inside .git/
+    fs.mkdirSync(path.join(gitDir, 'hooks'), { recursive: true });
+    fs.symlinkSync('/etc/passwd', path.join(gitDir, 'hooks', 'evil-link'));
+    await assert.rejects(() => getProjectGitStatusAsync(projectId), /symlink/i);
+    fs.rmSync(path.join(gitDir, 'hooks', 'evil-link'), { force: true });
+
+    // 7. Malicious .gitattributes filter directive
+    await seedFile(projectId, '.gitattributes', '* filter=pwn\n');
+    await assert.rejects(() => getProjectGitStatusAsync(projectId), /gitattributes|filter|berbahaya|diblokir/i);
+    await asyncDb.run('DELETE FROM project_files WHERE project_id = ? AND path = ?', projectId, '.gitattributes');
+    fs.rmSync(path.join(workspaceDir, '.gitattributes'), { force: true });
+
+    // Clean repo works again
+    const okStatus = await getProjectGitStatusAsync(projectId);
+    assert.equal(okStatus.initialized, true);
+  } finally {
+    if (workspaceDir) fs.rmSync(workspaceDir, { recursive: true, force: true });
+    await asyncDb.run('DELETE FROM project_files WHERE project_id = ?', projectId);
+    await asyncDb.run('DELETE FROM projects WHERE id = ?', projectId);
+    await asyncDb.run('DELETE FROM users WHERE id = ?', userId);
+  }
+});
+
+test('A5-18 regression: strips .gitignore negation bypass for .env/.pem and blocks staging symlinks', async () => {
+  const { userId, projectId } = await createUserAndProject('Gitignore Negation & Symlink Staging');
+  await seedFile(projectId, 'src/index.ts', 'export const ok = true;\n');
+  await seedFile(projectId, '.gitignore', '.env\n!.env\n!*.pem\n!.env.example\n');
+  let workspaceDir = '';
+  try {
+    workspaceDir = await ensureProjectGitRepoAsync(projectId);
+    fs.writeFileSync(path.join(workspaceDir, '.env'), 'SECRET=topsecret\n', 'utf8');
+    fs.writeFileSync(path.join(workspaceDir, 'cert.pem'), 'PRIVATE-KEY\n', 'utf8');
+    fs.writeFileSync(path.join(workspaceDir, '.env.example'), 'SECRET=changeme\n', 'utf8');
+
+    const c = await commitProjectChangesAsync({ projectId, message: 'chore: verify negation stripped' });
+    assert.equal(c.committed, true);
+
+    const gitignoreText = fs.readFileSync(path.join(workspaceDir, '.gitignore'), 'utf8');
+    assert.equal(gitignoreText.split(/\r?\n/).some((l) => l.trim() === '!.env'), false, '!.env negation must be stripped');
+    assert.equal(gitignoreText.split(/\r?\n/).some((l) => l.trim() === '!*.pem'), false, '!*.pem negation must be stripped');
+    assert.equal(gitignoreText.split(/\r?\n/).some((l) => l.trim() === '!.env.example'), true, '!.env.example must be preserved');
+
+    const tree = await execFileAsync('git', ['ls-tree', '-r', '--name-only', 'HEAD'], { cwd: workspaceDir });
+    assert.equal(tree.stdout.split('\n').includes('.env'), false, '.env must never be committed');
+    assert.equal(tree.stdout.split('\n').includes('cert.pem'), false, 'cert.pem must never be committed');
+  } finally {
+    if (workspaceDir) fs.rmSync(workspaceDir, { recursive: true, force: true });
+    await asyncDb.run('DELETE FROM project_files WHERE project_id = ?', projectId);
+    await asyncDb.run('DELETE FROM projects WHERE id = ?', projectId);
+    await asyncDb.run('DELETE FROM users WHERE id = ?', userId);
+  }
+});
+
+test('A5-08 regression: merge conflict can be aborted or resolved from DB and committed cleanly', async () => {
+  const { abortProjectGitMergeAsync } = await import('./gitService');
+  const { userId, projectId } = await createUserAndProject('Git Merge Recovery');
+  await seedFile(projectId, 'src/app.ts', 'export const v = "base";\n');
+  let workspaceDir = '';
+  try {
+    workspaceDir = await ensureProjectGitRepoAsync(projectId);
+    await commitProjectChangesAsync({ projectId, message: 'base' });
+    await createOrSwitchGitBranchAsync({ projectId, branchName: 'feat/other', createNew: true });
+    await seedFile(projectId, 'src/app.ts', 'export const v = "other";\n');
+    await commitProjectChangesAsync({ projectId, message: 'other change' });
+    await createOrSwitchGitBranchAsync({ projectId, branchName: 'main', createNew: false });
+    await seedFile(projectId, 'src/app.ts', 'export const v = "main";\n');
+    await commitProjectChangesAsync({ projectId, message: 'main change' });
+
+    // Trigger real merge conflict
+    await assert.rejects(() => execFileAsync('git', ['merge', 'feat/other'], { cwd: workspaceDir }));
+    assert.equal(fs.existsSync(path.join(workspaceDir, '.git', 'MERGE_HEAD')), true);
+
+    // 1. Commit MUST fail while conflict unresolved
+    await assert.rejects(() => commitProjectChangesAsync({ projectId, message: 'premature merge commit' }), /konflik|MERGE_HEAD/i);
+
+    // 2. Abort merge works cleanly and clears MERGE_HEAD
+    const aborted = await abortProjectGitMergeAsync(projectId);
+    assert.equal(aborted.aborted, true);
+    assert.equal(fs.existsSync(path.join(workspaceDir, '.git', 'MERGE_HEAD')), false);
+
+    // 3. Re-trigger merge conflict, sync conflicted content to DB, resolve in DB, and commit merge!
+    await assert.rejects(() => execFileAsync('git', ['merge', 'feat/other'], { cwd: workspaceDir }));
+    const conflictedDisk = fs.readFileSync(path.join(workspaceDir, 'src/app.ts'), 'utf8');
+    await seedFile(projectId, 'src/app.ts', conflictedDisk);
+
+    // Still refuses while DB has conflict markers
+    await assert.rejects(() => commitProjectChangesAsync({ projectId, message: 'still conflicted' }), /konflik|MERGE_HEAD/i);
+
+    // Wait 20ms so DB updated_at is strictly after MERGE_HEAD mtime, then save resolved content in DB
+    await new Promise((r) => setTimeout(r, 25));
+    await seedFile(projectId, 'src/app.ts', 'export const v = "merged-clean";\n');
+
+    const mergeCommit = await commitProjectChangesAsync({ projectId, message: 'merge: resolve src/app.ts conflict' });
+    assert.equal(mergeCommit.committed, true);
+    assert.equal(fs.existsSync(path.join(workspaceDir, '.git', 'MERGE_HEAD')), false);
+    const finalStatus = await getProjectGitStatusAsync(projectId);
+    assert.equal(finalStatus.conflicted.length, 0);
+    assert.equal(finalStatus.clean, true);
+  } finally {
+    if (workspaceDir) fs.rmSync(workspaceDir, { recursive: true, force: true });
+    await asyncDb.run('DELETE FROM project_files WHERE project_id = ?', projectId);
+    await asyncDb.run('DELETE FROM projects WHERE id = ?', projectId);
+    await asyncDb.run('DELETE FROM users WHERE id = ?', userId);
+  }
+});
+

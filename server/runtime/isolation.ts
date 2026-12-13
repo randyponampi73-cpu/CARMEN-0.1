@@ -329,6 +329,7 @@ export interface ContainerRunArgsOptions {
   bin: string;
   args: string[];
   env: NodeJS.ProcessEnv;
+  envFilePath?: string;
   allowNetwork?: boolean;
   hostBridgeDir?: string;
   cpuLimit?: number;
@@ -403,20 +404,24 @@ export function buildContainerRunArgs(opts: ContainerRunArgsOptions): string[] {
     '/workspace',
   ];
 
-  for (const [k, v] of Object.entries(opts.env)) {
-    if (v === undefined) continue;
-    if (!k || k.includes('=') || k.includes('\0')) continue;
-    if (
-      k === 'HOME' ||
-      k === 'TMPDIR' ||
-      k === 'TEMP' ||
-      k === 'TMP' ||
-      k === 'PATH' ||
-      k === 'npm_config_cache'
-    ) {
-      continue;
+  if (opts.envFilePath) {
+    containerArgs.push('--env-file', opts.envFilePath);
+  } else {
+    for (const [k, v] of Object.entries(opts.env)) {
+      if (v === undefined) continue;
+      if (!k || k.includes('=') || k.includes('\0')) continue;
+      if (
+        k === 'HOME' ||
+        k === 'TMPDIR' ||
+        k === 'TEMP' ||
+        k === 'TMP' ||
+        k === 'PATH' ||
+        k === 'npm_config_cache'
+      ) {
+        continue;
+      }
+      containerArgs.push('-e', k);
     }
-    containerArgs.push('-e', k);
   }
   containerArgs.push(
     '-e',
@@ -1009,6 +1014,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
   let sandboxUid: number | undefined;
   let jailDir: string | undefined;
   let sandboxTmpDir: string | undefined;
+  let envFilePath: string | undefined;
   let watchdogTimer: NodeJS.Timeout | undefined;
   let quotaExceededReason: SandboxQuotaExceededReason = null;
   let cleanedUp = false;
@@ -1021,6 +1027,14 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
       watchdogTimer = undefined;
     }
     processRegistry.unregister(opts.projectId, runId);
+    if (envFilePath) {
+      try {
+        fs.rmSync(envFilePath, { force: true });
+      } catch {
+        // Ignore
+      }
+      envFilePath = undefined;
+    }
     if (jailDir) {
       try {
         fs.rmSync(jailDir, { recursive: true, force: true });
@@ -1057,6 +1071,32 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
           stripEscapingSymlinks(opts.hostBridgeDir);
         }
       }
+
+      // Serialize ONLY opts.env into a 0o600 --env-file so neither host process.env leaks into the container
+      // nor sandbox secrets appear in container CLI argv (`ps` / `docker inspect`).
+      const envFileLines: string[] = [];
+      for (const [k, v] of Object.entries(opts.env)) {
+        if (v === undefined) continue;
+        if (!k || k.includes('=') || k.includes('\0') || k.includes('\r') || k.includes('\n')) continue;
+        if (
+          k === 'HOME' ||
+          k === 'TMPDIR' ||
+          k === 'TEMP' ||
+          k === 'TMP' ||
+          k === 'PATH' ||
+          k === 'npm_config_cache'
+        ) {
+          continue;
+        }
+        const safeVal = String(v).replace(/[\0\r\n]/g, '');
+        envFileLines.push(`${k}=${safeVal}`);
+      }
+      envFilePath = path.join(os.tmpdir(), `carmen-env-${safeProject}-${runId}.env`);
+      fs.writeFileSync(envFilePath, `${envFileLines.join('\n')}${envFileLines.length > 0 ? '\n' : ''}`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+
       const containerArgs = buildContainerRunArgs({
         containerName,
         projectId: opts.projectId,
@@ -1065,6 +1105,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         bin: opts.bin,
         args: opts.args,
         env: opts.env,
+        envFilePath,
         allowNetwork: opts.allowNetwork,
         hostBridgeDir: opts.hostBridgeDir,
         cpuLimit: limits.cpuLimit,
@@ -1075,56 +1116,34 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         user: userSpec,
       });
 
-      const blockedExactCliEnv = new Set([
+      // Strict minimal allowlist for Docker/Podman host CLI only — never inherit full host process.env.
+      const ALLOWED_CONTAINER_CLI_ENV = [
+        'PATH',
         'HOME',
         'TMPDIR',
         'TEMP',
         'TMP',
-        'PATH',
-        'NPM_CONFIG_CACHE',
-        'KUBECONFIG',
-        'XDG_RUNTIME_DIR',
-        'HTTP_PROXY',
-        'HTTPS_PROXY',
-        'NO_PROXY',
-        'ALL_PROXY',
-        'SSL_CERT_FILE',
-        'SSL_CERT_DIR',
-        'CURL_CA_BUNDLE',
-        'NODE_EXTRA_CA_CERTS',
-        'CONTAINER_HOST',
+        'USER',
+        'LOGNAME',
         'DOCKER_HOST',
         'DOCKER_CONFIG',
         'DOCKER_CERT_PATH',
         'DOCKER_TLS_VERIFY',
         'DOCKER_CONTEXT',
-      ]);
-      const blockedCliEnvPrefixes = [
-        'DOCKER_',
-        'PODMAN_',
-        'CONTAINER_',
-        'BUILDAH_',
-        'SKOPEO_',
-        'KUBE_',
-        'LD_',
-        'DYLD_',
-        'NODE_',
-        'OPENSSL_',
-        'CARMEN_',
+        'CONTAINER_HOST',
+        'XDG_RUNTIME_DIR',
+        'PODMAN_USERNS',
+        'PODMAN_IGNORE_CGROUPSV1_WARNING',
       ];
-      const containerCliEnv: NodeJS.ProcessEnv = { ...process.env };
-      for (const [k, v] of Object.entries(opts.env)) {
-        if (v === undefined || !k || k.includes('=') || k.includes('\0')) {
-          continue;
+      const containerCliEnv: NodeJS.ProcessEnv = {};
+      for (const key of ALLOWED_CONTAINER_CLI_ENV) {
+        const hostVal = process.env[key];
+        if (hostVal !== undefined) {
+          containerCliEnv[key] = hostVal;
         }
-        const upperKey = k.toUpperCase();
-        if (
-          blockedExactCliEnv.has(upperKey) ||
-          blockedCliEnvPrefixes.some((prefix) => upperKey.startsWith(prefix))
-        ) {
-          continue;
-        }
-        containerCliEnv[k] = v;
+      }
+      if (!containerCliEnv.PATH) {
+        containerCliEnv.PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
       }
 
       child = spawn(caps.driver, containerArgs, {

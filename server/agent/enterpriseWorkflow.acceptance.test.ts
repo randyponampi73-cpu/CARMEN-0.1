@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS tenants (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE TABLE IF NOT EXISTS users (
+CREATE TABLE IF NOT EXISTS app_users (
   id TEXT PRIMARY KEY,
   tenant_id TEXT NOT NULL,
   email TEXT UNIQUE NOT NULL,
@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS orders (
   created_by TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
-  FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE CASCADE
+  FOREIGN KEY (created_by) REFERENCES app_users(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS order_items (
@@ -231,7 +231,7 @@ export function registerTenantUser(db, { tenantName, email, password, name, role
     tenant = { id: tenantId, name: tenantName, slug: tenantSlug };
   }
   const userId = 'usr_' + crypto.randomUUID().slice(0, 8);
-  db.prepare('INSERT INTO users (id, tenant_id, email, password_hash, role, name) VALUES (?, ?, ?, ?, ?, ?)').run(
+  db.prepare('INSERT INTO app_users (id, tenant_id, email, password_hash, role, name) VALUES (?, ?, ?, ?, ?, ?)').run(
     userId,
     tenant.id,
     email.toLowerCase(),
@@ -244,7 +244,7 @@ export function registerTenantUser(db, { tenantName, email, password, name, role
 }
 
 export function loginUser(db, { email, password }) {
-  const row = db.prepare('SELECT id, tenant_id, email, password_hash, role, name FROM users WHERE email = ?').get(email.toLowerCase());
+  const row = db.prepare('SELECT id, tenant_id, email, password_hash, role, name FROM app_users WHERE email = ?').get(email.toLowerCase());
   if (!row || !verifyPassword(password, row.password_hash)) return null;
   const user = { id: row.id, tenantId: row.tenant_id, email: row.email, role: row.role, name: row.name };
   return { user, token: issueToken(user) };

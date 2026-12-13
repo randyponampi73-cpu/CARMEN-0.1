@@ -90,10 +90,11 @@ import { z } from 'zod';
 
 const UpdateTitleSchema = z.object({ id: z.string().min(1), title: z.string().trim().min(1).max(120) });
 
-export async function updateProjectTitle(raw: unknown, userId: string) {
+export async function updateProjectTitle(raw: unknown) {
+  const session = await requireServerSession();
   const input = UpdateTitleSchema.parse(raw);
-  // Enforce ownership in DB query before revalidating
-  await db.updateTitleForOwner(input.id, userId, input.title);
+  // Enforce server-verified ownership in DB query before revalidating
+  await db.updateTitleForOwner(input.id, session.userId, input.title);
   revalidateTag(`project-${input.id}`);
 }
 ```

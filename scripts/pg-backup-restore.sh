@@ -6,6 +6,8 @@
 #   DATABASE_URL=postgresql://... ./scripts/pg-backup-restore.sh verify <backup_file.dump>
 #   DATABASE_URL=postgresql://... ./scripts/pg-backup-restore.sh restore <backup_file.dump> --confirm
 set -euo pipefail
+umask 077
+export PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}"
 
 CMD="${1:-}"
 TARGET_URL="${DIRECT_URL:-${DATABASE_URL:-}}"
@@ -31,7 +33,14 @@ case "$CMD" in
     OUT_FILE="${2:-./backups/carmen-pg-$(date -u +%Y%m%dT%H%M%SZ).dump}"
     mkdir -p "$(dirname "$OUT_FILE")"
     pg_dump --format=custom --compress=6 --no-owner --no-privileges --file="$OUT_FILE" "$TARGET_URL"
+    if [ ! -s "$OUT_FILE" ]; then
+      echo "ERROR: Backup archive is empty: $OUT_FILE" >&2
+      rm -f "$OUT_FILE"
+      exit 1
+    fi
+    chmod 600 "$OUT_FILE"
     sha256sum "$OUT_FILE" > "${OUT_FILE}.sha256"
+    chmod 600 "${OUT_FILE}.sha256"
     echo "[CARMEN] Backup created: $OUT_FILE ($(wc -c < "$OUT_FILE") bytes)"
     echo "[CARMEN] Checksum saved: ${OUT_FILE}.sha256"
     ;;

@@ -203,6 +203,21 @@ export const api = {
       setSessionToken(null);
     }
   },
+  logoutAll: async () => {
+    try {
+      return await request<{ ok: boolean; revokedAt: string }>('/api/auth/logout-all', { method: 'POST' });
+    } finally {
+      setSessionToken(null);
+    }
+  },
+  changePassword: async (currentPassword: string, newPassword: string) => {
+    const res = await request<{ ok: boolean; sessionToken?: string }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+    if (res.sessionToken) setSessionToken(res.sessionToken);
+    return res;
+  },
   updateProfile: (patch: Partial<UserProfile>) =>
     request<{ user: UserProfile }>('/api/auth/profile', {
       method: 'PATCH',
