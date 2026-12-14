@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS users (
   default_model_id TEXT,
   fallback_provider_key_id TEXT,
   fallback_model_id TEXT,
+  role TEXT NOT NULL DEFAULT 'user',
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
   sessions_revoked_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -383,6 +385,35 @@ CREATE INDEX IF NOT EXISTS idx_project_mcp_servers_project ON project_mcp_server
 CREATE INDEX IF NOT EXISTS idx_workflow_execution_leases_expires ON workflow_execution_leases(expires_at_ms);
 CREATE INDEX IF NOT EXISTS idx_deployments_project_created ON deployments(project_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS platform_provider_keys (
+  provider TEXT PRIMARY KEY,
+  encrypted_key TEXT NOT NULL,
+  key_last4 TEXT NOT NULL,
+  updated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS platform_settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS admin_audit_logs (
+  id TEXT PRIMARY KEY,
+  actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  actor_email TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_type TEXT NOT NULL,
+  target_id TEXT,
+  details_json TEXT NOT NULL DEFAULT '{}',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created ON admin_audit_logs(created_at DESC);
+
+
 INSERT INTO schema_migrations (version, name)
 VALUES
   ('001_deployments_table', 'Add persistent deployments history table'),
@@ -399,7 +430,8 @@ VALUES
   ('012_project_mcp_servers', 'Add project_mcp_servers table and project index for persistent MCP server configs'),
   ('013_provider_key_ollama_options', 'Add provider_keys.ollama_options_json column to persist Ollama model parameters for server-saved keys'),
   ('014_workflow_execution_leases', 'Add workflow_execution_leases table for cross-instance distributed workflow lease coordination and stale-lease recovery'),
-  ('015_security_and_session_hardening', 'Add users.sessions_revoked_at for global session/preview revocation, project_mcp_servers.approved_tool_hashes_json for MCP rug-pull defense, and deployments ordering index')
+  ('015_security_and_session_hardening', 'Add users.sessions_revoked_at for global session/preview revocation, project_mcp_servers.approved_tool_hashes_json for MCP rug-pull defense, and deployments ordering index'),
+  ('016_admin_rbac_and_platform_settings', 'Add users.role and users.is_active plus platform_provider_keys, platform_settings, and admin_audit_logs tables')
 ON CONFLICT (version) DO NOTHING;
 
 -- Core platform tables remain strictly in the platform schema (`users`, `sessions`, `projects`, `provider_keys`).

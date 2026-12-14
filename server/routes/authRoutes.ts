@@ -28,6 +28,7 @@ import {
   registerRateLimiter,
 } from '../middleware/rateLimiter';
 import { buildPlatformFallbackAdapterConfig } from '../providers';
+import { isPublicRegistrationEnabledAsync } from '../services/adminService';
 import { backendRuntimeManager } from '../runtime/backendRuntime';
 import { previewLifecycleManager } from '../runtime/preview';
 import { projectRuntime } from '../runtime/sandbox';
@@ -58,6 +59,13 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
   } = auth;
 
   app.post('/api/auth/register', registerRateLimiter, authRateLimiter, asyncHandler(async (req, res) => {
+    const registrationOpen = await isPublicRegistrationEnabledAsync();
+    if (!registrationOpen) {
+      return res.status(403).json({
+        error: 'Pendaftaran akun publik sedang ditutup oleh administrator.',
+        code: 'REGISTRATION_CLOSED',
+      });
+    }
     const { email, password, name, locale, theme } = req.body as {
       email?: unknown;
       password?: unknown;
@@ -93,7 +101,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
     const passwordHash = await hashPasswordAsync(password);
     try {
       await asyncDb.run(
-        `INSERT INTO users (id, email, email_canonical, password_hash, name, locale, theme) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO users (id, email, email_canonical, password_hash, name, role, is_active, locale, theme) VALUES (?, ?, ?, ?, ?, 'user', TRUE, ?, ?)`,
         userId,
         cleanEmail,
         emailCanonical,
@@ -141,6 +149,12 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
       return res.status(403).json({
         error: 'Masuk dengan akun demo dinonaktifkan pada server ini.',
         code: 'DEMO_LOGIN_DISABLED',
+      });
+    }
+    if (row.is_active === false || row.is_active === 0) {
+      return res.status(403).json({
+        error: 'Akun ini telah dinonaktifkan oleh administrator.',
+        code: 'ACCOUNT_DISABLED',
       });
     }
     const storedHash = String(row.password_hash || '');
@@ -310,7 +324,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
       return res.json(embedded ? { user: null, sessionToken: null, demoEnabled, emailEnabled } : { user: null, demoEnabled, emailEnabled });
     }
     const userRow = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', session.user_id);
-    if (!userRow) {
+    if (!userRow || userRow.is_active === false || userRow.is_active === 0) {
       return res.json(embedded ? { user: null, sessionToken: null, demoEnabled, emailEnabled } : { user: null, demoEnabled, emailEnabled });
     }
     const payload: Record<string, unknown> = { user: mapUserRow(userRow), demoEnabled, emailEnabled };

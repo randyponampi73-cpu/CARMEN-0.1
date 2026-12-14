@@ -34,7 +34,26 @@ const PLATFORM_KEY_PLACEHOLDERS = new Set([
   'CHANGE_ME',
 ]);
 
-export function getPlatformFallbackKey(
+const platformDbKeyOverrides = new Map<BuiltInProviderId, string>();
+
+export function setPlatformDbKeyOverride(provider: BuiltInProviderId, apiKey: string): void {
+  const clean = apiKey.trim();
+  if (clean) {
+    platformDbKeyOverrides.set(provider, clean);
+  } else {
+    platformDbKeyOverrides.delete(provider);
+  }
+}
+
+export function clearPlatformDbKeyOverride(provider: BuiltInProviderId): void {
+  platformDbKeyOverrides.delete(provider);
+}
+
+export function resetPlatformDbKeyOverrides(): void {
+  platformDbKeyOverrides.clear();
+}
+
+export function getPlatformEnvFallbackKey(
   provider: ProviderType,
   env: NodeJS.ProcessEnv = process.env
 ): string | null {
@@ -48,14 +67,31 @@ export function getPlatformFallbackKey(
   return raw;
 }
 
+export function getPlatformFallbackKey(
+  provider: ProviderType,
+  env: NodeJS.ProcessEnv = process.env
+): string | null {
+  if (provider === 'custom' || provider === 'ollama' || provider === 'lmstudio') return null;
+  const fromDb = platformDbKeyOverrides.get(provider);
+  if (fromDb && fromDb.length >= 4) {
+    return fromDb;
+  }
+  return getPlatformEnvFallbackKey(provider, env);
+}
+
 export function listAvailablePlatformFallbackProviders(
   env: NodeJS.ProcessEnv = process.env
-): Array<{ provider: BuiltInProviderId; envVar: string; keyLast4: string }> {
-  const out: Array<{ provider: BuiltInProviderId; envVar: string; keyLast4: string }> = [];
+): Array<{ provider: BuiltInProviderId; envVar: string; keyLast4: string; source: 'db' | 'env' }> {
+  const out: Array<{ provider: BuiltInProviderId; envVar: string; keyLast4: string; source: 'db' | 'env' }> = [];
   for (const [provider, envVar] of Object.entries(PLATFORM_ENV_KEY_MAP) as Array<[BuiltInProviderId, string]>) {
-    const key = getPlatformFallbackKey(provider, env);
-    if (key) {
-      out.push({ provider, envVar, keyLast4: maskSecretLast4(key) });
+    const dbKey = platformDbKeyOverrides.get(provider);
+    if (dbKey && dbKey.length >= 4) {
+      out.push({ provider, envVar, keyLast4: maskSecretLast4(dbKey), source: 'db' });
+      continue;
+    }
+    const envKey = getPlatformEnvFallbackKey(provider, env);
+    if (envKey) {
+      out.push({ provider, envVar, keyLast4: maskSecretLast4(envKey), source: 'env' });
     }
   }
   return out;
@@ -65,15 +101,17 @@ export function buildPlatformFallbackAdapterConfig(
   provider: BuiltInProviderId,
   env: NodeJS.ProcessEnv = process.env
 ): ProviderAdapterConfig | null {
-  const apiKey = getPlatformFallbackKey(provider, env);
+  const dbKey = platformDbKeyOverrides.get(provider);
+  const apiKey = dbKey && dbKey.length >= 4 ? dbKey : getPlatformEnvFallbackKey(provider, env);
   if (!apiKey) return null;
+  const sourceLabel = dbKey && dbKey.length >= 4 ? 'Platform Vault' : 'Platform .env';
   const displayNames: Record<BuiltInProviderId, string> = {
-    gemini: 'Gemini (Platform .env)',
-    anthropic: 'Anthropic (Platform .env)',
-    openai: 'OpenAI (Platform .env)',
-    openrouter: 'OpenRouter (Platform .env)',
-    groq: 'Groq (Platform .env)',
-    coarena: 'Coarena AI (Platform .env)',
+    gemini: `Gemini (${sourceLabel})`,
+    anthropic: `Anthropic (${sourceLabel})`,
+    openai: `OpenAI (${sourceLabel})`,
+    openrouter: `OpenRouter (${sourceLabel})`,
+    groq: `Groq (${sourceLabel})`,
+    coarena: `Coarena AI (${sourceLabel})`,
   };
   return {
     providerKeyId: `key_platform_${provider}`,

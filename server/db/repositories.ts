@@ -26,6 +26,8 @@ function mapUser(row: Record<string, unknown>): UserProfile {
     id: String(row.id),
     email: String(row.email),
     name: String(row.name),
+    role: row.role === 'admin' ? 'admin' : 'user',
+    isActive: row.is_active !== false && row.is_active !== 0,
     locale: row.locale === 'en' ? 'en' : 'id',
     theme: row.theme === 'light' ? 'light' : 'dark',
     defaultProviderKeyId: (row.default_provider_key_id as string | null) ?? null,

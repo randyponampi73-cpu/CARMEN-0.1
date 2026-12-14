@@ -760,6 +760,44 @@ export const api = {
     request<{ memory: Record<string, unknown> }>(
       `/api/projects/${encodeURIComponent(projectId)}/engineering-memory${refresh ? '?refresh=1' : ''}`
     ),
+  adminGetOverview: () =>
+    request<{
+      settings: import('../types').AdminSettings;
+      platformKeys: import('../types').AdminPlatformKeyStatus[];
+      usersCount: number;
+      activeUsersCount: number;
+    }>('/api/admin/overview'),
+  adminSetPlatformKey: (provider: import('../types').BuiltInProviderId, apiKey: string) =>
+    request<{ platformKey: import('../types').AdminPlatformKeyStatus }>(
+      `/api/admin/platform-keys/${encodeURIComponent(provider)}`,
+      { method: 'PUT', body: JSON.stringify({ apiKey }) }
+    ),
+  adminDeletePlatformKey: (provider: import('../types').BuiltInProviderId) =>
+    request<{ platformKey: import('../types').AdminPlatformKeyStatus }>(
+      `/api/admin/platform-keys/${encodeURIComponent(provider)}`,
+      { method: 'DELETE' }
+    ),
+  adminListUsers: () =>
+    request<{ users: import('../types').AdminUserSummary[] }>('/api/admin/users'),
+  adminSetUserStatus: (userId: string, isActive: boolean) =>
+    request<{ user: import('../types').AdminUserSummary }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/status`,
+      { method: 'PATCH', body: JSON.stringify({ isActive }) }
+    ),
+  adminResetUserPassword: (userId: string, newPassword: string) =>
+    request<{ ok: boolean }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/reset-password`,
+      { method: 'POST', body: JSON.stringify({ newPassword }) }
+    ),
+  adminUpdateSettings: (publicRegistrationEnabled: boolean) =>
+    request<{ settings: import('../types').AdminSettings }>(
+      '/api/admin/settings',
+      { method: 'PATCH', body: JSON.stringify({ publicRegistrationEnabled }) }
+    ),
+  adminListAuditLogs: (limit = 100) =>
+    request<{ logs: import('../types').AdminAuditLogEntry[] }>(
+      `/api/admin/audit-logs?limit=${encodeURIComponent(String(limit))}`
+    ),
 };
 
 // S7: Local-only key storage backed by WebCrypto AES-256-GCM encrypted IndexedDB

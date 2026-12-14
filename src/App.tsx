@@ -45,6 +45,9 @@ const SkillsView = lazy(() =>
 const SettingsView = lazy(() =>
   import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
 );
+const AdminView = lazy(() =>
+  import('./components/AdminView').then((m) => ({ default: m.AdminView }))
+);
 
 interface TemplateItem {
   id: string;
@@ -783,7 +786,27 @@ export default function App() {
         </Suspense>
       )}
 
-      {isMobile && <MobileBottomNav locale={user.locale} route={route} onNavigate={(next) => setRoute(next)} />}
+      {route === 'admin' && user.role === 'admin' && (
+        <Suspense
+          fallback={
+            <div className="flex-1 mx-auto w-full max-w-[1120px] p-6 space-y-4">
+              <Skeleton className="h-8 w-52" />
+              <Skeleton className="h-56 w-full" />
+            </div>
+          }
+        >
+          <AdminView user={user} onPlatformKeysChanged={() => void loadKeysAndModels(true)} />
+        </Suspense>
+      )}
+
+      {isMobile && (
+        <MobileBottomNav
+          locale={user.locale}
+          route={route}
+          isAdmin={user.role === 'admin'}
+          onNavigate={(next) => setRoute(next)}
+        />
+      )}
       {toastPortal}
     </div>
   );

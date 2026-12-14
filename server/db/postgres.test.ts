@@ -339,7 +339,7 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
     assert.equal(mig2.alreadyApplied.length, POSTGRES_MIGRATIONS.length);
 
     const rolled = await rollbackLastPostgresMigration(pgClient, POSTGRES_MIGRATIONS);
-    assert.equal(rolled.rolledBack, '015_security_and_session_hardening');
+    assert.equal(rolled.rolledBack, POSTGRES_MIGRATIONS[POSTGRES_MIGRATIONS.length - 1].version);
 
     const tenantSchema = await pgClient.ensureTenantSchema('prj_alpha-1');
     assert.equal(tenantSchema, 'tenant_prj_alpha_1');

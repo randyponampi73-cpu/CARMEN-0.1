@@ -71,6 +71,9 @@ export async function initDatabaseAsync(): Promise<void> {
     }
     await cleanupExpiredSessionsAsync();
     await seedDemoWorkspaceAsync();
+    const { ensureBootstrapAdminAsync, refreshPlatformDbKeyCacheAsync } = await import('./services/adminService');
+    await ensureBootstrapAdminAsync();
+    await refreshPlatformDbKeyCacheAsync();
   })().catch((err) => {
     dbInitPromise = null;
     dbInitUrl = null;

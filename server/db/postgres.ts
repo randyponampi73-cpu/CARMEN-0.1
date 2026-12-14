@@ -68,6 +68,9 @@ export const CORE_PLATFORM_TABLES = [
   'skill_install_history',
   'user_github_tokens',
   'shared_key_usage',
+  'platform_provider_keys',
+  'platform_settings',
+  'admin_audit_logs',
   'schema_migrations',
 ] as const;
 

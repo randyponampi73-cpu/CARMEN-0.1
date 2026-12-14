@@ -438,6 +438,50 @@ export const POSTGRES_MIGRATIONS: DbMigration[] = [
       ALTER TABLE users DROP COLUMN IF EXISTS sessions_revoked_at;
     `,
   },
+  {
+    version: '016_admin_rbac_and_platform_settings',
+    name: 'Add users.role and users.is_active plus platform_provider_keys, platform_settings, and admin_audit_logs tables',
+    upSql: `
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user';
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+
+      CREATE TABLE IF NOT EXISTS platform_provider_keys (
+        provider TEXT PRIMARY KEY,
+        encrypted_key TEXT NOT NULL,
+        key_last4 TEXT NOT NULL,
+        updated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS platform_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS admin_audit_logs (
+        id TEXT PRIMARY KEY,
+        actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+        actor_email TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT,
+        details_json TEXT NOT NULL DEFAULT '{}',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created ON admin_audit_logs(created_at DESC);
+    `,
+    downSql: `
+      DROP INDEX IF EXISTS idx_admin_audit_logs_created;
+      DROP TABLE IF EXISTS admin_audit_logs;
+      DROP TABLE IF EXISTS platform_settings;
+      DROP TABLE IF EXISTS platform_provider_keys;
+      ALTER TABLE users DROP COLUMN IF EXISTS is_active;
+      ALTER TABLE users DROP COLUMN IF EXISTS role;
+    `,
+  },
 ];
 
 export async function runPostgresMigrations(

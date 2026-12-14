@@ -29,6 +29,7 @@ import {
   stopRateLimiterCleanupTimer,
 } from './server/middleware/rateLimiter';
 import { closeSharedQuotaRedis } from './server/providers/sharedQuota';
+import { registerAdminRoutes } from './server/routes/adminRoutes';
 import { registerAuthRoutes } from './server/routes/authRoutes';
 import { registerChatRoutes } from './server/routes/chatRoutes';
 import { registerDeploymentRoutes } from './server/routes/deploymentRoutes';
@@ -139,6 +140,7 @@ const chatAdmittingProjects = new Set<string>();
 // DOMAIN ROUTE MODULES
 // ============================================================
 registerAuthRoutes(app, { auth, proxy: proxyHelpers });
+registerAdminRoutes(app, { auth });
 registerSystemRoutes(app, {
   requireAuth: auth.requireAuth,
   asyncHandler,

@@ -25,6 +25,8 @@ export function mapUserRow(row: Record<string, unknown>): UserProfile {
     id: String(row.id),
     email: String(row.email),
     name: String(row.name),
+    role: (row.role === 'admin' ? 'admin' : 'user') as UserProfile['role'],
+    isActive: row.is_active !== false && row.is_active !== 0,
     locale: (row.locale === 'en' ? 'en' : 'id') as UserProfile['locale'],
     theme: (row.theme === 'light' ? 'light' : 'dark') as UserProfile['theme'],
     defaultProviderKeyId: (row.default_provider_key_id as string | null) ?? null,
@@ -110,6 +112,7 @@ export interface AuthMiddleware {
   csrfOriginCheck: RequestHandler;
   createSession: (userId: string, req: Request, res: Response) => Promise<string>;
   requireAuth: RequestHandler;
+  requireAdmin: RequestHandler;
   requireProjectOwner: RequestHandler;
 }
 
@@ -170,7 +173,7 @@ export function createAuthMiddleware(proxy: ProxyHelpers): AuthMiddleware {
       return null;
     }
     const userRow = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', session.user_id);
-    if (!userRow) return null;
+    if (!userRow || userRow.is_active === false || userRow.is_active === 0) return null;
     return mapUserRow(userRow);
   }
 
@@ -270,8 +273,41 @@ export function createAuthMiddleware(proxy: ProxyHelpers): AuthMiddleware {
       res.status(401).json({ error: 'Akun tidak ditemukan.' });
       return;
     }
+    if (userRow.is_active === false || userRow.is_active === 0) {
+      res.status(403).json({ error: 'Akun ini telah dinonaktifkan oleh administrator.', code: 'ACCOUNT_DISABLED' });
+      return;
+    }
 
     req.user = mapUserRow(userRow);
+    next();
+  });
+
+  const requireAdmin = asyncHandler(async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    const token = extractSessionToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Sesi tidak ditemukan. Silakan masuk terlebih dahulu.' });
+      return;
+    }
+    const session = await findSessionByRawToken(token);
+    if (!session || isSessionExpired(session.expires_at)) {
+      res.status(401).json({ error: 'Sesi kedaluwarsa. Silakan masuk kembali.' });
+      return;
+    }
+    const userRow = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', session.user_id);
+    if (!userRow) {
+      res.status(401).json({ error: 'Akun tidak ditemukan.' });
+      return;
+    }
+    if (userRow.is_active === false || userRow.is_active === 0) {
+      res.status(403).json({ error: 'Akun ini telah dinonaktifkan oleh administrator.', code: 'ACCOUNT_DISABLED' });
+      return;
+    }
+    const mapped = mapUserRow(userRow);
+    if (mapped.role !== 'admin') {
+      res.status(403).json({ error: 'Akses ditolak. Hanya administrator yang diizinkan.', code: 'ADMIN_REQUIRED' });
+      return;
+    }
+    req.user = mapped;
     next();
   });
 
@@ -307,6 +343,7 @@ export function createAuthMiddleware(proxy: ProxyHelpers): AuthMiddleware {
     csrfOriginCheck,
     createSession,
     requireAuth,
+    requireAdmin,
     requireProjectOwner,
   };
 }

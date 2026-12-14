@@ -24,10 +24,14 @@ export type ProviderErrorCode =
   | 'PROVIDER_DOWN'
   | 'UNKNOWN';
 
+export type UserRole = 'user' | 'admin';
+
 export interface UserProfile {
   id: string;
   email: string;
   name: string;
+  role: UserRole;
+  isActive: boolean;
   locale: Locale;
   theme: ThemeMode;
   defaultProviderKeyId: string | null;
@@ -35,6 +39,39 @@ export interface UserProfile {
   fallbackProviderKeyId: string | null;
   fallbackModelId: string | null;
   createdAt: string;
+}
+
+export interface AdminPlatformKeyStatus {
+  provider: BuiltInProviderId;
+  configured: boolean;
+  source: 'db' | 'env' | 'none';
+  keyLast4: string | null;
+  updatedAt: string | null;
+}
+
+export interface AdminUserSummary {
+  id: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  isActive: boolean;
+  projectsCount: number;
+  createdAt: string;
+}
+
+export interface AdminAuditLogEntry {
+  id: string;
+  actorUserId: string | null;
+  actorEmail: string;
+  action: string;
+  targetType: string;
+  targetId: string | null;
+  details: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface AdminSettings {
+  publicRegistrationEnabled: boolean;
 }
 
 export interface OllamaModelOptions {

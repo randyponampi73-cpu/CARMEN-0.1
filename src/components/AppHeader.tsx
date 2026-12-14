@@ -1,10 +1,10 @@
-import { FolderKanban, Globe, Home, LogOut, Moon, Settings, Sparkles, Sun } from 'lucide-react';
+import { FolderKanban, Globe, Home, LogOut, Moon, Settings, Shield, Sparkles, Sun } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { COPY } from '../i18n';
 import { useViewportBreakpoints } from '../hooks/useMediaQuery';
 import type { UserProfile } from '../types';
 
-export type MainRoute = 'home' | 'projects' | 'skills' | 'settings';
+export type MainRoute = 'home' | 'projects' | 'skills' | 'settings' | 'admin';
 
 interface AppHeaderProps {
   user: UserProfile;
@@ -49,6 +49,10 @@ export function AppHeader({
   const initials = getInitials(user.name, user.email);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const mobileMenuRef = useRef<HTMLDivElement>(null);
+  const navItems: MainRoute[] =
+    user.role === 'admin'
+      ? ['home', 'projects', 'skills', 'settings', 'admin']
+      : ['home', 'projects', 'skills', 'settings'];
 
   useEffect(() => {
     if (!mobileMenuOpen) return;
@@ -86,7 +90,7 @@ export function AppHeader({
         {/* Zone 2: Desktop & Tablet clean horizontal nav (mobile uses thumb-zone bottom bar for zero overflow at 320px) */}
         {!isMobile && (
           <nav aria-label={t.navMainAria} className="flex items-center gap-1 md:gap-1.5 text-[13px] font-medium">
-            {(['home', 'projects', 'skills', 'settings'] as MainRoute[]).map((item) => {
+            {navItems.map((item) => {
               const label =
                 item === 'home'
                   ? t.navHome
@@ -94,7 +98,9 @@ export function AppHeader({
                     ? t.navProjects
                     : item === 'skills'
                       ? t.navSkills
-                      : t.navSettings;
+                      : item === 'admin'
+                        ? 'Admin'
+                        : t.navSettings;
               const active = route === item;
               return (
                 <button
@@ -102,12 +108,13 @@ export function AppHeader({
                   type="button"
                   onClick={() => onNavigate(item)}
                   aria-current={active ? 'page' : undefined}
-                  className={`relative h-8 px-3 rounded-[var(--radius-sm)] transition-colors whitespace-nowrap shrink-0 cursor-pointer flex items-center ${
+                  className={`relative h-8 px-3 rounded-[var(--radius-sm)] transition-colors whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5 ${
                     active
                       ? 'bg-[var(--accent-soft)] text-[var(--text)] font-semibold'
                       : 'text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)]'
                   }`}
                 >
+                  {item === 'admin' && <Shield className="w-3.5 h-3.5 text-[var(--accent-text)]" strokeWidth={1.8} />}
                   <span>{label}</span>
                   {active && (
                     <span
@@ -228,16 +235,18 @@ export function AppHeader({
 interface MobileBottomNavProps {
   locale: UserProfile['locale'];
   route: MainRoute;
+  isAdmin?: boolean;
   onNavigate: (route: MainRoute) => void;
 }
 
-export function MobileBottomNav({ locale, route, onNavigate }: MobileBottomNavProps) {
+export function MobileBottomNav({ locale, route, isAdmin = false, onNavigate }: MobileBottomNavProps) {
   const t = COPY[locale];
   const items: Array<{ id: MainRoute; label: string; icon: typeof Home }> = [
     { id: 'home', label: t.navHome, icon: Home },
     { id: 'projects', label: t.navProjects, icon: FolderKanban },
     { id: 'skills', label: t.navSkills, icon: Sparkles },
     { id: 'settings', label: t.navSettings, icon: Settings },
+    ...(isAdmin ? [{ id: 'admin' as MainRoute, label: 'Admin', icon: Shield }] : []),
   ];
 
   return (
@@ -245,7 +254,7 @@ export function MobileBottomNav({ locale, route, onNavigate }: MobileBottomNavPr
       aria-label={t.navMainAria}
       className="sm:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur-sm pb-safe"
     >
-      <div className="grid grid-cols-4 h-[54px] px-1">
+      <div className={`grid ${isAdmin ? 'grid-cols-5' : 'grid-cols-4'} h-[54px] px-1`}>
         {items.map((item) => {
           const Icon = item.icon;
           const active = route === item.id;
