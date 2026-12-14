@@ -92,6 +92,7 @@ export default function App() {
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [demoEnabled, setDemoEnabled] = useState(false);
   const [emailEnabled, setEmailEnabled] = useState(false);
+  const [passwordResetEmailEnabled, setPasswordResetEmailEnabled] = useState(false);
   const [guestTheme, setGuestTheme] = useState<ThemeMode>(getInitialGuestTheme);
   const [guestLocale, setGuestLocale] = useState<Locale>(getInitialGuestLocale);
   const [accentColor, setAccentColor] = useState<AccentColorId>(getStoredAccentId);
@@ -472,6 +473,7 @@ export default function App() {
         const isDemoEnabled = res.demoEnabled === true;
         setDemoEnabled(isDemoEnabled);
         setEmailEnabled(res.emailEnabled === true);
+        setPasswordResetEmailEnabled(res.passwordResetEmailEnabled === true);
         if (res.user) {
           await hydrateAuthed(res.user);
         } else if (params.get('autostart') === '1' && isDemoEnabled) {
@@ -569,6 +571,7 @@ export default function App() {
         theme={guestTheme}
         demoEnabled={demoEnabled}
         emailEnabled={emailEnabled}
+        passwordResetEmailEnabled={passwordResetEmailEnabled}
         initialNotice={authNotice}
         onToggleLocale={() => setGuestLocale((l) => (l === 'id' ? 'en' : 'id'))}
         onToggleTheme={() => setGuestTheme((t) => (t === 'dark' ? 'light' : 'dark'))}

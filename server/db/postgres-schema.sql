@@ -413,6 +413,17 @@ CREATE TABLE IF NOT EXISTS admin_audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created ON admin_audit_logs(created_at DESC);
 
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_user_id ON password_reset_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_expires ON password_reset_tokens(expires_at);
+
 
 INSERT INTO schema_migrations (version, name)
 VALUES
@@ -431,7 +442,8 @@ VALUES
   ('013_provider_key_ollama_options', 'Add provider_keys.ollama_options_json column to persist Ollama model parameters for server-saved keys'),
   ('014_workflow_execution_leases', 'Add workflow_execution_leases table for cross-instance distributed workflow lease coordination and stale-lease recovery'),
   ('015_security_and_session_hardening', 'Add users.sessions_revoked_at for global session/preview revocation, project_mcp_servers.approved_tool_hashes_json for MCP rug-pull defense, and deployments ordering index'),
-  ('016_admin_rbac_and_platform_settings', 'Add users.role and users.is_active plus platform_provider_keys, platform_settings, and admin_audit_logs tables')
+  ('016_admin_rbac_and_platform_settings', 'Add users.role and users.is_active plus platform_provider_keys, platform_settings, and admin_audit_logs tables'),
+  ('017_password_reset_tokens', 'Add password_reset_tokens table storing SHA-256 hashed single-use password reset tokens')
 ON CONFLICT (version) DO NOTHING;
 
 -- Core platform tables remain strictly in the platform schema (`users`, `sessions`, `projects`, `provider_keys`).

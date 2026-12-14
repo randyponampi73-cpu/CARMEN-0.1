@@ -482,6 +482,27 @@ export const POSTGRES_MIGRATIONS: DbMigration[] = [
       ALTER TABLE users DROP COLUMN IF EXISTS role;
     `,
   },
+  {
+    version: '017_password_reset_tokens',
+    name: 'Add password_reset_tokens table storing SHA-256 hashed single-use password reset tokens',
+    upSql: `
+      CREATE TABLE IF NOT EXISTS password_reset_tokens (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at TIMESTAMPTZ NOT NULL,
+        used_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_user_id ON password_reset_tokens(user_id);
+      CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_expires ON password_reset_tokens(expires_at);
+    `,
+    downSql: `
+      DROP INDEX IF EXISTS idx_password_reset_tokens_expires;
+      DROP INDEX IF EXISTS idx_password_reset_tokens_user_id;
+      DROP TABLE IF EXISTS password_reset_tokens;
+    `,
+  },
 ];
 
 export async function runPostgresMigrations(

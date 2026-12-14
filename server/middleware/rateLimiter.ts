@@ -375,3 +375,11 @@ export const mcpRateLimiter = createCategoryRateLimiter({
   keyBy: 'userOrIp',
   errorMessage: 'Terlalu banyak operasi konfigurasi/uji MCP dalam satu menit.',
 });
+
+export const passwordResetRateLimiter = createCategoryRateLimiter({
+  category: 'password_reset',
+  windowMs: 15 * 60_000,
+  getMax: () => readRateLimitNumber('CARMEN_PASSWORD_RESET_RATE_LIMIT_PER_15M', 5, 1, 100),
+  keyBy: 'ip',
+  errorMessage: 'Terlalu banyak permintaan pengaturan ulang kata sandi. Coba lagi dalam 15 menit.',
+});

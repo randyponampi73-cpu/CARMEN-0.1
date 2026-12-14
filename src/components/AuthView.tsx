@@ -29,10 +29,27 @@ interface AuthViewProps {
   theme: ThemeMode;
   demoEnabled: boolean;
   emailEnabled: boolean;
+  passwordResetEmailEnabled?: boolean;
   initialNotice?: string | null;
   onToggleLocale: () => void;
   onToggleTheme: () => void;
   onAuthenticated: (user: UserProfile, showOnboarding: boolean) => void | Promise<void>;
+}
+
+function readInitialResetToken(): string {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const token = (params.get('reset_token') || '').trim();
+    if (token) {
+      params.delete('reset_token');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+    return token;
+  } catch {
+    return '';
+  }
 }
 
 export function AuthView({
@@ -40,19 +57,26 @@ export function AuthView({
   theme,
   demoEnabled,
   emailEnabled,
+  passwordResetEmailEnabled = false,
   initialNotice,
   onToggleLocale,
   onToggleTheme,
   onAuthenticated,
 }: AuthViewProps) {
   const t = COPY[locale];
-  const [mode, setMode] = useState<'login' | 'register' | 'magic'>('login');
+  const [initialToken] = useState<string>(readInitialResetToken);
+  const [mode, setMode] = useState<'login' | 'register' | 'magic' | 'forgot'>(
+    initialToken && passwordResetEmailEnabled ? 'forgot' : 'login'
+  );
   const [email, setEmail] = useState<string>(readRememberedEmail);
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [magicToken, setMagicToken] = useState('');
   const [magicAwaitingCode, setMagicAwaitingCode] = useState(false);
   const [magicNotice, setMagicNotice] = useState<string | null>(null);
+  const [resetToken, setResetToken] = useState(initialToken);
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetStep, setResetStep] = useState<'request' | 'confirm'>(initialToken ? 'confirm' : 'request');
   const [registeredEmailConflict, setRegisteredEmailConflict] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(initialNotice || null);
@@ -69,15 +93,25 @@ export function AuthView({
         { id: 'register', label: t.authTabRegister },
       ];
 
-  const effectiveMode = !emailEnabled && mode === 'magic' ? 'login' : mode;
+  const effectiveMode: 'login' | 'register' | 'magic' | 'forgot' =
+    !emailEnabled && mode === 'magic'
+      ? 'login'
+      : !passwordResetEmailEnabled && mode === 'forgot'
+        ? 'login'
+        : mode;
 
-  function switchAuthMode(nextMode: 'login' | 'register' | 'magic', nextNotice: string | null = null) {
+  function switchAuthMode(nextMode: 'login' | 'register' | 'magic' | 'forgot', nextNotice: string | null = null) {
     setMode(nextMode);
     setError(null);
     setRegisteredEmailConflict(false);
     setMagicAwaitingCode(false);
     setMagicToken('');
     setMagicNotice(nextNotice);
+    if (nextMode !== 'forgot') {
+      setResetStep('request');
+      setResetToken('');
+      setResetNewPassword('');
+    }
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -99,6 +133,30 @@ export function AuthView({
         const res = await api.register(cleanEmail, password, name.trim());
         saveRememberedEmail(res.user.email || cleanEmail);
         await onAuthenticated(res.user, res.isNewUser);
+      } else if (effectiveMode === 'forgot') {
+        if (resetStep === 'request') {
+          const res = await api.forgotPassword(cleanEmail);
+          setResetStep('confirm');
+          setMagicNotice(res.message);
+        } else {
+          const cleanToken = resetToken.trim();
+          if (!cleanToken) {
+            setError(
+              locale === 'id'
+                ? 'Masukkan token pengaturan ulang kata sandi dari email Anda.'
+                : 'Enter the password reset token from your email.'
+            );
+            return;
+          }
+          await api.resetPassword(cleanToken, resetNewPassword);
+          setPassword('');
+          switchAuthMode(
+            'login',
+            locale === 'id'
+              ? 'Kata sandi berhasil diatur ulang. Silakan masuk dengan kata sandi baru Anda.'
+              : 'Password has been reset. Please sign in with your new password.'
+          );
+        }
       } else if (magicAwaitingCode) {
         const cleanToken = magicToken.trim();
         if (!cleanToken) {
@@ -196,38 +254,54 @@ export function AuthView({
             ? t.authLoginTitle
             : effectiveMode === 'register'
               ? t.authRegisterTitle
-              : t.authMagicTitle}
+              : effectiveMode === 'forgot'
+                ? locale === 'id'
+                  ? 'Atur Ulang Kata Sandi'
+                  : 'Reset Password'
+                : t.authMagicTitle}
         </h1>
-        <p className="text-[13px] text-[var(--text-muted)] mb-5">{t.authSubtitle}</p>
+        <p className="text-[13px] text-[var(--text-muted)] mb-5">
+          {effectiveMode === 'forgot'
+            ? locale === 'id'
+              ? 'Masukkan email akun Anda untuk menerima token reset sekali pakai.'
+              : 'Enter your account email to receive a one-time password reset token.'
+            : t.authSubtitle}
+        </p>
+
+        {effectiveMode !== 'forgot' && (
+          <div
+            role="tablist"
+            aria-label={t.authModeTabsAria}
+            className={`grid ${emailEnabled ? 'grid-cols-3' : 'grid-cols-2'} gap-1 p-1 rounded-[8px] bg-[var(--surface-2)] border border-[var(--border)] mb-5`}
+          >
+            {availableTabs.map((item, idx) => (
+              <button
+                key={item.id}
+                id={`${tabBaseId}-tab-${item.id}`}
+                role="tab"
+                type="button"
+                aria-selected={effectiveMode === item.id}
+                aria-controls={`${tabBaseId}-panel`}
+                tabIndex={effectiveMode === item.id ? 0 : -1}
+                onClick={() => switchAuthMode(item.id)}
+                onKeyDown={(e) => handleTabKeyDown(e, idx)}
+                className={`h-9 sm:h-7 rounded-[6px] text-[12px] font-medium cursor-pointer ${
+                  effectiveMode === item.id
+                    ? 'bg-[var(--surface)] text-[var(--text)] border border-[var(--border)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        )}
 
         <div
-          role="tablist"
-          aria-label={t.authModeTabsAria}
-          className={`grid ${emailEnabled ? 'grid-cols-3' : 'grid-cols-2'} gap-1 p-1 rounded-[8px] bg-[var(--surface-2)] border border-[var(--border)] mb-5`}
+          id={`${tabBaseId}-panel`}
+          role={effectiveMode === 'forgot' ? undefined : 'tabpanel'}
+          aria-labelledby={effectiveMode === 'forgot' ? undefined : `${tabBaseId}-tab-${effectiveMode}`}
         >
-          {availableTabs.map((item, idx) => (
-            <button
-              key={item.id}
-              id={`${tabBaseId}-tab-${item.id}`}
-              role="tab"
-              type="button"
-              aria-selected={effectiveMode === item.id}
-              aria-controls={`${tabBaseId}-panel`}
-              tabIndex={effectiveMode === item.id ? 0 : -1}
-              onClick={() => switchAuthMode(item.id)}
-              onKeyDown={(e) => handleTabKeyDown(e, idx)}
-              className={`h-9 sm:h-7 rounded-[6px] text-[12px] font-medium cursor-pointer ${
-                effectiveMode === item.id
-                  ? 'bg-[var(--surface)] text-[var(--text)] border border-[var(--border)]'
-                  : 'text-[var(--text-muted)] hover:text-[var(--text)]'
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-
-        <div id={`${tabBaseId}-panel`} role="tabpanel" aria-labelledby={`${tabBaseId}-tab-${effectiveMode}`}>
           {error && (
             <div
               role="alert"
@@ -282,24 +356,77 @@ export function AuthView({
               </div>
             )}
 
-            <div>
-              <label htmlFor="auth-email" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
-                {t.authEmailLabel}
-              </label>
-              <input
-                id="auth-email"
-                type="email"
-                required
-                autoComplete="email"
-                value={email}
-                onChange={(e) => {
-                  setEmail(e.target.value);
-                  if (registeredEmailConflict) setRegisteredEmailConflict(false);
-                }}
-                placeholder={t.authEmailPlaceholder}
-                className="w-full h-11 sm:h-9 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 text-[16px] sm:text-[13px] text-[var(--text)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
-              />
-            </div>
+            {(effectiveMode !== 'forgot' || resetStep === 'request') && (
+              <div>
+                <label htmlFor="auth-email" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
+                  {t.authEmailLabel}
+                </label>
+                <input
+                  id="auth-email"
+                  type="email"
+                  required
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => {
+                    setEmail(e.target.value);
+                    if (registeredEmailConflict) setRegisteredEmailConflict(false);
+                  }}
+                  placeholder={t.authEmailPlaceholder}
+                  className="w-full h-11 sm:h-9 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 text-[16px] sm:text-[13px] text-[var(--text)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
+                />
+              </div>
+            )}
+
+            {effectiveMode === 'forgot' && resetStep === 'confirm' && (
+              <>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label htmlFor="auth-reset-token" className="block text-[12px] font-medium text-[var(--text-muted)]">
+                      {locale === 'id' ? 'Token Reset Kata Sandi' : 'Password Reset Token'}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResetStep('request');
+                        setResetToken('');
+                        setMagicNotice(null);
+                        setError(null);
+                      }}
+                      className="text-[11px] text-[var(--accent-text)] hover:underline cursor-pointer"
+                    >
+                      {locale === 'id' ? 'Kirim ulang token' : 'Request new token'}
+                    </button>
+                  </div>
+                  <input
+                    id="auth-reset-token"
+                    type="text"
+                    required
+                    autoComplete="one-time-code"
+                    value={resetToken}
+                    onChange={(e) => setResetToken(e.target.value)}
+                    placeholder={locale === 'id' ? 'Tempel token dari email' : 'Paste token from email'}
+                    className="w-full h-11 sm:h-9 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 text-[16px] sm:text-[13px] font-mono text-[var(--text)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="auth-reset-password" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
+                    {locale === 'id' ? 'Kata Sandi Baru (min. 8 karakter)' : 'New Password (min. 8 characters)'}
+                  </label>
+                  <input
+                    id="auth-reset-password"
+                    type="password"
+                    required
+                    minLength={8}
+                    maxLength={256}
+                    autoComplete="new-password"
+                    value={resetNewPassword}
+                    onChange={(e) => setResetNewPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full h-11 sm:h-9 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 text-[16px] sm:text-[13px] text-[var(--text)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
+                  />
+                </div>
+              </>
+            )}
 
             {effectiveMode === 'magic' && magicAwaitingCode && (
               <div>
@@ -333,11 +460,22 @@ export function AuthView({
               </div>
             )}
 
-            {effectiveMode !== 'magic' && (
+            {effectiveMode !== 'magic' && effectiveMode !== 'forgot' && (
               <div>
-                <label htmlFor="auth-password" className="block text-[12px] font-medium text-[var(--text-muted)] mb-1">
-                  {t.authPasswordLabel}
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label htmlFor="auth-password" className="block text-[12px] font-medium text-[var(--text-muted)]">
+                    {t.authPasswordLabel}
+                  </label>
+                  {effectiveMode === 'login' && passwordResetEmailEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => switchAuthMode('forgot')}
+                      className="text-[11px] text-[var(--accent-text)] hover:underline cursor-pointer"
+                    >
+                      {locale === 'id' ? 'Lupa kata sandi?' : 'Forgot password?'}
+                    </button>
+                  )}
+                </div>
                 <input
                   id="auth-password"
                   type="password"
@@ -350,6 +488,13 @@ export function AuthView({
                   placeholder="••••••••"
                   className="w-full h-11 sm:h-9 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 text-[16px] sm:text-[13px] text-[var(--text)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
                 />
+                {effectiveMode === 'login' && !passwordResetEmailEnabled && (
+                  <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
+                    {locale === 'id'
+                      ? 'Lupa kata sandi? Hubungi administrator untuk mengatur ulang kata sandi akun Anda.'
+                      : 'Forgot your password? Contact your administrator to reset your account password.'}
+                  </p>
+                )}
               </div>
             )}
 
@@ -364,14 +509,32 @@ export function AuthView({
                   ? t.authSubmitLogin
                   : effectiveMode === 'register'
                     ? t.authSubmitRegister
-                    : magicAwaitingCode
-                      ? t.authVerifyToken
-                      : t.authSendMagicLink}
+                    : effectiveMode === 'forgot'
+                      ? resetStep === 'request'
+                        ? locale === 'id'
+                          ? 'Kirim Token Reset'
+                          : 'Send Reset Token'
+                        : locale === 'id'
+                          ? 'Simpan Kata Sandi Baru'
+                          : 'Save New Password'
+                      : magicAwaitingCode
+                        ? t.authVerifyToken
+                        : t.authSendMagicLink}
               </span>
             </button>
           </form>
 
-          {effectiveMode !== 'magic' && (
+          {effectiveMode === 'forgot' ? (
+            <div className="mt-3.5 text-center text-[12px] text-[var(--text-muted)]">
+              <button
+                type="button"
+                onClick={() => switchAuthMode('login')}
+                className="font-semibold text-[var(--text)] hover:text-[var(--accent-text)] underline cursor-pointer"
+              >
+                {locale === 'id' ? 'Kembali ke halaman Masuk' : 'Back to Sign In'}
+              </button>
+            </div>
+          ) : effectiveMode !== 'magic' ? (
             <div className="mt-3.5 text-center text-[12px] text-[var(--text-muted)]">
               <span>{effectiveMode === 'register' ? t.authPromptHaveAccount : t.authPromptNeedAccount} </span>
               <button
@@ -382,7 +545,7 @@ export function AuthView({
                 {effectiveMode === 'register' ? t.authTabLogin : t.authTabRegister}
               </button>
             </div>
-          )}
+          ) : null}
 
           {demoEnabled && (
             <div className="mt-4 pt-4 border-t border-[var(--border)]">

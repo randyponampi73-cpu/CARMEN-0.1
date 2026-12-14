@@ -120,7 +120,9 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
     const isAuthAttempt =
       url.startsWith('/api/auth/login') ||
       url.startsWith('/api/auth/register') ||
-      url.startsWith('/api/auth/magic-link');
+      url.startsWith('/api/auth/magic-link') ||
+      url.startsWith('/api/auth/forgot-password') ||
+      url.startsWith('/api/auth/reset-password');
     if (res.status === 401 && !isAuthAttempt) {
       notifyUnauthorized(errMsg);
     }
@@ -152,6 +154,7 @@ export const api = {
       sessionToken?: string | null;
       demoEnabled?: boolean;
       emailEnabled?: boolean;
+      passwordResetEmailEnabled?: boolean;
     }>('/api/auth/session');
     if (res.sessionToken) setSessionToken(res.sessionToken);
     else if (!res.user) setSessionToken(null);
@@ -173,6 +176,18 @@ export const api = {
     });
     if (res.sessionToken) setSessionToken(res.sessionToken);
     return res;
+  },
+  forgotPassword: async (email: string) => {
+    return await request<{ ok: boolean; message: string }>('/api/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    });
+  },
+  resetPassword: async (token: string, newPassword: string) => {
+    return await request<{ ok: boolean }>('/api/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify({ token, newPassword }),
+    });
   },
   magicLink: async (email: string) => {
     return await request<{ ok: boolean; requiresVerification: boolean; message: string }>('/api/auth/magic-link', {

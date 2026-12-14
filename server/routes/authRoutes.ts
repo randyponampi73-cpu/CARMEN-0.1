@@ -24,11 +24,13 @@ import {
   authRateLimiter,
   clearLoginFailures,
   isLoginThrottled,
+  passwordResetRateLimiter,
   recordLoginFailure,
   registerRateLimiter,
 } from '../middleware/rateLimiter';
 import { buildPlatformFallbackAdapterConfig } from '../providers';
 import { isPublicRegistrationEnabledAsync } from '../services/adminService';
+import { isSmtpConfigured, sendPasswordResetEmail } from '../services/emailService';
 import { backendRuntimeManager } from '../runtime/backendRuntime';
 import { previewLifecycleManager } from '../runtime/preview';
 import { projectRuntime } from '../runtime/sandbox';
@@ -311,23 +313,171 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
     return res.json(payload);
   }));
 
+  const FORGOT_PASSWORD_GENERIC_MESSAGE =
+    'Jika alamat email terdaftar dan aktif, instruksi serta token pengaturan ulang kata sandi telah dikirim.';
+
+  app.post('/api/auth/forgot-password', passwordResetRateLimiter, asyncHandler(async (req, res) => {
+    if (!isSmtpConfigured()) {
+      return res.status(501).json({
+        code: 'EMAIL_TRANSPORT_UNAVAILABLE',
+        error:
+          'Pengiriman email reset kata sandi belum dikonfigurasi pada server ini. Hubungi administrator untuk mengatur ulang kata sandi.',
+      });
+    }
+    const { email } = req.body as { email?: unknown };
+    const cleanEmail = normalizeAuthEmail(email);
+    if (!cleanEmail || cleanEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Alamat email tidak valid.' });
+    }
+
+    const row = await findUserByAuthEmail(cleanEmail);
+    const isEligible =
+      Boolean(row) &&
+      String(row?.id || '') !== 'usr_demo_carmen' &&
+      row?.is_active !== false &&
+      row?.is_active !== 0;
+
+    if (isEligible && row) {
+      const userId = String(row.id);
+      const rawToken = crypto.randomBytes(32).toString('base64url');
+      const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+      const rawTtlMin = Number(process.env.CARMEN_PASSWORD_RESET_TTL_MINUTES || 15);
+      const ttlMinutes = Number.isFinite(rawTtlMin) ? Math.max(5, Math.min(60, Math.floor(rawTtlMin))) : 15;
+      const expiresAt = new Date(Date.now() + ttlMinutes * 60_000).toISOString();
+
+      await asyncDb.transaction(async (tx) => {
+        await tx.run('DELETE FROM password_reset_tokens WHERE user_id = ? AND used_at IS NULL', userId);
+        await tx.run(
+          'INSERT INTO password_reset_tokens (token_hash, user_id, expires_at) VALUES (?, ?, ?)',
+          tokenHash,
+          userId,
+          expiresAt
+        );
+      });
+
+      const configuredOrigin = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+      const fallbackOrigin = `${proxy.isHttpsRequest(req) ? 'https' : 'http'}://${req.headers.host || 'localhost:3000'}`;
+      const baseOrigin = configuredOrigin || fallbackOrigin;
+      const resetUrl = `${baseOrigin}/?reset_token=${encodeURIComponent(rawToken)}`;
+
+      try {
+        await sendPasswordResetEmail({
+          to: String(row.email || cleanEmail),
+          token: rawToken,
+          resetUrl,
+          expiresMinutes: ttlMinutes,
+        });
+      } catch (err) {
+        console.error('[CARMEN][SMTP] Failed to send password reset email:', err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    return res.json({
+      ok: true,
+      message: FORGOT_PASSWORD_GENERIC_MESSAGE,
+    });
+  }));
+
+  app.post('/api/auth/reset-password', passwordResetRateLimiter, asyncHandler(async (req, res) => {
+    const { token, newPassword } = req.body as { token?: unknown; newPassword?: unknown };
+    const rawToken = typeof token === 'string' ? token.trim() : '';
+    if (!rawToken || rawToken.length < 20 || rawToken.length > 256) {
+      return res.status(400).json({
+        code: 'INVALID_OR_EXPIRED_RESET_TOKEN',
+        error: 'Token pengaturan ulang kata sandi tidak valid atau sudah kedaluwarsa.',
+      });
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 256) {
+      return res.status(400).json({ error: 'Kata sandi baru harus terdiri dari 8 hingga 256 karakter.' });
+    }
+
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const newHash = await hashPasswordAsync(newPassword);
+    const nowIso = new Date().toISOString();
+
+    const resetOutcome = await asyncDb.transaction(async (tx) => {
+      const tokenRow = await tx.get<{ token_hash: string; user_id: string; expires_at: string; used_at: string | null }>(
+        'SELECT token_hash, user_id, expires_at, used_at FROM password_reset_tokens WHERE token_hash = ? FOR UPDATE',
+        tokenHash
+      );
+      if (!tokenRow || tokenRow.used_at !== null) {
+        return { ok: false as const };
+      }
+      const expiresMs = Date.parse(String(tokenRow.expires_at));
+      if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+        return { ok: false as const };
+      }
+      const userRow = await tx.get<{ id: string; email: string; is_active: boolean | number }>(
+        'SELECT id, email, is_active FROM users WHERE id = ?',
+        tokenRow.user_id
+      );
+      if (!userRow || userRow.is_active === false || userRow.is_active === 0) {
+        return { ok: false as const };
+      }
+
+      await tx.run('UPDATE password_reset_tokens SET used_at = ? WHERE token_hash = ?', nowIso, tokenHash);
+      await tx.run(
+        'DELETE FROM password_reset_tokens WHERE user_id = ? AND token_hash <> ? AND used_at IS NULL',
+        userRow.id,
+        tokenHash
+      );
+      await tx.run(
+        'UPDATE users SET password_hash = ?, sessions_revoked_at = ? WHERE id = ?',
+        newHash,
+        nowIso,
+        userRow.id
+      );
+      await tx.run('DELETE FROM sessions WHERE user_id = ?', userRow.id);
+      return { ok: true as const, email: String(userRow.email) };
+    });
+
+    if (!resetOutcome.ok) {
+      return res.status(400).json({
+        code: 'INVALID_OR_EXPIRED_RESET_TOKEN',
+        error: 'Token pengaturan ulang kata sandi tidak valid atau sudah kedaluwarsa.',
+      });
+    }
+
+    clearLoginFailures(req, canonicalEmailKey(resetOutcome.email));
+    clearSessionCookieAllVariants(req, res);
+    return res.json({ ok: true });
+  }));
+
   app.get('/api/auth/session', asyncHandler(async (req, res) => {
     const demoEnabled = isDemoLoginEnabled();
     const emailEnabled = false;
+    const passwordResetEmailEnabled = isSmtpConfigured();
     const embedded = isServerVerifiedEmbeddedMode(req);
     const token = extractSessionToken(req);
     if (!token) {
-      return res.json(embedded ? { user: null, sessionToken: null, demoEnabled, emailEnabled } : { user: null, demoEnabled, emailEnabled });
+      return res.json(
+        embedded
+          ? { user: null, sessionToken: null, demoEnabled, emailEnabled, passwordResetEmailEnabled }
+          : { user: null, demoEnabled, emailEnabled, passwordResetEmailEnabled }
+      );
     }
     const session = await findSessionByRawToken(token);
     if (!session || isSessionExpired(session.expires_at)) {
-      return res.json(embedded ? { user: null, sessionToken: null, demoEnabled, emailEnabled } : { user: null, demoEnabled, emailEnabled });
+      return res.json(
+        embedded
+          ? { user: null, sessionToken: null, demoEnabled, emailEnabled, passwordResetEmailEnabled }
+          : { user: null, demoEnabled, emailEnabled, passwordResetEmailEnabled }
+      );
     }
     const userRow = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', session.user_id);
     if (!userRow || userRow.is_active === false || userRow.is_active === 0) {
-      return res.json(embedded ? { user: null, sessionToken: null, demoEnabled, emailEnabled } : { user: null, demoEnabled, emailEnabled });
+      return res.json(
+        embedded
+          ? { user: null, sessionToken: null, demoEnabled, emailEnabled, passwordResetEmailEnabled }
+          : { user: null, demoEnabled, emailEnabled, passwordResetEmailEnabled }
+      );
     }
-    const payload: Record<string, unknown> = { user: mapUserRow(userRow), demoEnabled, emailEnabled };
+    const payload: Record<string, unknown> = {
+      user: mapUserRow(userRow),
+      demoEnabled,
+      emailEnabled,
+      passwordResetEmailEnabled,
+    };
     if (embedded) payload.sessionToken = token;
     return res.json(payload);
   }));

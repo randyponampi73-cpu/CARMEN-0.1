@@ -71,6 +71,7 @@ export const CORE_PLATFORM_TABLES = [
   'platform_provider_keys',
   'platform_settings',
   'admin_audit_logs',
+  'password_reset_tokens',
   'schema_migrations',
 ] as const;
 
