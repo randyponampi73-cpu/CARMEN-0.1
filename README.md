@@ -119,19 +119,23 @@ Mode operasional saat ini dirancang untuk **single-instance** (`deploymentMode: 
 # 1. Pasang dependensi
 npm install
 
-# 2. Jalankan server pengembangan (membutuhkan PostgreSQL di DATABASE_URL)
-DATABASE_URL="postgresql://carmen:password@127.0.0.1:5432/carmen" PGSSLMODE=disable ENCRYPTION_SECRET="$(openssl rand -hex 32)" npm run dev
+# 2. Setup otomatis (membuat .env dengan secret acak tanpa menimpa .env lama,
+#    menyalakan PostgreSQL via Docker bila tersedia, dan menyiapkan skema)
+npm run setup
 
-# 3. Pemeriksaan tipe & lint
+# 3. Jalankan server pengembangan (http://localhost:3000)
+npm run dev
+
+# 4. Pemeriksaan tipe & lint
 npm run typecheck
 npm run lint
 
-# 4. Uji lengkap (nyalakan PostgreSQL 16 test via Docker, lalu jalankan test)
+# 5. Uji lengkap (nyalakan PostgreSQL 16 test via Docker, lalu jalankan test)
 npm run db:test:up
 npm test
 npm run db:test:down
 
-# 5. Build produksi & jalankan server produksi
+# 6. Build produksi & jalankan server produksi
 npm run build
 npm start
 ```
