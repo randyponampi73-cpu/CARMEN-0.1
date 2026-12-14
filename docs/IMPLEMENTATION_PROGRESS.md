@@ -13,4 +13,4 @@
 | GAP-5 | Nonce-authenticated Visual Element Inspector bridge (`server/runtime/preview.ts`) + `PreviewPane.tsx` Inspect toolbar & Inspector Bar + `WorkspaceView.tsx` source-synced direct edit & AI handoff | **COMPLETED** | `npm run test:git` Test 5, `npm run test:competitive` Scenario 1, `npm run test:e2e` (5/5) |
 | GAP-6 | Global Find-and-Replace (skipping locked paths) + File Lock badges/context menu in `CodePane.tsx` | **COMPLETED** | `npm run typecheck`, `npm run lint`, `npm run build`, `npm run test:e2e` (5/5) |
 | GAP-7 | 10-Scenario Competitive Benchmark (`server/agent/competitiveBenchmark.test.ts` + `docs/COMPETITIVE_BENCHMARK.md`) | **COMPLETED** | `npm run test:competitive` (11/11 PASS, 10/10 scenarios verified) |
-| Docs | `docs/ARCHITECTURE.md`, `docs/SECURITY_REVIEW.md`, `docs/COMPETITIVE_BENCHMARK.md`, `docs/AUDIT.md` sync | **COMPLETED** | All living docs aligned with verified code & test evidence |
+| Docs | `docs/ARCHITECTURE.md`, `docs/SECURITY_REVIEW.md`, `docs/COMPETITIVE_BENCHMARK.md` sync | **COMPLETED** | All living docs aligned with verified code & test evidence |

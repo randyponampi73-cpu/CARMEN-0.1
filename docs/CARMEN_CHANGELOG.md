@@ -37,19 +37,14 @@
 - `src/components/workspace/WorkspaceMobileNav.tsx` — Dedicated mobile workspace bottom navigation bar extracted from `WorkspaceView.tsx`.
 - `src/components/workspace/{PreviewToolbar,BrowserVerifyPanel,VisualInspectorPanel}.tsx` — Modular preview toolbar, autonomous Chromium verification report panel, and source-synced visual element inspector extracted from `PreviewPane.tsx`.
 
-### Documentation Suite (13 Required Documents)
-- `docs/CARMEN_ARCHITECTURE_AUDIT.md`
+### Documentation Suite (Retained Architecture & Operations Docs)
 - `docs/CARMEN_CURRENT_STRUCTURE.md`
 - `docs/CARMEN_TARGET_ARCHITECTURE.md`
 - `docs/CARMEN_REFACTORING_PLAN.md`
-- `docs/CARMEN_UI_UX_AUDIT.md`
 - `docs/CARMEN_DESIGN_SYSTEM.md`
 - `docs/CARMEN_RUNTIME_COMPARISON.md`
 - `docs/CARMEN_CLOUD_ARCHITECTURE.md`
-- `docs/CARMEN_LICENSE_AUDIT.md`
-- `docs/CARMEN_SECURITY_AUDIT.md`
 - `docs/CARMEN_DATABASE_MIGRATION.md`
-- `docs/CARMEN_TEST_REPORT.md`
 - `docs/CARMEN_CHANGELOG.md`
 
 ---
