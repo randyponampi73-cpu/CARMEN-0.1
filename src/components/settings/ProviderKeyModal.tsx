@@ -1,5 +1,10 @@
 import { AlertCircle, CheckCircle2, ExternalLink, Loader2 } from 'lucide-react';
 import { useEffect, useId, useMemo, useState } from 'react';
+import {
+  CUSTOM_PROVIDER_PRESETS,
+  getCustomProviderPreset,
+  type CustomProviderPresetId,
+} from '../../../shared/customProviderPresets';
 import { COPY, PROVIDER_CATALOG_META, PROVIDER_KEY_PLACEHOLDERS } from '../../i18n';
 import { api, saveLocalOnlyKey, updateLocalOnlyKey } from '../../lib/api';
 import { testBrowserLocalConnection } from '../../lib/browserLocalOllama';
@@ -17,9 +22,16 @@ import { CustomSelect } from '../CustomSelect';
 
 const LOCAL_DEFAULT_URL = { ollama: 'http://localhost:11434', lmstudio: 'http://localhost:1234' } as const;
 
+function createLocalKeyId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `key_local_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+  }
+  return `key_local_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
 export type ProviderModalSpec =
   | { mode: 'builtin'; provider: ProviderType }
-  | { mode: 'custom' }
+  | { mode: 'custom'; presetId?: CustomProviderPresetId }
   | { mode: 'rotate'; editingKey: ProviderKeyRecord };
 
 export interface ProviderKeyModalProps {
@@ -36,6 +48,7 @@ function computeInitialModalState(spec: ProviderModalSpec) {
     const meta = PROVIDER_CATALOG_META.find((p) => p.id === provider);
     return {
       provider,
+      presetId: null as CustomProviderPresetId | null,
       label: meta?.name || provider,
       baseUrl:
         provider === 'coarena'
@@ -60,16 +73,18 @@ function computeInitialModalState(spec: ProviderModalSpec) {
     };
   }
   if (spec.mode === 'custom') {
+    const preset = spec.presetId ? getCustomProviderPreset(spec.presetId) : null;
     return {
       provider: 'custom' as ProviderType,
-      label: '',
-      baseUrl: '',
-      authHeader: 'Authorization',
-      chatPath: '/chat/completions',
-      customModels: '',
-      tier: 'unknown' as ModelTier,
-      tools: 'unknown' as TriState,
-      vision: 'unknown' as TriState,
+      presetId: preset?.id ?? null,
+      label: preset?.name ?? '',
+      baseUrl: preset?.baseUrl ?? '',
+      authHeader: preset?.authHeader ?? 'Authorization',
+      chatPath: preset?.chatPath ?? '/chat/completions',
+      customModels: preset ? preset.models.join(', ') : '',
+      tier: (preset?.tier ?? 'unknown') as ModelTier,
+      tools: (preset?.supportsTools ?? 'unknown') as TriState,
+      vision: (preset?.supportsVision ?? 'unknown') as TriState,
       localOnly: false,
       ollamaOptions: undefined as OllamaModelOptions | undefined,
     };
@@ -77,6 +92,7 @@ function computeInitialModalState(spec: ProviderModalSpec) {
   const keyRecord = spec.editingKey;
   return {
     provider: keyRecord.provider,
+    presetId: null as CustomProviderPresetId | null,
     label: keyRecord.label,
     baseUrl: keyRecord.baseUrl || '',
     authHeader: keyRecord.authHeader || 'Authorization',
@@ -97,7 +113,7 @@ export function ProviderKeyModal(props: ProviderKeyModalProps) {
       ? `builtin:${props.spec.provider}`
       : props.spec.mode === 'rotate'
         ? `rotate:${props.spec.editingKey.id}`
-        : 'custom';
+        : `custom:${props.spec.presetId ?? 'blank'}`;
   return <ProviderKeyModalContent key={specKey} {...props} spec={props.spec} />;
 }
 
@@ -121,6 +137,7 @@ function ProviderKeyModalContent({
   const editingKey = spec.mode === 'rotate' ? spec.editingKey : null;
 
   const [formProvider] = useState<ProviderType>(initial.provider);
+  const [activePresetId, setActivePresetId] = useState<CustomProviderPresetId | null>(initial.presetId);
   const [formLabel, setFormLabel] = useState(initial.label);
   const [formApiKey, setFormApiKey] = useState('');
   const [formBaseUrl, setFormBaseUrl] = useState(initial.baseUrl);
@@ -133,6 +150,34 @@ function ProviderKeyModalContent({
   const [formExtraHeaderKey, setFormExtraHeaderKey] = useState('');
   const [formExtraHeaderVal, setFormExtraHeaderVal] = useState('');
   const [formLocalOnly, setFormLocalOnly] = useState(initial.localOnly);
+
+  const activePreset = activePresetId ? getCustomProviderPreset(activePresetId) : null;
+
+  function applyCustomPreset(presetId: CustomProviderPresetId | null) {
+    setActivePresetId(presetId);
+    setFormError(null);
+    setFormTestResult(null);
+    if (!presetId) {
+      setFormLabel('');
+      setFormBaseUrl('');
+      setFormAuthHeader('Authorization');
+      setFormChatPath('/chat/completions');
+      setFormCustomModels('');
+      setFormTier('unknown');
+      setFormTools('unknown');
+      setFormVision('unknown');
+      return;
+    }
+    const preset = getCustomProviderPreset(presetId);
+    setFormLabel(preset.name);
+    setFormBaseUrl(preset.baseUrl);
+    setFormAuthHeader(preset.authHeader);
+    setFormChatPath(preset.chatPath);
+    setFormCustomModels(preset.models.join(', '));
+    setFormTier(preset.tier);
+    setFormTools(preset.supportsTools);
+    setFormVision(preset.supportsVision);
+  }
 
   const opts = initial.ollamaOptions;
   const [formOllamaNumCtx, setFormOllamaNumCtx] = useState(opts?.num_ctx !== undefined ? String(opts.num_ctx) : '');
@@ -372,7 +417,7 @@ function ProviderKeyModalContent({
         }
       } else if (formLocalOnly) {
         const trimmedApiKey = effectiveApiKey();
-        const localId = `key_local_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        const localId = createLocalKeyId();
         const persistRes = await saveLocalOnlyKey({
           id: localId,
           provider: formProvider,
@@ -459,8 +504,73 @@ function ProviderKeyModalContent({
       )}
 
       {formProvider === 'coarena' && (
-        <div className="mb-4 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-[12px] text-[var(--text-muted)]">
-          {t.coarenaAdapterInfo}
+        <div className="mb-4 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-[12px] text-[var(--text-muted)] space-y-1">
+          <div>{t.coarenaAdapterInfo}</div>
+          <a
+            href="https://coarena.ai/account/api/keys"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 text-[var(--accent-text)] hover:underline"
+          >
+            <span>coarena.ai/account/api/keys</span>
+            <ExternalLink className="w-3 h-3" strokeWidth={1.5} />
+          </a>
+        </div>
+      )}
+
+      {formProvider === 'custom' && modalMode === 'custom' && (
+        <div className="mb-4 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-2)] p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-medium text-[var(--text)]">
+              {locale === 'id' ? 'Preset OpenAI-Compatible Populer' : 'Popular OpenAI-Compatible Presets'}
+            </span>
+            {activePreset && (
+              <a
+                href={activePreset.keyUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[11px] text-[var(--accent-text)] hover:underline inline-flex items-center gap-1"
+              >
+                <span>{t.getKeyLink}</span>
+                <ExternalLink className="w-3 h-3" strokeWidth={1.5} />
+              </a>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {CUSTOM_PROVIDER_PRESETS.map((preset) => {
+              const selected = activePresetId === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => applyCustomPreset(preset.id)}
+                  className={`h-7 px-2.5 rounded-[var(--radius-sm)] border text-[12px] font-medium cursor-pointer ${
+                    selected
+                      ? 'border-[var(--accent)] bg-[var(--surface)] text-[var(--text)]'
+                      : 'border-[var(--border-strong)] bg-[var(--surface)]/60 text-[var(--text-muted)] hover:text-[var(--text)]'
+                  }`}
+                >
+                  {preset.name}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => applyCustomPreset(null)}
+              className={`h-7 px-2.5 rounded-[var(--radius-sm)] border text-[12px] font-medium cursor-pointer ${
+                activePresetId === null
+                  ? 'border-[var(--accent)] bg-[var(--surface)] text-[var(--text)]'
+                  : 'border-[var(--border-strong)] bg-[var(--surface)]/60 text-[var(--text-muted)] hover:text-[var(--text)]'
+              }`}
+            >
+              {locale === 'id' ? 'Kustom Lainnya' : 'Other Custom'}
+            </button>
+          </div>
+          {activePreset && (
+            <p className="text-[11px] text-[var(--text-muted)]">
+              {locale === 'id' ? activePreset.noteId : activePreset.noteEn}
+            </p>
+          )}
         </div>
       )}
 

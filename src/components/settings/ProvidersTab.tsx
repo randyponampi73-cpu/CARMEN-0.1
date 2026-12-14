@@ -8,6 +8,7 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
+import { CUSTOM_PROVIDER_PRESETS } from '../../../shared/customProviderPresets';
 import { COPY, PROVIDER_CATALOG_META } from '../../i18n';
 import { api, loadLocalOnlyKeys, updateLocalOnlyKey } from '../../lib/api';
 import { testBrowserLocalConnection } from '../../lib/browserLocalOllama';
@@ -28,7 +29,7 @@ export interface ProvidersTabProps {
   onError: (msg: string | null) => void;
   onRefreshKeysAndModels: (forceRefresh?: boolean) => Promise<void>;
   onOpenBuiltInModal: (provider: ProviderType) => void;
-  onOpenCustomModal: () => void;
+  onOpenCustomModal: (presetId?: import('../../../shared/customProviderPresets').CustomProviderPresetId) => void;
   onOpenRotateModal: (keyRecord: ProviderKeyRecord) => void;
   onRequestDeleteKey: (keyRecord: ProviderKeyRecord) => void;
 }
@@ -142,7 +143,7 @@ export function ProvidersTab({
           <ShieldCheck className="w-4 h-4 text-[var(--success-text)] shrink-0 mt-0.5" strokeWidth={1.65} />
           <span>{t.encryptionNotice}</span>
         </div>
-        <Button variant="primary" size="sm" onClick={onOpenCustomModal}>
+        <Button variant="primary" size="sm" onClick={() => onOpenCustomModal()}>
           <Plus className="w-4 h-4" strokeWidth={1.6} />
           <span>{t.addCustomProvider}</span>
         </Button>
@@ -182,6 +183,21 @@ export function ProvidersTab({
                 <p className="mt-1.5 text-[12px] text-[var(--text-muted)] leading-relaxed">
                   {user.locale === 'id' ? meta.noteId : meta.noteEn}
                 </p>
+
+                {meta.id === 'custom' && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                    {CUSTOM_PROVIDER_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => onOpenCustomModal(preset.id)}
+                        className="h-6 px-2 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:border-[var(--accent)] text-[11px] font-medium text-[var(--text)] cursor-pointer"
+                      >
+                        + {preset.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 {slotKeys.length > 0 && (
                   <div className="mt-3 divide-y divide-[var(--border)] border border-[var(--border)] rounded-[var(--radius-md)] bg-[var(--surface-2)]/70">

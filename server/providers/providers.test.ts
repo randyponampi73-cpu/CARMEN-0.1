@@ -1883,3 +1883,76 @@ test('Group 4 regression: types normalization, sharedQuota PG lock/release, Anth
   const lmUserMsg = (lmBodies[0]?.messages as Array<Record<string, unknown>>)?.[1];
   assert.equal(typeof lmUserMsg?.content, 'string');
 });
+
+test('OpenAI-compatible presets (DeepSeek, Mistral AI, xAI) run on custom adapter with verified base URLs, models, streaming, and Coarena key URL preserved', async () => {
+  const { CUSTOM_PROVIDER_PRESETS, buildCustomPresetAdapterConfig } = await import('../../shared/customProviderPresets');
+  const { PROVIDER_CATALOG_META } = await import('../../src/i18n');
+
+  const coarenaMeta = PROVIDER_CATALOG_META.find((p) => p.id === 'coarena');
+  assert.ok(coarenaMeta);
+  assert.equal(coarenaMeta.keyUrl, 'https://coarena.ai/account/api/keys');
+  assert.ok(PROVIDER_CATALOG_META.some((p) => p.id === 'ollama'));
+
+  const expectedPresets = [
+    { id: 'deepseek' as const, baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-flash' },
+    { id: 'mistral' as const, baseUrl: 'https://api.mistral.ai/v1', model: 'mistral-large-4-0' },
+    { id: 'xai' as const, baseUrl: 'https://api.x.ai/v1', model: 'grok-4.7' },
+  ];
+
+  for (const exp of expectedPresets) {
+    const preset = CUSTOM_PROVIDER_PRESETS.find((p) => p.id === exp.id);
+    assert.ok(preset, `Preset ${exp.id} must exist`);
+    assert.equal(preset.baseUrl, exp.baseUrl);
+    assert.ok(preset.models.includes(exp.model), `Preset ${exp.id} must include ${exp.model}`);
+
+    const cfg = buildCustomPresetAdapterConfig(exp.id, `sk_${exp.id}_mock_123456`, {
+      providerKeyId: `k_${exp.id}`,
+    });
+    assert.equal(cfg.provider, 'custom');
+    assert.equal(cfg.baseUrl, exp.baseUrl);
+
+    const visited: string[] = [];
+    const adapter = new OpenAICompatibleAdapter('custom', async (url, init) => {
+      visited.push(url);
+      const headers = (init.headers || {}) as Record<string, string>;
+      assert.equal(headers.Authorization, `Bearer sk_${exp.id}_mock_123456`);
+      if (url === `${exp.baseUrl}/models`) {
+        return makeJsonResponse({
+          object: 'list',
+          data: [{ id: exp.model, object: 'model' }],
+        });
+      }
+      if (url === `${exp.baseUrl}/chat/completions`) {
+        return makeSseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: `Hello from ${exp.id}` } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 12, completion_tokens: 6 } })}\n\n`,
+          'data: [DONE]\n\n',
+        ]);
+      }
+      return makeJsonResponse({ error: { message: 'Not Found' } }, 404);
+    });
+
+    const conn = await adapter.testConnection(cfg);
+    assert.equal(conn.ok, true);
+
+    const listed = await adapter.listModels(cfg);
+    assert.ok(listed.some((m) => m.id === exp.model));
+
+    const events = await collectEvents(
+      adapter.chatStream({
+        config: cfg,
+        modelId: exp.model,
+        systemPrompt: 'You are a helpful assistant.',
+        messages: [{ role: 'user', content: 'Hi' }],
+      })
+    );
+    const combinedText = events
+      .filter((e): e is Extract<StreamEvent, { type: 'text_delta' }> => e.type === 'text_delta')
+      .map((e) => e.text)
+      .join('');
+    assert.equal(combinedText, `Hello from ${exp.id}`);
+    assert.ok(visited.includes(`${exp.baseUrl}/models`));
+    assert.ok(visited.includes(`${exp.baseUrl}/chat/completions`));
+  }
+});
+

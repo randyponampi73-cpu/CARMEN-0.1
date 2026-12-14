@@ -36,7 +36,7 @@ export const PROVIDER_CATALOG_META: ProviderMeta[] = [
     id: 'coarena',
     name: 'Coarena AI',
     adapterType: 'Dedicated (OpenAI-compat)',
-    keyUrl: 'https://coarena.ai/account',
+    keyUrl: 'https://coarena.ai/account/api/keys',
     docsUrl: 'https://coarena.ai/developers',
     supportsAccountTier: true,
     noteId: 'Provider resmi Coarena AI (default: https://coarena.ai/api/v1) dengan deteksi model & kapabilitas otomatis.',

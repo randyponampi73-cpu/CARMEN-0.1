@@ -214,7 +214,7 @@ export function SettingsView({
               onError={setSettingsError}
               onRefreshKeysAndModels={onRefreshKeysAndModels}
               onOpenBuiltInModal={(provider) => setModalSpec({ mode: 'builtin', provider })}
-              onOpenCustomModal={() => setModalSpec({ mode: 'custom' })}
+              onOpenCustomModal={(presetId) => setModalSpec({ mode: 'custom', presetId })}
               onOpenRotateModal={(keyRecord) => setModalSpec({ mode: 'rotate', editingKey: keyRecord })}
               onRequestDeleteKey={(keyRecord) => {
                 setDeleteKeyError(null);
