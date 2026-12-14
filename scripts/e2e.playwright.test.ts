@@ -192,8 +192,8 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
         };
       });
       assert.equal(themeTokens.hasDarkClass, true);
-      assert.equal(themeTokens.bg, '#0e0f11');
-      assert.equal(themeTokens.accent, '#c8324b');
+      assert.equal(themeTokens.bg, '#0a0b0f');
+      assert.equal(themeTokens.accent, '#8f1d36');
 
       const tabTexts = await page.locator('[role="tab"]').allInnerTexts();
       assert.equal(tabTexts.some((t) => /magic/i.test(t)), false, 'Magic Link tab must be hidden when emailEnabled=false');

@@ -63,9 +63,6 @@ function getInitialGuestTheme(): ThemeMode {
   try {
     const saved = localStorage.getItem('carmen_theme');
     if (saved === 'light' || saved === 'dark') return saved;
-    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches) {
-      return 'light';
-    }
   } catch {
     // Ignore storage access restrictions
   }

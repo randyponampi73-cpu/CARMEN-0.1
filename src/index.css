@@ -2,42 +2,46 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* ============================================================================
-   CARMEN Design System Tokens — Refined Technical Engineering Workspace
+   CARMEN Design System Tokens — Dark Glass, Silver Glass & Maroon
    ============================================================================ */
 :root {
-  /* Surface Hierarchy */
-  --bg: #F8F9FB;
-  --surface: #FFFFFF;
-  --surface-2: #F0F2F6;
-  --surface-elevated: #FFFFFF;
-  --surface-hover: #E8ECF3;
+  /* Surface Hierarchy (Light Silver Glass) */
+  --bg: #F4F5F8;
+  --surface: rgba(255, 255, 255, 0.86);
+  --surface-2: rgba(224, 230, 240, 0.62);
+  --surface-elevated: rgba(255, 255, 255, 0.94);
+  --surface-hover: rgba(212, 220, 234, 0.72);
+  --glass-silver: rgba(218, 225, 238, 0.56);
+  --glass-highlight: rgba(255, 255, 255, 0.78);
+  --glass-blur: 12px;
+  --glass-blur-sm: 8px;
 
   /* Borders */
-  --border: #E2E6EE;
-  --border-strong: #B8C1D1;
+  --border: rgba(15, 23, 42, 0.11);
+  --border-strong: rgba(15, 23, 42, 0.22);
 
   /* Typography */
-  --text: #0F131A;
-  --text-muted: #555E6F;
+  --text: #10131A;
+  --text-muted: #4A5366;
 
-  /* Brand Accent (synchronized with src/lib/theme.ts presets) */
-  --accent: #B52A42;
-  --accent-text: #A8223A;
-  --accent-hover: #961E34;
-  --accent-soft: color-mix(in srgb, var(--accent) 10%, transparent);
-  --accent-border: color-mix(in srgb, var(--accent) 28%, transparent);
+  /* Brand Accent — Deep Architectural Maroon */
+  --accent: #7F1A30;
+  --accent-text: #78182D;
+  --accent-hover: #681326;
+  --accent-soft: color-mix(in srgb, var(--accent) 11%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 30%, transparent);
 
   /* Semantic Status Tokens */
-  --success: #1F7A4D;
-  --success-text: #16633D;
-  --success-soft: rgba(31, 122, 77, 0.10);
-  --warning: #B57B14;
-  --warning-text: #8A5B09;
-  --warning-soft: rgba(181, 123, 20, 0.11);
-  --error: #CE2C31;
-  --error-text: #B52328;
-  --error-fill: #B52328;
-  --error-soft: rgba(206, 44, 49, 0.10);
+  --success: #1B7447;
+  --success-text: #145D38;
+  --success-soft: rgba(27, 116, 71, 0.10);
+  --warning: #A66E10;
+  --warning-text: #7D5208;
+  --warning-soft: rgba(166, 110, 16, 0.11);
+  --error: #C5282D;
+  --error-text: #A81F24;
+  --error-fill: #A81F24;
+  --error-soft: rgba(197, 40, 45, 0.10);
   --info: #2563EB;
   --info-text: #1D4ED8;
   --info-soft: rgba(37, 99, 235, 0.10);
@@ -50,57 +54,61 @@
   --radius-xl: 16px;
 
   /* Elevation Shadows */
-  --shadow-xs: 0 1px 2px rgba(15, 19, 26, 0.04);
-  --shadow-sm: 0 2px 6px rgba(15, 19, 26, 0.06), 0 1px 2px rgba(15, 19, 26, 0.03);
-  --shadow-md: 0 8px 20px rgba(15, 19, 26, 0.08), 0 2px 6px rgba(15, 19, 26, 0.04);
-  --shadow-float: 0 14px 36px rgba(15, 19, 26, 0.12), 0 2px 8px rgba(15, 19, 26, 0.06);
+  --shadow-xs: 0 1px 2px rgba(15, 19, 26, 0.05), inset 0 1px 0 var(--glass-highlight);
+  --shadow-sm: 0 4px 12px rgba(15, 19, 26, 0.07), inset 0 1px 0 var(--glass-highlight);
+  --shadow-md: 0 10px 24px rgba(15, 19, 26, 0.09), inset 0 1px 0 var(--glass-highlight);
+  --shadow-float: 0 18px 40px rgba(15, 19, 26, 0.14), inset 0 1px 0 var(--glass-highlight);
 
   color-scheme: light;
 }
 
 .dark {
-  /* Surface Hierarchy */
-  --bg: #0E0F11;
-  --surface: #14161B;
-  --surface-2: #1B1E26;
-  --surface-elevated: #1E222B;
-  --surface-hover: #242834;
+  /* Surface Hierarchy — Dominant Dark Glass & Silver Glass */
+  --bg: #0A0B0F;
+  --surface: rgba(19, 21, 28, 0.78);
+  --surface-2: rgba(196, 206, 222, 0.09);
+  --surface-elevated: rgba(24, 27, 36, 0.88);
+  --surface-hover: rgba(206, 216, 234, 0.14);
+  --glass-silver: rgba(208, 218, 234, 0.10);
+  --glass-highlight: rgba(235, 242, 255, 0.10);
+  --glass-blur: 12px;
+  --glass-blur-sm: 8px;
 
-  /* Borders */
-  --border: #252934;
-  --border-strong: #3C4355;
+  /* Crisp Metallic Silver Borders */
+  --border: rgba(216, 224, 238, 0.12);
+  --border-strong: rgba(216, 226, 240, 0.22);
 
-  /* Typography */
-  --text: #EFF1F6;
-  --text-muted: #939BAE;
+  /* Typography (WCAG AA verified over composited dark glass & silver glass) */
+  --text: #F2F4F8;
+  --text-muted: #A4AEBF;
 
-  /* Brand Accent */
-  --accent: #C8324B;
-  --accent-text: #EE667B;
-  --accent-hover: #B02840;
-  --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
-  --accent-border: color-mix(in srgb, var(--accent) 36%, transparent);
+  /* Brand Accent — Deep Architectural Maroon */
+  --accent: #8F1D36;
+  --accent-text: #F07D95;
+  --accent-hover: #A52440;
+  --accent-soft: color-mix(in srgb, var(--accent) 22%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 44%, transparent);
 
   /* Semantic Status Tokens */
   --success: #34A466;
-  --success-text: #4CC381;
-  --success-soft: rgba(52, 164, 102, 0.14);
+  --success-text: #56CF8B;
+  --success-soft: rgba(52, 164, 102, 0.15);
   --warning: #D89E36;
-  --warning-text: #E9B655;
-  --warning-soft: rgba(216, 158, 54, 0.14);
+  --warning-text: #F0C065;
+  --warning-soft: rgba(216, 158, 54, 0.15);
   --error: #E5484D;
-  --error-text: #F47074;
-  --error-fill: #C22E33;
-  --error-soft: rgba(229, 72, 77, 0.14);
+  --error-text: #F98589;
+  --error-fill: #B92831;
+  --error-soft: rgba(229, 72, 77, 0.16);
   --info: #3B82F6;
-  --info-text: #60A5FA;
-  --info-soft: rgba(59, 130, 246, 0.14);
+  --info-text: #79B4FF;
+  --info-soft: rgba(59, 130, 246, 0.15);
 
-  /* Elevation Shadows */
-  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
-  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.22);
-  --shadow-md: 0 10px 24px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.28);
-  --shadow-float: 0 18px 40px rgba(0, 0, 0, 0.58), 0 4px 10px rgba(0, 0, 0, 0.36);
+  /* Elevation Shadows with Specular Top Edge */
+  --shadow-xs: 0 2px 6px rgba(0, 0, 0, 0.34), inset 0 1px 0 var(--glass-highlight);
+  --shadow-sm: 0 6px 18px rgba(0, 0, 0, 0.42), inset 0 1px 0 var(--glass-highlight);
+  --shadow-md: 0 12px 28px rgba(0, 0, 0, 0.50), inset 0 1px 0 var(--glass-highlight);
+  --shadow-float: 0 22px 48px rgba(0, 0, 0, 0.64), inset 0 1px 0 rgba(235, 242, 255, 0.14);
 
   color-scheme: dark;
 }
@@ -121,6 +129,13 @@
     -webkit-tap-highlight-color: transparent;
   }
 
+  .dark body {
+    background-image:
+      radial-gradient(ellipse 68% 42% at 50% -6%, rgba(143, 29, 54, 0.18), transparent 68%),
+      radial-gradient(ellipse 46% 34% at 88% 12%, rgba(208, 218, 234, 0.06), transparent 65%);
+    background-attachment: fixed;
+  }
+
   code, pre, kbd, .font-mono {
     font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
@@ -138,6 +153,52 @@
   :focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
+  }
+}
+
+/* Performance-bounded glass surfaces (max 12px blur on panels, 8px on secondary silver controls) */
+.carmen-glass {
+  background-color: var(--surface);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(125%);
+  backdrop-filter: blur(var(--glass-blur)) saturate(125%);
+  box-shadow: var(--shadow-xs);
+}
+
+.carmen-glass-bar {
+  background-color: var(--surface-elevated);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(130%);
+  backdrop-filter: blur(var(--glass-blur)) saturate(130%);
+  box-shadow: inset 0 -1px 0 var(--border), inset 0 1px 0 var(--glass-highlight);
+}
+
+.carmen-glass-silver {
+  background-color: var(--glass-silver);
+  border-color: var(--border-strong);
+  -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(118%);
+  backdrop-filter: blur(var(--glass-blur-sm)) saturate(118%);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root {
+    --surface: #FFFFFF;
+    --surface-2: #ECEFF5;
+    --surface-elevated: #FFFFFF;
+    --glass-silver: #E6EAF2;
+  }
+
+  .dark {
+    --surface: #13151C;
+    --surface-2: #222630;
+    --surface-elevated: #181B24;
+    --glass-silver: #252A36;
+  }
+
+  .carmen-glass,
+  .carmen-glass-bar,
+  .carmen-glass-silver {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 }
 
@@ -210,11 +271,9 @@
   display: none;
 }
 
-/* Subtle architectural grid/ambient header accent */
+/* Subtle architectural maroon + silver ambient header accent */
 .carmen-hero-glow {
-  background-image: radial-gradient(
-    ellipse 70% 45% at 50% 0%,
-    var(--accent-soft),
-    transparent 70%
-  );
+  background-image:
+    radial-gradient(ellipse 68% 44% at 50% 0%, var(--accent-soft), transparent 72%),
+    radial-gradient(ellipse 40% 30% at 80% 10%, var(--glass-silver), transparent 70%);
 }

@@ -141,7 +141,7 @@ export function ModalShell({
         aria-labelledby={ariaLabelledBy}
         aria-label={ariaLabel}
         tabIndex={-1}
-        className={`w-full ${maxWidthClass} max-h-[90dvh] overflow-y-auto rounded-[10px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] my-auto outline-none ${className}`}
+        className={`w-full ${maxWidthClass} max-h-[90dvh] overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--border-strong)] carmen-glass text-[var(--text)] my-auto outline-none ${className}`}
         style={{ boxShadow: 'var(--shadow-float)' }}
       >
         {children}

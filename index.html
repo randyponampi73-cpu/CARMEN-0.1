@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#0E0F11" />
+    <meta name="theme-color" content="#0A0B0F" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -17,13 +17,13 @@
       (function () {
         try {
           var saved = localStorage.getItem('carmen_theme');
-          var useDark = saved === 'dark' || (saved !== 'light' && (!window.matchMedia || !window.matchMedia('(prefers-color-scheme: light)').matches));
+          var useDark = saved !== 'light';
           document.documentElement.classList.toggle('dark', Boolean(useDark));
           var themeMeta = document.querySelector('meta[name="theme-color"]');
-          if (themeMeta) themeMeta.setAttribute('content', useDark ? '#0E0F11' : '#F8F9FB');
+          if (themeMeta) themeMeta.setAttribute('content', useDark ? '#0A0B0F' : '#F4F5F8');
           var accentId = localStorage.getItem('carmen_accent');
           var accents = {
-            crimson: { light: ['#B52A42', '#A8223A', '#961E34'], dark: ['#C8324B', '#EE667B', '#B02840'] },
+            crimson: { light: ['#7F1A30', '#78182D', '#681326'], dark: ['#8F1D36', '#F07D95', '#A52440'] },
             cobalt: { light: ['#1D4ED8', '#1D4ED8', '#1E40AF'], dark: ['#2563EB', '#60A5FA', '#1D4ED8'] },
             emerald: { light: ['#15803D', '#15803D', '#166534'], dark: ['#16A34A', '#4ADE80', '#15803D'] },
             amber: { light: ['#B45309', '#B45309', '#92400E'], dark: ['#D97706', '#FBBF24', '#B45309'] },

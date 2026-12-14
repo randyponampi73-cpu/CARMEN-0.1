@@ -75,7 +75,7 @@ export function AppHeader({
   }, [mobileMenuOpen]);
 
   return (
-    <header className="sticky top-0 z-30 w-full border-b border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur-sm pt-safe shrink-0">
+    <header className="sticky top-0 z-30 w-full border-b border-[var(--border)] carmen-glass-bar pt-safe shrink-0">
       <div className="h-12 max-w-[1440px] mx-auto px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-6">
         {/* Zone 1: Brand wordmark + Carmen Diamond */}
         <button
@@ -252,7 +252,7 @@ export function MobileBottomNav({ locale, route, isAdmin = false, onNavigate }: 
   return (
     <nav
       aria-label={t.navMainAria}
-      className="sm:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur-sm pb-safe"
+      className="sm:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[var(--border)] carmen-glass-bar pb-safe"
     >
       <div className={`grid ${isAdmin ? 'grid-cols-5' : 'grid-cols-4'} h-[54px] px-1`}>
         {items.map((item) => {

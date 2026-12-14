@@ -22,11 +22,11 @@ export const ACCENT_STORAGE_KEY = 'carmen_accent';
 export const ACCENT_PRESETS: AccentPreset[] = [
   {
     id: 'crimson',
-    labelId: 'Merah Karmen',
-    labelEn: 'Carmen Crimson',
-    swatch: '#C8324B',
-    light: { accent: '#B52A42', accentText: '#A8223A', accentHover: '#961E34' },
-    dark: { accent: '#C8324B', accentText: '#EE667B', accentHover: '#B02840' },
+    labelId: 'Maroon Karmen',
+    labelEn: 'Carmen Maroon',
+    swatch: '#8F1D36',
+    light: { accent: '#7F1A30', accentText: '#78182D', accentHover: '#681326' },
+    dark: { accent: '#8F1D36', accentText: '#F07D95', accentHover: '#A52440' },
   },
   {
     id: 'cobalt',
@@ -93,6 +93,6 @@ export function applyAccentCssVariables(accentId: AccentColorId, theme: ThemeMod
   root.style.setProperty('--accent-hover', palette.accentHover);
   const themeMeta = document.querySelector('meta[name="theme-color"]');
   if (themeMeta) {
-    themeMeta.setAttribute('content', theme === 'light' ? '#F8F9FB' : '#0E0F11');
+    themeMeta.setAttribute('content', theme === 'light' ? '#F4F5F8' : '#0A0B0F');
   }
 }
