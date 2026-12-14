@@ -70,10 +70,12 @@ export function registerDeploymentRoutes(app: Express, deps: DeploymentRoutesDep
   }));
 
   app.get('/api/projects/:id/deployments', requireAuth, requireProjectOwner, asyncHandler(async (req, res) => {
-    return res.json({ deployments: await listProjectDeploymentsAsync(req.params.id) });
+    const projectId = String(req.params.id || '');
+    return res.json({ deployments: await listProjectDeploymentsAsync(projectId) });
   }));
 
   app.post('/api/projects/:id/deployments', requireAuth, requireProjectOwner, deployRateLimiter, asyncHandler(async (req, res) => {
+    const projectId = String(req.params.id || '');
     const { target, projectName, apiToken, siteId, accountId, serviceId, clearCache, teamId, production, saveToken } =
       req.body as {
         target?: DeploymentTarget;
@@ -113,7 +115,7 @@ export function registerDeploymentRoutes(app: Express, deps: DeploymentRoutesDep
     ) || 'carmen-app';
 
     const deployment = await executeDeployment({
-      projectId: req.params.id,
+      projectId,
       target,
       projectName: resolvedName,
       apiToken: resolvedToken || undefined,
@@ -129,14 +131,14 @@ export function registerDeploymentRoutes(app: Express, deps: DeploymentRoutesDep
     if (target === 'self-hosted' && deployment.status !== 'failed') {
       const pkgRow = await asyncDb.get<{ content: string }>(
         'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
-        req.params.id,
+        projectId,
         'package.json'
       );
       try {
         selfHostedArtifacts = generateSelfHostedArtifacts(
           resolvedName,
           Boolean(pkgRow),
-          await detectProjectArchitectureAsync(req.params.id),
+          await detectProjectArchitectureAsync(projectId),
           { packageJsonContent: pkgRow?.content ?? null }
         );
       } catch (err) {
@@ -153,7 +155,7 @@ export function registerDeploymentRoutes(app: Express, deps: DeploymentRoutesDep
   }));
 
   app.get('/api/deployments/:deployId', requireAuth, asyncHandler(async (req, res) => {
-    const deployment = await getDeploymentByIdAsync(req.params.deployId);
+    const deployment = await getDeploymentByIdAsync(String(req.params.deployId || ''));
     if (!deployment) {
       return res.status(404).json({ error: 'Riwayat deployment tidak ditemukan.' });
     }

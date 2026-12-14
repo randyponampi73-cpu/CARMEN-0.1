@@ -422,14 +422,14 @@ export function registerPreviewRoutes(app: Express, deps: PreviewRoutesDeps): vo
     next();
   });
 
-  app.options(['/preview/:projectId/session', '/preview/:projectId/api/*', '/preview/:projectId/api'], (req, res) => {
+  app.options(['/preview/:projectId/session', '/preview/:projectId/api{/*splat}'], (req, res) => {
     setPreviewCorsHeaders(req, res, true);
     return res.status(204).end();
   });
 
   // Mint a path-scoped HttpOnly preview cookie without putting the token in any URL
   app.post('/preview/:projectId/session', asyncHandler(async (req, res) => {
-    const projectId = req.params.projectId;
+    const projectId = String(req.params.projectId || '');
     setPreviewCorsHeaders(req, res, true);
     res.setHeader('Cache-Control', 'no-store');
     const auth = await authorizePreviewRequest(req, projectId);
@@ -442,8 +442,8 @@ export function registerPreviewRoutes(app: Express, deps: PreviewRoutesDeps): vo
   }));
 
   // Reject ALL legacy token-in-URL routes so credentials can never leak via window.location, logs, or referrers
-  app.all(['/preview/:projectId/t/:token', '/preview/:projectId/t/:token/*'], (req, res) => {
-    return rejectUrlTokenPreview(req, res, req.params.projectId);
+  app.all('/preview/:projectId/t/:token{/*splat}', (req, res) => {
+    return rejectUrlTokenPreview(req, res, String(req.params.projectId || ''));
   });
 
   async function handlePreviewApiGet(req: Request, res: Response, projectId: string, table: string) {
@@ -634,7 +634,8 @@ export function registerPreviewRoutes(app: Express, deps: PreviewRoutesDeps): vo
       return next();
     }
 
-    const sub = ((req.params as Record<string, string>)['0'] || '').replace(/^\/+/, '');
+    const rawSplat = (req.params as Record<string, string | string[] | undefined>).splat;
+    const sub = (Array.isArray(rawSplat) ? rawSplat.join('/') : typeof rawSplat === 'string' ? rawSplat : '').replace(/^\/+/, '');
     const subCheck = validateRawPreviewRequestUrl(`/preview/${projectId}/api/${sub}`);
     if (!subCheck.ok || sub.includes('..') || sub.includes('\\')) {
       return res.status(400).json({ error: 'Path API backend pratinjau tidak valid.', code: 'INVALID_PREVIEW_PATH' });
@@ -648,24 +649,37 @@ export function registerPreviewRoutes(app: Express, deps: PreviewRoutesDeps): vo
   }
 
   // Token-free preview routes (authorized via X-Carmen-Preview-Token header, path-scoped HttpOnly cookie, or owner session)
-  app.all(['/preview/:projectId/api', '/preview/:projectId/api/*'], asyncHandler((req, res, next) =>
-    handlePreviewCustomBackendProxy(req, res, next, req.params.projectId)
+  app.all('/preview/:projectId/api{/*splat}', asyncHandler((req, res, next) =>
+    handlePreviewCustomBackendProxy(req, res, next, String(req.params.projectId || ''))
   ));
   app.get('/preview/:projectId/api/:table', asyncHandler((req, res) =>
-    handlePreviewApiGet(req, res, req.params.projectId, req.params.table)
+    handlePreviewApiGet(req, res, String(req.params.projectId || ''), String(req.params.table || ''))
   ));
   app.post('/preview/:projectId/api/:table', asyncHandler((req, res) =>
-    handlePreviewApiPost(req, res, req.params.projectId, req.params.table)
+    handlePreviewApiPost(req, res, String(req.params.projectId || ''), String(req.params.table || ''))
   ));
   app.patch('/preview/:projectId/api/:table/:rowId', asyncHandler((req, res) =>
-    handlePreviewApiPatch(req, res, req.params.projectId, req.params.table, req.params.rowId)
+    handlePreviewApiPatch(
+      req,
+      res,
+      String(req.params.projectId || ''),
+      String(req.params.table || ''),
+      String(req.params.rowId || '')
+    )
   ));
   app.delete('/preview/:projectId/api/:table/:rowId', asyncHandler((req, res) =>
-    handlePreviewApiDelete(req, res, req.params.projectId, req.params.table, req.params.rowId)
+    handlePreviewApiDelete(
+      req,
+      res,
+      String(req.params.projectId || ''),
+      String(req.params.table || ''),
+      String(req.params.rowId || '')
+    )
   ));
-  app.get(['/preview/:projectId', '/preview/:projectId/*'], asyncHandler((req, res) => {
-    const rawSub = (req.params as Record<string, string>)['0'] || '';
-    return handlePreviewStatic(req, res, req.params.projectId, rawSub);
+  app.get('/preview/:projectId{/*splat}', asyncHandler((req, res) => {
+    const splat = (req.params as Record<string, string | string[] | undefined>).splat;
+    const rawSub = Array.isArray(splat) ? splat.join('/') : typeof splat === 'string' ? splat : '';
+    return handlePreviewStatic(req, res, String(req.params.projectId || ''), rawSub);
   }));
 
 

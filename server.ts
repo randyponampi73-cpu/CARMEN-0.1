@@ -164,7 +164,7 @@ registerSkillRoutes(app, { auth });
 registerPreviewRoutes(app, { auth, proxy: proxyHelpers });
 
 // Return JSON 404 for unknown /api/* routes instead of falling through to SPA index.html
-app.all('/api/*', (_req, res) => {
+app.all('/api/{*splat}', (_req, res) => {
   res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
 });
 
@@ -239,7 +239,7 @@ async function startServer() {
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('/{*splat}', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {

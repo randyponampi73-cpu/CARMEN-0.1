@@ -6,11 +6,11 @@ import {
   scrubSecrets,
 } from '../security';
 
-export function asyncHandler(
-  fn: (req: Request, res: Response, next: NextFunction) => unknown | Promise<unknown>
+export function asyncHandler<Req extends Request<Record<string, string | string[]>> = Request>(
+  fn: (req: Req, res: Response, next: NextFunction) => unknown | Promise<unknown>
 ): express.RequestHandler {
   return (req, res, next) => {
-    Promise.resolve(fn(req, res, next)).catch(next);
+    Promise.resolve(fn(req as Req, res, next)).catch(next);
   };
 }
 
@@ -32,7 +32,7 @@ export const skillImportJsonParser = express.json({ limit: '4mb' });
 export const importZipJsonParser = express.json({ limit: '75mb' });
 
 export function normalizeJsonBody(req: Request, _res: Response, next: NextFunction): void {
-  if (req.body === null || (req.body !== undefined && (typeof req.body !== 'object' || Array.isArray(req.body)))) {
+  if (req.body === undefined || req.body === null || typeof req.body !== 'object' || Array.isArray(req.body)) {
     req.body = {};
   }
   next();

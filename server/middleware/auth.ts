@@ -15,7 +15,7 @@ import { asyncHandler, type ProxyHelpers } from './httpHelpers';
 
 export const SESSION_COOKIE = 'carmen_session';
 
-export interface AuthedRequest extends Request {
+export interface AuthedRequest extends Request<Record<string, string>> {
   user?: UserProfile;
   project?: Record<string, unknown>;
 }
