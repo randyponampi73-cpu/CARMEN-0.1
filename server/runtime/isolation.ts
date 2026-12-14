@@ -1013,7 +1013,6 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
   let containerName: string | undefined;
   let sandboxUid: number | undefined;
   let jailDir: string | undefined;
-  let sandboxTmpDir: string | undefined;
   let envFilePath: string | undefined;
   let watchdogTimer: NodeJS.Timeout | undefined;
   let quotaExceededReason: SandboxQuotaExceededReason = null;
@@ -1038,13 +1037,6 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
     if (jailDir) {
       try {
         fs.rmSync(jailDir, { recursive: true, force: true });
-      } catch {
-        // Ignore
-      }
-    }
-    if (sandboxTmpDir) {
-      try {
-        fs.rmSync(sandboxTmpDir, { recursive: true, force: true });
       } catch {
         // Ignore
       }
@@ -1153,18 +1145,19 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         stdio: [opts.stdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       });
     } else {
-      jailDir = fs.mkdtempSync(path.join(os.tmpdir(), `carmen-jail-${safeProject}-`));
-      sandboxTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `carmen-tmp-${safeProject}-`));
-      const npmCacheSubdir = path.join(sandboxTmpDir, 'npm-cache');
-      fs.mkdirSync(npmCacheSubdir, { recursive: true });
+      const tmpfsSizeMb = opts.tmpfsSizeMb ?? getSandboxTmpfsSizeMb();
+      const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), `carmen-stage-${safeProject}-`));
+      jailDir = stageDir;
 
       const resolvedWorkspace = path.resolve(opts.workspaceDir);
       const resolvedDataDir = path.resolve(DATA_DIR);
       const resolvedSandboxDir = path.resolve(SANDBOX_DIR);
       const resolvedHostAppDir = path.resolve(process.cwd());
+      const resolvedBridgeDir = opts.hostBridgeDir ? path.resolve(opts.hostBridgeDir) : null;
+      const isUnderHostTmp = (p: string) => p === '/tmp' || p.startsWith('/tmp/');
 
-      // Build list of sensitive host directories to overmount with empty read-only tmpfs inside the mount namespace.
-      // Never mask a path that contains jailDir, sandboxTmpDir, or /usr.
+      // Build list of sensitive host directories outside /tmp to overmount with empty read-only tmpfs.
+      // Any sensitive host directory inside /tmp is automatically hidden when the private tmpfs moves onto /tmp.
       const rawMaskedCandidates = new Set<string>();
       const candidateMasks = [
         resolvedDataDir,
@@ -1173,9 +1166,10 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         ...(opts.additionalMaskedPaths || []).map((p) => path.resolve(p)),
       ];
       for (const maskPath of candidateMasks) {
-        if (!maskPath || maskPath === '/' || maskPath === '/tmp' || maskPath === '/usr') continue;
-        if (jailDir === maskPath || jailDir.startsWith(maskPath + path.sep)) continue;
-        if (sandboxTmpDir === maskPath || sandboxTmpDir.startsWith(maskPath + path.sep)) continue;
+        if (!maskPath || maskPath === '/' || maskPath === '/usr' || isUnderHostTmp(maskPath)) continue;
+        if (resolvedBridgeDir && (resolvedBridgeDir === maskPath || resolvedBridgeDir.startsWith(maskPath + path.sep))) {
+          continue;
+        }
         if (fs.existsSync(maskPath)) {
           rawMaskedCandidates.add(maskPath);
         }
@@ -1192,10 +1186,13 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         pathsToMask.push(candidate);
       }
 
-      // Ensure host canary files exist before spawn so the namespace setup script can verify masking succeeded.
-      const canaryChecks: Array<{ dir: string; canaryPath: string }> = [];
+      // Ensure host canary files exist before spawn so the namespace setup script verifies masking & /tmp isolation.
+      const canaryChecks: Array<{ dir: string; canaryPath: string }> = [
+        // After moving the private tmpfs onto /tmp, the host staging dir path must no longer exist inside /tmp.
+        { dir: '/tmp', canaryPath: stageDir },
+      ];
       const dataCanaryPath = path.join(resolvedDataDir, '.carmen-mask-canary');
-      if (rawMaskedCandidates.has(resolvedDataDir)) {
+      if (rawMaskedCandidates.has(resolvedDataDir) || isUnderHostTmp(resolvedDataDir)) {
         try {
           if (!fs.existsSync(dataCanaryPath)) {
             fs.writeFileSync(dataCanaryPath, 'carmen-sandbox-mask-canary\n', { mode: 0o600 });
@@ -1221,100 +1218,129 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
       }
 
       const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+
+      // Bind-mount optional Unix socket bridge directory into the private tmpfs at its exact /tmp/... path
+      // so backendRuntime's hostSockPath continues working without exposing any other host /tmp entries.
+      const bridgeMountCommands: string[] = [];
+      if (resolvedBridgeDir && resolvedBridgeDir.startsWith('/tmp/')) {
+        const relBridge = path.relative('/tmp', resolvedBridgeDir);
+        if (relBridge && !relBridge.startsWith('..') && !path.isAbsolute(relBridge)) {
+          const stagedBridgeDir = path.join(stageDir, relBridge);
+          bridgeMountCommands.push(
+            `mkdir -p ${sq(stagedBridgeDir)}`,
+            `mount -n --bind ${sq(resolvedBridgeDir)} ${sq(stagedBridgeDir)}`
+          );
+        }
+      }
+
       // Strict masking (NO "|| true"): any failed mount aborts setupScript via `set -e`.
       const maskCommands = pathsToMask
-        .map((p) => `mount -t tmpfs -o size=1m,ro tmpfs ${sq(p)}`)
+        .map((p) => `mount -n -t tmpfs -o size=1m,ro tmpfs ${sq(p)}`)
         .join('\n');
-    const canaryVerifyCommands = canaryChecks
-      .map(
-        ({ dir, canaryPath }) =>
-          `if [ -e ${sq(canaryPath)} ]; then echo ${sq(`SANDBOX_MASK_VERIFICATION_FAILED: host path still visible (${dir})`)} >&2; exit 97; fi`
-      )
-      .join('\n');
-
-    const childEnv: NodeJS.ProcessEnv = {
-      ...opts.env,
-      HOME: sandboxTmpDir,
-      PWD: jailDir,
-      TMPDIR: sandboxTmpDir,
-      TEMP: sandboxTmpDir,
-      TMP: sandboxTmpDir,
-      npm_config_cache: npmCacheSubdir,
-    };
-
-    const stdioConfig: ['pipe' | 'ignore', 'pipe', 'pipe'] = [opts.stdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'];
-
-    if (caps.setprivAvailable) {
-      // Ephemeral unprivileged UID/GID in range 60000..64999 (decoupled from host UID 0, appuser 1000, nobody 65534
-      // and unused by any currently active project sandbox) so Linux kernel RLIMIT_NPROC and POSIX permissions strictly isolate each run.
-      const usedUids = new Set(
-        processRegistry
-          .listAllProcesses()
-          .map((p) => p.sandboxUid)
-          .filter((u): u is number => typeof u === 'number')
-      );
-      let candidateUid = 60000 + crypto.randomInt(0, 5000);
-      for (let attempt = 0; attempt < 25 && usedUids.has(candidateUid); attempt += 1) {
-        candidateUid = 60000 + crypto.randomInt(0, 5000);
-      }
-      sandboxUid = candidateUid;
-      fs.chmodSync(sandboxTmpDir, 0o700);
-      chownDirectorySafe(sandboxTmpDir, sandboxUid, sandboxUid);
-      chownDirectorySafe(resolvedWorkspace, sandboxUid, sandboxUid);
-      if (opts.hostBridgeDir) {
-        fs.mkdirSync(opts.hostBridgeDir, { recursive: true });
-        fs.chmodSync(opts.hostBridgeDir, 0o700);
-        chownDirectorySafe(opts.hostBridgeDir, sandboxUid, sandboxUid);
-      }
-
-      const unshareFlags = opts.allowNetwork
-        ? ['-mpf', '--mount-proc', '--kill-child']
-        : ['-mnpf', '--mount-proc', '--kill-child'];
-
-      const setupScript = [
-        'set -e',
-        `mount --bind ${sq(resolvedWorkspace)} ${sq(jailDir)}`,
-        maskCommands,
-        canaryVerifyCommands,
-        loopbackUpCommands(opts.allowNetwork),
-        `cd ${sq(jailDir)}`,
-        `prlimit --pid=$$ --nproc=${maxProcs} --cpu=${cpuSeconds} --fsize=${maxFileSizeBytes} --nofile=${maxOpenFiles}`,
-        `exec setpriv --reuid=${sandboxUid} --regid=${sandboxUid} --clear-groups --no-new-privs -- "$@"`,
-      ]
-        .filter(Boolean)
+      const canaryVerifyCommands = canaryChecks
+        .map(
+          ({ dir, canaryPath }) =>
+            `if [ -e ${sq(canaryPath)} ]; then echo ${sq(`SANDBOX_MASK_VERIFICATION_FAILED: host path still visible (${dir})`)} >&2; exit 97; fi`
+        )
         .join('\n');
 
-      child = spawn('unshare', [...unshareFlags, 'bash', '-c', setupScript, '--', opts.bin, ...opts.args], {
-        cwd: jailDir,
-        env: childEnv,
-        shell: false,
-        detached: true,
-        stdio: stdioConfig,
-      });
-    } else {
-      // Unprivileged user-namespace fallback (when server itself runs as non-root)
-      stripEscapingSymlinks(resolvedWorkspace);
-      if (opts.hostBridgeDir) {
-        fs.mkdirSync(opts.hostBridgeDir, { recursive: true });
-        stripEscapingSymlinks(opts.hostBridgeDir);
-      }
-      const execLine =
-        'if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- "$@"; else exec "$@"; fi';
-      const setupScript = [
-        'set -e',
-        `mount --bind ${sq(resolvedWorkspace)} ${sq(jailDir)}`,
-        maskCommands,
-        canaryVerifyCommands,
-        loopbackUpCommands(opts.allowNetwork),
-        `cd ${sq(jailDir)}`,
-        execLine,
-      ]
-        .filter(Boolean)
-        .join('\n');
+      const privateWorkspaceDir = '/tmp/workspace';
+      const privateHomeDir = '/tmp/home';
+      const privateNpmCacheDir = '/tmp/home/npm-cache';
 
-      const unshareFlags = opts.allowNetwork
-        ? ['-Urm', '-pf', '--mount-proc', '--kill-child']
-        : ['-Urnm', '-pf', '--mount-proc', '--kill-child'];
+      const childEnv: NodeJS.ProcessEnv = {
+        ...opts.env,
+        HOME: privateHomeDir,
+        PWD: privateWorkspaceDir,
+        TMPDIR: privateHomeDir,
+        TEMP: privateHomeDir,
+        TMP: privateHomeDir,
+        npm_config_cache: privateNpmCacheDir,
+      };
+
+      const stdioConfig: ['pipe' | 'ignore', 'pipe', 'pipe'] = [opts.stdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'];
+
+      const buildPrivateTmpMountCommands = (ownerUid?: number): string[] => [
+        'mount -n --make-rprivate /',
+        `mount -n -t tmpfs -o size=${tmpfsSizeMb}m,mode=1777,nosuid,nodev tmpfs ${sq(stageDir)}`,
+        `mkdir -p ${sq(path.join(stageDir, 'workspace'))} ${sq(path.join(stageDir, 'home', 'npm-cache'))}`,
+        ...(typeof ownerUid === 'number'
+          ? [`chown -R ${ownerUid}:${ownerUid} ${sq(path.join(stageDir, 'home'))}`]
+          : []),
+        `mount -n --bind ${sq(resolvedWorkspace)} ${sq(path.join(stageDir, 'workspace'))}`,
+        ...bridgeMountCommands,
+        `mount -n --move ${sq(stageDir)} /tmp`,
+      ];
+
+      if (caps.setprivAvailable) {
+        // Ephemeral unprivileged UID/GID in range 60000..64999 (decoupled from host UID 0, appuser 1000, nobody 65534
+        // and unused by any currently active project sandbox) so Linux kernel RLIMIT_NPROC and POSIX permissions strictly isolate each run.
+        const usedUids = new Set(
+          processRegistry
+            .listAllProcesses()
+            .map((p) => p.sandboxUid)
+            .filter((u): u is number => typeof u === 'number')
+        );
+        let candidateUid = 60000 + crypto.randomInt(0, 5000);
+        for (let attempt = 0; attempt < 25 && usedUids.has(candidateUid); attempt += 1) {
+          candidateUid = 60000 + crypto.randomInt(0, 5000);
+        }
+        sandboxUid = candidateUid;
+        chownDirectorySafe(resolvedWorkspace, sandboxUid, sandboxUid);
+        if (resolvedBridgeDir) {
+          fs.mkdirSync(resolvedBridgeDir, { recursive: true });
+          fs.chmodSync(resolvedBridgeDir, 0o700);
+          chownDirectorySafe(resolvedBridgeDir, sandboxUid, sandboxUid);
+        }
+
+        const unshareFlags = opts.allowNetwork
+          ? ['-mpf', '--mount-proc', '--kill-child']
+          : ['-mnpf', '--mount-proc', '--kill-child'];
+
+        const setupScript = [
+          'set -e',
+          ...buildPrivateTmpMountCommands(sandboxUid),
+          maskCommands,
+          canaryVerifyCommands,
+          loopbackUpCommands(opts.allowNetwork),
+          `cd ${sq(privateWorkspaceDir)}`,
+          `prlimit --pid=$$ --nproc=${maxProcs} --cpu=${cpuSeconds} --fsize=${maxFileSizeBytes} --nofile=${maxOpenFiles}`,
+          `exec setpriv --reuid=${sandboxUid} --regid=${sandboxUid} --clear-groups --no-new-privs -- "$@"`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        child = spawn('unshare', [...unshareFlags, 'bash', '-c', setupScript, '--', opts.bin, ...opts.args], {
+          cwd: jailDir,
+          env: childEnv,
+          shell: false,
+          detached: true,
+          stdio: stdioConfig,
+        });
+      } else {
+        // Unprivileged user-namespace fallback (when server itself runs as non-root)
+        stripEscapingSymlinks(resolvedWorkspace);
+        if (resolvedBridgeDir) {
+          fs.mkdirSync(resolvedBridgeDir, { recursive: true });
+          stripEscapingSymlinks(resolvedBridgeDir);
+        }
+        const execLine =
+          'if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- "$@"; else exec "$@"; fi';
+        const setupScript = [
+          'set -e',
+          ...buildPrivateTmpMountCommands(),
+          maskCommands,
+          canaryVerifyCommands,
+          loopbackUpCommands(opts.allowNetwork),
+          `cd ${sq(privateWorkspaceDir)}`,
+          execLine,
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const unshareFlags = opts.allowNetwork
+          ? ['-Urm', '-pf', '--mount-proc', '--kill-child']
+          : ['-Urnm', '-pf', '--mount-proc', '--kill-child'];
 
       if (caps.prlimitAvailable) {
         const prlimitArgs = [

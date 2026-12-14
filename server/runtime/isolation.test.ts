@@ -1362,3 +1362,221 @@ test('A3-01 regression: Docker/Podman sandbox delivers sandbox HTTP_PROXY/NODE_O
   }
 });
 
+test('Linux namespace sandbox hides host /tmp canary files and isolates sandbox /tmp writes from host', async (t) => {
+  const prevDriver = process.env.CARMEN_SANDBOX_DRIVER;
+  process.env.CARMEN_SANDBOX_DRIVER = 'linux-namespace';
+  const caps = detectSandboxIsolation(true);
+  if (!caps.osLevelIsolation || caps.driver !== 'linux-namespace') {
+    if (prevDriver === undefined) delete process.env.CARMEN_SANDBOX_DRIVER;
+    else process.env.CARMEN_SANDBOX_DRIVER = prevDriver;
+    detectSandboxIsolation(true);
+    t.skip(`linux-namespace isolation unavailable in this environment (driver=${caps.driver})`);
+    return;
+  }
+
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-priv-tmp-ws-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-priv-tmp-dir-'));
+  const bridgeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-priv-tmp-bridge-'));
+  const hostCanaryName = `carmen-host-canary-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`;
+  const hostCanaryPath = path.join('/tmp', hostCanaryName);
+  const sandboxWriteName = `carmen-sandbox-write-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`;
+  const sandboxWritePath = path.join('/tmp', sandboxWriteName);
+  const bridgeMarkerPath = path.join(bridgeDir, 'bridge-ping.txt');
+
+  fs.writeFileSync(hostCanaryPath, 'HOST_SECRET_CANARY_VALUE', { mode: 0o644 });
+  fs.writeFileSync(bridgeMarkerPath, 'BRIDGE_OK', { mode: 0o644 });
+
+  try {
+    fs.writeFileSync(
+      path.join(workDir, 'check_tmp.cjs'),
+      [
+        'const fs = require("node:fs");',
+        'const path = require("node:path");',
+        `const hostCanary = ${JSON.stringify(hostCanaryPath)};`,
+        `const sandboxWrite = ${JSON.stringify(sandboxWritePath)};`,
+        `const bridgeMarker = ${JSON.stringify(bridgeMarkerPath)};`,
+        'let canReadCanary = false;',
+        'try { fs.readFileSync(hostCanary, "utf8"); canReadCanary = true; } catch {}',
+        'const tmpEntries = fs.readdirSync("/tmp");',
+        'fs.writeFileSync(sandboxWrite, "SANDBOX_ONLY_DATA", "utf8");',
+        'const wroteReadback = fs.readFileSync(sandboxWrite, "utf8");',
+        'const bridgeReadback = fs.readFileSync(bridgeMarker, "utf8");',
+        'console.log(JSON.stringify({',
+        '  canReadCanary,',
+        '  seesHostCanaryInReaddir: tmpEntries.includes(path.basename(hostCanary)),',
+        '  wroteReadback,',
+        '  bridgeReadback,',
+        '  cwdExists: fs.existsSync(path.join(process.cwd(), "check_tmp.cjs")),',
+        '}));',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const res = await runIsolated({
+      projectId: 'iso_priv_tmp_single',
+      bin: process.execPath,
+      args: ['check_tmp.cjs'],
+      workspaceDir: workDir,
+      tmpDir,
+      hostBridgeDir: bridgeDir,
+      env: { PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin' },
+      allowNetwork: false,
+      timeoutMs: 15_000,
+    });
+
+    assert.equal(res.ok, true, `Private /tmp probe failed: ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout.trim()) as {
+      canReadCanary: boolean;
+      seesHostCanaryInReaddir: boolean;
+      wroteReadback: string;
+      bridgeReadback: string;
+      cwdExists: boolean;
+    };
+
+    assert.equal(parsed.canReadCanary, false, 'Host /tmp canary file must NOT be readable from inside sandbox');
+    assert.equal(parsed.seesHostCanaryInReaddir, false, 'Host /tmp canary must NOT appear in sandbox /tmp listing');
+    assert.equal(parsed.wroteReadback, 'SANDBOX_ONLY_DATA', 'Sandbox process must be able to write to its own private /tmp');
+    assert.equal(parsed.bridgeReadback, 'BRIDGE_OK', 'Bound hostBridgeDir must remain accessible inside private /tmp');
+    assert.equal(parsed.cwdExists, true, 'Workspace files must remain accessible in sandbox cwd');
+    assert.equal(fs.existsSync(sandboxWritePath), false, 'File written to /tmp inside sandbox must NOT appear on host /tmp');
+  } finally {
+    if (prevDriver === undefined) delete process.env.CARMEN_SANDBOX_DRIVER;
+    else process.env.CARMEN_SANDBOX_DRIVER = prevDriver;
+    detectSandboxIsolation(true);
+    try { fs.unlinkSync(hostCanaryPath); } catch { /* ignore */ }
+    try { fs.unlinkSync(sandboxWritePath); } catch { /* ignore */ }
+    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(bridgeDir, { recursive: true, force: true });
+  }
+});
+
+test('Two parallel tenants in linux-namespace cannot observe or read each other via /tmp', async (t) => {
+  const prevDriver = process.env.CARMEN_SANDBOX_DRIVER;
+  process.env.CARMEN_SANDBOX_DRIVER = 'linux-namespace';
+  const caps = detectSandboxIsolation(true);
+  if (!caps.osLevelIsolation || caps.driver !== 'linux-namespace') {
+    if (prevDriver === undefined) delete process.env.CARMEN_SANDBOX_DRIVER;
+    else process.env.CARMEN_SANDBOX_DRIVER = prevDriver;
+    detectSandboxIsolation(true);
+    t.skip(`linux-namespace isolation unavailable in this environment (driver=${caps.driver})`);
+    return;
+  }
+
+  const wsA = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-tenant-a-ws-'));
+  const wsB = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-tenant-b-ws-'));
+  const tmpA = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-tenant-a-tmp-'));
+  const tmpB = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-tenant-b-tmp-'));
+  const tenantBSecretFile = `/tmp/tenant-b-secret-${Date.now()}.txt`;
+  const tenantASecretFile = `/tmp/tenant-a-secret-${Date.now()}.txt`;
+
+  try {
+    fs.writeFileSync(
+      path.join(wsB, 'tenant_b.cjs'),
+      [
+        'const fs = require("node:fs");',
+        `fs.writeFileSync(${JSON.stringify(tenantBSecretFile)}, "TENANT_B_CONFIDENTIAL", "utf8");`,
+        'console.log("TENANT_B_READY");',
+        'setTimeout(() => {}, 10000);',
+      ].join('\n'),
+      'utf8'
+    );
+
+    fs.writeFileSync(
+      path.join(wsA, 'tenant_a.cjs'),
+      [
+        'const fs = require("node:fs");',
+        `const targetB = ${JSON.stringify(tenantBSecretFile)};`,
+        `fs.writeFileSync(${JSON.stringify(tenantASecretFile)}, "TENANT_A_CONFIDENTIAL", "utf8");`,
+        'let canReadB = false;',
+        'try { fs.readFileSync(targetB, "utf8"); canReadB = true; } catch {}',
+        'const entries = fs.readdirSync("/tmp");',
+        'const foreignEntries = entries.filter((name) => name.includes("tenant-b") || name.includes("carmen-jail-") || name.includes("carmen-tmp-") || name.includes("carmen-stage-"));',
+        'console.log(JSON.stringify({ canReadB, entries, foreignEntries }));',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const handleB = spawnIsolatedProcess({
+      projectId: 'iso_parallel_tenant_b',
+      bin: process.execPath,
+      args: ['tenant_b.cjs'],
+      workspaceDir: wsB,
+      tmpDir: tmpB,
+      env: { PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin' },
+      allowNetwork: false,
+      timeoutMs: 15_000,
+      label: 'parallel-tenant-b',
+    });
+
+    try {
+      // Wait until Tenant B explicitly confirms it has written its /tmp file and is actively running
+      await new Promise<void>((resolve, reject) => {
+        let buf = '';
+        let errBuf = '';
+        const timer = setTimeout(() => reject(new Error(`Tenant B did not become ready. stderr=${errBuf}`)), 8000);
+        handleB.child.stdout?.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          if (buf.includes('TENANT_B_READY')) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        handleB.child.stderr?.on('data', (chunk: Buffer) => {
+          errBuf += chunk.toString('utf8');
+        });
+        handleB.child.once('close', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`Tenant B exited prematurely (code=${code}). stderr=${errBuf}`));
+        });
+      });
+
+      // Run Tenant A strictly concurrently while Tenant B is alive
+      const resA = await runIsolated({
+        projectId: 'iso_parallel_tenant_a',
+        bin: process.execPath,
+        args: ['tenant_a.cjs'],
+        workspaceDir: wsA,
+        tmpDir: tmpA,
+        env: { PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin' },
+        allowNetwork: false,
+        timeoutMs: 15_000,
+        label: 'parallel-tenant-a',
+      });
+
+      assert.equal(resA.ok, true, `Tenant A probe failed: ${resA.stderr}`);
+      const parsedA = JSON.parse(resA.stdout.trim()) as {
+        canReadB: boolean;
+        entries: string[];
+        foreignEntries: string[];
+      };
+
+      assert.equal(parsedA.canReadB, false, 'Tenant A must NOT be able to read Tenant B /tmp file');
+      assert.deepEqual(
+        parsedA.foreignEntries,
+        [],
+        `Tenant A must NOT observe Tenant B files or host sandbox dirs in /tmp; saw ${JSON.stringify(parsedA.foreignEntries)}`
+      );
+      assert.equal(fs.existsSync(tenantBSecretFile), false, 'Tenant B /tmp file must NOT exist on host');
+      assert.equal(fs.existsSync(tenantASecretFile), false, 'Tenant A /tmp file must NOT exist on host');
+    } finally {
+      handleB.terminate('test complete');
+      await new Promise<void>((resolve) => {
+        if (handleB.child.exitCode !== null || handleB.child.signalCode !== null) resolve();
+        else handleB.child.once('close', () => resolve());
+      });
+    }
+  } finally {
+    if (prevDriver === undefined) delete process.env.CARMEN_SANDBOX_DRIVER;
+    else process.env.CARMEN_SANDBOX_DRIVER = prevDriver;
+    detectSandboxIsolation(true);
+    try { fs.unlinkSync(tenantBSecretFile); } catch { /* ignore */ }
+    try { fs.unlinkSync(tenantASecretFile); } catch { /* ignore */ }
+    fs.rmSync(wsA, { recursive: true, force: true });
+    fs.rmSync(wsB, { recursive: true, force: true });
+    fs.rmSync(tmpA, { recursive: true, force: true });
+    fs.rmSync(tmpB, { recursive: true, force: true });
+  }
+});
+
+
