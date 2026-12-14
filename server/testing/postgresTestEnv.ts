@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import pg from 'pg';
 
 /**
@@ -10,6 +12,8 @@ import pg from 'pg';
  * Fails loudly (no silent SQLite fallback) when `TEST_POSTGRES_URL` is not configured, because
  * PostgreSQL is CARMEN's only supported platform database.
  */
+export const LOCAL_TEST_ENV_PATH = path.resolve(process.cwd(), '.env.test.local');
+
 export interface PostgresTestEnv {
   databaseName: string;
   databaseUrl: string;
@@ -17,16 +21,41 @@ export interface PostgresTestEnv {
   drop(): Promise<void>;
 }
 
-export function resolveTestPostgresUrl(env: NodeJS.ProcessEnv = process.env): string {
-  const url = (env.TEST_POSTGRES_URL || '').trim();
-  if (!url) {
-    throw new Error(
-      'TEST_POSTGRES_URL belum diatur. Suite ini membutuhkan server PostgreSQL nyata ' +
-        '(contoh: TEST_POSTGRES_URL=postgresql://carmen:carmen@127.0.0.1:5432/postgres). ' +
-        'Jalankan `npm run db:test:up` untuk menyalakan PostgreSQL lokal via Docker.'
-    );
+export function readLocalTestPostgresUrl(envFilePath: string = LOCAL_TEST_ENV_PATH): string | null {
+  try {
+    if (!fs.existsSync(envFilePath)) return null;
+    const raw = fs.readFileSync(envFilePath, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq <= 0) continue;
+      const key = trimmed.slice(0, eq).trim();
+      if (key !== 'TEST_POSTGRES_URL') continue;
+      const val = trimmed.slice(eq + 1).trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+      if (val) return val;
+    }
+    return null;
+  } catch {
+    return null;
   }
-  return url;
+}
+
+export function resolveTestPostgresUrl(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { envFilePath?: string }
+): string {
+  const fromEnv = (env.TEST_POSTGRES_URL || '').trim();
+  if (fromEnv) return fromEnv;
+
+  const fromLocalFile = readLocalTestPostgresUrl(options?.envFilePath ?? LOCAL_TEST_ENV_PATH);
+  if (fromLocalFile) return fromLocalFile;
+
+  throw new Error(
+    'TEST_POSTGRES_URL belum diatur. Suite ini membutuhkan server PostgreSQL nyata ' +
+      '(contoh: TEST_POSTGRES_URL=postgresql://carmen:carmen@127.0.0.1:5432/postgres). ' +
+      'Jalankan `npm run db:test:up` untuk menyalakan PostgreSQL lokal via Docker.'
+  );
 }
 
 export async function setupPostgresTestEnv(label: string): Promise<PostgresTestEnv> {

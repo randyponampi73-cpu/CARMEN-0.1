@@ -5,13 +5,14 @@ import { PostgresAsyncDbClient } from './client';
 import { parsePostgresConfig } from './postgres';
 import { bootstrapPostgresDatabase, POSTGRES_MIGRATIONS, rollbackLastPostgresMigration, runPostgresMigrations } from './postgresMigrations';
 import { createRepositories } from './repositories';
+import { readLocalTestPostgresUrl } from '../testing/postgresTestEnv';
 
 async function checkPostgresAvailability(): Promise<{
   available: boolean;
   reason?: string;
   client?: PostgresAsyncDbClient;
 }> {
-  const url = (process.env.TEST_POSTGRES_URL || process.env.DATABASE_URL || '').trim();
+  const url = (process.env.TEST_POSTGRES_URL || process.env.DATABASE_URL || readLocalTestPostgresUrl() || '').trim();
   if (!url) {
     return {
       available: false,

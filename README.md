@@ -126,8 +126,10 @@ DATABASE_URL="postgresql://carmen:password@127.0.0.1:5432/carmen" PGSSLMODE=disa
 npm run typecheck
 npm run lint
 
-# 4. Uji lengkap
+# 4. Uji lengkap (nyalakan PostgreSQL 16 test via Docker, lalu jalankan test)
+npm run db:test:up
 npm test
+npm run db:test:down
 
 # 5. Build produksi & jalankan server produksi
 npm run build
