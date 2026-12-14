@@ -1,8 +1,7 @@
 import crypto from 'node:crypto';
-import os from 'node:os';
 import { asyncDb } from '../db';
 import { parseJsonColumn } from '../db/dialect';
-import { normalizeProjectPath, scrubSecrets } from '../security';
+import { scrubSecrets } from '../security';
 import {
   getEngineeringMemoryAsync,
   recordArchitectureDecisionAsync,
@@ -11,16 +10,11 @@ import {
   saveProjectArchitectureSnapshotAsync,
 } from './codeMemory';
 import {
-  computeMilestoneProgress,
   decomposeIntoTaskGraph,
   generateArchitecturePlan,
   generateProjectPrd,
   validateTaskDag,
-  type ArchitecturePlan,
-  type MilestoneProgress,
-  type ProjectPrd,
   type WorkflowStage,
-  type WorkflowTaskSpec,
 } from './projectIntelligence';
 import {
   authorizeRoleToolCall,
@@ -47,607 +41,80 @@ import { runtimeManager } from '../runtime/runtimeAdapter';
 
 export { WorkflowStateConflictError } from './workflowStateMachine';
 
-export class WorkflowConcurrencyError extends Error {
-  readonly code = 'CONCURRENT_MODIFICATION';
-  readonly status = 409;
+import {
+  acquireWorkflowExecutionLeaseAsync,
+  activeWorkflowExecutions,
+  getActiveWorkflowExecutionLeaseAsync,
+  getWorkflowLeaseTtlMs,
+  hasActiveWorkflowExecution,
+  hasActiveWorkflowExecutionAsync,
+  heartbeatWorkflowExecutionLeaseAsync,
+  releaseWorkflowExecutionLeaseAsync,
+  startWorkflowLeaseHeartbeat,
+  WORKFLOW_INSTANCE_OWNER_ID,
+  WorkflowConcurrencyError,
+  workflowExecutionKey,
+  type WorkflowExecutionLease,
+} from './workflowLeases';
+import {
+  createInitialWorkflowMetrics,
+  FileLockCoordinator,
+  inferTargetFilesFromPrompt,
+  loadProjectClassificationEvidenceAsync,
+  mapStateMachineToLegacyStage,
+  mapTaskRow,
+  mapWorkflowRow,
+  scrubUnknownDeep,
+  selectReadyParallelBatch,
+  serializeWorkflowMetricsJson,
+  type PersistedTaskStatus,
+  type PersistedWorkflow,
+  type PersistedWorkflowStatus,
+  type PersistedWorkflowTask,
+  type StoredMetricsEnvelope,
+  type WorkflowMetrics,
+} from './workflowStore';
+import {
+  evaluateTaskVerification,
+  summarizeVerificationGates,
+  type VerificationGateCategory,
+  type VerificationGateCheck,
+  type VerificationGateStatus,
+  type VerificationGateSummary,
+  type WorkflowTaskExecutionInput,
+  type WorkflowTaskExecutionOutput,
+  type WorkflowTaskVerificationReport,
+} from './workflowVerification';
 
-  constructor(message = 'Workflow dimodifikasi secara bersamaan oleh operasi lain. Silakan muat ulang dan coba lagi.') {
-    super(message);
-    this.name = 'WorkflowConcurrencyError';
-  }
-}
-
-interface ActiveWorkflowExecutionEntry {
-  controller: AbortController;
-  leaseId: string;
-  startedAt: number;
-}
-
-const activeWorkflowExecutions = new Map<string, ActiveWorkflowExecutionEntry>();
-
-function workflowExecutionKey(projectId: string, workflowId: string): string {
-  return `${projectId}:${workflowId}`;
-}
-
-export function hasActiveWorkflowExecution(projectId: string, workflowId: string): boolean {
-  return activeWorkflowExecutions.has(workflowExecutionKey(projectId, workflowId));
-}
-
-export const WORKFLOW_INSTANCE_OWNER_ID = `carmen-${os.hostname().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 32)}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-
-export function getWorkflowLeaseTtlMs(): number {
-  const parsed = Number.parseInt(process.env.CARMEN_WORKFLOW_LEASE_TTL_MS || '', 10);
-  if (Number.isFinite(parsed) && parsed >= 1_000) {
-    return Math.min(300_000, parsed);
-  }
-  return 30_000;
-}
-
-export interface WorkflowExecutionLease {
-  workflowId: string;
-  projectId: string;
-  ownerId: string;
-  leaseId: string;
-  acquiredAtMs: number;
-  heartbeatAtMs: number;
-  expiresAtMs: number;
-}
-
-/**
- * Atomically acquires a persisted DB-backed execution lease for `(projectId, workflowId)`.
- * - Reclaims expired leases (`expires_at_ms <= nowMs`) so crashed workers never deadlock workflows.
- * - Uses `INSERT ... ON CONFLICT (workflow_id) DO NOTHING` inside a transaction for portable atomic
- *   mutual exclusion across both SQLite and PostgreSQL (including multi-instance deployments).
- */
-export async function acquireWorkflowExecutionLeaseAsync(params: {
-  projectId: string;
-  workflowId: string;
-  ownerId?: string;
-  leaseId?: string;
-  ttlMs?: number;
-  nowMs?: number;
-  conflictErrorKind?: 'concurrency' | 'active_execution';
-}): Promise<WorkflowExecutionLease> {
-  const nowMs = params.nowMs ?? Date.now();
-  const ttlMs = Math.max(10, params.ttlMs ?? getWorkflowLeaseTtlMs());
-  const expiresAtMs = nowMs + ttlMs;
-  const ownerId = params.ownerId || WORKFLOW_INSTANCE_OWNER_ID;
-  const leaseId = params.leaseId || `lease_${crypto.randomUUID().slice(0, 12)}`;
-
-  return await asyncDb.transaction(async (tx) => {
-    await tx.run(
-      `DELETE FROM workflow_execution_leases
-       WHERE workflow_id = ? AND expires_at_ms <= ?`,
-      params.workflowId,
-      nowMs
-    );
-
-    const insertRes = await tx.run(
-      `INSERT INTO workflow_execution_leases (
-         workflow_id, project_id, owner_id, lease_id, acquired_at_ms, heartbeat_at_ms, expires_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (workflow_id) DO NOTHING`,
-      params.workflowId,
-      params.projectId,
-      ownerId,
-      leaseId,
-      nowMs,
-      nowMs,
-      expiresAtMs
-    );
-
-    if (insertRes.changes === 1) {
-      return {
-        workflowId: params.workflowId,
-        projectId: params.projectId,
-        ownerId,
-        leaseId,
-        acquiredAtMs: nowMs,
-        heartbeatAtMs: nowMs,
-        expiresAtMs,
-      };
-    }
-
-    const holder = await tx.get<{ owner_id: string; lease_id: string; expires_at_ms: number | string }>(
-      `SELECT owner_id, lease_id, expires_at_ms
-       FROM workflow_execution_leases
-       WHERE workflow_id = ?`,
-      params.workflowId
-    );
-    const holderLabel = holder?.owner_id ? ` (owner=${holder.owner_id})` : '';
-    if (params.conflictErrorKind === 'active_execution') {
-      throw new WorkflowStateConflictError(
-        `Workflow "${params.workflowId}" sedang berjalan aktif${holderLabel}. Batalkan workflow terlebih dahulu sebelum rollback.`,
-        'WORKFLOW_ACTIVE_EXECUTION'
-      );
-    }
-    throw new WorkflowConcurrencyError(
-      `Workflow "${params.workflowId}" sudah sedang dieksekusi oleh worker lain${holderLabel}.`
-    );
-  });
-}
-
-/**
- * Extends a live workflow execution lease strictly fenced by `(workflow_id, lease_id)`.
- * Returns `false` if the lease was already released or reclaimed after expiry.
- */
-export async function heartbeatWorkflowExecutionLeaseAsync(params: {
-  workflowId: string;
-  leaseId: string;
-  ttlMs?: number;
-  nowMs?: number;
-}): Promise<boolean> {
-  const nowMs = params.nowMs ?? Date.now();
-  const ttlMs = Math.max(10, params.ttlMs ?? getWorkflowLeaseTtlMs());
-  const expiresAtMs = nowMs + ttlMs;
-  const res = await asyncDb.run(
-    `UPDATE workflow_execution_leases
-     SET heartbeat_at_ms = ?, expires_at_ms = ?
-     WHERE workflow_id = ? AND lease_id = ?`,
-    nowMs,
-    expiresAtMs,
-    params.workflowId,
-    params.leaseId
-  );
-  return res.changes === 1;
-}
-
-/**
- * Releases a workflow execution lease strictly fenced by `(workflow_id, lease_id)` so a slow or
- * stale worker can never release a newer worker's active lease.
- */
-export async function releaseWorkflowExecutionLeaseAsync(params: {
-  workflowId: string;
-  leaseId: string;
-}): Promise<boolean> {
-  const res = await asyncDb.run(
-    `DELETE FROM workflow_execution_leases
-     WHERE workflow_id = ? AND lease_id = ?`,
-    params.workflowId,
-    params.leaseId
-  );
-  return res.changes === 1;
-}
-
-export async function getActiveWorkflowExecutionLeaseAsync(
-  projectId: string,
-  workflowId: string,
-  nowMs = Date.now()
-): Promise<WorkflowExecutionLease | null> {
-  const row = await asyncDb.get<{
-    workflow_id: string;
-    project_id: string;
-    owner_id: string;
-    lease_id: string;
-    acquired_at_ms: number | string;
-    heartbeat_at_ms: number | string;
-    expires_at_ms: number | string;
-  }>(
-    `SELECT workflow_id, project_id, owner_id, lease_id, acquired_at_ms, heartbeat_at_ms, expires_at_ms
-     FROM workflow_execution_leases
-     WHERE workflow_id = ? AND project_id = ? AND expires_at_ms > ?`,
-    workflowId,
-    projectId,
-    nowMs
-  );
-  if (!row) return null;
-  return {
-    workflowId: row.workflow_id,
-    projectId: row.project_id,
-    ownerId: row.owner_id,
-    leaseId: row.lease_id,
-    acquiredAtMs: Number(row.acquired_at_ms),
-    heartbeatAtMs: Number(row.heartbeat_at_ms),
-    expiresAtMs: Number(row.expires_at_ms),
-  };
-}
-
-export async function hasActiveWorkflowExecutionAsync(projectId: string, workflowId: string): Promise<boolean> {
-  if (activeWorkflowExecutions.has(workflowExecutionKey(projectId, workflowId))) {
-    return true;
-  }
-  const activeDbLease = await getActiveWorkflowExecutionLeaseAsync(projectId, workflowId);
-  return Boolean(activeDbLease);
-}
-
-function startWorkflowLeaseHeartbeat(params: {
-  workflowId: string;
-  leaseId: string;
-  ttlMs: number;
-  controller: AbortController;
-  onLeaseLost?: () => void;
-}): () => void {
-  const intervalMs = Math.max(250, Math.min(10_000, Math.floor(params.ttlMs / 3)));
-  let lastConfirmedAt = Date.now();
-  const timer = setInterval(() => {
-    void heartbeatWorkflowExecutionLeaseAsync({
-      workflowId: params.workflowId,
-      leaseId: params.leaseId,
-      ttlMs: params.ttlMs,
-    })
-      .then((stillOwned) => {
-        if (stillOwned) {
-          lastConfirmedAt = Date.now();
-          return;
-        }
-        if (!params.controller.signal.aborted) {
-          params.onLeaseLost?.();
-          params.controller.abort(new Error('Workflow execution lease expired or reclaimed by another worker'));
-        }
-      })
-      .catch((err) => {
-        console.warn(
-          `[CARMEN][WORKFLOW] lease heartbeat failed (${params.workflowId}):`,
-          err instanceof Error ? err.message : String(err)
-        );
-        if (Date.now() - lastConfirmedAt >= params.ttlMs && !params.controller.signal.aborted) {
-          params.onLeaseLost?.();
-          params.controller.abort(new Error('Workflow execution lease heartbeat failed past TTL'));
-        }
-      });
-  }, intervalMs);
-  timer.unref();
-  return () => clearInterval(timer);
-}
-
-export type PersistedWorkflowStatus =
-  | 'planned'
-  | 'running'
-  | 'paused'
-  | 'cancelled'
-  | 'completed'
-  | 'failed'
-  | 'rolled_back';
-export type PersistedTaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped' | 'cancelled';
-
-export interface WorkflowMetrics {
-  taskCompletionRate: number;
-  buildAttempts: number;
-  buildSuccesses: number;
-  buildSuccessRate: number;
-  testAttempts: number;
-  testSuccesses: number;
-  testSuccessRate: number;
-  regressionAttempts: number;
-  regressionFailures: number;
-  regressionRate: number;
-  recoveryAttempts: number;
-  recoverySuccesses: number;
-  recoverySuccess: number;
-  parallelBatchesExecuted: number;
-  maxConcurrentTasks: number;
-  resumedCount: number;
-  peakRssMb: number;
-  durationMs: number;
-}
-
-export interface PersistedWorkflowTask extends WorkflowTaskSpec {
-  workflowId: string;
-  projectId: string;
-  status: PersistedTaskStatus;
-  resultSummary: string | null;
-  errorMessage: string | null;
-  checkpointVersionId: string | null;
-  startedAt: string | null;
-  completedAt: string | null;
-}
-
-export interface PersistedWorkflow {
-  id: string;
-  projectId: string;
-  objective: string;
-  stage: WorkflowStage;
-  status: PersistedWorkflowStatus;
-  revision: number;
-  prd: ProjectPrd;
-  architecture: ArchitecturePlan;
-  metrics: WorkflowMetrics;
-  stateMachine?: PersistedStateMachineSnapshot;
-  checkpointVersionId: string | null;
-  lastError: string | null;
-  createdAt: string;
-  updatedAt: string;
-  tasks: PersistedWorkflowTask[];
-  progress: {
-    milestones: MilestoneProgress[];
-    totalTasks: number;
-    completedTasks: number;
-    failedTasks: number;
-    completionRate: number;
-  };
-}
-
-/**
- * Prevents conflicting concurrent file modifications during parallel task execution.
- * Enforces both dynamic task file locks and persistent project locked_paths.
- */
-export class FileLockCoordinator {
-  private readonly locksByFile = new Map<string, string>();
-
-  acquire(
-    taskId: string,
-    rawFiles: string[],
-    projectLockedPaths: string[] = []
-  ): { ok: true; acquired: string[] } | { ok: false; conflicts: Array<{ file: string; holder: string }> } {
-    const normalized = Array.from(
-      new Set(rawFiles.map((f) => normalizeProjectPath(f)).filter((f): f is string => Boolean(f)))
-    );
-    const lockedPrefixes = projectLockedPaths
-      .map((p) => normalizeProjectPath(p))
-      .filter((p): p is string => Boolean(p));
-
-    const conflicts: Array<{ file: string; holder: string }> = [];
-    for (const file of normalized) {
-      const existingHolder = this.locksByFile.get(file);
-      if (existingHolder && existingHolder !== taskId) {
-        conflicts.push({ file, holder: existingHolder });
-      }
-      if (lockedPrefixes.some((lp) => file === lp || file.startsWith(`${lp}/`))) {
-        conflicts.push({ file, holder: 'project_locked_path' });
-      }
-    }
-
-    if (conflicts.length > 0) {
-      return { ok: false, conflicts };
-    }
-
-    for (const file of normalized) {
-      this.locksByFile.set(file, taskId);
-    }
-    return { ok: true, acquired: normalized };
-  }
-
-  release(taskId: string): void {
-    for (const [file, holder] of Array.from(this.locksByFile.entries())) {
-      if (holder === taskId) {
-        this.locksByFile.delete(file);
-      }
-    }
-  }
-
-  getActiveLocks(): Record<string, string> {
-    return Object.fromEntries(this.locksByFile.entries());
-  }
-}
-
-export function createInitialWorkflowMetrics(): WorkflowMetrics {
-  return {
-    taskCompletionRate: 0,
-    buildAttempts: 0,
-    buildSuccesses: 0,
-    buildSuccessRate: 0,
-    testAttempts: 0,
-    testSuccesses: 0,
-    testSuccessRate: 0,
-    regressionAttempts: 0,
-    regressionFailures: 0,
-    regressionRate: 0,
-    recoveryAttempts: 0,
-    recoverySuccesses: 0,
-    recoverySuccess: 0,
-    parallelBatchesExecuted: 0,
-    maxConcurrentTasks: 0,
-    resumedCount: 0,
-    peakRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
-    durationMs: 0,
-  };
-}
-
-function mapTaskRow(row: Record<string, unknown>): PersistedWorkflowTask {
-  return {
-    id: String(row.id),
-    workflowId: String(row.workflow_id),
-    projectId: String(row.project_id),
-    title: String(row.title),
-    description: String(row.description || ''),
-    stage: (row.stage as WorkflowStage) || 'IMPLEMENTATION',
-    assignedRole: (row.assigned_role as EngineeringRole) || 'backend_engineer',
-    status: (row.status as PersistedTaskStatus) || 'pending',
-    dependsOn: parseJsonColumn<string[]>(row.depends_on_json, []),
-    ownedFiles: parseJsonColumn<string[]>(row.owned_files_json, []),
-    acceptanceCriteria: parseJsonColumn<string[]>(row.acceptance_criteria_json, []),
-    milestone: String(row.milestone || 'M1'),
-    complexity: (row.complexity as 'low' | 'medium' | 'high') || 'medium',
-    risk: (row.risk as 'low' | 'medium' | 'high') || 'medium',
-    resultSummary: row.result_summary ? String(row.result_summary) : null,
-    errorMessage: row.error_message ? String(row.error_message) : null,
-    checkpointVersionId: row.checkpoint_version_id ? String(row.checkpoint_version_id) : null,
-    startedAt: row.started_at ? String(row.started_at) : null,
-    completedAt: row.completed_at ? String(row.completed_at) : null,
-  };
-}
-
-type StoredMetricsEnvelope = Partial<WorkflowMetrics> & {
-  __revision?: number;
-  __stateMachine?: PersistedStateMachineSnapshot;
+export {
+  acquireWorkflowExecutionLeaseAsync,
+  createInitialWorkflowMetrics,
+  evaluateTaskVerification,
+  FileLockCoordinator,
+  getActiveWorkflowExecutionLeaseAsync,
+  getWorkflowLeaseTtlMs,
+  hasActiveWorkflowExecution,
+  hasActiveWorkflowExecutionAsync,
+  heartbeatWorkflowExecutionLeaseAsync,
+  releaseWorkflowExecutionLeaseAsync,
+  selectReadyParallelBatch,
+  summarizeVerificationGates,
+  WORKFLOW_INSTANCE_OWNER_ID,
+  WorkflowConcurrencyError,
+  type PersistedTaskStatus,
+  type PersistedWorkflow,
+  type PersistedWorkflowStatus,
+  type PersistedWorkflowTask,
+  type VerificationGateCategory,
+  type VerificationGateCheck,
+  type VerificationGateStatus,
+  type VerificationGateSummary,
+  type WorkflowExecutionLease,
+  type WorkflowMetrics,
+  type WorkflowTaskExecutionInput,
+  type WorkflowTaskExecutionOutput,
+  type WorkflowTaskVerificationReport,
 };
-
-function scrubUnknownDeep(value: unknown, activeSecrets: string[]): unknown {
-  if (!activeSecrets || activeSecrets.length === 0) return value;
-  if (typeof value === 'string') return scrubSecrets(value, activeSecrets);
-  if (Array.isArray(value)) return value.map((item) => scrubUnknownDeep(item, activeSecrets));
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = scrubUnknownDeep(v, activeSecrets);
-    }
-    return out;
-  }
-  return value;
-}
-
-function serializeWorkflowMetricsJson(
-  metrics: WorkflowMetrics,
-  revision: number,
-  stateMachine?: PersistedStateMachineSnapshot,
-  activeSecrets: string[] = []
-): string {
-  const payload: StoredMetricsEnvelope = stateMachine
-    ? { ...metrics, __revision: revision, __stateMachine: { ...stateMachine, revision } }
-    : { ...metrics, __revision: revision };
-  const scrubbedPayload = scrubUnknownDeep(payload, activeSecrets);
-  return scrubSecrets(JSON.stringify(scrubbedPayload), activeSecrets);
-}
-
-function mapStateMachineToLegacyStage(state: EngineeringWorkflowState): WorkflowStage {
-  switch (state) {
-    case 'REQUEST_RECEIVED':
-    case 'REQUEST_UNDERSTANDING':
-    case 'PROJECT_INSPECTION':
-    case 'CONTEXT_RETRIEVAL':
-    case 'REQUIREMENTS_ANALYSIS':
-      return 'REQUIREMENTS';
-    case 'ENGINEERING_PLANNING':
-      return 'ARCHITECTURE';
-    case 'PLAN_VALIDATION':
-      return 'TASK_DECOMPOSITION';
-    case 'IMPLEMENTATION':
-    case 'TOOL_EXECUTION':
-      return 'IMPLEMENTATION';
-    case 'BUILD_VERIFICATION':
-      return 'BUILD';
-    case 'TEST_VERIFICATION':
-      return 'TEST';
-    case 'SECURITY_REVIEW':
-      return 'REVIEW';
-    case 'REGRESSION_REVIEW':
-      return 'REGRESSION_TEST';
-    case 'RESULT_REPORTING':
-      return 'RELEASE';
-  }
-}
-
-function mapWorkflowRow(row: Record<string, unknown>, tasks: PersistedWorkflowTask[]): PersistedWorkflow {
-  const progress = computeMilestoneProgress(tasks);
-  const rawMetrics = parseJsonColumn<StoredMetricsEnvelope>(row.metrics_json, {});
-  const { __stateMachine, __revision, ...metricFields } = rawMetrics;
-  const metrics: WorkflowMetrics = {
-    ...createInitialWorkflowMetrics(),
-    ...metricFields,
-    taskCompletionRate: progress.completionRate,
-  };
-  const revision =
-    typeof __revision === 'number' && Number.isInteger(__revision) && __revision >= 1
-      ? __revision
-      : typeof __stateMachine?.revision === 'number' && __stateMachine.revision >= 1
-        ? __stateMachine.revision
-        : 1;
-  return {
-    id: String(row.id),
-    projectId: String(row.project_id),
-    objective: String(row.objective),
-    stage: (row.stage as WorkflowStage) || 'REQUIREMENTS',
-    status: (row.status as PersistedWorkflowStatus) || 'planned',
-    revision,
-    prd: parseJsonColumn<ProjectPrd>(row.prd_json, {} as ProjectPrd),
-    architecture: parseJsonColumn<ArchitecturePlan>(row.architecture_json, {} as ArchitecturePlan),
-    metrics,
-    ...(__stateMachine
-      ? {
-          stateMachine: {
-            ...__stateMachine,
-            workflowId: __stateMachine.workflowId || String(row.id),
-            revision,
-            compactedTransitionsCount: __stateMachine.compactedTransitionsCount ?? 0,
-          },
-        }
-      : {}),
-    checkpointVersionId: row.checkpoint_version_id ? String(row.checkpoint_version_id) : null,
-    lastError: row.last_error ? String(row.last_error) : null,
-    createdAt: String(row.created_at),
-    updatedAt: String(row.updated_at),
-    tasks,
-    progress,
-  };
-}
-
-/**
- * Loads real project structural evidence (file list + package.json scripts) without treating
- * the entire repository file list as mutated `targetFiles`.
- */
-async function loadProjectClassificationEvidenceAsync(projectId: string): Promise<{
-  projectFiles: string[];
-  packageJsonContent?: string;
-}> {
-  const fileRows = await asyncDb.all<{ path: string }>(
-    'SELECT path FROM project_files WHERE project_id = ? ORDER BY path ASC',
-    projectId
-  );
-  const projectFiles = fileRows.map((r) => r.path);
-  const pkgRow = await asyncDb.get<{ content: string }>(
-    'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
-    projectId,
-    'package.json'
-  );
-  return {
-    projectFiles,
-    packageJsonContent: pkgRow?.content,
-  };
-}
-
-/**
- * Extracts target files explicitly referenced in the prompt (or matched against existing project files)
- * so localized edits are not falsely promoted to cross-module refactors just because a repo has >=4 files.
- */
-function inferTargetFilesFromPrompt(prompt: string, projectFiles: string[]): string[] {
-  const targets = new Set<string>();
-  const lowerPrompt = prompt.toLowerCase();
-
-  // Match explicit file paths mentioned in prompt (e.g., src/Hero.tsx, schema.sql, package.json, Dockerfile)
-  const explicitPathRegex = /\b(?:[\w.-]+\/)*[\w.-]+\.(?:tsx?|jsx?|mjs|cjs|json|sql|ya?ml|toml|css|scss|html|md|lock|env)\b|\b(?:Dockerfile|Caddyfile)\b/gi;
-  for (const match of prompt.matchAll(explicitPathRegex)) {
-    const norm = normalizeProjectPath(match[0]);
-    if (norm) targets.add(norm);
-  }
-
-  // Match existing project file paths or unique basenames referenced directly in prompt
-  for (const filePath of projectFiles) {
-    if (lowerPrompt.includes(filePath.toLowerCase())) {
-      targets.add(filePath);
-    }
-  }
-
-  return Array.from(targets);
-}
-
-/**
- * Selects a safe parallel batch of ready tasks whose dependencies are all completed
- * and whose owned files are mutually disjoint.
- */
-export function selectReadyParallelBatch(
-  tasks: PersistedWorkflowTask[],
-  maxParallel = 3
-): PersistedWorkflowTask[] {
-  const completedIds = new Set(tasks.filter((t) => t.status === 'completed').map((t) => t.id));
-  const ready = tasks.filter(
-    (t) => t.status === 'pending' && t.dependsOn.every((depId) => completedIds.has(depId))
-  );
-
-  const selected: PersistedWorkflowTask[] = [];
-  const claimedFiles = new Set<string>();
-  const cap = Math.max(1, Math.min(8, maxParallel));
-
-  for (const task of ready) {
-    if (selected.length >= cap) break;
-    // Tasks with no declared ownedFiles run solo to avoid unknown file collisions
-    if (task.ownedFiles.length === 0) {
-      if (selected.length === 0) {
-        selected.push(task);
-        break;
-      }
-      continue;
-    }
-    const normFiles = task.ownedFiles
-      .map((f) => normalizeProjectPath(f))
-      .filter((f): f is string => Boolean(f));
-    const hasConflict = normFiles.some((f) => claimedFiles.has(f));
-    if (hasConflict) continue;
-    for (const f of normFiles) claimedFiles.add(f);
-    selected.push(task);
-  }
-
-  return selected;
-}
 
 /**
  * Creates and persists a complete Phase 1 -> 5 engineering workflow:
@@ -1608,244 +1075,6 @@ export async function executePersistedStateMachineAsync(params: {
       activeWorkflowExecutions.delete(execKey);
     }
   }
-}
-
-export type VerificationGateStatus = 'PASS' | 'FAIL' | 'BLOCKED' | 'NOT_RUN' | 'NOT_APPLICABLE';
-
-export type VerificationGateCategory =
-  | 'typecheck'
-  | 'lint'
-  | 'dependency'
-  | 'syntax'
-  | 'unit_tests'
-  | 'integration_tests'
-  | 'build'
-  | 'runtime_health'
-  | 'browser_e2e'
-  | 'api_contract'
-  | 'database_integrity'
-  | 'security_regression';
-
-export interface VerificationGateCheck {
-  name: string;
-  category: VerificationGateCategory;
-  status: VerificationGateStatus;
-  required?: boolean;
-  command?: string;
-  exitCode?: number | null;
-  detail?: string;
-}
-
-export interface VerificationGateSummary {
-  overallStatus: VerificationGateStatus;
-  counts: Record<VerificationGateStatus, number>;
-  blockingReasons: string[];
-}
-
-export function summarizeVerificationGates(gates: VerificationGateCheck[]): VerificationGateSummary {
-  const counts: Record<VerificationGateStatus, number> = {
-    PASS: 0,
-    FAIL: 0,
-    BLOCKED: 0,
-    NOT_RUN: 0,
-    NOT_APPLICABLE: 0,
-  };
-  const blockingReasons: string[] = [];
-
-  for (const g of gates) {
-    counts[g.status] = (counts[g.status] || 0) + 1;
-    const isRequired = g.required !== false;
-    if (g.status === 'FAIL') {
-      blockingReasons.push(`Gate "${g.name}" (${g.category}) FAIL${g.detail ? `: ${g.detail}` : ''}`);
-    } else if (g.status === 'BLOCKED' && isRequired) {
-      blockingReasons.push(`Gate "${g.name}" (${g.category}) BLOCKED${g.detail ? `: ${g.detail}` : ''}`);
-    } else if (g.status === 'NOT_RUN' && isRequired) {
-      blockingReasons.push(`Gate wajib "${g.name}" (${g.category}) NOT_RUN (tidak boleh dianggap PASS).`);
-    }
-  }
-
-  let overallStatus: VerificationGateStatus = 'NOT_APPLICABLE';
-  if (counts.FAIL > 0) {
-    overallStatus = 'FAIL';
-  } else if (blockingReasons.some((r) => r.includes('BLOCKED'))) {
-    overallStatus = 'BLOCKED';
-  } else if (blockingReasons.some((r) => r.includes('NOT_RUN'))) {
-    overallStatus = 'NOT_RUN';
-  } else if (counts.PASS > 0) {
-    overallStatus = 'PASS';
-  } else if (counts.NOT_RUN > 0) {
-    overallStatus = 'NOT_RUN';
-  } else if (counts.BLOCKED > 0) {
-    overallStatus = 'BLOCKED';
-  }
-
-  return { overallStatus, counts, blockingReasons };
-}
-
-export interface WorkflowTaskVerificationReport {
-  changedFiles: string[];
-  build: { executed: boolean; passed: boolean };
-  tests: { executed: boolean; passed: boolean };
-  gates?: VerificationGateCheck[];
-  overallGateStatus?: VerificationGateStatus;
-  acceptanceCriteria: Array<{ criterion: string; met: boolean; evidence?: string }>;
-  verificationEvidence: string[];
-  failureReasons: string[];
-}
-
-export interface WorkflowTaskExecutionInput {
-  workflow: PersistedWorkflow;
-  task: PersistedWorkflowTask;
-  rolePromptContext: string;
-  roleContext: RoleExecutionGuardContext;
-  lockCoordinator: FileLockCoordinator;
-  signal: AbortSignal;
-}
-
-export interface WorkflowTaskExecutionOutput {
-  ok: boolean;
-  summary: string;
-  error?: string;
-  buildRan?: boolean;
-  buildOk?: boolean;
-  testRan?: boolean;
-  testOk?: boolean;
-  checkpointVersionId?: string | null;
-  verification?: WorkflowTaskVerificationReport;
-}
-
-const DOCS_ONLY_FILE_RE = /\.(?:md|mdx|txt|rst|adoc|json)$/i;
-
-function classifyWorkflowTaskKind(task: PersistedWorkflowTask): 'docs_or_planning' | 'qa_or_test' | 'build_or_release' | 'code_implementation' {
-  if (
-    task.stage === 'REQUIREMENTS' ||
-    task.stage === 'ARCHITECTURE' ||
-    task.stage === 'TASK_DECOMPOSITION' ||
-    task.stage === 'REVIEW'
-  ) {
-    return 'docs_or_planning';
-  }
-  if (task.stage === 'TEST' || task.stage === 'REGRESSION_TEST' || task.assignedRole === 'qa_engineer') {
-    return 'qa_or_test';
-  }
-  if (task.stage === 'BUILD' || task.stage === 'RELEASE') {
-    return 'build_or_release';
-  }
-  if (
-    task.ownedFiles.length > 0 &&
-    task.ownedFiles.every((f) => DOCS_ONLY_FILE_RE.test(f) && !f.endsWith('package.json') && !f.endsWith('tsconfig.json'))
-  ) {
-    return 'docs_or_planning';
-  }
-  return 'code_implementation';
-}
-
-/**
- * Evaluates structured verification evidence for a workflow task outcome so "no exception"
- * is never equated with verified completion on code/test/build tasks, and BLOCKED/NOT_RUN gates
- * are NEVER silently promoted to PASS.
- */
-export function evaluateTaskVerification(
-  task: PersistedWorkflowTask,
-  outcome: WorkflowTaskExecutionOutput,
-  requireStructuredVerification = false
-): { ok: boolean; failureReasons: string[]; report?: WorkflowTaskVerificationReport } {
-  const report = outcome.verification;
-  if (!report && !requireStructuredVerification) {
-    return { ok: outcome.ok, failureReasons: outcome.ok ? [] : [outcome.error || 'Tugas gagal dijalankan.'] };
-  }
-
-  const normalizedReport: WorkflowTaskVerificationReport = report ?? {
-    changedFiles: [],
-    build: { executed: Boolean(outcome.buildRan), passed: Boolean(outcome.buildOk) },
-    tests: { executed: Boolean(outcome.testRan), passed: Boolean(outcome.testOk) },
-    acceptanceCriteria: task.acceptanceCriteria.map((criterion) => ({ criterion, met: false })),
-    verificationEvidence: [],
-    failureReasons: outcome.ok ? [] : [outcome.error || 'Tugas gagal dijalankan.'],
-  };
-
-  const failureReasons = [...normalizedReport.failureReasons];
-  if (!outcome.ok && outcome.error && !failureReasons.includes(outcome.error)) {
-    failureReasons.push(outcome.error);
-  }
-  if (normalizedReport.build.executed && !normalizedReport.build.passed) {
-    failureReasons.push('Verifikasi build gagal.');
-  }
-  if (normalizedReport.tests.executed && !normalizedReport.tests.passed) {
-    failureReasons.push('Verifikasi pengujian gagal.');
-  }
-
-  // Synthesize canonical 5-state verification gates when caller didn't supply explicit gates
-  const effectiveGates: VerificationGateCheck[] =
-    Array.isArray(normalizedReport.gates) && normalizedReport.gates.length > 0
-      ? normalizedReport.gates
-      : [
-          {
-            name: 'build',
-            category: 'build',
-            status: normalizedReport.build.executed
-              ? normalizedReport.build.passed
-                ? 'PASS'
-                : 'FAIL'
-              : 'NOT_RUN',
-            required: false,
-          },
-          {
-            name: 'tests',
-            category: 'unit_tests',
-            status: normalizedReport.tests.executed
-              ? normalizedReport.tests.passed
-                ? 'PASS'
-                : 'FAIL'
-              : 'NOT_RUN',
-            required: false,
-          },
-        ];
-
-  const gateSummary = summarizeVerificationGates(effectiveGates);
-  for (const reason of gateSummary.blockingReasons) {
-    if (!failureReasons.includes(reason)) {
-      failureReasons.push(reason);
-    }
-  }
-
-  const kind = classifyWorkflowTaskKind(task);
-  if (requireStructuredVerification && outcome.ok) {
-    const hasExplicitGatePass = Array.isArray(normalizedReport.gates) && normalizedReport.gates.some((g) => g.status === 'PASS');
-    const hasVerificationPass =
-      (normalizedReport.build.executed && normalizedReport.build.passed) ||
-      (normalizedReport.tests.executed && normalizedReport.tests.passed) ||
-      hasExplicitGatePass ||
-      normalizedReport.verificationEvidence.length > 0;
-
-    if (kind === 'qa_or_test') {
-      if (!(normalizedReport.tests.executed && normalizedReport.tests.passed) && !hasExplicitGatePass && normalizedReport.verificationEvidence.length === 0) {
-        failureReasons.push('Tugas pengujian/QA wajib menyertakan bukti eksekusi pengujian yang lolos.');
-      }
-    } else if (kind === 'build_or_release') {
-      if (!hasVerificationPass) {
-        failureReasons.push('Tugas build/rilis wajib menyertakan bukti build atau verifikasi proyek yang lolos.');
-      }
-    } else if (kind === 'code_implementation') {
-      if (normalizedReport.changedFiles.length === 0 && !hasVerificationPass) {
-        failureReasons.push('Tugas implementasi kode tidak mencatat perubahan file maupun bukti verifikasi.');
-      } else if (normalizedReport.changedFiles.length > 0 && !hasVerificationPass) {
-        failureReasons.push('Mutasi kode wajib diikuti verifikasi build, pengujian, atau validasi proyek.');
-      }
-    }
-  }
-
-  const finalReport: WorkflowTaskVerificationReport = {
-    ...normalizedReport,
-    gates: effectiveGates,
-    overallGateStatus: gateSummary.overallStatus,
-    failureReasons,
-  };
-  return {
-    ok: outcome.ok && failureReasons.length === 0,
-    failureReasons,
-    report: finalReport,
-  };
 }
 
 function resolveOptionalReadOnlyStateForTask(task: PersistedWorkflowTask): EngineeringWorkflowState | undefined {
