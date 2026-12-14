@@ -97,7 +97,6 @@ function buildDemoSeedData() {
 export async function seedDemoWorkspaceAsync(): Promise<void> {
   const existing = await asyncDb.get<{ id: string }>('SELECT id FROM users WHERE email = ?', 'dev@carmen.app');
   if (existing) {
-    ensureServerGeminiKey(existing.id);
     return;
   }
 
@@ -116,8 +115,6 @@ export async function seedDemoWorkspaceAsync(): Promise<void> {
       'Raka Pratama'
     );
     if (ins.changes === 0) return;
-
-    ensureServerGeminiKey(userId);
 
     for (const tpl of PROJECT_TEMPLATES.slice(0, 1)) {
       const projectId = 'prj_todo_sqlite';
@@ -195,9 +192,4 @@ export async function seedDemoWorkspaceAsync(): Promise<void> {
 export function isSharedGeminiEnabled(): boolean {
   const envKey = (process.env.GEMINI_API_KEY || '').trim();
   return Boolean(envKey && envKey !== 'MY_GEMINI_API_KEY');
-}
-
-export function ensureServerGeminiKey(_userId: string): void {
-  // Platform .env keys (GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY, GROQ_API_KEY, COARENA_API_KEY)
-  // are resolved dynamically by server/providers/index.ts with user BYOK keys always taking priority.
 }

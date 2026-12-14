@@ -6,7 +6,7 @@ import {
   pruneOrphanedVersionBlobsAsync,
   stopAgentSession,
 } from '../agent/orchestrator';
-import { asyncDb, ensureServerGeminiKey } from '../db';
+import { asyncDb } from '../db';
 import { isUniqueConstraintError } from '../db/dialect';
 import {
   canonicalEmailKey,
@@ -111,7 +111,6 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
       }
       throw err;
     }
-    ensureServerGeminiKey(userId);
     const sessionToken = await createSession(userId, req, res);
     const userRow = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', userId);
     const payload: Record<string, unknown> = { user: mapUserRow(userRow!), isNewUser: true };
@@ -159,7 +158,6 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
         // Best-effort transparent rehash
       }
     }
-    ensureServerGeminiKey(String(row.id));
     const sessionToken = await createSession(String(row.id), req, res);
     const fresh = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', String(row.id));
     const payload: Record<string, unknown> = { user: mapUserRow(fresh!) };
@@ -236,7 +234,6 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
     if (!row) {
       return res.status(500).json({ error: 'Akun demo belum tersedia.' });
     }
-    ensureServerGeminiKey(String(row.id));
     const sessionToken = await createSession(String(row.id), req, res);
     const fresh = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', String(row.id));
     const payload: Record<string, unknown> = { user: mapUserRow(fresh!) };
