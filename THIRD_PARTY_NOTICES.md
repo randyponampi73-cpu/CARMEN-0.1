@@ -37,3 +37,18 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Plus Jakarta Sans
+
+- **Sumber**: https://github.com/tokotype/PlusJakartaSans (paket `@fontsource/plus-jakarta-sans`)
+- **Lisensi**: SIL Open Font License 1.1 (`OFL-1.1`)
+- **Hak Cipta**: Copyright (c) The Plus Jakarta Sans Project Authors (Tokotype Foundry)
+- **Penggunaan**: Tipografi utama antarmuka pengguna CARMEN (subset `latin` & `latin-ext`, bobot 400, 500, 600, 700, `font-display: swap`), di-bundle lokal agar berfungsi penuh tanpa koneksi internet.
+
+## JetBrains Mono
+
+- **Sumber**: https://github.com/JetBrains/JetBrainsMono (paket `@fontsource/jetbrains-mono`)
+- **Lisensi**: SIL Open Font License 1.1 (`OFL-1.1`)
+- **Hak Cipta**: Copyright (c) JetBrains s.r.o.
+- **Penggunaan**: Tipografi monospace pada editor kode, terminal, dan tampilan log CARMEN (subset `latin` & `latin-ext`, bobot 400, 500, 600, `font-display: swap`), di-bundle lokal agar berfungsi penuh tanpa koneksi internet.
+
