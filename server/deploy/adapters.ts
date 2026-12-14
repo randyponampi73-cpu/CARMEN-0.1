@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
-import type { BuildLogEntry, DeploymentRecord, DeploymentTarget, ProjectArchitectureInfo } from '../../src/types';
+import type { BuildLogEntry, DeploymentRecord, DeploymentTarget, DeployTokenStatus, ProjectArchitectureInfo } from '../../src/types';
 import { asyncDb } from '../db';
 import { parseJsonColumn, toIsoTimestamp } from '../db/dialect';
 import {
@@ -14,6 +14,8 @@ import { detectProjectArchitectureAsync } from '../runtime/preview';
 import { runtimeManager } from '../runtime/runtimeAdapter';
 import { ensureProjectDependenciesInstalled, getWorkspacePaths } from '../runtime/sandbox';
 import {
+  decryptSecret,
+  encryptSecret,
   normalizeProjectPath,
   readResponseTextWithLimit,
   safeOutboundFetch,
@@ -22,6 +24,15 @@ import {
   validateCustomBaseUrl,
 } from '../security';
 
+export type RemoteDeploymentTarget = Exclude<DeploymentTarget, 'self-hosted'>;
+
+export const REMOTE_DEPLOYMENT_TARGETS: readonly RemoteDeploymentTarget[] = [
+  'vercel',
+  'netlify',
+  'cloudflare-pages',
+  'render',
+] as const;
+
 export interface DeployRequest {
   projectId: string;
   target: DeploymentTarget;
@@ -29,6 +40,8 @@ export interface DeployRequest {
   apiToken?: string;
   siteId?: string; // Required for Netlify
   accountId?: string; // Required for Cloudflare Pages
+  serviceId?: string; // Required for Render
+  clearCache?: boolean; // Optional for Render
   teamId?: string; // Optional for Vercel
   production?: boolean;
 }
@@ -255,6 +268,88 @@ export async function listProjectDeploymentsAsync(projectId: string): Promise<De
     projectId
   );
   return rows.map(mapDeploymentRow);
+}
+
+export async function saveUserDeployTokenAsync(
+  userId: string,
+  target: RemoteDeploymentTarget,
+  rawToken: string
+): Promise<DeployTokenStatus> {
+  const clean = rawToken.trim();
+  if (!clean) {
+    throw new Error('Token deployment tidak boleh kosong.');
+  }
+  const encrypted = encryptSecret(clean);
+  const last4 = clean.slice(-4);
+  const nowIso = new Date().toISOString();
+  await asyncDb.run(
+    `INSERT INTO user_deploy_tokens (user_id, target, encrypted_token, token_last4, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (user_id, target)
+     DO UPDATE SET encrypted_token = EXCLUDED.encrypted_token, token_last4 = EXCLUDED.token_last4, updated_at = EXCLUDED.updated_at`,
+    userId,
+    target,
+    encrypted,
+    last4,
+    nowIso
+  );
+  return {
+    target,
+    configured: true,
+    maskedToken: `••••${last4}`,
+    updatedAt: nowIso,
+  };
+}
+
+export async function getUserDeployTokenAsync(
+  userId: string,
+  target: RemoteDeploymentTarget
+): Promise<string | null> {
+  const row = await asyncDb.get<{ encrypted_token?: string }>(
+    'SELECT encrypted_token FROM user_deploy_tokens WHERE user_id = ? AND target = ?',
+    userId,
+    target
+  );
+  if (!row?.encrypted_token) return null;
+  try {
+    return decryptSecret(row.encrypted_token);
+  } catch {
+    return null;
+  }
+}
+
+export async function listUserDeployTokensAsync(userId: string): Promise<DeployTokenStatus[]> {
+  const rows = await asyncDb.all<{ target: string; token_last4: string; updated_at: unknown }>(
+    'SELECT target, token_last4, updated_at FROM user_deploy_tokens WHERE user_id = ?',
+    userId
+  );
+  const byTarget = new Map<string, { last4: string; updatedAt: string }>();
+  for (const r of rows) {
+    byTarget.set(String(r.target), {
+      last4: String(r.token_last4 || ''),
+      updatedAt: toIsoTimestamp(r.updated_at),
+    });
+  }
+  return REMOTE_DEPLOYMENT_TARGETS.map((target) => {
+    const saved = byTarget.get(target);
+    return {
+      target,
+      configured: Boolean(saved),
+      maskedToken: saved ? `••••${saved.last4}` : null,
+      updatedAt: saved ? saved.updatedAt : null,
+    };
+  });
+}
+
+export async function deleteUserDeployTokenAsync(
+  userId: string,
+  target: RemoteDeploymentTarget
+): Promise<void> {
+  await asyncDb.run(
+    'DELETE FROM user_deploy_tokens WHERE user_id = ? AND target = ?',
+    userId,
+    target
+  );
 }
 
 export async function getDeploymentByIdAsync(deployId: string): Promise<DeploymentRecord | null> {
@@ -507,12 +602,12 @@ export async function executeDeployment(
       return record;
     }
 
-    // Reject custom-backend projects on static targets (Vercel/Netlify/Cloudflare Pages)
-    if (architecture.hasCustomBackend) {
+    // Reject custom-backend projects on static-only targets (Vercel/Netlify/Cloudflare Pages)
+    if (architecture.hasCustomBackend && req.target !== 'render') {
       logs.push(
         makeLog(
           'error',
-          `Proyek ini memiliki backend Node.js kustom (${architecture.backendEntry || 'server'}) sehingga tidak dapat di-deploy ke target statis "${req.target}". Gunakan target "Self-Hosted (Docker)" agar backend dan database berjalan penuh.`
+          `Proyek ini memiliki backend Node.js kustom (${architecture.backendEntry || 'server'}) sehingga tidak dapat di-deploy ke target statis "${req.target}". Gunakan target "Self-Hosted (Docker)" atau "Render" agar backend dan database berjalan penuh.`
         )
       );
       const failed: DeploymentRecord = {
@@ -548,9 +643,9 @@ export async function executeDeployment(
       return failed;
     }
 
-    // Build inside isolated sandbox when package.json declares a build script (e.g. Vite/React/TS)
+    // Build inside isolated sandbox when package.json declares a build script (for static upload targets)
     let filesToUpload: CollectedProjectFile[] = collectedFiles;
-    if (distribution.hasPackageJson && projectRequiresBuild(distribution.packageJsonContent)) {
+    if (req.target !== 'render' && distribution.hasPackageJson && projectRequiresBuild(distribution.packageJsonContent)) {
       logs.push(makeLog('info', 'Proyek memerlukan tahap build (scripts.build ditemukan). Menjalankan build di sandbox terisolasi...'));
       let buildResult: { ok: boolean; output: string; builtDir?: string };
       if (options?.buildProjectFn) {
@@ -1075,6 +1170,184 @@ export async function executeDeployment(
         status: finalStatus,
         deploymentUrl: finalStatus === 'failed' ? null : deployUrl,
         externalId: cfDeployId,
+        projectName: slug,
+        logs,
+        createdAt,
+      };
+      await saveDeploymentRecordAsync(record);
+      return record;
+    }
+
+    // 5. RENDER REAL API v1 (GET /v1/services/{serviceId} + POST /v1/services/{serviceId}/deploys + status polling)
+    // Docs: https://api-docs.render.com/reference/retrieve-service, /create-deploy, /retrieve-deploy
+    if (req.target === 'render') {
+      const serviceId = (req.serviceId || '').trim();
+      if (!serviceId || serviceId.includes('..') || !/^[a-zA-Z0-9_-]{3,80}$/.test(serviceId)) {
+        logs.push(makeLog('error', 'Render Service ID wajib diisi dengan format valid (contoh: srv-xxxxxxxx).'));
+        const failed: DeploymentRecord = {
+          id: deployId,
+          projectId: req.projectId,
+          target: 'render',
+          status: 'failed',
+          deploymentUrl: null,
+          externalId: null,
+          projectName: slug,
+          logs,
+          createdAt,
+        };
+        await saveDeploymentRecordAsync(failed);
+        return failed;
+      }
+
+      logs.push(makeLog('info', `Memverifikasi layanan Render "${serviceId}" melalui Render API v1...`));
+      const svcRes = await fetchFn(
+        `https://api.render.com/v1/services/${encodeURIComponent(serviceId)}`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/json',
+          },
+        },
+        { timeoutMs: 25_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
+      );
+      const svcText = scrubSecrets(await readResponseTextWithLimit(svcRes, 512 * 1024), secretList);
+      if (!svcRes.ok) {
+        logs.push(makeLog('error', `Render API menolak verifikasi layanan (HTTP ${svcRes.status}): ${svcText.slice(0, 300)}`));
+        const failed: DeploymentRecord = {
+          id: deployId,
+          projectId: req.projectId,
+          target: 'render',
+          status: 'failed',
+          deploymentUrl: null,
+          externalId: null,
+          projectName: slug,
+          logs,
+          createdAt,
+        };
+        await saveDeploymentRecordAsync(failed);
+        return failed;
+      }
+
+      const svcJson = JSON.parse(svcText) as {
+        id?: string;
+        name?: string;
+        type?: string;
+        dashboardUrl?: string;
+        serviceDetails?: { url?: string };
+      };
+      const rawServiceUrl = svcJson.serviceDetails?.url || svcJson.dashboardUrl || null;
+      const serviceUrl = normalizeSafeDeploymentUrl(rawServiceUrl);
+
+      logs.push(
+        makeLog(
+          'info',
+          `Layanan Render terverifikasi (${svcJson.name || serviceId}, type=${svcJson.type || 'unknown'}). Memicu deployment baru...`
+        )
+      );
+      const triggerRes = await fetchFn(
+        `https://api.render.com/v1/services/${encodeURIComponent(serviceId)}/deploys`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            clearCache: req.clearCache ? 'clear' : 'do_not_clear',
+            deployMode: 'build_and_deploy',
+          }),
+        },
+        { timeoutMs: 30_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
+      );
+      const triggerText = scrubSecrets(await readResponseTextWithLimit(triggerRes, 512 * 1024), secretList);
+      if (!triggerRes.ok) {
+        logs.push(makeLog('error', `Render API gagal memicu deployment (HTTP ${triggerRes.status}): ${triggerText.slice(0, 300)}`));
+        const failed: DeploymentRecord = {
+          id: deployId,
+          projectId: req.projectId,
+          target: 'render',
+          status: 'failed',
+          deploymentUrl: null,
+          externalId: null,
+          projectName: slug,
+          logs,
+          createdAt,
+        };
+        await saveDeploymentRecordAsync(failed);
+        return failed;
+      }
+
+      const triggerJson = JSON.parse(triggerText) as { id?: string; status?: string };
+      const renderDeployId = triggerJson.id || null;
+      let renderStatus = (triggerJson.status || '').toLowerCase();
+      let pollFatalError: string | null = null;
+
+      const isRenderFailed = (s: string) =>
+        s === 'build_failed' || s === 'update_failed' || s === 'pre_deploy_failed' || s === 'canceled' || s === 'deactivated';
+      const isRenderTerminal = (s: string) => s === 'live' || isRenderFailed(s);
+
+      if (renderDeployId && renderStatus && !isRenderTerminal(renderStatus)) {
+        logs.push(makeLog('info', `Deployment Render id=${renderDeployId} berstatus "${renderStatus}"; memantau hingga live/gagal...`));
+        const deadline = Date.now() + pollTimeoutMs;
+        while (Date.now() < deadline) {
+          await sleep(pollIntervalMs);
+          try {
+            const pollRes = await fetchFn(
+              `https://api.render.com/v1/services/${encodeURIComponent(serviceId)}/deploys/${encodeURIComponent(renderDeployId)}`,
+              {
+                method: 'GET',
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  Accept: 'application/json',
+                },
+              },
+              { timeoutMs: 15_000, maxRedirects: 2, enforceCustomUrlPolicy: false }
+            );
+            if (!pollRes.ok) {
+              await pollRes.body?.cancel().catch(() => {});
+              if (isFatalPollStatus(pollRes.status)) {
+                pollFatalError = `Render polling gagal permanen (HTTP ${pollRes.status}).`;
+                break;
+              }
+              continue;
+            }
+            const pollText = scrubSecrets(await readResponseTextWithLimit(pollRes, 256 * 1024), secretList);
+            const pollJson = JSON.parse(pollText) as { status?: string };
+            if (pollJson.status) renderStatus = pollJson.status.toLowerCase();
+            if (isRenderTerminal(renderStatus)) break;
+          } catch {
+            // transient poll error; retry until deadline
+          }
+        }
+      }
+
+      let finalStatus: DeploymentRecord['status'];
+      if (pollFatalError) {
+        finalStatus = 'failed';
+        logs.push(makeLog('error', pollFatalError));
+      } else if (rawServiceUrl && !serviceUrl) {
+        finalStatus = 'failed';
+        logs.push(makeLog('error', 'URL layanan yang dikembalikan Render tidak memenuhi kebijakan keamanan HTTPS publik.'));
+      } else if (isRenderFailed(renderStatus)) {
+        finalStatus = 'failed';
+        logs.push(makeLog('error', `Deployment Render gagal (status=${renderStatus}).`));
+      } else if (renderStatus && renderStatus !== 'live') {
+        finalStatus = 'pending';
+        logs.push(makeLog('error', `Timeout menunggu Render live (status terakhir: ${renderStatus}).`));
+      } else {
+        finalStatus = serviceUrl ? 'ready' : 'pending';
+        logs.push(makeLog('success', `Render mengonfirmasi deploy id=${renderDeployId || 'unknown'} (status=${renderStatus || 'live'}).`));
+      }
+
+      const record: DeploymentRecord = {
+        id: deployId,
+        projectId: req.projectId,
+        target: 'render',
+        status: finalStatus,
+        deploymentUrl: finalStatus === 'failed' ? null : serviceUrl,
+        externalId: renderDeployId,
         projectName: slug,
         logs,
         createdAt,

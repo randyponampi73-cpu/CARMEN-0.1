@@ -503,6 +503,23 @@ export const POSTGRES_MIGRATIONS: DbMigration[] = [
       DROP TABLE IF EXISTS password_reset_tokens;
     `,
   },
+  {
+    version: '018_user_deploy_tokens',
+    name: 'Add user_deploy_tokens table storing AES-256-GCM encrypted per-user deployment provider tokens',
+    upSql: `
+      CREATE TABLE IF NOT EXISTS user_deploy_tokens (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        target TEXT NOT NULL,
+        encrypted_token TEXT NOT NULL,
+        token_last4 TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (user_id, target)
+      );
+    `,
+    downSql: `
+      DROP TABLE IF EXISTS user_deploy_tokens;
+    `,
+  },
 ];
 
 export async function runPostgresMigrations(

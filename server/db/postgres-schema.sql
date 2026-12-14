@@ -424,6 +424,15 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
 CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_user_id ON password_reset_tokens(user_id);
 CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_expires ON password_reset_tokens(expires_at);
 
+CREATE TABLE IF NOT EXISTS user_deploy_tokens (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  target TEXT NOT NULL,
+  encrypted_token TEXT NOT NULL,
+  token_last4 TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, target)
+);
+
 
 INSERT INTO schema_migrations (version, name)
 VALUES
@@ -443,7 +452,8 @@ VALUES
   ('014_workflow_execution_leases', 'Add workflow_execution_leases table for cross-instance distributed workflow lease coordination and stale-lease recovery'),
   ('015_security_and_session_hardening', 'Add users.sessions_revoked_at for global session/preview revocation, project_mcp_servers.approved_tool_hashes_json for MCP rug-pull defense, and deployments ordering index'),
   ('016_admin_rbac_and_platform_settings', 'Add users.role and users.is_active plus platform_provider_keys, platform_settings, and admin_audit_logs tables'),
-  ('017_password_reset_tokens', 'Add password_reset_tokens table storing SHA-256 hashed single-use password reset tokens')
+  ('017_password_reset_tokens', 'Add password_reset_tokens table storing SHA-256 hashed single-use password reset tokens'),
+  ('018_user_deploy_tokens', 'Add user_deploy_tokens table storing AES-256-GCM encrypted per-user deployment provider tokens')
 ON CONFLICT (version) DO NOTHING;
 
 -- Core platform tables remain strictly in the platform schema (`users`, `sessions`, `projects`, `provider_keys`).

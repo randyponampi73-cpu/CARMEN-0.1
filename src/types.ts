@@ -449,7 +449,14 @@ export interface PreviewHealthReport {
   backend?: BackendRuntimeStatus | null;
 }
 
-export type DeploymentTarget = 'vercel' | 'netlify' | 'cloudflare-pages' | 'self-hosted';
+export type DeploymentTarget = 'vercel' | 'netlify' | 'cloudflare-pages' | 'render' | 'self-hosted';
+
+export interface DeployTokenStatus {
+  target: Exclude<DeploymentTarget, 'self-hosted'>;
+  configured: boolean;
+  maskedToken: string | null;
+  updatedAt: string | null;
+}
 
 export interface DeploymentRecord {
   id: string;

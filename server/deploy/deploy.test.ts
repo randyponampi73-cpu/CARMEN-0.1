@@ -669,5 +669,137 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.equal(authFailRec.status, 'failed');
     assert.equal(pollCalls, 1, 'Polling must fail fast on 401 instead of spinning until timeout');
   });
+
+  it('deploys to Render via REST API v1 (verify service, trigger deploy, poll until live) and handles failure states cleanly', async () => {
+    const calls: Array<{ method: string; url: string; auth?: string | null; body?: string }> = [];
+    let pollStep = 0;
+    const renderToken = 'rnd_secret_token_value_123456';
+
+    const okRec = await deployMod.executeDeployment(
+      {
+        projectId,
+        target: 'render',
+        projectName: 'My Store App',
+        apiToken: renderToken,
+        serviceId: 'srv-carmen123456',
+      },
+      async (url, init) => {
+        const headers = new Headers(init.headers);
+        calls.push({
+          method: init.method || 'GET',
+          url,
+          auth: headers.get('Authorization'),
+          body: typeof init.body === 'string' ? init.body : undefined,
+        });
+        if (url === 'https://api.render.com/v1/services/srv-carmen123456' && (init.method || 'GET') === 'GET') {
+          return new Response(
+            JSON.stringify({
+              id: 'srv-carmen123456',
+              name: 'my-store-app',
+              type: 'web_service',
+              dashboardUrl: 'https://dashboard.render.com/web/srv-carmen123456',
+              serviceDetails: { url: 'https://my-store-app.onrender.com' },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url === 'https://api.render.com/v1/services/srv-carmen123456/deploys' && init.method === 'POST') {
+          return new Response(JSON.stringify({ id: 'dep-render-001', status: 'queued' }), { status: 201 });
+        }
+        if (url === 'https://api.render.com/v1/services/srv-carmen123456/deploys/dep-render-001' && (init.method || 'GET') === 'GET') {
+          pollStep += 1;
+          return new Response(
+            JSON.stringify({
+              id: 'dep-render-001',
+              status: pollStep === 1 ? 'build_in_progress' : 'live',
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+      { pollIntervalMs: 1, pollTimeoutMs: 500 }
+    );
+
+    assert.equal(okRec.status, 'ready');
+    assert.equal(okRec.target, 'render');
+    assert.equal(okRec.externalId, 'dep-render-001');
+    assert.equal(okRec.deploymentUrl, 'https://my-store-app.onrender.com');
+    assert.equal(pollStep, 2);
+    assert.equal(calls.length, 4);
+    assert.ok(calls.every((c) => c.auth === `Bearer ${renderToken}`));
+    assert.equal(JSON.stringify(okRec.logs).includes(renderToken), false, 'Render API token must never leak into logs');
+
+    // Missing serviceId fails cleanly without calling remote API
+    const missingIdRec = await deployMod.executeDeployment(
+      { projectId, target: 'render', projectName: 'My Store App', apiToken: renderToken },
+      async () => {
+        throw new Error('Should not be called when serviceId is missing');
+      }
+    );
+    assert.equal(missingIdRec.status, 'failed');
+
+    // Render build_failed terminal status maps to failed and scrubs token from error bodies
+    const failedRec = await deployMod.executeDeployment(
+      {
+        projectId,
+        target: 'render',
+        projectName: 'My Store App',
+        apiToken: renderToken,
+        serviceId: 'srv-carmen-fail',
+      },
+      async (url, init) => {
+        if (url.endsWith('/services/srv-carmen-fail')) {
+          return new Response(
+            JSON.stringify({
+              id: 'srv-carmen-fail',
+              type: 'static_site',
+              serviceDetails: { url: 'https://fail-app.onrender.com' },
+            }),
+            { status: 200 }
+          );
+        }
+        if (init.method === 'POST') {
+          return new Response(JSON.stringify({ id: 'dep-fail-01', status: 'created' }), { status: 201 });
+        }
+        return new Response(JSON.stringify({ id: 'dep-fail-01', status: 'build_failed' }), { status: 200 });
+      },
+      { pollIntervalMs: 1, pollTimeoutMs: 500 }
+    );
+    assert.equal(failedRec.status, 'failed');
+    assert.equal(failedRec.deploymentUrl, null);
+  });
+
+  it('stores and retrieves Render and other deploy tokens encrypted via AES-256-GCM vault', async () => {
+    const ownerRow = await dbMod.asyncDb.get<{ user_id: string }>('SELECT user_id FROM projects WHERE id = ?', projectId);
+    assert.ok(ownerRow?.user_id);
+    const uid = ownerRow.user_id;
+    const rawRenderToken = 'rnd_vault_encrypted_secret_987654321';
+
+    await deployMod.saveUserDeployTokenAsync(uid, 'render', rawRenderToken);
+    const dbRow = await dbMod.asyncDb.get<{ encrypted_token: string; token_last4: string }>(
+      'SELECT encrypted_token, token_last4 FROM user_deploy_tokens WHERE user_id = ? AND target = ?',
+      uid,
+      'render'
+    );
+    assert.ok(dbRow);
+    assert.ok(dbRow.encrypted_token.startsWith('v3:'));
+    assert.equal(dbRow.encrypted_token.includes(rawRenderToken), false);
+    assert.equal(dbRow.token_last4, '4321');
+
+    const decrypted = await deployMod.getUserDeployTokenAsync(uid, 'render');
+    assert.equal(decrypted, rawRenderToken);
+
+    const listed = await deployMod.listUserDeployTokensAsync(uid);
+    const renderEntry = listed.find((entry) => entry.target === 'render');
+    assert.ok(renderEntry);
+    assert.equal(renderEntry.configured, true);
+    assert.equal(renderEntry.maskedToken, '••••4321');
+    assert.equal(JSON.stringify(listed).includes(rawRenderToken), false);
+
+    await deployMod.deleteUserDeployTokenAsync(uid, 'render');
+    assert.equal(await deployMod.getUserDeployTokenAsync(uid, 'render'), null);
+  });
 });
+
 

@@ -2,13 +2,20 @@ import type { Express, NextFunction, Request, RequestHandler, Response } from 'e
 import type { DeploymentTarget } from '../../src/types';
 import { asyncDb } from '../db';
 import {
+  deleteUserDeployTokenAsync,
   executeDeployment,
   generateSelfHostedArtifacts,
   getDeploymentByIdAsync,
+  getUserDeployTokenAsync,
   listProjectDeploymentsAsync,
+  listUserDeployTokensAsync,
+  REMOTE_DEPLOYMENT_TARGETS,
+  saveUserDeployTokenAsync,
+  type RemoteDeploymentTarget,
 } from '../deploy/adapters';
 import { deployRateLimiter } from '../middleware/rateLimiter';
 import { detectProjectArchitectureAsync } from '../runtime/preview';
+import { getMasterKeyConfigurationError } from '../security';
 
 export interface DeploymentAuthedRequest extends Request {
   user?: { id: string };
@@ -21,29 +28,82 @@ export interface DeploymentRoutesDeps {
   asyncHandler: (fn: (req: DeploymentAuthedRequest, res: Response, next: NextFunction) => Promise<unknown>) => RequestHandler;
 }
 
+function isRemoteTarget(target: string): target is RemoteDeploymentTarget {
+  return (REMOTE_DEPLOYMENT_TARGETS as readonly string[]).includes(target);
+}
+
 /**
- * Registers production deployment routes (Vercel, Netlify, Cloudflare Pages, Self-Hosted Docker).
+ * Registers production deployment routes (Vercel, Netlify, Cloudflare Pages, Render, Self-Hosted Docker).
  */
 export function registerDeploymentRoutes(app: Express, deps: DeploymentRoutesDeps): void {
   const { requireAuth, requireProjectOwner, asyncHandler } = deps;
+
+  app.get('/api/deploy/tokens', requireAuth, asyncHandler(async (req, res) => {
+    const tokens = await listUserDeployTokensAsync(req.user!.id);
+    return res.json({ tokens });
+  }));
+
+  app.put('/api/deploy/tokens/:target', requireAuth, deployRateLimiter, asyncHandler(async (req, res) => {
+    const target = String(req.params.target || '').trim();
+    if (!isRemoteTarget(target)) {
+      return res.status(400).json({ error: 'Target deployment tidak valid untuk penyimpanan token.' });
+    }
+    const masterErr = getMasterKeyConfigurationError();
+    if (masterErr) {
+      return res.status(503).json({ error: masterErr, code: 'MASTER_KEY_REQUIRED' });
+    }
+    const { apiToken } = req.body as { apiToken?: unknown };
+    if (typeof apiToken !== 'string' || !apiToken.trim() || apiToken.trim().length > 2048) {
+      return res.status(400).json({ error: 'Token API deployment wajib diisi.' });
+    }
+    const saved = await saveUserDeployTokenAsync(req.user!.id, target, apiToken.trim());
+    return res.json({ token: saved });
+  }));
+
+  app.delete('/api/deploy/tokens/:target', requireAuth, deployRateLimiter, asyncHandler(async (req, res) => {
+    const target = String(req.params.target || '').trim();
+    if (!isRemoteTarget(target)) {
+      return res.status(400).json({ error: 'Target deployment tidak valid.' });
+    }
+    await deleteUserDeployTokenAsync(req.user!.id, target);
+    return res.json({ ok: true });
+  }));
 
   app.get('/api/projects/:id/deployments', requireAuth, requireProjectOwner, asyncHandler(async (req, res) => {
     return res.json({ deployments: await listProjectDeploymentsAsync(req.params.id) });
   }));
 
   app.post('/api/projects/:id/deployments', requireAuth, requireProjectOwner, deployRateLimiter, asyncHandler(async (req, res) => {
-    const { target, projectName, apiToken, siteId, accountId, teamId, production } = req.body as {
-      target?: DeploymentTarget;
-      projectName?: string;
-      apiToken?: string;
-      siteId?: string;
-      accountId?: string;
-      teamId?: string;
-      production?: boolean;
-    };
+    const { target, projectName, apiToken, siteId, accountId, serviceId, clearCache, teamId, production, saveToken } =
+      req.body as {
+        target?: DeploymentTarget;
+        projectName?: string;
+        apiToken?: string;
+        siteId?: string;
+        accountId?: string;
+        serviceId?: string;
+        clearCache?: boolean;
+        teamId?: string;
+        production?: boolean;
+        saveToken?: boolean;
+      };
 
-    if (!target || !['vercel', 'netlify', 'cloudflare-pages', 'self-hosted'].includes(target)) {
-      return res.status(400).json({ error: 'Target deployment tidak valid. Pilih vercel, netlify, cloudflare-pages, atau self-hosted.' });
+    if (!target || !['vercel', 'netlify', 'cloudflare-pages', 'render', 'self-hosted'].includes(target)) {
+      return res.status(400).json({
+        error: 'Target deployment tidak valid. Pilih vercel, netlify, cloudflare-pages, render, atau self-hosted.',
+      });
+    }
+
+    let resolvedToken = typeof apiToken === 'string' ? apiToken.trim() : '';
+    if (isRemoteTarget(target)) {
+      if (resolvedToken && saveToken) {
+        if (!getMasterKeyConfigurationError()) {
+          await saveUserDeployTokenAsync(req.user!.id, target, resolvedToken);
+        }
+      } else if (!resolvedToken) {
+        const stored = await getUserDeployTokenAsync(req.user!.id, target);
+        if (stored) resolvedToken = stored;
+      }
     }
 
     const resolvedName = (
@@ -56,9 +116,11 @@ export function registerDeploymentRoutes(app: Express, deps: DeploymentRoutesDep
       projectId: req.params.id,
       target,
       projectName: resolvedName,
-      apiToken: typeof apiToken === 'string' ? apiToken.trim() : undefined,
+      apiToken: resolvedToken || undefined,
       siteId: typeof siteId === 'string' ? siteId.trim() : undefined,
       accountId: typeof accountId === 'string' ? accountId.trim() : undefined,
+      serviceId: typeof serviceId === 'string' ? serviceId.trim() : undefined,
+      clearCache: Boolean(clearCache),
       teamId: typeof teamId === 'string' ? teamId.trim() : undefined,
       production: Boolean(production),
     });

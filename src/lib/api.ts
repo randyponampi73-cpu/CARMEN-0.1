@@ -513,6 +513,10 @@ export const api = {
     request<{ tables: DatabaseTableInfo[]; isolation?: DatabaseIsolationInfo }>(`/api/projects/${projectId}/database`),
 
   // Production Deployments
+  listDeployTokens: () =>
+    request<{ tokens: import('../types').DeployTokenStatus[] }>('/api/deploy/tokens'),
+  deleteDeployToken: (target: Exclude<DeploymentTarget, 'self-hosted'>) =>
+    request<{ ok: boolean }>(`/api/deploy/tokens/${encodeURIComponent(target)}`, { method: 'DELETE' }),
   listDeployments: (projectId: string) =>
     request<{ deployments: DeploymentRecord[] }>(`/api/projects/${projectId}/deployments`),
   createDeployment: async (
@@ -523,8 +527,11 @@ export const api = {
       apiToken?: string;
       siteId?: string;
       accountId?: string;
+      serviceId?: string;
+      clearCache?: boolean;
       teamId?: string;
       production?: boolean;
+      saveToken?: boolean;
     }
   ): Promise<{ deployment: DeploymentRecord; artifacts?: Record<string, string>; error?: string }> => {
     const res = await fetch(`/api/projects/${projectId}/deployments`, {

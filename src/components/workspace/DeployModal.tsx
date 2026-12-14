@@ -8,12 +8,14 @@ import {
   Globe,
   Loader2,
   Rocket,
+  Server,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { COPY, formatDateTime } from '../../i18n';
 import { api } from '../../lib/api';
-import type { DeploymentRecord, DeploymentTarget, Locale } from '../../types';
+import type { DeploymentRecord, DeploymentTarget, DeployTokenStatus, Locale } from '../../types';
 import { ModalShell } from '../ConfirmDialog';
 
 interface DeployModalProps {
@@ -52,6 +54,13 @@ const TARGET_OPTIONS: Array<{
     icon: Cloud,
   },
   {
+    id: 'render',
+    label: 'Render',
+    descId: 'Picu dan pantau deploy layanan Render melalui REST API v1.',
+    descEn: 'Trigger and monitor Render service deploys via REST API v1.',
+    icon: Server,
+  },
+  {
     id: 'self-hosted',
     label: 'Self-Hosted',
     descId: 'Hasilkan Dockerfile + docker-compose.yml dan unduh paket ZIP.',
@@ -70,9 +79,13 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
   const [target, setTarget] = useState<DeploymentTarget>('self-hosted');
   const [deployName, setDeployName] = useState(projectName);
   const [apiToken, setApiToken] = useState('');
+  const [saveToken, setSaveToken] = useState(true);
+  const [savedTokens, setSavedTokens] = useState<DeployTokenStatus[]>([]);
   const [teamId, setTeamId] = useState('');
   const [siteId, setSiteId] = useState('');
   const [accountId, setAccountId] = useState('');
+  const [serviceId, setServiceId] = useState('');
+  const [clearCache, setClearCache] = useState(false);
   const [production, setProduction] = useState(true);
 
   const [submitting, setSubmitting] = useState(false);
@@ -90,9 +103,13 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
       setHistoryError(null);
     }
     try {
-      const res = await api.listDeployments(projectId);
+      const [res, tokenRes] = await Promise.all([
+        api.listDeployments(projectId),
+        api.listDeployTokens().catch(() => ({ tokens: [] as DeployTokenStatus[] })),
+      ]);
       if (!mountedRef.current || seq !== historySeqRef.current) return;
       setHistory(res.deployments);
+      setSavedTokens(tokenRes.tokens);
     } catch (err) {
       if (!mountedRef.current || seq !== historySeqRef.current) return;
       setHistoryError(
@@ -138,10 +155,16 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
         teamId: teamId.trim() || undefined,
         siteId: siteId.trim() || undefined,
         accountId: accountId.trim() || undefined,
+        serviceId: serviceId.trim() || undefined,
+        clearCache,
         production,
+        saveToken: target !== 'self-hosted' && Boolean(apiToken.trim()) ? saveToken : false,
       });
       if (!mountedRef.current) return;
       setLatestDeployment(res.deployment);
+      if (apiToken.trim() && saveToken) {
+        setApiToken('');
+      }
       if (res.artifacts) {
         setSelfHostedArtifacts(res.artifacts);
       }
@@ -156,6 +179,17 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
     } finally {
       if (mountedRef.current) {
         setSubmitting(false);
+      }
+    }
+  }
+
+  async function handleDeleteSavedToken(remoteTarget: Exclude<DeploymentTarget, 'self-hosted'>) {
+    try {
+      await api.deleteDeployToken(remoteTarget);
+      await loadHistory();
+    } catch (err) {
+      if (mountedRef.current) {
+        setErrorMsg(err instanceof Error ? err.message : isId ? 'Gagal menghapus token.' : 'Failed to delete token.');
       }
     }
   }
@@ -177,6 +211,8 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
   }
 
   const selectedTargetLabel = TARGET_OPTIONS.find((o) => o.id === target)?.label ?? target;
+  const activeSavedToken =
+    target !== 'self-hosted' ? savedTokens.find((item) => item.target === target && item.configured) ?? null : null;
 
   return (
     <ModalShell
@@ -184,7 +220,7 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
       onClose={onClose}
       busy={submitting}
       ariaLabelledBy={titleId}
-      maxWidthClass="max-w-[680px]"
+      maxWidthClass="max-w-[720px]"
       className="max-h-[88vh] flex flex-col overflow-hidden"
     >
       <div className="h-11 px-4 border-b border-[var(--border)] flex items-center justify-between shrink-0">
@@ -206,7 +242,7 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2" role="radiogroup" aria-label={t.deployTargetAria}>
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2" role="radiogroup" aria-label={t.deployTargetAria}>
           {TARGET_OPTIONS.map((opt) => {
             const Icon = opt.icon;
             const selected = target === opt.id;
@@ -252,22 +288,57 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
             </label>
 
             {target !== 'self-hosted' && (
-              <label className="block space-y-1">
-                <span className="text-[12px] font-medium text-[var(--text)]">
-                  {target === 'vercel'
-                    ? 'Vercel API Token'
-                    : target === 'netlify'
-                      ? 'Netlify Personal Access Token'
-                      : 'Cloudflare API Token'}
-                </span>
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="deploy-api-token" className="text-[12px] font-medium text-[var(--text)]">
+                    {target === 'vercel'
+                      ? 'Vercel API Token'
+                      : target === 'netlify'
+                        ? 'Netlify Personal Access Token'
+                        : target === 'render'
+                          ? 'Render API Key'
+                          : 'Cloudflare API Token'}
+                  </label>
+                  {activeSavedToken && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-mono text-[var(--success-text)]">
+                      <span>{activeSavedToken.maskedToken}</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteSavedToken(activeSavedToken.target)}
+                        title={isId ? 'Hapus token tersimpan' : 'Delete saved token'}
+                        className="text-[var(--text-muted)] hover:text-[var(--error-text)] cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" strokeWidth={1.6} />
+                      </button>
+                    </span>
+                  )}
+                </div>
                 <input
+                  id="deploy-api-token"
                   type="password"
                   value={apiToken}
                   onChange={(e) => setApiToken(e.target.value)}
-                  placeholder={t.deployTokenPlaceholder}
+                  placeholder={
+                    activeSavedToken
+                      ? isId
+                        ? 'Kosongkan untuk memakai token tersimpan'
+                        : 'Leave blank to use saved encrypted token'
+                      : t.deployTokenPlaceholder
+                  }
                   className="w-full h-8 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] text-[13px] font-mono text-[var(--text)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
                 />
-              </label>
+                <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] cursor-pointer pt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={saveToken}
+                    onChange={(e) => setSaveToken(e.target.checked)}
+                    className="accent-[var(--accent)]"
+                  />
+                  <span>
+                    {isId ? 'Simpan token terenkripsi di vault server' : 'Save token encrypted in server vault'}
+                  </span>
+                </label>
+              </div>
             )}
           </div>
 
@@ -321,6 +392,30 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
                 className="w-full h-8 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] text-[13px] font-mono text-[var(--text)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
               />
             </label>
+          )}
+
+          {target === 'render' && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+              <label className="block space-y-1">
+                <span className="text-[12px] font-medium text-[var(--text)]">Render Service ID</span>
+                <input
+                  type="text"
+                  value={serviceId}
+                  onChange={(e) => setServiceId(e.target.value)}
+                  placeholder="srv-xxxxxxxxxxxxxxxxxxxx"
+                  className="w-full h-8 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] text-[13px] font-mono text-[var(--text)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
+                />
+              </label>
+              <label className="flex items-center gap-2 h-8 text-[12px] text-[var(--text)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={clearCache}
+                  onChange={(e) => setClearCache(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                <span>{isId ? 'Bersihkan build cache Render' : 'Clear Render build cache'}</span>
+              </label>
+            </div>
           )}
 
           {target === 'self-hosted' && (
