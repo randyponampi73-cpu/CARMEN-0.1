@@ -54,7 +54,7 @@ export function registerChatRoutes(app: Express, deps: ChatRoutesDeps): void {
   const { chatAdmittingProjects } = deps;
 
   app.post('/api/projects/:id/chat', requireAuth, requireProjectOwner, chatRateLimiter, chatJsonParser, normalizeJsonBody, asyncHandler(async (req: AuthedRequest, res) => {
-    // A3: Reject concurrent chat turns on the same project explicitly with HTTP 409
+    // Reject concurrent chat turns on the same project explicitly with HTTP 409
     if (hasActiveSession(req.params.id) || chatAdmittingProjects.has(req.params.id)) {
       return res.status(409).json({
         error: 'Sesi AI sedang berjalan untuk proyek ini. Tunggu hingga selesai atau klik Hentikan terlebih dahulu.',
@@ -111,7 +111,7 @@ export function registerChatRoutes(app: Express, deps: ChatRoutesDeps): void {
       : undefined;
     const disableAllSkills = Boolean(rawDisableAllSkills);
 
-    // S3: Strict input validation on prompt and optional image attachment
+    // Strict input validation on prompt and optional image attachment
     if (typeof prompt !== 'string' || !prompt.trim()) {
       return res.status(400).json({ error: 'Prompt wajib berupa teks dan tidak boleh kosong.' });
     }
@@ -303,7 +303,7 @@ export function registerChatRoutes(app: Express, deps: ChatRoutesDeps): void {
       });
     }
 
-    // S6: Build ordered fallback candidates strictly from:
+    // Build ordered fallback candidates strictly from:
     //   (1) user's explicitly configured fallback model ("Model cadangan"), and
     //   (2) cached secondary models on the SAME provider key.
     // Never silently send user prompts/code to unrelated provider keys or call listModels() in the chat hot path.
@@ -426,7 +426,7 @@ export function registerChatRoutes(app: Express, deps: ChatRoutesDeps): void {
     }, 15_000);
     heartbeat.unref?.();
 
-    // A3: Client disconnect detaches SSE writer only; the agent turn finishes & persists cleanly.
+    // Client disconnect detaches SSE writer only; the agent turn finishes & persists cleanly.
     // Explicit cancellation is performed via POST /api/projects/:id/chat/stop.
     res.on('close', () => {
       if (!res.writableEnded) {

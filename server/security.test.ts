@@ -613,7 +613,7 @@ test('scrubSecrets redacts session cookies, database/redis URIs, GitHub tokens, 
   }
 });
 
-test('S2/S5/S7/G8: async scrypt cost N=32768, vault key rotation, separate preview signing key, control/bidi paths, and WebCrypto vault', async () => {
+test('Async scrypt cost N=32768, vault key rotation, separate preview signing key, control/bidi paths, and WebCrypto vault', async () => {
   const {
     hashPasswordAsync,
     verifyPasswordAsync,
@@ -625,7 +625,7 @@ test('S2/S5/S7/G8: async scrypt cost N=32768, vault key rotation, separate previ
     '../src/lib/localKeyVault'
   );
 
-  // S2: Async scrypt with cost N=32768 and transparent rehash detection for legacy salt:hex hashes
+  // Async scrypt with cost N=32768 and transparent rehash detection for legacy salt:hex hashes
   const legacySalt = crypto.randomBytes(16).toString('hex');
   const legacyDerived = crypto.scryptSync('MySecurePass123!', legacySalt, 64).toString('hex');
   const legacyHash = `${legacySalt}:${legacyDerived}`;
@@ -640,7 +640,7 @@ test('S2/S5/S7/G8: async scrypt cost N=32768, vault key rotation, separate previ
   assert.equal(await verifyPasswordAsync('WrongPass123!', modernHash), false);
   await verifyDummyPasswordAsync('any-password');
 
-  // S5: Key rotation with ENCRYPTION_SECRET_PREVIOUS & separate preview signing key
+  // Key rotation with ENCRYPTION_SECRET_PREVIOUS & separate preview signing key
   const prevEnc = process.env.ENCRYPTION_SECRET;
   const prevPrev = process.env.ENCRYPTION_SECRET_PREVIOUS;
   const prevMaster = process.env.CARMEN_MASTER_KEY;
@@ -681,12 +681,12 @@ test('S2/S5/S7/G8: async scrypt cost N=32768, vault key rotation, separate previ
     else process.env.PREVIEW_TOKEN_SECRET = prevPreview;
   }
 
-  // G8: Control chars and Unicode bidi overrides rejected in project paths
+  // Control chars and Unicode bidi overrides rejected in project paths
   assert.equal(normalizeProjectPath('src/app\n.tsx'), null);
   assert.equal(normalizeProjectPath('src/app\x1f.tsx'), null);
   assert.equal(normalizeProjectPath('src/safe\u202Egpj.exe'), null);
 
-  // S7: WebCrypto AES-256-GCM non-extractable key round-trip
+  // WebCrypto AES-256-GCM non-extractable key round-trip
   const subtle = globalThis.crypto.subtle;
   const vaultKey = await generateNonExtractableVaultKey(subtle);
   assert.equal(vaultKey.extractable, false);
@@ -823,7 +823,7 @@ test('CSRF origin & reverse-proxy normalization helpers enforce exact origins, r
   assert.equal(schemeDowngrade.allowed, false);
 });
 
-test('FIND-010: vault decryption supports both ENCRYPTION_SECRET_PREVIOUS and CARMEN_MASTER_KEY_PREVIOUS simultaneously', async () => {
+test('Vault decryption supports both ENCRYPTION_SECRET_PREVIOUS and CARMEN_MASTER_KEY_PREVIOUS simultaneously', async () => {
   const { encryptSecret, decryptSecret } = await import('./security');
   const prevEnc = process.env.ENCRYPTION_SECRET;
   const prevMaster = process.env.CARMEN_MASTER_KEY;
@@ -860,7 +860,7 @@ test('FIND-010: vault decryption supports both ENCRYPTION_SECRET_PREVIOUS and CA
   }
 });
 
-test('Group 1 regression: raw preview URL rejects CRLF/encoded bypass and relative CARMEN_DB_PATH is protected', async () => {
+test('Raw preview URL rejects CRLF/encoded bypass and relative CARMEN_DB_PATH is protected', async () => {
   const { validateRawPreviewRequestUrl } = await import('./security');
 
   assert.equal(validateRawPreviewRequestUrl('/preview/p1/%0d%0aSet-Cookie:x').ok, false);
@@ -878,7 +878,7 @@ test('Group 1 regression: raw preview URL rejects CRLF/encoded bypass and relati
   }
 });
 
-test('Batch 1.3 regression: SSRF IPv6/Alibaba/chatPath, redaction PEM/JWT/URI, vault bounds, paths sandboxesRoot/bidi/pipes, and logoUrl IPv6', async () => {
+test('SSRF IPv6/Alibaba/chatPath, redaction PEM/JWT/URI, vault bounds, paths sandboxesRoot/bidi/pipes, and logoUrl IPv6', async () => {
   const { isCloudMetadataOrLinkLocalIp, verifyPasswordAsync } = await import('./security');
   const { validateSafeLogoUrl } = await import('../shared/modelIdentity');
 

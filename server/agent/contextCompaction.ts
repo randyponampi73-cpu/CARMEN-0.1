@@ -380,7 +380,7 @@ export function compactLoopMessages(messages: AdapterMessage[], maxContentChars 
 
   if (countAll(cloned) <= maxContentChars) return cloned;
 
-  // Collect structured context before compacting/dropping older turns (A6)
+  // Collect structured context before compacting/dropping older turns
   const firstUserGoal = cloned.find((m) => m.role === 'user')?.content?.trim().slice(0, 320) || '';
   const touchedFiles = new Set<string>();
   const toolSummarySet = new Set<string>();

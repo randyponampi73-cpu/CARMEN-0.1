@@ -485,7 +485,7 @@ test('spawnIsolatedProcess fails closed when OS isolation is unavailable or forc
   }
 });
 
-test('F-15: readContainerCgroupLimits parses cgroup v2/v1 bounds and computeRuntimeResourceBudget scales safely below hardcoded floors', () => {
+test('readContainerCgroupLimits parses cgroup v2/v1 bounds and computeRuntimeResourceBudget scales safely below hardcoded floors', () => {
   const v2 = readContainerCgroupLimits((p) => {
     if (p === '/sys/fs/cgroup/memory.max') return String(512 * 1024 * 1024);
     if (p === '/sys/fs/cgroup/cpu.max') return '100000 100000';
@@ -615,7 +615,7 @@ test('terminateProcessTree kills detached grandchildren in separate sessions/PGI
   }
 });
 
-test('Phase 6 (G7): resource budget enforces cgroup v2/v1 CPU & memory caps, process limits, AsyncSemaphore bounds/timeouts, and preview idle/concurrency limits', async () => {
+test('Resource budget enforces cgroup v2/v1 CPU & memory caps, process limits, AsyncSemaphore bounds/timeouts, and preview idle/concurrency limits', async () => {
   const { AsyncSemaphore, computeRuntimeResourceBudget, readContainerCgroupLimits } = await import('./resourceBudget');
   const { getMaxConcurrentPreviewsPerUser, getPreviewIdleTimeoutMs } = await import('./preview');
 
@@ -702,7 +702,7 @@ test('Phase 6 (G7): resource budget enforces cgroup v2/v1 CPU & memory caps, pro
   assert.equal(getMaxConcurrentPreviewsPerUser({ PREVIEW_MAX_CONCURRENT_PER_USER: '999' }), 3);
 });
 
-test('FIND-005: Container bridge sandbox adds host-gateway only when allowNetwork=true and egress proxy enforces Proxy-Authorization', async () => {
+test('Container bridge sandbox adds host-gateway only when allowNetwork=true and egress proxy enforces Proxy-Authorization', async () => {
   const { startRegistryEgressProxy } = await import('./egressProxy');
   const net = await import('node:net');
 
@@ -778,7 +778,7 @@ test('FIND-005: Container bridge sandbox adds host-gateway only when allowNetwor
   }
 });
 
-test('Fase 1 Poin 1: linux-namespace network isolation brings lo interface UP so 127.0.0.1 loopback works while external network stays isolated', async (t) => {
+test('Linux-namespace network isolation brings lo interface UP so 127.0.0.1 loopback works while external network stays isolated', async (t) => {
   const prevDriver = process.env.CARMEN_SANDBOX_DRIVER;
   process.env.CARMEN_SANDBOX_DRIVER = 'linux-namespace';
   try {
@@ -816,7 +816,7 @@ test('Fase 1 Poin 1: linux-namespace network isolation brings lo interface UP so
   }
 });
 
-test('Fase 1 Poin 3: vite.config.ts server.watch ignores runtime data/sandbox/artifact/dist/db directories', async () => {
+test('vite.config.ts server.watch ignores runtime data/sandbox/artifact/dist/db directories', async () => {
   const prevDisableHmr = process.env.DISABLE_HMR;
   delete process.env.DISABLE_HMR;
   try {
@@ -845,7 +845,7 @@ test('Fase 1 Poin 3: vite.config.ts server.watch ignores runtime data/sandbox/ar
   }
 });
 
-test('Fase 1 Poin 4: ensureContainerImageReadyAsync deduplicates concurrent pulls and stripContainerPullProgressLines removes pull progress noise', async () => {
+test('ensureContainerImageReadyAsync deduplicates concurrent pulls and stripContainerPullProgressLines removes pull progress noise', async () => {
   const {
     ensureContainerImageReadyAsync,
     resetContainerImageCacheForTest,
@@ -929,7 +929,7 @@ test('Fase 1 Poin 4: ensureContainerImageReadyAsync deduplicates concurrent pull
   resetContainerImageCacheForTest();
 });
 
-test('Fase 1 Poin 6: configurable tmpfs/install memory limits preserve container hardening and formatNpmInstallDiagnostics surfaces real npm error causes', async () => {
+test('Configurable tmpfs/install memory limits preserve container hardening and formatNpmInstallDiagnostics surfaces real npm error causes', async () => {
   const { getSandboxTmpfsSizeMb, getSandboxInstallMemoryLimitMb } = await import('./isolation');
   const { formatNpmInstallDiagnostics } = await import('./sandbox');
 
@@ -976,7 +976,7 @@ test('Fase 1 Poin 6: configurable tmpfs/install memory limits preserve container
   assert.equal(diag.includes('New major version of npm'), false);
 });
 
-test('Fase 1 Poin 7: backendRuntimeManager deduplicates in-flight dep installs, applies backoff/retry cap, prevents log spam, and resets on package.json change', async () => {
+test('backendRuntimeManager deduplicates in-flight dep installs, applies backoff/retry cap, prevents log spam, and resets on package.json change', async () => {
   const crypto = await import('node:crypto');
   const { setupPostgresTestEnv } = await import('../testing/postgresTestEnv');
   const pgEnv = await setupPostgresTestEnv('isolation_p7');
@@ -1109,7 +1109,7 @@ test('Fase 1 Poin 7: backendRuntimeManager deduplicates in-flight dep installs, 
   }
 });
 
-test('Group 1 regression: getSandboxTmpfsSizeMb honors explicit env override and buildContainerRunArgs passes -e KEY without values', async () => {
+test('getSandboxTmpfsSizeMb honors explicit env override and buildContainerRunArgs passes -e KEY without values', async () => {
   const { getSandboxTmpfsSizeMb } = await import('./isolation');
   assert.equal(getSandboxTmpfsSizeMb({ CARMEN_SANDBOX_TMPFS_SIZE_MB: '512' }, true), 512);
 
@@ -1135,7 +1135,7 @@ test('Group 1 regression: getSandboxTmpfsSizeMb honors explicit env override and
 });
 
 
-test('Group 4 regression: container env guard, forced podman probe, health probe, cookie prefix strip, egress IPv4, dynamic semaphore wake, and preview comment masking', async () => {
+test('Container env guard, forced podman probe, health probe, cookie prefix strip, egress IPv4, dynamic semaphore wake, and preview comment masking', async () => {
   const http = await import('node:http');
   const { isProtectedRuntimeEnvKey } = await import('./sandbox');
   const { probeBackendHttpHealth, filterSafeBackendProxySetCookies } = await import('./backendRuntime');
@@ -1286,7 +1286,7 @@ test('Group 4 regression: container env guard, forced podman probe, health probe
   }
 });
 
-test('A3-01 regression: Docker/Podman sandbox delivers sandbox HTTP_PROXY/NODE_OPTIONS via --env-file without leaking host process.env', async (t) => {
+test('Docker/Podman sandbox delivers sandbox HTTP_PROXY/NODE_OPTIONS via --env-file without leaking host process.env', async (t) => {
   const skipReason = getOsIsolationSkipReason();
   if (skipReason) {
     t.skip(skipReason);

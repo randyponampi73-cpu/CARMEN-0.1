@@ -575,7 +575,7 @@ for (const providerId of ['groq', 'openrouter', 'openai', 'custom'] as const) {
 }
 
 // ============================================================
-// GROUP B: OUTPUT TOKEN LIMIT, TRUNCATION EVENTS & MALFORMED TOOL JSON
+// OUTPUT TOKEN LIMIT, TRUNCATION EVENTS & MALFORMED TOOL JSON
 // ============================================================
 test('Group B1 & B2: Anthropic raises max_tokens >= 16384, emits truncated on max_tokens/length/MAX_TOKENS, and surfaces JSON parse failures cleanly', async () => {
   let capturedAnthropicBody: Record<string, unknown> = {};
@@ -707,13 +707,13 @@ test('Group B1 & B2: Anthropic raises max_tokens >= 16384, emits truncated on ma
 });
 
 // ============================================================
-// GROUP D: ERROR NORMALIZATION, MID-STREAM SSE ERRORS, UNIQUE TOOL IDS, PARAMETER TYPES & MODEL LIST CAP
+// ERROR NORMALIZATION, MID-STREAM SSE ERRORS, UNIQUE TOOL IDS, PARAMETER TYPES & MODEL LIST CAP
 // ============================================================
-test('Group D (D1-D6): error normalization, Gemini structured status & param types, mid-stream SSE errors, unique tool call IDs, and 250+ model cap', async () => {
+test('Error normalization, Gemini structured status & param types, mid-stream SSE errors, unique tool call IDs, and 250+ model cap', async () => {
   const { Type } = await import('@google/genai');
   const { normalizeProviderError } = await import('./types');
 
-  // D1: Tighten MODEL_NOT_FOUND so generic "resource/file not found" isn't misclassified, while expanding CONTEXT_TOO_LONG
+  // Tighten MODEL_NOT_FOUND so generic "resource/file not found" isn't misclassified, while expanding CONTEXT_TOO_LONG
   assert.equal(normalizeProviderError(400, 'Endpoint resource not found on gateway').code, 'UNKNOWN');
   assert.equal(normalizeProviderError(404, 'No such route').code, 'MODEL_NOT_FOUND');
   assert.equal(normalizeProviderError(400, 'Model claude-unknown does not exist').code, 'MODEL_NOT_FOUND');
@@ -791,7 +791,7 @@ test('Group D (D1-D6): error normalization, Gemini structured status & param typ
   assert.ok(gemRateErr && gemRateErr.type === 'error');
   assert.equal(gemRateErr.code, 'RATE_LIMIT');
 
-  // D3: Mid-stream SSE error events surface immediately instead of being silently ignored
+  // Mid-stream SSE error events surface immediately instead of being silently ignored
   const antMidErr = new AnthropicAdapter(async () =>
     makeSseResponse([
       `data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'Awal ' } })}\n\n`,
@@ -955,7 +955,7 @@ test('Token/credit/limit errors normalize accurately, Anthropic lifts artificial
   }
 });
 
-test('F-19 & F-14: external model-catalog.json loads curated fallback models and estimates completion cost server-side', async () => {
+test('External model-catalog.json loads curated fallback models and estimates completion cost server-side', async () => {
   const {
     estimateModelCostUsd,
     findCatalogEntry,
@@ -991,7 +991,7 @@ test('F-19 & F-14: external model-catalog.json loads curated fallback models and
   assert.equal(estimateModelCostUsd('anthropic', 'claude-sonnet-4-5', 0, 0), 0);
 });
 
-test('Phase 5: Gemini stream idle timeout watchdog aborts stalled streams and extraHeaders secrets are scrubbed', async () => {
+test('Gemini stream idle timeout watchdog aborts stalled streams and extraHeaders secrets are scrubbed', async () => {
   const prevIdle = process.env.CARMEN_STREAM_IDLE_TIMEOUT_MS;
   process.env.CARMEN_STREAM_IDLE_TIMEOUT_MS = '60';
   try {
@@ -1052,7 +1052,7 @@ test('Phase 5: Gemini stream idle timeout watchdog aborts stalled streams and ex
   assert.equal(testRes.message.includes(secretHdrValue), false);
 });
 
-test('Master Audit F-01: AnthropicAdapter groups consecutive tool_result turns into one user message and enforces role alternation', async () => {
+test('AnthropicAdapter groups consecutive tool_result turns into one user message and enforces role alternation', async () => {
   const { buildAnthropicMessages } = await import('./anthropic');
 
   const mapped = buildAnthropicMessages([
@@ -1274,7 +1274,7 @@ test('Provider stream reliability: abort mid-tool-call returns clean done, EOF f
   assert.deepEqual(abortedEvents[abortedEvents.length - 1], { type: 'done' });
 });
 
-test('Phase 4 (A12): OpenAI-compatible and Coarena send max_tokens/max_completion_tokens and emit TOOL_ARGS_TRUNCATED on length-truncated tool JSON', async () => {
+test('OpenAI-compatible and Coarena send max_tokens/max_completion_tokens and emit TOOL_ARGS_TRUNCATED on length-truncated tool JSON', async () => {
   const capturedBodies: Array<Record<string, unknown>> = [];
   const oai = new OpenAICompatibleAdapter('openai', async (_url, init) => {
     const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
@@ -1518,7 +1518,7 @@ test('Local providers: Ollama & LM Studio registry, model discovery, streaming c
 });
 
 
-test('Group 4 regression: types normalization, sharedQuota PG lock/release, Anthropic JSON/message_stop/max_tokens, Gemini image/SAFETY, OpenAI/Coarena JSON/[DONE]/chunked-name, and LocalProvider caps/abort', async () => {
+test('Types normalization, sharedQuota PG lock/release, Anthropic JSON/message_stop/max_tokens, Gemini image/SAFETY, OpenAI/Coarena JSON/[DONE]/chunked-name, and LocalProvider caps/abort', async () => {
   const { parseRetryAfterMs, normalizeProviderError } = await import('./types');
   const { checkAndReserveSharedKeyQuota, releaseSharedKeyQuotaReservation } = await import('./sharedQuota');
   const { buildGeminiContents } = await import('./gemini');

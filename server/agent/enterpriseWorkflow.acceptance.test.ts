@@ -644,7 +644,7 @@ test('Enterprise Multi-Tenant Inventory & Orders E2E: Auth, RBAC, Isolation, Sto
   '.env.example': 'PORT=3000\nSQLITE_DB_PATH=./data/app.db\nAPP_SESSION_SECRET=\n',
 };
 
-test('Phase 1-9 Acceptance: Multi-Module Enterprise Full-Stack Workflow, Real Execution, Self-Healing, Resume & Deployment Artifact', async () => {
+test('Multi-Module Enterprise Full-Stack Workflow, Real Execution, Self-Healing, Resume & Deployment Artifact', async () => {
   await initDatabaseAsync();
   const startedAt = Date.now();
 
@@ -978,7 +978,7 @@ test('Phase 1-9 Acceptance: Multi-Module Enterprise Full-Stack Workflow, Real Ex
   }
 });
 
-test('Phase 5 & 8 Acceptance: Workflow & Engineering Memory HTTP API, Auth Boundaries, Cross-User Isolation & Checkpoint Rollback', async () => {
+test('Workflow & Engineering Memory HTTP API, Auth Boundaries, Cross-User Isolation & Checkpoint Rollback', async () => {
   const registerUser = async (email: string, name: string) => {
     const res = await fetch(`${baseUrl}/api/auth/register`, {
       method: 'POST',

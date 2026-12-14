@@ -482,7 +482,7 @@ test('Full-stack project (client/index.html + server/index.ts + schema.sql) reso
   assert.equal(reg.status, 201);
   const token = reg.cookieToken;
 
-  // S2: Public health exposes only { ok }; authenticated health exposes full PG compatibility metadata
+  // Public health exposes only { ok }; authenticated health exposes full PG compatibility metadata
   const publicHealth = await apiJson('/api/health');
   assert.equal(publicHealth.status, 200);
   assert.deepEqual(publicHealth.json, { ok: true });
@@ -557,7 +557,7 @@ test('Full-stack project (client/index.html + server/index.ts + schema.sql) reso
   assert.match(body, /Hello Fullstack/);
 });
 
-test('F-09 Full-stack backend runtime executes TS backend in OS isolation, serves preview reverse proxy + SQLite DB, restarts, cleans up on delete, and isolates projects & secrets', async () => {
+test('Full-stack backend runtime executes TS backend in OS isolation, serves preview reverse proxy + SQLite DB, restarts, cleans up on delete, and isolates projects & secrets', async () => {
   resetRateLimitsForTest();
   const prevMasterKey = process.env.CARMEN_MASTER_KEY;
   process.env.CARMEN_MASTER_KEY = 'carmen-test-master-key-32-chars-minimum-secret';
@@ -856,7 +856,7 @@ srv.listen(Number(process.env.PORT), '127.0.0.1');
   }
 });
 
-test('4.1 Preview security: rejects URL/query tokens, blocks malicious outbound CSP connect-src, scrubs tokens from logs, and binds postMessage bridge', async () => {
+test('Preview security: rejects URL/query tokens, blocks malicious outbound CSP connect-src, scrubs tokens from logs, and binds postMessage bridge', async () => {
   resetRateLimitsForTest();
   const reg = await apiJson('/api/auth/register', {
     method: 'POST',
@@ -1167,7 +1167,7 @@ test('Internal Preview Engine Repair: proxy origin/CSP/base alignment, code-spli
   assert.equal(ownerReset.json.ok, true);
 });
 
-test('P0 Security: Backend rejects encoded /preview/* traversal, isolates /api/* from preview bridge headers, and enforces token-only bridge auth', async () => {
+test('Backend rejects encoded /preview/* traversal, isolates /api/* from preview bridge headers, and enforces token-only bridge auth', async () => {
   resetRateLimitsForTest();
   const email = `p0-bridge-${Date.now()}@example.com`;
   const reg = await apiJson('/api/auth/register', {

@@ -166,7 +166,7 @@ test('resolveStreamIdleTimeoutMs honors CARMEN_STREAM_IDLE_TIMEOUT_MS across bou
   assert.equal(resolveStreamIdleTimeoutMs(90_000, { CARMEN_STREAM_IDLE_TIMEOUT_MS: 'invalid' }), 90_000);
 });
 
-test('Group 2 regression: whitespace ENCRYPTION_SECRET falls back, restricted-host emits isolation warning, and invalid-only allowlist disables serverAllowlistEnabled', () => {
+test('Whitespace ENCRYPTION_SECRET falls back, restricted-host emits isolation warning, and invalid-only allowlist disables serverAllowlistEnabled', () => {
   const strongKey = '9f3c7e1a5b8d2046c4e8a1f7d3b95206a7c1e4f8b2d60935';
   const summary = validateEnvironmentConfig(
     {
@@ -197,7 +197,7 @@ test('Group 2 regression: whitespace ENCRYPTION_SECRET falls back, restricted-ho
   assert.equal(summary.localProviders.serverAllowlistEnabled, false);
 });
 
-test('Group 6 regression: all 8 newly audited env vars and PORT are documented cleanly without hardcoded file:/// links', () => {
+test('Documented runtime env vars and PORT are documented cleanly without hardcoded file:/// links', () => {
   const root = process.cwd();
   const envExample = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
   const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');

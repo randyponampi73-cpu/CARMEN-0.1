@@ -43,7 +43,7 @@ function getRateBucket(category: string): Map<string, { count: number; resetAt: 
   return bucket;
 }
 
-// S2: Per-account + IP failed login throttle (10 failures / 15 min) plus distributed per-email cap (25 / 15 min)
+// Per-account + IP failed login throttle (10 failures / 15 min) plus distributed per-email cap (25 / 15 min)
 const LOGIN_FAILURE_WINDOW_MS = 15 * 60_000;
 const LOGIN_FAILURE_MAX_ATTEMPTS = 10;
 const LOGIN_EMAIL_GLOBAL_MAX_ATTEMPTS = 25;
@@ -311,7 +311,7 @@ export const authRateLimiter = createCategoryRateLimiter({
   errorMessage: 'Terlalu banyak percobaan autentikasi. Coba lagi dalam 15 menit.',
 });
 
-// G5: Tighter per-IP registration rate limit to prevent open-signup exhaustion of shared platform keys
+// Tighter per-IP registration rate limit to prevent open-signup exhaustion of shared platform keys
 export const registerRateLimiter = createCategoryRateLimiter({
   category: 'register',
   windowMs: 60 * 60_000,

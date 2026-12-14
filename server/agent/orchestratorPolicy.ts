@@ -98,7 +98,7 @@ export const MAX_PROJECT_VERSIONS = 50;
 export const MAX_AUTO_FIX_CYCLES = readIntEnv('CARMEN_MAX_AUTO_FIX_CYCLES', 5, 1, 10);
 // Agent tool-steps per turn. Env: CARMEN_MAX_AGENT_STEPS (5 - 200, default 100)
 export const DEFAULT_MAX_AGENT_STEPS = readIntEnv('CARMEN_MAX_AGENT_STEPS', 100, 5, 200);
-// Per-turn token & wall-clock budgets (A5)
+// Per-turn token & wall-clock budgets
 export const MAX_TURN_TOKENS = readIntEnv('CARMEN_MAX_TURN_TOKENS', 1_000_000, 1_000, 2_000_000);
 export const MAX_TURN_DURATION_MS = readIntEnv('CARMEN_MAX_TURN_DURATION_MS', 600_000, 10_000, 3_600_000);
 export const MAX_IDENTICAL_FAILING_CALLS = 3;

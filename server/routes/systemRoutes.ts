@@ -46,7 +46,7 @@ export function registerSystemRoutes(app: Express, deps: SystemRoutesDeps): void
     }
     const integrity = await asyncDb.healthCheck();
     const ok = integrity.ok;
-    // S2: Unauthenticated /api/health returns only minimal liveness boolean
+    // Unauthenticated /api/health returns only minimal liveness boolean
     const authedUser = await getAuthenticatedUserFromRequest(req);
     if (!authedUser) {
       return res.status(ok ? 200 : 503).json({ ok });

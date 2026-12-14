@@ -276,7 +276,7 @@ test('planner and parser support full-stack client/server/shared architecture an
   assert.match(prompt, /server\/\*/);
 });
 
-test('Group 3 regression: parseStructuredActions handles > inside quoted attributes & single quotes, and validateToolArguments rejects invalid numbers/booleans', async () => {
+test('parseStructuredActions handles > inside quoted attributes & single quotes, and validateToolArguments rejects invalid numbers/booleans', async () => {
   const { validateToolArguments, registerDynamicMcpTool, unregisterDynamicMcpToolsForServer } = await import('./toolRegistry');
   const parsed = parseStructuredActions(
     `<carmen_action tool='search_files' query='a > b' dir="src" />\n<carmen_action tool="write_file" path='notes.txt'>ok</carmen_action>`

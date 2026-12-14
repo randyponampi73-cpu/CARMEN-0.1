@@ -299,7 +299,7 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.ok(uploadedPayload.includes('[REDACTED_KEY]'));
   });
 
-  it('preserves disk binary assets identically across ZIP export and Vercel/Netlify/Cloudflare deployments while skipping symlinks & secrets (F-11)', async () => {
+  it('Preserves disk binary assets identically across ZIP export and Vercel/Netlify/Cloudflare deployments while skipping symlinks & secrets', async () => {
     const zipMod = await import('../export/zipExporter');
     const wsDir = path.join(process.env.CARMEN_SANDBOX_ROOT!, projectId, 'workspace');
     fs.mkdirSync(path.join(wsDir, 'public', 'fonts'), { recursive: true });
@@ -384,7 +384,7 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.deepEqual(Buffer.from(await cfBlob.arrayBuffer()), pngBytes);
   });
 
-  it('D1/D2: Dockerfile copies shared/ in builder & runner, and docker-compose wires seccomp-unshare.json', () => {
+  it('Dockerfile copies shared/ in builder & runner, and docker-compose wires seccomp-unshare.json', () => {
     const dockerfileRaw = fs.readFileSync(path.resolve(process.cwd(), 'Dockerfile'), 'utf8');
     const copySharedMatches = dockerfileRaw.match(/COPY\s+shared\s+\.\/shared/g) || [];
     assert.ok(copySharedMatches.length >= 2, 'Dockerfile must COPY shared/ into both builder and runner stages');
@@ -399,7 +399,7 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.ok(Array.isArray(seccompJson.syscalls) && seccompJson.syscalls.length > 0);
   });
 
-  it('D3: rejects custom Node.js backend projects on static targets (Vercel/Netlify/Cloudflare) and recommends self-hosted', async () => {
+  it('Rejects custom Node.js backend projects on static targets (Vercel/Netlify/Cloudflare) and recommends self-hosted', async () => {
     const userRow = (await dbMod.asyncDb.get<{ id: string }>('SELECT id FROM users LIMIT 1'))!;
     const backendProjectId = `prj_${crypto.randomUUID().slice(0, 8)}`;
     await dbMod.asyncDb.run(
@@ -452,7 +452,7 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.equal(fetchCalled, false, 'Static targets must be rejected before calling external deploy APIs');
   });
 
-  it('D3: builds projects with scripts.build before upload and uploads only compiled dist/ assets', async () => {
+  it('Builds projects with scripts.build before upload and uploads only compiled dist/ assets', async () => {
     const userRow = (await dbMod.asyncDb.get<{ id: string }>('SELECT id FROM users LIMIT 1'))!;
     const viteProjectId = `prj_${crypto.randomUUID().slice(0, 8)}`;
     await dbMod.asyncDb.run(
@@ -534,7 +534,7 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.equal(calledOnBuildFail, false);
   });
 
-  it('D3: polls Vercel readyState until READY/ERROR and never reports ready while QUEUED on timeout', async () => {
+  it('Polls Vercel readyState until READY/ERROR and never reports ready while QUEUED on timeout', async () => {
     // 1) QUEUED -> BUILDING -> READY
     let pollCalls = 0;
     const readyRec = await deployMod.executeDeployment(
@@ -583,7 +583,7 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.notEqual(timeoutRec.status, 'ready');
   });
 
-  it('Group 1 regression: Netlify rejects .. siteId, Strategy C omits package*.json without package.json, and Vercel poll retries after transient error', async () => {
+  it('Netlify rejects .. siteId, Strategy C omits package*.json without package.json, and Vercel poll retries after transient error', async () => {
     const netlifyFailed = await deployMod.executeDeployment({
       projectId,
       target: 'netlify',
@@ -619,16 +619,16 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.equal(recoveredRec.deploymentUrl, 'https://ok.vercel.app');
   });
 
-  it('Batch 1.3 regression: A5-10 unsafe URL & 401 fast-fail poll, A5-16 Nginx strips Docker/dotfiles, A5-17 export excludes credentials/.npmrc/SSH keys', async () => {
+  it('Unsafe URL & 401 fast-fail poll, Nginx strips Docker/dotfiles, export excludes credentials/.npmrc/SSH keys', async () => {
     const zipMod = await import('../export/zipExporter');
 
-    // A5-16: Strategy A strips Dockerfile, docker-compose.yml, .dockerignore, .npmrc
+    // Strategy A strips Dockerfile, docker-compose.yml, .dockerignore, .npmrc
     const staticArtifacts = deployMod.generateSelfHostedArtifacts('Static Site', false, { hasCustomBackend: false });
     assert.match(staticArtifacts.Dockerfile, /\/usr\/share\/nginx\/html\/Dockerfile/);
     assert.match(staticArtifacts.Dockerfile, /\/usr\/share\/nginx\/html\/docker-compose\.yml/);
     assert.match(staticArtifacts.Dockerfile, /\/usr\/share\/nginx\/html\/\.npmrc/);
 
-    // A5-17: Sensitive filenames excluded from ZIP export
+    // Sensitive filenames excluded from ZIP export
     for (const sensitivePath of [
       '.npmrc',
       '.netrc',
@@ -642,7 +642,7 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     }
     assert.equal(zipMod.isExcludedFromExport('src/data/products.ts'), false, 'Legitimate frontend src/data/ module stays included');
 
-    // A5-10: Reject javascript:/private deploymentUrl from provider
+    // Reject javascript:/private deploymentUrl from provider
     const badUrlRec = await deployMod.executeDeployment(
       { projectId, target: 'vercel', projectName: 'My Store App', apiToken: 'vc_badurl_tok' },
       async () =>
@@ -653,7 +653,7 @@ describe('Database Migrations, Postgres Config & Real Deployment Adapters', () =
     assert.equal(badUrlRec.status, 'failed');
     assert.equal(badUrlRec.deploymentUrl, null);
 
-    // A5-10: Fast-fail polling on HTTP 401 without looping until timeout
+    // Fast-fail polling on HTTP 401 without looping until timeout
     let pollCalls = 0;
     const authFailRec = await deployMod.executeDeployment(
       { projectId, target: 'vercel', projectName: 'My Store App', apiToken: 'vc_401_tok' },

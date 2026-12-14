@@ -624,7 +624,7 @@ export function verifyStateEvidence(
 }
 
 // ============================================================================
-// DEEP SANITIZATION & BOUNDED PAYLOAD HYGIENE (F-09)
+// DEEP SANITIZATION & BOUNDED PAYLOAD HYGIENE
 // ============================================================================
 function deepScrubUnknown(value: unknown, activeSecrets: string[], depth = 0): unknown {
   if (depth > 6) return '[truncated]';

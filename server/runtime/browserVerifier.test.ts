@@ -91,7 +91,7 @@ test('verifyProjectInBrowserAsync returns honest BLOCKED (never PASS) when Chrom
   assert.match(formatted, /BLOCKED/);
 });
 
-test('C-01: buildIsolatedChromiumEnv strips platform secrets & DB URLs and buildHardenedChromiumArgs enables native sandbox + proxy blackhole by default', () => {
+test('buildIsolatedChromiumEnv strips platform secrets & DB URLs and buildHardenedChromiumArgs enables native sandbox + proxy blackhole by default', () => {
   const env = buildIsolatedChromiumEnv('/tmp/carmen-isolated-profile', {
     PATH: '/usr/bin:/bin',
     LANG: 'en_US.UTF-8',
@@ -125,7 +125,7 @@ test('C-01: buildIsolatedChromiumEnv strips platform secrets & DB URLs and build
   assert.ok(fallbackArgs.includes('--no-sandbox'));
 });
 
-test('C-02: proxyBackendApiRequestWithLimits returns explicit 413 on oversized request, 502 on oversized response (no silent truncation), and 504 on timeout', async () => {
+test('proxyBackendApiRequestWithLimits returns explicit 413 on oversized request, 502 on oversized response (no silent truncation), and 504 on timeout', async () => {
   const upstream = http.createServer((req, res) => {
     if (req.url === '/api/echo') {
       const chunks: Buffer[] = [];
@@ -259,7 +259,7 @@ test(
       report.blockedExternalRequests.some((u) => u.includes('169.254.169.254')),
       'External/metadata SSRF request from generated app must be intercepted and recorded'
     );
-    // C-06: Blocked external request surfaces explicit WARN check, and interactive_smoke passes cleanly
+    // Blocked external request surfaces explicit WARN check, and interactive_smoke passes cleanly
     assert.ok(
       report.checks.some((c) => c.name === 'external_dependencies' && c.status === 'WARN'),
       'Blocked external request must surface external_dependencies WARN check'
@@ -355,7 +355,7 @@ test(
   }
 );
 
-test('Group 1 regression: buildHardenedChromiumArgs scopes --proxy-bypass-list when allowedLoopbackPort is given', () => {
+test('buildHardenedChromiumArgs scopes --proxy-bypass-list when allowedLoopbackPort is given', () => {
   const scoped = buildHardenedChromiumArgs({ disableSandbox: false, allowedLoopbackPort: 45123 });
   assert.ok(scoped.includes('--proxy-bypass-list=127.0.0.1:45123'));
 

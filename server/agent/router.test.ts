@@ -475,7 +475,7 @@ describe('Autonomous Agent Planner, Router, Multi-Model Fallback & Session Race 
     assert.ok(snap.some((entry) => entry.credentialFingerprint === fp1));
   });
 
-  it('omits schema.sql from static web app plans while preserving DB steps for full-stack prompts (F-22)', () => {
+  it('Omits schema.sql from static web app plans while preserving DB steps for full-stack prompts', () => {
     const landingPlan = buildExecutionPlan({
       prompt: 'Buatkan landing page modern untuk kedai kopi dengan galeri dan testimoni',
       mode: 'build',

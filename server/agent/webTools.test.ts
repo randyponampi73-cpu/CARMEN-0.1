@@ -523,7 +523,7 @@ test('Regression: validateCustomBaseUrl, default safeOutboundFetch, and Custom P
   }
 });
 
-test('Group 3 regression: DuckDuckGoHtmlSearchProvider does not misclassify results mentioning captcha as SEARCH_CHALLENGE', async () => {
+test('DuckDuckGoHtmlSearchProvider does not misclassify results mentioning captcha as SEARCH_CHALLENGE', async () => {
   const htmlWithCaptchaTopic = `
     <html><body>
       <div class="result">

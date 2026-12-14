@@ -564,7 +564,7 @@ export function WorkspaceView({
     handleRefreshPreview,
   });
 
-  // A3: If an agent turn is still running on the server after reload/reconnect, poll until it completes
+  // If an agent turn is still running on the server after reload/reconnect, poll until it completes
   useEffect(() => {
     if (!data?.agentActive || streaming) return;
     let cancelled = false;

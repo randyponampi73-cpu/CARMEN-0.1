@@ -132,7 +132,7 @@ describe('Live PostgreSQL Integration Verification (Requires Real PostgreSQL Ser
     }
   });
 
-  it('F-002 live PG16: blocks comment-in-string SQL bypasses and enforces least-privilege CARMEN_PG_TENANT_ROLE', { skip: skipReason }, async () => {
+  it('PostgreSQL 16 live: blocks comment-in-string SQL bypasses and enforces least-privilege CARMEN_PG_TENANT_ROLE', { skip: skipReason }, async () => {
     const client = probe.client!;
     const suffix = crypto.randomUUID().slice(0, 8);
     const projectId = `prj_iso_${suffix}`;
@@ -169,7 +169,7 @@ describe('Live PostgreSQL Integration Verification (Requires Real PostgreSQL Ser
     }
   });
 
-  it('F-003 live PG16: pg_advisory_xact_lock serializes 20 concurrent multi-user shared-key quota reservations to exact global cap', { skip: skipReason }, async () => {
+  it('PostgreSQL 16 live: pg_advisory_xact_lock serializes 20 concurrent multi-user shared-key quota reservations to exact global cap', { skip: skipReason }, async () => {
     const client = probe.client!;
     const { checkAndReserveSharedKeyQuota } = await import('../providers/sharedQuota');
     const usageDate = '2026-12-28';
@@ -214,7 +214,7 @@ describe('Live PostgreSQL Integration Verification (Requires Real PostgreSQL Ser
     }
   });
 
-  it('FIND-001/002/004/007 live PG16: blocks array-bracket & COMMIT escapes and verifies provider_keys.ollama_options_json', { skip: skipReason }, async () => {
+  it('PostgreSQL 16 live: blocks array-bracket & COMMIT escapes and verifies provider_keys.ollama_options_json', { skip: skipReason }, async () => {
     const client = probe.client!;
     const pid = `prj_live_audit_${Date.now()}`;
     const schema = await client.ensureTenantSchema(pid);
@@ -250,12 +250,12 @@ describe('Live PostgreSQL Integration Verification (Requires Real PostgreSQL Ser
     }
   });
 
-  it('C-04 & C-08 live PG16: verifies workflow_execution_leases migration 014 and tenant schema REVOKE PUBLIC isolation', { skip: skipReason }, async () => {
+  it('PostgreSQL 16 live: verifies workflow_execution_leases migration 014 and tenant schema REVOKE PUBLIC isolation', { skip: skipReason }, async () => {
     const client = probe.client!;
     const pid = `prj_live_c04_c08_${Date.now()}`;
     const schema = await client.ensureTenantSchema(pid);
     try {
-      // C-08: PUBLIC must NOT have CREATE or USAGE on newly provisioned tenant schema
+      // PUBLIC must NOT have CREATE or USAGE on newly provisioned tenant schema
       const pubPriv = await client.get<{ can_create: boolean; can_usage: boolean }>(
         `SELECT has_schema_privilege('public', $1, 'CREATE') AS can_create,
                 has_schema_privilege('public', $1, 'USAGE') AS can_usage`,
@@ -264,7 +264,7 @@ describe('Live PostgreSQL Integration Verification (Requires Real PostgreSQL Ser
       assert.equal(pubPriv?.can_create, false, 'PUBLIC must not have CREATE privilege on tenant schema');
       assert.equal(pubPriv?.can_usage, false, 'PUBLIC must not have USAGE privilege on tenant schema');
 
-      // C-04: migration 014 workflow_execution_leases table exists with BIGINT columns
+      // Migration 014 workflow_execution_leases table exists with BIGINT columns
       const leaseCols = await client.all<{ column_name: string; data_type: string }>(
         `SELECT column_name, data_type
          FROM information_schema.columns

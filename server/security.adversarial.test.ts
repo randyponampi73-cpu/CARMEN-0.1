@@ -452,7 +452,7 @@ test('Adversarial: Sandbox child env blocks NPM_CONFIG_*, NODE_*, LD_*, BASH_ENV
   assert.equal(forwardedTenantAuth.authorization, 'Bearer tenant-app-jwt-999');
 });
 
-test('Adversarial S1: Malicious .npmrc, non-registry package-lock.json resolved URLs, and egress proxy SSRF targets are blocked', async () => {
+test('Malicious .npmrc, non-registry package-lock.json resolved URLs, and egress proxy SSRF targets are blocked', async () => {
   const { validateProjectNpmrc, validatePackageLockRegistryUrls } = await import('./runtime/sandbox');
   const { startRegistryEgressProxy, validateAndPinEgressTarget, getAllowedNpmRegistryHosts } = await import(
     './runtime/egressProxy'
@@ -605,7 +605,7 @@ test('Adversarial S1: Malicious .npmrc, non-registry package-lock.json resolved 
   }
 });
 
-test('A3-02 regression: blocks npm --noproxy/--ignore-scripts=0/bare -- bypasses, package.json overrides smuggling, and nested .npmrc', async () => {
+test('Blocks npm --noproxy/--ignore-scripts=0/bare -- bypasses, package.json overrides smuggling, and nested .npmrc', async () => {
   const { validateParsedCommand, validateProjectNpmrc, validatePackageLockRegistryUrls } = await import(
     './runtime/sandbox'
   );

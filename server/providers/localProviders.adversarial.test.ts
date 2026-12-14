@@ -242,7 +242,7 @@ test('adversarial local provider: DNS rebinding and redirect pivot to metadata/p
   assert.equal(seenPinnedIp, '127.0.0.1');
 });
 
-test('C-05: host.docker.internal strictly allows Docker gateway RFC1918/loopback IPs and blocks public, CGNAT, metadata, and unspecified IPs', async () => {
+test('host.docker.internal strictly allows Docker gateway RFC1918/loopback IPs and blocks public, CGNAT, metadata, and unspecified IPs', async () => {
   const { isAllowedDockerHostGatewayIp } = await import('../security');
   const env: NodeJS.ProcessEnv = {
     CARMEN_LOCAL_PROVIDER_ALLOWLIST: 'host.docker.internal:11434',

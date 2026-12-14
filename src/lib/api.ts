@@ -822,7 +822,7 @@ export const api = {
     ),
 };
 
-// S7: Local-only key storage backed by WebCrypto AES-256-GCM encrypted IndexedDB
+// Local-only key storage backed by WebCrypto AES-256-GCM encrypted IndexedDB
 // (with non-extractable CryptoKey). Legacy plaintext localStorage keys are automatically
 // migrated into the encrypted IndexedDB vault and purged from localStorage.
 export interface LocalOnlyKey {

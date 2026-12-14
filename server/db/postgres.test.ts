@@ -488,8 +488,8 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
     assert.equal(unreachable.configured, true);
   });
 
-  it('verifies F-01..F-04 deliverables: lockfile sync, multi-stage Dockerfile, and explicit Postgres fail-fast', async () => {
-    // F-01: package.json runtime deps & lockfile sync, no bun.lock
+  it('Verifies lockfile sync, multi-stage Dockerfile, and explicit Postgres fail-fast', async () => {
+    // package.json runtime deps & lockfile sync, no bun.lock
     const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')) as {
       dependencies?: Record<string, string>;
       devDependencies?: Record<string, string>;
@@ -517,7 +517,7 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
       }
     }
 
-    // F-02: multi-stage Dockerfile builds client & runs compiled server as non-root user
+    // Multi-stage Dockerfile builds client & runs compiled server as non-root user
     const dockerfile = fs.readFileSync(path.resolve(process.cwd(), 'Dockerfile'), 'utf8');
     assert.match(dockerfile, /FROM\s+node:22-bookworm-slim\s+AS\s+builder/i);
     assert.match(dockerfile, /FROM\s+node:22-bookworm-slim\s+AS\s+prod-deps/i);
@@ -527,7 +527,7 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
     assert.match(dockerfile, /VOLUME\s+\["\/app\/data"\]/);
     assert.match(dockerfile, /CMD\s+\["\.\/node_modules\/\.bin\/tsx",\s*"server\.ts"\]/);
 
-    // F-04: Explicit Postgres selection fails fast when DATABASE_URL is missing
+    // Explicit Postgres selection fails fast when DATABASE_URL is missing
     const { createAsyncDbClient, buildPgPoolConfig } = await import('./client');
     assert.throws(
       () => createAsyncDbClient({ env: { CARMEN_DB_DRIVER: 'postgres' } }),
@@ -667,9 +667,9 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
     }
   });
 
-  it('blocks PostgreSQL array-bracket subqueries, transaction-control escapes, pg_*/lo_* functions, LATERAL, ANALYZE, and CREATE INDEX ON core tables (FIND-001/002/004)', () => {
+  it('Blocks PostgreSQL array-bracket subqueries, transaction-control escapes, pg_*/lo_* functions, LATERAL, ANALYZE, and CREATE INDEX ON core tables', () => {
     const pid = 'prj_sec_audit_1';
-    // FIND-001: PostgreSQL [...] array literal / subscript must NOT swallow subqueries as SQLite bracket identifiers
+    // PostgreSQL [...] array literal / subscript must NOT swallow subqueries as SQLite bracket identifiers
     const arraySubquery = validateTenantQuerySql(
       "SELECT ARRAY[(SELECT password_hash FROM public.users LIMIT 1)]",
       pid
@@ -682,7 +682,7 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
     );
     assert.equal(arraySetConfig.safe, false, 'ARRAY[(SELECT set_config(...))] must be rejected');
 
-    // FIND-002: Transaction control statements must be blocked so SET LOCAL search_path / ROLE cannot be escaped
+    // Transaction control statements must be blocked so SET LOCAL search_path / ROLE cannot be escaped
     for (const txEscape of [
       'COMMIT; SELECT * FROM todos',
       'ROLLBACK; SELECT * FROM todos',
@@ -703,7 +703,7 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
       'CASE ... END expression must remain allowed'
     );
 
-    // FIND-004: pg_*/lo_*/dblink* catalog functions, LATERAL, ANALYZE, CREATE INDEX ON
+    // Pg_*/lo_*/dblink* catalog functions, LATERAL, ANALYZE, CREATE INDEX ON
     assert.equal(validateTenantQuerySql('SELECT pg_stat_get_activity(NULL)', pid).safe, false);
     assert.equal(validateTenantQuerySql("SELECT pg_relation_filepath('todos')", pid).safe, false);
     assert.equal(validateTenantQuerySql('SELECT lo_create(0)', pid).safe, false);
@@ -718,7 +718,7 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
     assert.equal(validateTenantQuerySql('ANALYZE todos', pid).safe, true);
   });
 
-  it('preserves PostgreSQL dollar-quoted strings, E-strings, and nested block comments during dialect translation (FIND-006)', () => {
+  it('Preserves PostgreSQL dollar-quoted strings, E-strings, and nested block comments during dialect translation', () => {
     const dollarSql = 'SELECT $$archived = 0 AND ?$$ AS txt FROM projects WHERE archived = 0 AND id = ?';
     const outDollar = translateSqliteToPostgres(dollarSql);
     assert.ok(outDollar.includes('$$archived = 0 AND ?$$'), `Dollar-quoted string must not be mutated: ${outDollar}`);
@@ -738,7 +738,7 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
     assert.ok(outNested.endsWith('WHERE archived = FALSE'));
   });
 
-  it('C-08: revokes PUBLIC privileges on tenant schemas (never public), grants tenant role default privileges, and enforces fail-closed CARMEN_PG_REQUIRE_TENANT_ROLE=1', async () => {
+  it('Revokes PUBLIC privileges on tenant schemas (never public), grants tenant role default privileges, and enforces fail-closed CARMEN_PG_REQUIRE_TENANT_ROLE=1', async () => {
     const sqlNoRole = buildTenantSchemaProvisionSql('prj_acl_test_1', {});
     assert.ok(
       sqlNoRole.includes('REVOKE ALL ON SCHEMA "tenant_prj_acl_test_1" FROM PUBLIC;'),
@@ -779,7 +779,7 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
     }
   });
 
-  it('Group 1 regression: blocks CREATE CONSTRAINT TRIGGER, ALTER EVENT TRIGGER, DROP PROCEDURAL LANGUAGE, and parenthesized pg_catalog comma-joins', () => {
+  it('Blocks CREATE CONSTRAINT TRIGGER, ALTER EVENT TRIGGER, DROP PROCEDURAL LANGUAGE, and parenthesized pg_catalog comma-joins', () => {
     const pid = 'prj_sec_audit_reg';
     const blockedQueries = [
       'CREATE CONSTRAINT TRIGGER trg AFTER INSERT ON todos FOR EACH ROW EXECUTE FUNCTION f()',
@@ -793,7 +793,7 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
     assert.equal(validateTenantQuerySql('SELECT id FROM todos', pid).safe, true);
   });
 
-  it('Group 2 regression: translateSqliteToPostgres handles E-adjacent SQL words and literals with RETURNING/ON CONFLICT, and validator blocks multi-table DDL & REASSIGN', () => {
+  it('translateSqliteToPostgres handles E-adjacent SQL words and literals with RETURNING/ON CONFLICT, and validator blocks multi-table DDL & REASSIGN', () => {
     const translated = translateSqliteToPostgres(
       String.raw`SELECT CASE WHEN x = 1 THEN ? ELSE'b\' END FROM items WHERE y = ? AND archived != 0 AND enabled <> 1`
     );
@@ -837,12 +837,12 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
     assert.equal(parsedCfg?.idleTimeoutMs, 600_000);
   });
 
-  it('Batch 2 regression: A2-05 UPDATE SET role allowed while SET ROLE blocked, A2-19 pool timeouts, legacy DDL normalization, and A3-03 postgres-tenant-schema isolation', async () => {
+  it('UPDATE SET role allowed while SET ROLE blocked, pool timeouts, legacy DDL normalization, and postgres-tenant-schema isolation', async () => {
     const { buildPgPoolConfig } = await import('./client');
     const { normalizeLegacyProjectSchemaSql } = await import('./postgres');
     const { getSandboxDatabaseIsolationStatus } = await import('../runtime/sandbox');
 
-    // A2-05: legitimate UPDATE ... SET role = $1 allowed; standalone/nested SET ROLE still blocked
+    // Legitimate UPDATE ... SET role = $1 allowed; standalone/nested SET ROLE still blocked
     assert.equal(
       validateTenantQuerySql("UPDATE team_members SET role = 'editor' WHERE id = 1", 'prj_b2_sql').safe,
       true
@@ -862,7 +862,7 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
     assert.match(pgDdl, /DEFAULT 'INTEGER PRIMARY KEY AUTOINCREMENT'/);
     assert.match(pgDdl, /DEFAULT CURRENT_TIMESTAMP/);
 
-    // A2-19: PG pool config includes statement_timeout and query_timeout
+    // PG pool config includes statement_timeout and query_timeout
     const parsed = parsePostgresConfig({
       DATABASE_URL: 'postgresql://user:pass@localhost:5432/carmen',
       PGSSLMODE: 'disable',
@@ -873,7 +873,7 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
     assert.equal(poolCfg.statement_timeout, 12_000);
     assert.ok(Number(poolCfg.query_timeout) >= 17_000);
 
-    // A3-03: Sandbox database isolation reports PostgreSQL tenant schema engine
+    // Sandbox database isolation reports PostgreSQL tenant schema engine
     const isoStatus = getSandboxDatabaseIsolationStatus('prj_b2_pg');
     assert.equal(isoStatus.engine, 'postgres-tenant-schema');
     assert.equal(isoStatus.tenantSchema, 'tenant_prj_b2_pg');

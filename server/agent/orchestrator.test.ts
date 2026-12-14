@@ -804,7 +804,7 @@ test('Group A1 & A2: deterministic handoff saves on step-limit/error/abort and c
   assert.match(seenSystemPromptB, /Rencana Eksekusi Terstruktur/);
 });
 
-test('Group A3: getRecentHistoryForPromptAsync filters failure noise, summarizes tools, and closes truncated code fences', async () => {
+test('getRecentHistoryForPromptAsync filters failure noise, summarizes tools, and closes truncated code fences', async () => {
   const { projectId } = await seedTestProject('History Cleanup Test');
 
   await asyncDb.run(
@@ -918,7 +918,7 @@ test('Group A4 & A8: structured fallback suppresses <carmen_action> from SSE/DB 
   assert.match(updatedIndex.content, /Versi 2/);
 });
 
-test('Group A5: normalizeMessagesForRoute converts foreign tool history cleanly and preserves same-provider native tools', () => {
+test('normalizeMessagesForRoute converts foreign tool history cleanly and preserves same-provider native tools', () => {
   const mixedHistory: AdapterMessage[] = [
     { role: 'assistant', content: 'Pesan pembuka yatim yang harus dibuang' },
     { role: 'user', content: 'Tolong cek file app.js' },
@@ -1036,7 +1036,7 @@ test('Group A6 & A7: mid-step failover rolls back partial failed text and next s
 });
 
 test('Group A9 & A12: CONTEXT_TOO_LONG compacts messages and retries same route; unknown tool-calling falls back to structured mode', async () => {
-  // A9: CONTEXT_TOO_LONG retry on same route
+  // CONTEXT_TOO_LONG retry on same route
   {
     const { projectId } = await seedTestProject('Context Compaction Retry Test');
     let attempt = 0;
@@ -1085,7 +1085,7 @@ test('Group A9 & A12: CONTEXT_TOO_LONG compacts messages and retries same route;
     assert.match(msg.content, /Berhasil setelah pemadatan konteks/);
   }
 
-  // A12: unknown tool-calling model rejects `tools` -> retries same route in structured mode
+  // Unknown tool-calling model rejects `tools` -> retries same route in structured mode
   {
     const { projectId } = await seedTestProject('Unknown Tool Fallback Test');
     const seenToolCounts: number[] = [];
@@ -1144,7 +1144,7 @@ test('Group A9 & A12: CONTEXT_TOO_LONG compacts messages and retries same route;
   }
 });
 
-test('Group B (B1, B7, B8): truncation auto-continues & warns, corrupted version JSON fails safely in workspace_diff, and unchanged snapshots deduplicate', async () => {
+test('Truncation auto-continues & warns, corrupted version JSON fails safely in workspace_diff, and unchanged snapshots deduplicate', async () => {
   const { createVersionSnapshotIfChangedAsync, formatByteLimitLabel } = await import('./orchestrator');
 
   // B4: formatByteLimitLabel formats dynamically
@@ -1230,7 +1230,7 @@ test('Group B (B1, B7, B8): truncation auto-continues & warns, corrupted version
   }
 });
 
-test('Group C (C1, C2, C3, C5, C6): safe edit_file, secret redaction warnings, boundary dir search/list, delete cleanup, checkpoint GC, and disk lockfile sync', async () => {
+test('Safe edit_file, secret redaction warnings, boundary dir search/list, delete cleanup, checkpoint GC, and disk lockfile sync', async () => {
   const { projectRuntime } = await import('../runtime/sandbox');
 
   // C1: edit_file literal replacement ($&, $1, $$), CRLF normalization, and ambiguity rejection
@@ -1517,7 +1517,7 @@ test('Unlimited fallback chain traversal (>4 routes), >140k context preservation
   }
 });
 
-test('Agent Engineering Phase 4: task_state transitions, schema validation, read-only parallel batching, and verification_gate honesty check', async () => {
+test('Orchestrator task_state transitions, schema validation, read-only parallel batching, and verification_gate honesty check', async () => {
   const { projectId } = await seedTestProject('Phase 4 Agent Gate Test');
   await executeTool(projectId, 'write_file', { path: 'a.txt', content: 'alpha' }, []);
   await executeTool(projectId, 'write_file', { path: 'b.txt', content: 'beta' }, []);
@@ -1592,7 +1592,7 @@ test('Agent Engineering Phase 4: task_state transitions, schema validation, read
   assert.match(msg.content, /NOT VERIFIED/i);
 });
 
-test('Master Audit F-02/F-03/F-04/F-05: verification gate rejects mixed pass+fail, structured fallback tracks lastMutationEventIdx, parallelSafe excludes verification/memory tools, and extraHeaders secrets are scrubbed', async () => {
+test('Verification gate rejects mixed pass+fail, structured fallback tracks lastMutationEventIdx, parallelSafe excludes verification/memory tools, and extraHeaders secrets are scrubbed', async () => {
   const { isParallelReadOnlyTool } = await import('./toolRegistry');
 
   // 1. F-04: Only pure read-only inspection tools may run concurrently in Promise.all
@@ -1761,7 +1761,7 @@ test('Master Audit F-02/F-03/F-04/F-05: verification gate rejects mixed pass+fai
   }
 });
 
-test('Phase 4 (A1/A2/A5/A6/A9/A10/A12): auto post-mutation verification, repair loop, verify-fail opt-in rollback, turn budgets, blob dedup, text_reset, and TOOL_ARGS_TRUNCATED same-route retry', async () => {
+test('Auto post-mutation verification, repair loop, verify-fail opt-in rollback, turn budgets, blob dedup, text_reset, and TOOL_ARGS_TRUNCATED same-route retry', async () => {
   // 1. A1: Auto post-mutation verification runs automatically when model stops after mutating without verifying
   {
     const { projectId } = await seedTestProject('A1 Auto-Verify Pass');
@@ -2126,7 +2126,7 @@ test('Phase 4 (A1/A2/A5/A6/A9/A10/A12): auto post-mutation verification, repair 
   }
 });
 
-test('FIND-008: failover from unrestricted local Ollama to cloud fallback dynamically enforces cloud turn token budget', async () => {
+test('Failover from unrestricted local Ollama to cloud fallback dynamically enforces cloud turn token budget', async () => {
   const { projectId } = await seedTestProject('Failover Dynamic Policy Project');
   const warnings: string[] = [];
   let cloudCalls = 0;
@@ -2193,7 +2193,7 @@ test('FIND-008: failover from unrestricted local Ollama to cloud fallback dynami
   );
 });
 
-test('Fase 1 Poin 5: infrastructure errors are classified distinctly and NEVER dispatched to AI auto-fix (0 LLM calls, 0 file mutations)', async () => {
+test('Infrastructure errors are classified distinctly and NEVER dispatched to AI auto-fix (0 LLM calls, 0 file mutations)', async () => {
   const { classifyInfrastructureError } = await import('../../shared/infraErrors');
   const { classifyFailureCategory } = await import('./selfHealing');
 
@@ -2281,7 +2281,7 @@ test('Fase 1 Poin 5: infrastructure errors are classified distinctly and NEVER d
   assert.match(importReply.content, /hasil impor.*dependensinya belum terpasang/i);
 });
 
-test('Fase 1 Poin 8: proactive modular/edit_file prompt rules and soft write_file overwrite guard (>300 lines)', async () => {
+test('Proactive modular/edit_file prompt rules and soft write_file overwrite guard (>300 lines)', async () => {
   const { CANONICAL_AGENT_TOOLS } = await import('./toolRegistry');
   const { buildAgentSystemPrompt } = await import('./parser');
   const { ENGINEERING_ROLES } = await import('./roles');
@@ -2380,7 +2380,7 @@ test('Fase 1 Poin 8: proactive modular/edit_file prompt rules and soft write_fil
   assert.equal(overwriteAllowed.ok, true, 'Explicit full-rewrite permission must allow overwrite');
 });
 
-test('Group 3 regression: normalizeMessagesForRoute flattens model-switched / partial tool batches & deduplicates IDs, and compactLoopMessages preserves atomicity', () => {
+test('normalizeMessagesForRoute flattens model-switched / partial tool batches & deduplicates IDs, and compactLoopMessages preserves atomicity', () => {
   const switched = normalizeMessagesForRoute({
     targetProvider: 'gemini',
     targetModel: 'gemini-2.5-pro',
@@ -2453,7 +2453,7 @@ test('Group 3 regression: normalizeMessagesForRoute flattens model-switched / pa
   assert.notEqual(compacted[1]?.role, 'tool', 'Compaction must never leave an orphan tool message at index 1');
 });
 
-test('Batch 4 regression: oscillation circuit breaker, fail-closed unknown providerKeyId, and local provider keep-alive termination', async () => {
+test('Oscillation circuit breaker, fail-closed unknown providerKeyId, and local provider keep-alive termination', async () => {
   // 1) Fail-closed resolveEffectiveProviderConfig on explicit unknown key ID
   const { resolveEffectiveProviderConfig } = await import('../providers');
   const unknownResolved = resolveEffectiveProviderConfig({

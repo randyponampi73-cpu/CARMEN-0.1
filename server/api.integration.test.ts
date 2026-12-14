@@ -916,7 +916,7 @@ test('Automatic dependency installation selects npm/bun, deduplicates runs, and 
   assert.match(bundle.code || '', /var Dexie = class|class Dexie/);
 });
 
-test('Group E audit fixes: corrupt DB JSON resilience, disk binary ZIP export, template XSS escaping, and account cleanup', async () => {
+test('Corrupt DB JSON resilience, disk binary ZIP export, template XSS escaping, and account cleanup', async () => {
   resetRateLimitsForTest();
 
   const reg = await apiJson('/api/auth/register', {
@@ -994,7 +994,7 @@ test('Group E audit fixes: corrupt DB JSON resilience, disk binary ZIP export, t
   assert.ok(posTpl?.files['index.html']?.includes('escapeHtml(p.sku)'));
   assert.ok(posTpl?.files['index.html']?.includes('escapeHtml(p.name)'));
 
-  // 4) Deleting account requires password confirmation (S2) and cleans up owned project sandboxes on disk (G2)
+  // 4) Deleting account requires password confirmation (S2) and cleans up owned project sandboxes on disk
   const sandboxProjectRoot = path.join(SANDBOX_DIR, projectId);
   assert.equal(fs.existsSync(sandboxProjectRoot), true);
   const delNoPass = await apiJson('/api/auth/account', { method: 'DELETE', token });
@@ -1104,7 +1104,7 @@ test('Canonical Gmail deduplication blocks repeat registration while allowing ca
 test('Session cookie defaults to SameSite=Lax (no Partitioned/sessionToken), enables SameSite=None; Partitioned only when CARMEN_EMBEDDED=1, and scopes /api/activity + deployments', async () => {
   resetRateLimitsForTest();
 
-  // 1) Default non-embedded HTTPS request -> SameSite=Lax, no Partitioned, no sessionToken in JSON (S4)
+  // 1) Default non-embedded HTTPS request -> SameSite=Lax, no Partitioned, no sessionToken in JSON
   const regRes = await fetch(`${baseUrl}/api/auth/register`, {
     method: 'POST',
     headers: {

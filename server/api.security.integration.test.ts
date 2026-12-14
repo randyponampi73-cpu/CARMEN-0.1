@@ -15,7 +15,7 @@ test.after(async () => {
   await harness.stop();
 });
 
-test('FASE 4 (F-13, F-14): ephemeral local-only models endpoint and shared-key daily request/token/cost quota metering', async () => {
+test('Ephemeral local-only models endpoint and shared-key daily request/token/cost quota metering', async () => {
   resetRateLimitsForTest();
   const prevGeminiKey = process.env.GEMINI_API_KEY;
   const prevMaxReq = process.env.CARMEN_SHARED_KEY_MAX_REQUESTS_PER_DAY;
@@ -124,7 +124,7 @@ test('FASE 4 (F-13, F-14): ephemeral local-only models endpoint and shared-key d
   }
 });
 
-test('Phase 5: Per-category rate limiter emits X-RateLimit-* + Retry-After headers and project ZIP import blocks compression bombs & deep paths', async () => {
+test('Per-category rate limiter emits X-RateLimit-* + Retry-After headers and project ZIP import blocks compression bombs & deep paths', async () => {
   resetRateLimitsForTest();
   const reg = await apiJson('/api/auth/register', {
     method: 'POST',
@@ -201,7 +201,7 @@ test('Phase 5: Per-category rate limiter emits X-RateLimit-* + Retry-After heade
   assert.match(String(bombRes.json.error || ''), /Rasio kompresi/i);
 });
 
-test('Audit Hardening: /api/health exposes rateLimiter & DB TLS metadata to authed users, JSON null bodies return 400 cleanly, and removed Android routes return 404', async () => {
+test('/api/health exposes rateLimiter & DB TLS metadata to authed users, JSON null bodies return 400 cleanly, and removed Android routes return 404', async () => {
   resetRateLimitsForTest();
 
   const regHealth = await apiJson('/api/auth/register', {
@@ -444,17 +444,17 @@ test('Model Identity API, Local SVG Logos & Expanded Skills Marketplace/History 
   assert.equal(historyArr[0].skillSlug, firstSkill.slug);
 });
 
-test('Phase 3 Hardening (S2/S3/S5/G5/G6/G8/H2): password policy, login throttle, pre-auth body limits, magic-link/verify 501, requestId, undecryptable keys, scrubbedFiles, and global shared-key cap', async () => {
+test('Password policy, login throttle, pre-auth body limits, magic-link/verify 501, requestId, undecryptable keys, scrubbedFiles, and global shared-key cap', async () => {
   resetRateLimitsForTest();
 
-  // S2: Reject password < 8 chars
+  // Reject password < 8 chars
   const shortPw = await apiJson('/api/auth/register', {
     method: 'POST',
     body: { email: 'shortpw@example.com', password: 'short6', name: 'Short' },
   });
   assert.equal(shortPw.status, 400);
 
-  // H2: /api/auth/magic-link/verify consistently returns 501 EMAIL_TRANSPORT_UNAVAILABLE
+  // /api/auth/magic-link/verify consistently returns 501 EMAIL_TRANSPORT_UNAVAILABLE
   const magicVerify = await apiJson('/api/auth/magic-link/verify', {
     method: 'POST',
     body: { token: 'any-token' },
@@ -462,10 +462,10 @@ test('Phase 3 Hardening (S2/S3/S5/G5/G6/G8/H2): password policy, login throttle,
   assert.equal(magicVerify.status, 501);
   assert.equal(magicVerify.json.code, 'EMAIL_TRANSPORT_UNAVAILABLE');
 
-  // G6: X-Request-Id header returned on responses and errors
+  // X-Request-Id header returned on responses and errors
   assert.ok(magicVerify.headers.get('x-request-id'));
 
-  // S3: Unauthenticated large payload to deferred route (/api/projects/import-zip) is rejected 401 BEFORE body parsing
+  // Unauthenticated large payload to deferred route (/api/projects/import-zip) is rejected 401 BEFORE body parsing
   const unauthZip = await fetch(`${baseUrl}/api/projects/import-zip`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -473,7 +473,7 @@ test('Phase 3 Hardening (S2/S3/S5/G5/G6/G8/H2): password policy, login throttle,
   });
   assert.equal(unauthZip.status, 401);
 
-  // S2: Per-account+IP failed login throttling returns 429 after 10 failures
+  // Per-account+IP failed login throttling returns 429 after 10 failures
   const regP3 = await apiJson('/api/auth/register', {
     method: 'POST',
     body: { email: 'phase3.user@example.com', password: 'StrongPassword#2026', name: 'Phase3' },
@@ -496,7 +496,7 @@ test('Phase 3 Hardening (S2/S3/S5/G5/G6/G8/H2): password policy, login throttle,
   assert.equal(throttledLogin.json.code, 'LOGIN_THROTTLED');
   resetRateLimitsForTest();
 
-  // S3: Oversized prompt, invalid image MIME, and oversized env var value return 400
+  // Oversized prompt, invalid image MIME, and oversized env var value return 400
   const projRes = await apiJson('/api/projects', {
     method: 'POST',
     token: tokenP3,
@@ -526,7 +526,7 @@ test('Phase 3 Hardening (S2/S3/S5/G5/G6/G8/H2): password policy, login throttle,
   });
   assert.equal(bigEnv.status, 400);
 
-  // G8: ZIP import reports scrubbedFiles when secret patterns are redacted
+  // ZIP import reports scrubbedFiles when secret patterns are redacted
   const zip = new JSZip();
   zip.file('index.html', '<h1>Hi</h1>');
   zip.file('config.js', 'export const KEY = "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890";');
@@ -540,7 +540,7 @@ test('Phase 3 Hardening (S2/S3/S5/G5/G6/G8/H2): password policy, login throttle,
   assert.deepEqual(importRes.json.scrubbedFiles, ['config.js']);
   assert.ok(typeof importRes.json.warning === 'string' && importRes.json.warning.includes('config.js'));
 
-  // S5: Undecryptable BYOK keys are explicitly reported in /api/providers/keys
+  // Undecryptable BYOK keys are explicitly reported in /api/providers/keys
   const addKey = await apiJson('/api/providers/keys', {
     method: 'POST',
     token: tokenP3,
@@ -554,7 +554,7 @@ test('Phase 3 Hardening (S2/S3/S5/G5/G6/G8/H2): password policy, login throttle,
   assert.ok(Array.isArray(keysList.json.undecryptableKeyIds) && (keysList.json.undecryptableKeyIds as string[]).includes(corruptKeyId));
   assert.ok(typeof keysList.json.decryptionWarning === 'string');
 
-  // G5: Global shared-key daily cap blocks third user after global budget exhausted
+  // Global shared-key daily cap blocks third user after global budget exhausted
   const { checkAndReserveSharedKeyQuota } = await import('./providers/sharedQuota');
   const regG5A = await apiJson('/api/auth/register', {
     method: 'POST',
@@ -585,7 +585,7 @@ test('Phase 3 Hardening (S2/S3/S5/G5/G6/G8/H2): password policy, login throttle,
   assert.match(String(r3.error || ''), /global/i);
 });
 
-test('Phase 4 (A9/A11): per-user project/storage quotas return 403/413 and preview bridge enforces header allowlist, safe query, and base64 binary responses', async () => {
+test('Per-user project/storage quotas return 403/413 and preview bridge enforces header allowlist, safe query, and base64 binary responses', async () => {
   resetRateLimitsForTest();
 
   const reg = await apiJson('/api/auth/register', {
@@ -923,7 +923,7 @@ test('CSRF Origin Validation & Reverse Proxy Compatibility (all 12 required depl
   }
 });
 
-test('FIND-007: server-saved Ollama provider keys persist, return, update, and clear ollamaOptions cleanly', async () => {
+test('Server-saved Ollama provider keys persist, return, update, and clear ollamaOptions cleanly', async () => {
   const prevAllowlist = process.env.CARMEN_LOCAL_PROVIDER_ALLOWLIST;
   process.env.CARMEN_LOCAL_PROVIDER_ALLOWLIST = 'localhost:11434';
   try {
@@ -990,7 +990,7 @@ test('FIND-007: server-saved Ollama provider keys persist, return, update, and c
   }
 });
 
-test('C-03: storage quota counts disk binary assets, enforces UTF-8 OCTET_LENGTH + copies binary assets on duplicate, reclaims quota on delete, and prevents concurrent quota bypass', async () => {
+test('Storage quota counts disk binary assets, enforces UTF-8 OCTET_LENGTH + copies binary assets on duplicate, reclaims quota on delete, and prevents concurrent quota bypass', async () => {
   resetRateLimitsForTest();
   const prevStorageLimit = process.env.CARMEN_MAX_USER_STORAGE_BYTES;
   // Set tight 16 KB per-user storage quota for deterministic testing
@@ -1094,7 +1094,7 @@ test('C-03: storage quota counts disk binary assets, enforces UTF-8 OCTET_LENGTH
   }
 });
 
-test('Group 2 regression: auth register preserves locale/theme, skills/projects reject type confusion & array bodies, and resolveServerListenOptions clamps PORT > 65535', async () => {
+test('Auth register preserves locale/theme, skills/projects reject type confusion & array bodies, and resolveServerListenOptions clamps PORT > 65535', async () => {
   resetRateLimitsForTest();
   const { resolveServerListenOptions } = await import('../server');
   assert.equal(resolveServerListenOptions([], { PORT: '99999' }).port, 3000);
@@ -1176,7 +1176,7 @@ test('Group 2 regression: auth register preserves locale/theme, skills/projects 
   assert.equal(badApprove.status, 400);
 });
 
-test('Group 5 regression: /api/projects/:id/chat rejects forbidden or CRLF localProviderConfig.extraHeaders with HTTP 400', async () => {
+test('/api/projects/:id/chat rejects forbidden or CRLF localProviderConfig.extraHeaders with HTTP 400', async () => {
   resetRateLimitsForTest();
   const reg = await apiJson('/api/auth/register', {
     method: 'POST',
@@ -1234,7 +1234,7 @@ test('Group 5 regression: /api/projects/:id/chat rejects forbidden or CRLF local
   assert.equal(crlfHeader.status, 400);
 });
 
-test('Batch 3 Security: change-password, logout-all + preview token revocation, demo gate, demo CSRF, preview Origin mismatch & Permissions-Policy', async () => {
+test('Change-password, logout-all + preview token revocation, demo gate, demo CSRF, preview Origin mismatch & Permissions-Policy', async () => {
   resetRateLimitsForTest();
 
   // 1) Permissions-Policy header present on API responses

@@ -688,7 +688,7 @@ test('Audit: CoarenaAdapter separates unindexed tool_calls and validates all pen
   assert.equal(badEvents.find((e) => e.type === 'error')?.code, 'TOOL_ARGS_TRUNCATED');
 });
 
-test('Master Audit B-02: validateTenantQuerySql blocks DO $$, CREATE FUNCTION, RESET/DISCARD/SET ROLE, catalog fns, and newly protected platform tables', async () => {
+test('validateTenantQuerySql blocks DO $$, CREATE FUNCTION, RESET/DISCARD/SET ROLE, catalog fns, and newly protected platform tables', async () => {
   const { validateTenantQuerySql } = await import('./db/postgres');
 
   const attacks = [
@@ -713,7 +713,7 @@ test('Master Audit B-02: validateTenantQuerySql blocks DO $$, CREATE FUNCTION, R
   assert.equal(safe.safe, true, 'Normal tenant SELECT query must remain allowed');
 });
 
-test('Master Audit B-14: isPrivateOrReservedIp and isLoopbackIp block non-canonical IPv4-mapped IPv6 literals', async () => {
+test('isPrivateOrReservedIp and isLoopbackIp block non-canonical IPv4-mapped IPv6 literals', async () => {
   const { isPrivateOrReservedIp, isLoopbackIp } = await import('./security');
 
   const privateV6Forms = [
@@ -732,7 +732,7 @@ test('Master Audit B-14: isPrivateOrReservedIp and isLoopbackIp block non-canoni
   assert.equal(isPrivateOrReservedIp('2606:4700:4700::1111'), false, 'Public Cloudflare IPv6 must remain allowed');
 });
 
-test('Master Audit AI-05: normalizeProviderError does not misclassify HTTP 429/402 messages mentioning API key as AUTH_INVALID', async () => {
+test('normalizeProviderError does not misclassify HTTP 429/402 messages mentioning API key as AUTH_INVALID', async () => {
   const { normalizeProviderError } = await import('./providers/types');
 
   const rl = normalizeProviderError(429, 'Rate limit reached for API key on tier 1');
@@ -748,7 +748,7 @@ test('Master Audit AI-05: normalizeProviderError does not misclassify HTTP 429/4
   assert.equal(auth401.code, 'AUTH_INVALID');
 });
 
-test('Master Audit AI-06: LocalProviderHealthMonitor does not cache unbounded arbitrary disabled/rejected baseUrls', async () => {
+test('LocalProviderHealthMonitor does not cache unbounded arbitrary disabled/rejected baseUrls', async () => {
   const { LocalProviderHealthMonitor } = await import('./providers/localProviders');
   const monitor = new LocalProviderHealthMonitor();
   for (let i = 0; i < 120; i += 1) {
@@ -758,7 +758,7 @@ test('Master Audit AI-06: LocalProviderHealthMonitor does not cache unbounded ar
   assert.equal(monitor.getStatus('ollama', 'http://127.0.0.1:20001'), null);
 });
 
-test('Master Audit AI-15: validateSkillPackage rejects zero-width character obfuscation payloads', async () => {
+test('validateSkillPackage rejects zero-width character obfuscation payloads', async () => {
   const { validateSkillPackage } = await import('./skills/validator');
   const skillMd = [
     '---',
@@ -777,7 +777,7 @@ test('Master Audit AI-15: validateSkillPackage rejects zero-width character obfu
   assert.equal(res.valid, false, 'Skill containing zero-width obfuscation characters must fail validation');
 });
 
-test('Master Audit AI-04: decomposeIntoTaskGraph assigns mod_shared to a file-mutating role (not read-only product_architect)', async () => {
+test('decomposeIntoTaskGraph assigns mod_shared to a file-mutating role (not read-only product_architect)', async () => {
   const { generateProjectPrd, generateArchitecturePlan, decomposeIntoTaskGraph } = await import('./agent/projectIntelligence');
   const { ENGINEERING_ROLES } = await import('./agent/roles');
   const prd = generateProjectPrd('Build a multi-tenant SaaS CRM with React frontend and Express API', []);
@@ -792,7 +792,7 @@ test('Master Audit AI-04: decomposeIntoTaskGraph assigns mod_shared to a file-mu
   );
 });
 
-test('Master Audit B-13: pruneOrphanedVersionBlobsAsync deletes unreferenced version blobs while preserving active ones', async () => {
+test('pruneOrphanedVersionBlobsAsync deletes unreferenced version blobs while preserving active ones', async () => {
   const { createVersionSnapshotAsync, pruneOrphanedVersionBlobsAsync } = await import('./agent/orchestrator');
   const userId = `usr_gc_${crypto.randomUUID().slice(0, 8)}`;
   const projKeep = `prj_gc_keep_${crypto.randomUUID().slice(0, 6)}`;
@@ -849,7 +849,7 @@ test('Master Audit B-13: pruneOrphanedVersionBlobsAsync deletes unreferenced ver
   );
 });
 
-test('Master Audit AI-12: AnthropicAdapter buffers parallel tool_use calls atomically and yields none if a subsequent block is truncated', async () => {
+test('AnthropicAdapter buffers parallel tool_use calls atomically and yields none if a subsequent block is truncated', async () => {
   const { AnthropicAdapter } = await import('./providers/anthropic');
   const adapter = new AnthropicAdapter(
     (async () =>
@@ -880,7 +880,7 @@ test('Master Audit AI-12: AnthropicAdapter buffers parallel tool_use calls atomi
   assert.equal(events.find((e) => e.type === 'error')?.code, 'TOOL_ARGS_TRUNCATED');
 });
 
-test('Master Audit AI-10: codeMemory targeted single-column upserts preserve concurrent ADR, error fix, and architecture writes', async () => {
+test('codeMemory targeted single-column upserts preserve concurrent ADR, error fix, and architecture writes', async () => {
   const {
     getEngineeringMemoryAsync,
     recordArchitectureDecisionAsync,
@@ -1036,7 +1036,7 @@ test('Audit 2026-12: verifyStateEvidence rejects role-less evidence when expecte
   if (!res.valid) assert.equal(res.code, 'EVIDENCE_ROLE_MISMATCH');
 });
 
-test('F-001: playwright-core is a production dependency, Dockerfile installs chromium, and browserVerifier uses lazy dynamic import', () => {
+test('Playwright-core is a production dependency, Dockerfile installs chromium, and browserVerifier uses lazy dynamic import', () => {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')) as {
     dependencies?: Record<string, string>;
     devDependencies?: Record<string, string>;
@@ -1057,7 +1057,7 @@ test('F-001: playwright-core is a production dependency, Dockerfile installs chr
   assert.match(verifierSrc, /import\(['"]playwright-core['"]\)/);
 });
 
-test('F-002: SQL lexical validator blocks comment-in-string, nested-comment, dollar-quote, quoted-ident, Unicode, and comma-join bypasses on PG & SQLite', async () => {
+test('SQL lexical validator blocks comment-in-string, nested-comment, dollar-quote, quoted-ident, Unicode, and comma-join bypasses on PG & SQLite', async () => {
   const { validateTenantQuerySql, buildTenantSchemaProvisionSql } = await import('./db/postgres');
   const { validateSqlSchemaSafe } = await import('./security');
 
@@ -1107,7 +1107,7 @@ test('F-002: SQL lexical validator blocks comment-in-string, nested-comment, dol
   );
 });
 
-test('F-003: PostgreSQL shared-key quota fails closed when pg_advisory_xact_lock errors and enforces strict concurrency caps', async () => {
+test('PostgreSQL shared-key quota fails closed when pg_advisory_xact_lock errors and enforces strict concurrency caps', async () => {
   const { checkAndReserveSharedKeyQuota } = await import('./providers/sharedQuota');
 
   // 1. Failing pg_advisory_xact_lock MUST reject (never swallowed)
@@ -1176,7 +1176,7 @@ test('F-003: PostgreSQL shared-key quota fails closed when pg_advisory_xact_lock
   assert.equal(denied, 15, 'Remaining 15 concurrent reservations must be rejected');
 });
 
-test('F-004: docker/seccomp-unshare.json enforces default-deny (SCMP_ACT_ERRNO) while allowing sandbox/runtime syscalls and omitting dangerous kernel syscalls', () => {
+test('Docker/seccomp-unshare.json enforces default-deny (SCMP_ACT_ERRNO) while allowing sandbox/runtime syscalls and omitting dangerous kernel syscalls', () => {
   const seccomp = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'docker/seccomp-unshare.json'), 'utf8')) as {
     defaultAction: string;
     syscalls: Array<{ names: string[]; action: string }>;
@@ -1195,7 +1195,7 @@ test('F-004: docker/seccomp-unshare.json enforces default-deny (SCMP_ACT_ERRNO) 
   }
 });
 
-test('F-005: CoarenaAdapter isolates discovered model capabilities across different baseUrls and providerKeyIds', async () => {
+test('CoarenaAdapter isolates discovered model capabilities across different baseUrls and providerKeyIds', async () => {
   const { CoarenaAdapter } = await import('./providers/coarena');
   const adapter = new CoarenaAdapter(async (url) => {
     if (url.startsWith('https://coarena.ai/api/v1/models')) {

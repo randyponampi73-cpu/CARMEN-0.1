@@ -946,7 +946,7 @@ test('Skill Engine V2: recursive dependency resolution, permission propagation, 
   assert.equal(revokedPreflight.loadedSkills.length, 0);
 });
 
-test('P0 Security: APPROVED skill without EXECUTE grant cannot run scripts, tampered script checksum fails closed, and permission/script escalation demotes trust to DRAFT', async () => {
+test('APPROVED skill without EXECUTE grant cannot run scripts, tampered script checksum fails closed, and permission/script escalation demotes trust to DRAFT', async () => {
   const userId = 'u_p0_skill_sec';
   await asyncDb.run(
     `INSERT OR IGNORE INTO users (id, email, name, password_hash, locale, theme) VALUES (?, ?, 'P0 Sec', 'h', 'en', 'dark')`,
@@ -1113,7 +1113,7 @@ test('P0 Security: APPROVED skill without EXECUTE grant cannot run scripts, tamp
   assert.notEqual(Boolean(prefRow?.enabled), true, 'REVOKED skill must not have enabled preference written');
 });
 
-test('Phase 3 & 4: Framework detection, multi-domain discovery, deterministic quality grading, and install history', async () => {
+test('Framework detection, multi-domain discovery, deterministic quality grading, and install history', async () => {
   const detected = detectWorkspaceFrameworks(['next.config.mjs', 'prisma/schema.prisma', 'Dockerfile', 'playwright.config.ts'], 'Next.js TypeScript');
   assert.ok(detected.includes('nextjs'));
   assert.ok(detected.includes('prisma'));
@@ -1173,7 +1173,7 @@ test('Phase 3 & 4: Framework detection, multi-domain discovery, deterministic qu
   assert.ok(Array.isArray(histRows));
 });
 
-test('Group 1 regression: fenced headings stay intact, non-string buckets fail validation cleanly, YAML scalars escape, and ./ ZIP paths normalize', async () => {
+test('Fenced headings stay intact, non-string buckets fail validation cleanly, YAML scalars escape, and ./ ZIP paths normalize', async () => {
   const { extractMarkdownSections } = await import('./parser');
   const { renderSkillMarkdownTemplate } = await import('./creator');
 

@@ -722,7 +722,7 @@ test('3.1 Pause/resume, crash recovery, checkpoint restore hook, evidence re-ver
   });
   assert.equal(resumeCompleted.status, 409);
 
-  // 4) prepareStateMachineResume fixes `from` transition audit bug (F-06) & catches tampered unverified completed state (F-12)
+  // 4) prepareStateMachineResume fixes `from` transition audit bug (F-06) & catches tampered unverified completed state
   const tampered = createWorkflowStateMachineSnapshot({
     workflowId: 'wf_tamper',
     prompt: 'Fix typo in heading label',
@@ -1275,7 +1275,7 @@ test('P1 Role Authorization & Cancellation End-to-End inside runAgentTurn', asyn
   assert.equal(streamSawAbort, true, 'External AbortSignal MUST propagate directly to active model stream inside runAgentTurn');
 });
 
-test('Group 3 regression: selfHealing infra short-circuit & verifier throw rollback, state-machine reclassification, and lease-loss fencing', async () => {
+test('selfHealing infra short-circuit & verifier throw rollback, state-machine reclassification, and lease-loss fencing', async () => {
   const { classifyFailureCategory, executeSelfHealingCycle } = await import('./selfHealing');
   const { executeEngineeringWorkflowAsync } = await import('./workflowEngine');
 

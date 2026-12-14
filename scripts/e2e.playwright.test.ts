@@ -94,7 +94,7 @@ async function registerAndSkipOnboarding(page: Page, baseUrl: string, email: str
   await page.locator('h1').waitFor({ state: 'visible', timeout: 8000 });
 }
 
-describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
+describe('Playwright + Chromium Real Browser E2E Verification', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-e2e-'));
   let pgEnv: PostgresTestEnv | null = null;
   let serverProc: ChildProcess | null = null;
@@ -503,7 +503,7 @@ describe('Playwright + Chromium Real Browser E2E Verification (F-21)', () => {
     }
   });
 
-  it('Scenario 6 (P0 Security): Preview iframe bridge blocks encoded traversal and never sends parent carmen_session cookie', async () => {
+  it('Scenario 6: Preview iframe bridge blocks encoded traversal and never sends parent carmen_session cookie', async () => {
     assert.ok(browser);
     const { context, page, pageErrors, fatalConsoleErrors } = await openTrackedPage(browser);
     try {

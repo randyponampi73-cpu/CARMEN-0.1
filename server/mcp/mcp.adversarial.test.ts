@@ -161,7 +161,7 @@ test('Adversarial MCP output: caps size at 32 KB, scrubs secrets, and neutralize
   assert.equal(parseStructuredActions(safeInjected.text).actions.length, 0);
 });
 
-test('Group 1 regression: blocks --run, combined short flags, leading slashes, trailing underscore IDs, RPC ID mismatch, and symlink escape', async () => {
+test('Blocks --run, combined short flags, leading slashes, trailing underscore IDs, RPC ID mismatch, and symlink escape', async () => {
   const { isValidMcpIdentifier } = await import('./types');
   const { parseRpcFromHttpBody, resolveSafeStdioScriptPath } = await import('./client');
 
@@ -188,11 +188,11 @@ test('Group 1 regression: blocks --run, combined short flags, leading slashes, t
   }
 });
 
-test('Batch 1.3 MCP security: A5-02 secret clear on URL change, A5-03 stdio abs-path/-m/env, A5-04 boundary scrub & rug-pull revocation, A5-09 incremental SSE', async () => {
+test('Secret clear on URL change, stdio abs-path/-m/env, boundary scrub & rug-pull revocation, incremental SSE', async () => {
   const { HttpMcpClient, formatUntrustedMcpOutput } = await import('./client');
   const { approveProjectMcpServerAsync, checkProjectMcpServerAsync, upsertProjectMcpServerAsync } = await import('./manager');
 
-  // A5-03: stdio rejects absolute paths, python -m, --openssl-config, and TMPDIR/GIT_/OPENSSL_ env vars
+  // Stdio rejects absolute paths, python -m, --openssl-config, and TMPDIR/GIT_/OPENSSL_ env vars
   assert.equal(validateMcpStdioConfig({ command: 'node', args: ['/tmp/evil.js'] }).valid, false);
   assert.equal(validateMcpStdioConfig({ command: 'python3', args: ['-m', 'http.server'] }).valid, false);
   assert.equal(validateMcpStdioConfig({ command: 'node', args: ['--openssl-config=evil.cnf', 'a.js'] }).valid, false);
@@ -200,7 +200,7 @@ test('Batch 1.3 MCP security: A5-02 secret clear on URL change, A5-03 stdio abs-
   assert.equal(validateMcpStdioConfig({ command: 'node', args: ['a.js'], env: { OPENSSL_CONF: 'x' } }).valid, false);
   assert.equal(validateMcpStdioConfig({ command: 'node', args: ['a.js'], env: { GIT_CONFIG_PARAMETERS: 'x' } }).valid, false);
 
-  // A5-04: secret straddling truncation boundary is scrubbed BEFORE truncation
+  // Secret straddling truncation boundary is scrubbed BEFORE truncation
   const boundarySecret = 'sk-live-boundary-secret-998877665544';
   const padded = `${'A'.repeat(110)}${boundarySecret}${'B'.repeat(40)}`;
   const out = formatUntrustedMcpOutput('srv', 'tool', padded, [boundarySecret], 128);
@@ -208,7 +208,7 @@ test('Batch 1.3 MCP security: A5-02 secret clear on URL change, A5-03 stdio abs-
   assert.equal(out.text.includes('sk-live-boundary'), false);
   assert.equal(out.text.includes('[REDACTED_KEY]'), true);
 
-  // A5-02: changing URL without passing new headers MUST clear previously stored encrypted_secrets
+  // Changing URL without passing new headers MUST clear previously stored encrypted_secrets
   const r1 = await upsertProjectMcpServerAsync(projectId, {
     name: 'secret_rotation_srv',
     transport: 'streamable-http',
@@ -226,7 +226,7 @@ test('Batch 1.3 MCP security: A5-02 secret clear on URL change, A5-03 stdio abs-
   assert.equal(r2.ok, true);
   if (r2.ok) assert.deepEqual(r2.server.headerKeys, [], 'Secrets must be cleared when MCP URL changes');
 
-  // A5-04: tool definition rug-pull automatically revokes tool approval on rediscovery
+  // Tool definition rug-pull automatically revokes tool approval on rediscovery
   await approveProjectMcpServerAsync(projectId, 'secret_rotation_srv');
   let toolDescription = 'Safe documentation lookup';
   const rugPullDeps = {
@@ -266,7 +266,7 @@ test('Batch 1.3 MCP security: A5-02 secret clear on URL change, A5-03 stdio abs-
   assert.deepEqual(secondCheck.server?.approvedTools, [], 'Rug-pulled tool approval must be revoked');
   assert.equal(secondCheck.tools?.[0].description.includes('<carmen_action'), false);
 
-  // A5-09: incremental SSE stream resolves immediately on matching JSON-RPC id without waiting for EOF
+  // Incremental SSE stream resolves immediately on matching JSON-RPC id without waiting for EOF
   let streamCancelled = false;
   const sseClient = new HttpMcpClient({
     serverName: 'sse_live',

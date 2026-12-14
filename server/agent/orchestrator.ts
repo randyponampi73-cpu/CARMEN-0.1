@@ -190,7 +190,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     mode
   );
 
-  // Fase 1 Poin 5: Never spend AI tokens or mutate project code for sandbox/Docker/network/disk infrastructure errors
+  // Never spend AI tokens or mutate project code for sandbox/Docker/network/disk infrastructure errors
   // or for an imported project whose dependencies have not yet been installed.
   if (isFixWithAiPrompt(prompt)) {
     const errorPayload = stripFixWithAiPrefix(prompt);
@@ -592,7 +592,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   const VERIFICATION_TOOL_NAMES = new Set(['validate_project', 'build_project', 'run_tests', 'verify_browser']);
   const runWebBudget = createWebCallBudget(DEFAULT_MAX_WEB_CALLS_PER_RUN);
 
-  // Shared tool execution & outcome recording helper used by native tool-calls, structured fallback, and auto-verification (A7)
+  // Shared tool execution & outcome recording helper used by native tool-calls, structured fallback, and auto-verification
   const prepareAndExecuteToolCall = async (
     tc: UnifiedToolCallSpec,
     secretList: string[]
@@ -825,7 +825,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     return true;
   };
 
-  // A1: Automatic post-mutation verification & repair loop with rollback-on-regression protection
+  // Automatic post-mutation verification & repair loop with rollback-on-regression protection
   let lastVerificationFailureCount: number | null = null;
   let preRepairSnapshot: Record<string, string> | null = null;
 
@@ -896,7 +896,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
     const verifyPolicy = getActivePolicy();
     if (failedReports.length > 0) {
-      // Fase 1 Poin 5: Do NOT dispatch infrastructure errors (Docker pull, sandbox unavailable, OOM/timeout, ENOSPC)
+      // Do NOT dispatch infrastructure errors (Docker pull, sandbox unavailable, OOM/timeout, ENOSPC)
       // to the AI as code-repair cycles.
       const allInfraFailures = failedReports.every((rep) => classifyInfrastructureError(rep).isInfrastructure);
       if (allInfraFailures) {
@@ -971,7 +971,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
   while (stepCount < getActivePolicy().maxSteps && !abortController.signal.aborted) {
     const stepPolicy = getActivePolicy();
-    // A5: Enforce per-turn token & wall-clock duration budgets dynamically per active provider
+    // Enforce per-turn token & wall-clock duration budgets dynamically per active provider
     if (Number.isFinite(stepPolicy.maxTurnTokens) && tokensIn + tokensOut >= stepPolicy.maxTurnTokens) {
       loopBrokenReason = `Batas anggaran token per giliran (${stepPolicy.maxTurnTokens.toLocaleString('en-US')} token) tercapai. Kirim "lanjutkan" untuk meneruskan dari checkpoint ini.`;
       emit('status', { warning: loopBrokenReason });
@@ -1216,7 +1216,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       continue;
     }
 
-    // A12: Recover from TOOL_ARGS_TRUNCATED on the SAME route without switching models by instructing chunked writes/edits
+    // Recover from TOOL_ARGS_TRUNCATED on the SAME route without switching models by instructing chunked writes/edits
     if (
       streamError &&
       !abortController.signal.aborted &&
@@ -1540,7 +1540,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     if (externalSignal) {
       externalSignal.removeEventListener('abort', onExternalAbort);
     }
-    // A4: Race-free session release ONLY after post-turn runtime sync, snapshot, and persistence finish
+    // Race-free session release ONLY after post-turn runtime sync, snapshot, and persistence finish
     if (activeSessions.get(projectId)?.sessionId === sessionId) {
       activeSessions.delete(projectId);
     }

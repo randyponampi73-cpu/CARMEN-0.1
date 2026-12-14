@@ -434,7 +434,7 @@ test('Pre-commit reviewProjectGitChangesAsync reports diff stats, conflict marke
   assert.ok(review.suggestedCommitMessage.startsWith('feat'));
 });
 
-test('Group 1 regression: parseGitHubRepoUrl rejects owner/.git and git status/commit refuse symlinked .git directory', async () => {
+test('parseGitHubRepoUrl rejects owner/.git and git status/commit refuse symlinked .git directory', async () => {
   assert.equal(parseGitHubRepoUrl('https://github.com/owner/.git'), null);
 
   const { userId, projectId } = await createUserAndProject('Symlink Git Guard');
@@ -462,7 +462,7 @@ test('Group 1 regression: parseGitHubRepoUrl rejects owner/.git and git status/c
   }
 });
 
-test('A5-01 regression: blocks inline [core] worktree, extensions.worktreeConfig, config.worktree, alternates, nested .git symlinks, and malicious .gitattributes', async () => {
+test('Blocks inline [core] worktree, extensions.worktreeConfig, config.worktree, alternates, nested .git symlinks, and malicious .gitattributes', async () => {
   const { userId, projectId } = await createUserAndProject('Git Config Hardening');
   await seedFile(projectId, 'README.md', '# Hello\n');
   let workspaceDir = '';
@@ -521,7 +521,7 @@ test('A5-01 regression: blocks inline [core] worktree, extensions.worktreeConfig
   }
 });
 
-test('A5-18 regression: strips .gitignore negation bypass for .env/.pem and blocks staging symlinks', async () => {
+test('Strips .gitignore negation bypass for .env/.pem and blocks staging symlinks', async () => {
   const { userId, projectId } = await createUserAndProject('Gitignore Negation & Symlink Staging');
   await seedFile(projectId, 'src/index.ts', 'export const ok = true;\n');
   await seedFile(projectId, '.gitignore', '.env\n!.env\n!*.pem\n!.env.example\n');
@@ -551,7 +551,7 @@ test('A5-18 regression: strips .gitignore negation bypass for .env/.pem and bloc
   }
 });
 
-test('A5-08 regression: merge conflict can be aborted or resolved from DB and committed cleanly', async () => {
+test('Merge conflict can be aborted or resolved from DB and committed cleanly', async () => {
   const { abortProjectGitMergeAsync } = await import('./gitService');
   const { userId, projectId } = await createUserAndProject('Git Merge Recovery');
   await seedFile(projectId, 'src/app.ts', 'export const v = "base";\n');

@@ -153,7 +153,7 @@ test('Model Identity Security: validateSafeLogoUrl blocks XSS, SSRF, protocol-re
   assert.equal(validateSafeLogoUrl(''), null);
 });
 
-test('Group 4 regression: Anthropic dated fallback, OpenRouter :free cost, bge/e5 non-chat detection, Ollama colon tags, and Claude 4 Haiku family', async () => {
+test('Anthropic dated fallback, OpenRouter :free cost, bge/e5 non-chat detection, Ollama colon tags, and Claude 4 Haiku family', async () => {
   const { findCatalogEntry, estimateModelCostUsd, isNonChatModel } = await import('./catalog');
 
   const datedSonnet = findCatalogEntry('anthropic', 'claude-sonnet-4-5-20250929');

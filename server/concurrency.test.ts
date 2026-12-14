@@ -289,7 +289,7 @@ test('Load test (10 concurrent users): auth, project creation, isolated preview 
     }
   }
 
-  // S2: Unauthenticated /api/health returns only { ok }
+  // Unauthenticated /api/health returns only { ok }
   const publicHealth = await apiJson('/api/health');
   assert.equal(publicHealth.status, 200);
   assert.deepEqual(publicHealth.json, { ok: true });
@@ -483,7 +483,7 @@ test('Global agent session admission guard returns 429 AGENT_CAPACITY_EXCEEDED w
   }
 });
 
-test('C-04: DB-backed workflow execution leases enforce cross-worker mutual exclusion, heartbeat, owner-fenced release, and stale-lease crash recovery', async () => {
+test('DB-backed workflow execution leases enforce cross-worker mutual exclusion, heartbeat, owner-fenced release, and stale-lease crash recovery', async () => {
   const {
     createEngineeringWorkflowAsync,
     acquireWorkflowExecutionLeaseAsync,

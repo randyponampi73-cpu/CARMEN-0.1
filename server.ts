@@ -52,7 +52,7 @@ export const app = express();
 app.set('trust proxy', resolveTrustProxySetting());
 app.disable('x-powered-by');
 
-// G6: Request correlation ID on every request/response
+// Request correlation ID on every request/response
 app.use((req, res, next) => {
   const incoming = typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'].trim() : '';
   const requestId =
@@ -62,7 +62,7 @@ app.use((req, res, next) => {
   next();
 });
 
-// P0 Security Guard: Reject literal and percent-encoded path traversal on /preview/* BEFORE routing or normalization
+// Reject literal and percent-encoded path traversal on /preview/* BEFORE routing or normalization
 app.use((req, res, next) => {
   const check = validateRawPreviewRequestUrl(req.originalUrl || req.url || '');
   if (!check.ok) {
@@ -74,7 +74,7 @@ app.use((req, res, next) => {
   return next();
 });
 
-// S3: Strict 1mb default JSON limit; large-payload routes parse only after requireAuth
+// Strict 1mb default JSON limit; large-payload routes parse only after requireAuth
 app.use((req, res, next) => {
   if (isDeferredLargeBodyRoute(req)) {
     return next();
@@ -95,7 +95,7 @@ app.use((_req, res, next) => {
 const proxyHelpers = createProxyHelpers(app);
 const auth = createAuthMiddleware(proxyHelpers);
 
-// P0 Security Boundary: Preview bridge requests and scoped preview tokens must NEVER access platform /api/* endpoints
+// Preview bridge requests and scoped preview tokens must NEVER access platform /api/* endpoints
 app.use('/api', (req, res, next) => {
   const hasPreviewBridge =
     typeof req.headers['x-carmen-preview-bridge'] === 'string' &&

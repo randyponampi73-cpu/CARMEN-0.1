@@ -205,7 +205,7 @@ test('chatBrowserLocal and streamBrowserLocalChat forward Ollama options, format
   );
 });
 
-test('FIND-007: testBrowserLocalConnection distinguishes timeout/abort and provides explicit origin + Windows 11 PowerShell CORS guidance', async () => {
+test('testBrowserLocalConnection distinguishes timeout/abort and provides explicit origin + Windows 11 PowerShell CORS guidance', async () => {
   const { testBrowserLocalConnection } = await import('./browserLocalOllama');
 
   // Timeout / AbortError yields specific timeout diagnostic rather than generic CORS hint

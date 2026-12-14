@@ -1416,7 +1416,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     const { tmpDir, npmCacheDir } = getWorkspacePaths(projectId);
     const { env, secretValues } = await buildSanitizedChildEnvAsync(projectId, workspaceDir, tmpDir, npmCacheDir);
 
-    // Serialize command execution per project so terminal/run and agent commands never kill each other mid-flight (A4)
+    // Serialize command execution per project so terminal/run and agent commands never kill each other mid-flight
     const activeCmd = activeProjectCommands.get(projectId);
     if (activeCmd) {
       const busyMsg = `Sandbox proyek sedang sibuk menjalankan perintah (${activeCmd.caller}: "${activeCmd.command}"). Tunggu hingga selesai sebelum menjalankan perintah baru.`;
