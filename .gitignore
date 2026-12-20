@@ -6,8 +6,10 @@ build/
 dist/
 coverage/
 
-# Runtime Data, SQLite Databases, WAL/SHM & Generated Build Artifacts
+# Runtime Data, Backups, Databases & Generated Build Artifacts
 /data/
+backups/
+*.dump
 artifacts/
 *.db
 *.db-wal

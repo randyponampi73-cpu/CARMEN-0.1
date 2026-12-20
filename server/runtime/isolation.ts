@@ -21,6 +21,7 @@ export interface SandboxIsolationCapabilities {
   dockerAvailable: boolean;
   podmanAvailable: boolean;
   linuxNamespacesAvailable: boolean;
+  linuxNamespaceMaskProc?: boolean;
   prlimitAvailable: boolean;
   setprivAvailable: boolean;
 }
@@ -681,7 +682,7 @@ export function detectSandboxIsolation(forceRefresh = false): SandboxIsolationCa
     );
 
   // Test unprivileged user+mount+net+pid namespace fallback (when running as non-root)
-  const unprivNamespacesAvailable =
+  const unprivNamespacesWithMountProcAvailable =
     isLinux &&
     testCommandOk(
       'unshare',
@@ -689,7 +690,30 @@ export function detectSandboxIsolation(forceRefresh = false): SandboxIsolationCa
       3000
     );
 
-  const linuxNamespacesAvailable = setprivAvailable || unprivNamespacesAvailable;
+  // Inside hardened Docker/OCI containers (USER node, cap_drop ALL, default MaskedPaths),
+  // Linux kernel fs_fully_visible() rejects nested `mount -t proc` (--mount-proc) with EPERM,
+  // while full user+mount+net+pid namespaces with a read-only tmpfs over /proc isolate processes cleanly.
+  const unprivNamespacesMaskedProcAvailable =
+    isLinux &&
+    !setprivAvailable &&
+    !unprivNamespacesWithMountProcAvailable &&
+    testCommandOk(
+      'unshare',
+      [
+        '-Urnm',
+        '-pf',
+        '--kill-child',
+        'sh',
+        '-c',
+        'mount -n -t tmpfs -o size=4m,mode=555,nosuid,nodev,noexec tmpfs /proc && test ! -e /proc/1',
+      ],
+      3000
+    );
+
+  const linuxNamespacesAvailable =
+    setprivAvailable || unprivNamespacesWithMountProcAvailable || unprivNamespacesMaskedProcAvailable;
+  const linuxNamespaceMaskProc =
+    !setprivAvailable && !unprivNamespacesWithMountProcAvailable && unprivNamespacesMaskedProcAvailable;
   const prlimitAvailable =
     isLinux && testCommandOk('prlimit', ['--cpu=5', '--nofile=256', 'true'], 2000);
 
@@ -727,13 +751,14 @@ export function detectSandboxIsolation(forceRefresh = false): SandboxIsolationCa
       dockerAvailable,
       podmanAvailable,
       linuxNamespacesAvailable,
+      linuxNamespaceMaskProc,
       prlimitAvailable,
       setprivAvailable,
     };
   } else if (driver === 'linux-namespace') {
     const modeDetail = setprivAvailable
       ? 'Isolasi Linux Namespace (mount+pid+net + unprivileged UID/no-new-privs + kernel RLIMIT_NPROC/CPU/FSIZE/NOFILE + RSS/PID watchdog) aktif.'
-      : `Isolasi Linux Namespace (user+mount+pid+net${prlimitAvailable ? ' + prlimit CPU/FSIZE/NOFILE' : ''} + aktif /proc PID/RSS watchdog) aktif.`;
+      : `Isolasi Linux Namespace (user+mount+pid+net${linuxNamespaceMaskProc ? ' + masked /proc' : ''}${prlimitAvailable ? ' + prlimit CPU/FSIZE/NOFILE' : ''} + aktif /proc PID/RSS watchdog) aktif.`;
     cachedCapabilities = {
       driver,
       osLevelIsolation: true,
@@ -747,6 +772,7 @@ export function detectSandboxIsolation(forceRefresh = false): SandboxIsolationCa
       dockerAvailable,
       podmanAvailable,
       linuxNamespacesAvailable,
+      linuxNamespaceMaskProc,
       prlimitAvailable,
       setprivAvailable,
     };
@@ -765,6 +791,7 @@ export function detectSandboxIsolation(forceRefresh = false): SandboxIsolationCa
       dockerAvailable,
       podmanAvailable,
       linuxNamespacesAvailable,
+      linuxNamespaceMaskProc: false,
       prlimitAvailable,
       setprivAvailable,
     };
@@ -1324,12 +1351,19 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
           fs.mkdirSync(resolvedBridgeDir, { recursive: true });
           stripEscapingSymlinks(resolvedBridgeDir);
         }
+        const procMaskCommands = caps.linuxNamespaceMaskProc
+          ? [
+              'mount -n -t tmpfs -o size=4m,mode=555,nosuid,nodev,noexec tmpfs /proc',
+              "if [ -e /proc/1 ]; then echo 'SANDBOX_MASK_VERIFICATION_FAILED: /proc still exposed' >&2; exit 97; fi",
+            ]
+          : [];
         const execLine =
           'if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- "$@"; else exec "$@"; fi';
         const setupScript = [
           'set -e',
           ...buildPrivateTmpMountCommands(),
           maskCommands,
+          ...procMaskCommands,
           canaryVerifyCommands,
           loopbackUpCommands(opts.allowNetwork),
           `cd ${sq(privateWorkspaceDir)}`,
@@ -1338,9 +1372,11 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
           .filter(Boolean)
           .join('\n');
 
-        const unshareFlags = opts.allowNetwork
-          ? ['-Urm', '-pf', '--mount-proc', '--kill-child']
-          : ['-Urnm', '-pf', '--mount-proc', '--kill-child'];
+        const unshareFlags = caps.linuxNamespaceMaskProc
+          ? (opts.allowNetwork ? ['-Urm', '-pf', '--kill-child'] : ['-Urnm', '-pf', '--kill-child'])
+          : (opts.allowNetwork
+              ? ['-Urm', '-pf', '--mount-proc', '--kill-child']
+              : ['-Urnm', '-pf', '--mount-proc', '--kill-child']);
 
       if (caps.prlimitAvailable) {
         const prlimitArgs = [

@@ -2,6 +2,11 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - carmen_internal
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-carmen}
       POSTGRES_USER: ${POSTGRES_USER:-carmen}
@@ -11,14 +16,20 @@ services:
       - ./server/db/postgres-schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-carmen} -d ${POSTGRES_DB:-carmen}"]
-      interval: 10s
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
+      start_period: 10s
 
   pgbouncer:
     image: edoburu/pgbouncer:v1.23.1-p3
     profiles: ["pgbouncer"]
     restart: unless-stopped
+    stop_grace_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - carmen_internal
     depends_on:
       postgres:
         condition: service_healthy
@@ -42,11 +53,15 @@ services:
   redis:
     image: redis:7-alpine
     profiles: ["redis"]
+    user: redis
     restart: unless-stopped
+    stop_grace_period: 15s
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    networks:
+      - carmen_internal
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     volumes:
       - redis_data:/data
@@ -61,95 +76,103 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    shm_size: "512m"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       postgres:
         condition: service_healthy
+    networks:
+      - carmen_edge
+      - carmen_internal
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
       - seccomp=./docker/seccomp-unshare.json
+    env_file:
+      - path: ${CARMEN_ENV_FILE:-.env}
+        required: false
     environment:
       NODE_ENV: production
       PORT: 8080
-      CARMEN_PROFILE: ${CARMEN_PROFILE:-}
+      HOST: 0.0.0.0
       CARMEN_DOMAIN: ${CARMEN_DOMAIN:-localhost}
-      APP_URL: ${APP_URL:-https://localhost}
-      CARMEN_TRUSTED_ORIGINS: ${CARMEN_TRUSTED_ORIGINS:-}
-      PREVIEW_ORIGIN: ${PREVIEW_ORIGIN:-}
-      CARMEN_PREVIEW_CONNECT_ALLOWLIST: ${CARMEN_PREVIEW_CONNECT_ALLOWLIST:-}
+      APP_URL: ${APP_URL:-http://localhost}
       CARMEN_TRUST_PROXY: ${CARMEN_TRUST_PROXY:-1}
       ENCRYPTION_SECRET: ${ENCRYPTION_SECRET:?Set ENCRYPTION_SECRET (32+ random chars)}
-      ENCRYPTION_SECRET_PREVIOUS: ${ENCRYPTION_SECRET_PREVIOUS:-}
-      CARMEN_MASTER_KEY: ${CARMEN_MASTER_KEY:-}
-      CARMEN_MASTER_KEY_PREVIOUS: ${CARMEN_MASTER_KEY_PREVIOUS:-}
       SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET (32+ random chars)}
-      PREVIEW_TOKEN_SECRET: ${PREVIEW_TOKEN_SECRET:-}
       CARMEN_ENABLE_DEMO: ${CARMEN_ENABLE_DEMO:-0}
-      CARMEN_DEMO_PASSWORD: ${CARMEN_DEMO_PASSWORD:-}
       CARMEN_EMBEDDED: ${CARMEN_EMBEDDED:-0}
       CARMEN_DATA_DIR: /app/data
-      ARTIFACT_DIR: ${ARTIFACT_DIR:-}
-      CARMEN_SANDBOX_ROOT: ${CARMEN_SANDBOX_ROOT:-}
       CARMEN_SANDBOX_DRIVER: ${CARMEN_SANDBOX_DRIVER:-auto}
       CARMEN_RUNTIME_ADAPTER: ${CARMEN_RUNTIME_ADAPTER:-isolated-sandbox}
-      CARMEN_REMOTE_RUNTIME_URL: ${CARMEN_REMOTE_RUNTIME_URL:-}
-      CARMEN_REMOTE_RUNTIME_TOKEN: ${CARMEN_REMOTE_RUNTIME_TOKEN:-}
-      CARMEN_SANDBOX_IMAGE: ${CARMEN_SANDBOX_IMAGE:-}
-      CARMEN_SANDBOX_PULL_TIMEOUT_MS: ${CARMEN_SANDBOX_PULL_TIMEOUT_MS:-}
-      CARMEN_SANDBOX_OFFLINE_ONLY: ${CARMEN_SANDBOX_OFFLINE_ONLY:-}
-      CARMEN_SANDBOX_ALLOW_NPM_SCRIPTS: ${CARMEN_SANDBOX_ALLOW_NPM_SCRIPTS:-}
-      CARMEN_NPM_REGISTRY_ALLOWLIST: ${CARMEN_NPM_REGISTRY_ALLOWLIST:-}
-      CARMEN_BROWSER_NO_SANDBOX: ${CARMEN_BROWSER_NO_SANDBOX:-}
-      CARMEN_BROWSER_REQUIRE_SANDBOX: ${CARMEN_BROWSER_REQUIRE_SANDBOX:-}
       CARMEN_DB_DRIVER: postgres
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-carmen}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-carmen}}
-      DIRECT_URL: ${DIRECT_URL:-}
       PGSSLMODE: ${PGSSLMODE:-disable}
       PGSSL_ALLOW_INSECURE_IN_PROD: ${PGSSL_ALLOW_INSECURE_IN_PROD:-1}
-      PGSSLROOTCERT: ${PGSSLROOTCERT:-}
-      PGSSLROOTCERT_PEM: ${PGSSLROOTCERT_PEM:-}
       PG_POOL_MAX: ${PG_POOL_MAX:-20}
       PG_IDLE_TIMEOUT_MS: ${PG_IDLE_TIMEOUT_MS:-30000}
       PGBOUNCER_ENABLED: ${PGBOUNCER_ENABLED:-false}
       PGBOUNCER_POOL_MODE: ${PGBOUNCER_POOL_MODE:-transaction}
-      CARMEN_PG_TENANT_ROLE: ${CARMEN_PG_TENANT_ROLE:-}
-      CARMEN_PG_REQUIRE_TENANT_ROLE: ${CARMEN_PG_REQUIRE_TENANT_ROLE:-}
-      REDIS_URL: ${REDIS_URL:-}
       SANDBOX_MAX_CPU: ${SANDBOX_MAX_CPU:-0.5}
       SANDBOX_MAX_MEMORY_MB: ${SANDBOX_MAX_MEMORY_MB:-512}
       SANDBOX_MAX_PROCS: ${SANDBOX_MAX_PROCS:-128}
-      CARMEN_MAX_CONCURRENT_SANDBOXES: ${CARMEN_MAX_CONCURRENT_SANDBOXES:-}
-      CARMEN_MAX_CONCURRENT_AGENT_SESSIONS: ${CARMEN_MAX_CONCURRENT_AGENT_SESSIONS:-}
-      CARMEN_MAX_AGENT_STEPS: ${CARMEN_MAX_AGENT_STEPS:-}
-      CARMEN_MAX_AUTO_FIX_CYCLES: ${CARMEN_MAX_AUTO_FIX_CYCLES:-}
-      CARMEN_MAX_TURN_TOKENS: ${CARMEN_MAX_TURN_TOKENS:-}
-      CARMEN_MAX_TURN_DURATION_MS: ${CARMEN_MAX_TURN_DURATION_MS:-}
-      CARMEN_ROLLBACK_ON_VERIFY_FAIL: ${CARMEN_ROLLBACK_ON_VERIFY_FAIL:-}
-      CARMEN_WRITE_FILE_GUARD_MODE: ${CARMEN_WRITE_FILE_GUARD_MODE:-}
-      CARMEN_WORKFLOW_LEASE_TTL_MS: ${CARMEN_WORKFLOW_LEASE_TTL_MS:-}
-      CARMEN_STREAM_IDLE_TIMEOUT_MS: ${CARMEN_STREAM_IDLE_TIMEOUT_MS:-}
       PREVIEW_IDLE_TIMEOUT_MS: ${PREVIEW_IDLE_TIMEOUT_MS:-900000}
       PREVIEW_MAX_CONCURRENT_PER_USER: ${PREVIEW_MAX_CONCURRENT_PER_USER:-3}
-      CARMEN_LOCAL_PROVIDER_ALLOWLIST: ${CARMEN_LOCAL_PROVIDER_ALLOWLIST:-}
-      CARMEN_DOCKER_HOST_GATEWAY_IP: ${CARMEN_DOCKER_HOST_GATEWAY_IP:-}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
-      GROQ_API_KEY: ${GROQ_API_KEY:-}
-      COARENA_API_KEY: ${COARENA_API_KEY:-}
     volumes:
       - carmen_data:/app/data
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+
+  remote-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["remote-runner"]
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    shm_size: "512m"
+    command: ["./node_modules/.bin/tsx", "server/runtime/remoteRunnerServer.ts"]
+    networks:
+      - carmen_edge
+      - carmen_internal
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./docker/seccomp-unshare.json
+    env_file:
+      - path: ${CARMEN_ENV_FILE:-.env}
+        required: false
+    environment:
+      NODE_ENV: production
+      CARMEN_DATA_DIR: /app/data
+      CARMEN_REMOTE_RUNNER_HOST: 0.0.0.0
+      CARMEN_REMOTE_RUNNER_PORT: ${CARMEN_REMOTE_RUNNER_PORT:-8787}
+      CARMEN_REMOTE_RUNTIME_TOKEN: ${CARMEN_REMOTE_RUNTIME_TOKEN:-}
+    volumes:
+      - carmen_data:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "const p=process.env.CARMEN_REMOTE_RUNNER_PORT||8787;fetch('http://127.0.0.1:'+p+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 20s
       timeout: 5s
       retries: 3
+      start_period: 15s
 
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
+    stop_grace_period: 15s
+    networks:
+      - carmen_edge
     cap_drop:
       - ALL
     cap_add:
@@ -160,22 +183,30 @@ services:
       app:
         condition: service_healthy
     environment:
-      CARMEN_DOMAIN: ${CARMEN_DOMAIN:-localhost}
+      CARMEN_DOMAIN: ${CADDY_SITE_ADDRESS:-${CARMEN_DOMAIN:-http://:80}}
       PREVIEW_DOMAIN: ${PREVIEW_DOMAIN:-:8443}
     ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
+      - "${CARMEN_HTTP_PORT:-80}:80"
+      - "${CARMEN_HTTPS_PORT:-443}:443"
+      - "${CARMEN_HTTPS_PORT:-443}:443/udp"
       - "${PREVIEW_HTTPS_PORT:-8443}:8443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 127.0.0.1 80 || exit 1"]
-      interval: 20s
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 80 || nc -z 127.0.0.1 443 || exit 1"]
+      interval: 15s
       timeout: 5s
-      retries: 3
+      retries: 5
+      start_period: 10s
+
+networks:
+  carmen_edge:
+    driver: bridge
+  carmen_internal:
+    driver: bridge
+    internal: true
 
 volumes:
   carmen_data:

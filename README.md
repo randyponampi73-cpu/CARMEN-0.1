@@ -82,34 +82,41 @@ It uses a **Bring Your Own Key (BYOK)** model across cloud and local LLM provide
 
 ## Getting Started
 
-### Prerequisites
+### Recommended: One-Command Docker Installation (No Node.js or PostgreSQL Setup Required)
 
-- **Node.js 22+** (`>=22.0.0`)
-- **PostgreSQL 16+** (required; server fails closed if `DATABASE_URL` is unset)
-- **OS Isolation Runtime** — Docker, Podman, or Linux user namespaces (`unshare`) for sandboxed builds, tests, and terminal commands
-- **Chromium** *(optional)* — Required for `verify_browser` and Playwright E2E (`CHROMIUM_PATH`)
+Requires **Docker + Docker Compose v2** (Docker Desktop on Windows 10/11 or Docker Engine on Linux/Ubuntu).
 
-### Local Development
+**Linux / Ubuntu / macOS:**
 
 ```bash
 git clone https://github.com/randyponampi73-cpu/CARMEN-0.1.git
 cd CARMEN-0.1
+./install.sh
+```
+
+**Windows 10 / 11 (PowerShell):**
+
+```powershell
+git clone https://github.com/randyponampi73-cpu/CARMEN-0.1.git
+cd CARMEN-0.1
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+The automated, idempotent installer checks Docker, RAM, disk, network, and ports; generates strong random secrets in `.env` (restrictive permissions, never printed); builds CARMEN; initializes PostgreSQL 16 and applies migrations; starts the hardened stack (`app`, `postgres`, `caddy`, plus optional `--with-redis` / `--with-pgbouncer` / `--with-remote-runner`); verifies `/api/health`; and prints your browser URL.
+
+**Day-to-day management:** `./carmen.sh <start|stop|restart|status|logs|backup|restore|update|uninstall>` (Windows: `.\carmen.ps1 <command>`).
+
+- Full guides: [INSTALLATION.md](INSTALLATION.md) · [DOCKER.md](DOCKER.md) · [BACKUP_AND_RESTORE.md](BACKUP_AND_RESTORE.md) · [UPDATE.md](UPDATE.md) · [TROUBLESHOOTING.md](TROUBLESHOOTING.md)
+
+### Local Source Development
+
+Requires **Node.js 22+**, **PostgreSQL 16+**, an OS isolation runtime (Docker, Podman, or Linux user namespaces), and optional Chromium (`CHROMIUM_PATH`):
+
+```bash
 npm install
 npm run setup   # Creates .env with random secrets, starts Docker Postgres if available, applies schema
 npm run dev     # Starts CARMEN at http://localhost:3000
 ```
-
-> Using an existing PostgreSQL instance? Copy `.env.example` to `.env`, set `DATABASE_URL` and `ENCRYPTION_SECRET` (32+ random characters), then run `npm run setup` to initialize the schema idempotently.
-
-### Self-Hosted Docker Compose
-
-```bash
-cp .env.example .env
-# Set POSTGRES_PASSWORD, ENCRYPTION_SECRET, and SESSION_SECRET (e.g. `openssl rand -hex 32`)
-docker compose up -d --build
-```
-
-Runs PostgreSQL 16, the non-root CARMEN container with [`docker/seccomp-unshare.json`](docker/seccomp-unshare.json), and [`Caddyfile`](Caddyfile) reverse proxy.
 
 ### Development & Test Commands
 

@@ -39,9 +39,9 @@ ENV NODE_ENV=production \
 WORKDIR /app
 
 # util-linux provides unshare/setpriv/prlimit for Linux namespace workspace isolation;
-# git supports workspace git workflows; chromium enables isolated verify_browser checks
+# git supports workspace git workflows; chromium + liberation fonts enable isolated verify_browser checks
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates util-linux git chromium \
+      ca-certificates util-linux git chromium fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=prod-deps /app/node_modules ./node_modules
@@ -55,10 +55,13 @@ COPY skills ./skills
 COPY src/types.ts ./src/types.ts
 
 RUN find /app/server -name '*.test.ts' -delete \
+    && test -x /app/node_modules/.bin/tsx \
+    && /app/node_modules/.bin/tsx --version \
+    && test -f /app/server/db/runMigrations.ts \
     && test -d /app/skills/development \
     && test -d /app/public/logos \
     && mkdir -p /app/data/sandboxes /app/data/artifacts \
-    && chown -R root:root /app \
+    && chown -R root:root /app/server /app/shared /app/skills /app/public /app/dist \
     && chmod -R u=rwX,go=rX /app/skills /app/public/logos \
     && chown -R node:node /app/data \
     && chmod 750 /app/data /app/data/sandboxes /app/data/artifacts
