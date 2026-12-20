@@ -40,9 +40,17 @@ function isWhitespace(ch: string): boolean {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v';
 }
 
+function isDollarTagStart(ch: string): boolean {
+  return isIdentStart(ch) || ch.charCodeAt(0) >= 0x80;
+}
+
+function isDollarTagPart(ch: string): boolean {
+  return isDollarTagStart(ch) || isDigit(ch);
+}
+
 /**
  * Matches a PostgreSQL dollar-quote delimiter at position `pos` (`$$` or `$tag$` where tag starts
- * with `[A-Za-z_]`, never positional parameters like `$1`).
+ * with `[A-Za-z_\x80-\xff]` per PostgreSQL `scan.l`, never positional parameters like `$1`).
  */
 function matchDollarTag(sql: string, pos: number): string | null {
   if (sql[pos] !== '$') return null;
@@ -50,11 +58,11 @@ function matchDollarTag(sql: string, pos: number): string | null {
   if (j < sql.length && sql[j] === '$') {
     return '$$';
   }
-  if (j >= sql.length || !isIdentStart(sql[j])) {
+  if (j >= sql.length || !isDollarTagStart(sql[j])) {
     return null;
   }
   j += 1;
-  while (j < sql.length && (isIdentStart(sql[j]) || isDigit(sql[j]))) {
+  while (j < sql.length && isDollarTagPart(sql[j])) {
     j += 1;
   }
   if (j < sql.length && sql[j] === '$') {
@@ -65,10 +73,10 @@ function matchDollarTag(sql: string, pos: number): string | null {
 
 export interface SqlLexerOptions {
   /**
-   * SQL dialect controlling bracket (`[...]`) handling:
-   * - `'sqlite'` (default): treats `[...]` as a SQLite bracket-quoted identifier.
-   * - `'postgres'`: treats `[` and `]` as symbol tokens so PostgreSQL array constructors/subscripts
-   *   like `ARRAY[(SELECT ...)]` are fully tokenized and inspected.
+   * SQL dialect controlling bracket (`[...]`) and backtick (`` `...` ``) handling:
+   * - `'sqlite'` (default): treats `[...]` and `` `...` `` as SQLite quoted identifiers.
+   * - `'postgres'`: treats `[`, `]`, and `` ` `` as symbol tokens so PostgreSQL array
+   *   constructors/subscripts and operators cannot desync lexical validation.
    */
   dialect?: 'sqlite' | 'postgres';
 }
@@ -93,10 +101,10 @@ export function tokenizeSqlForValidation(rawSql: string, options?: SqlLexerOptio
       continue;
     }
 
-    // 2. Line comment (-- ... \n)
+    // 2. Line comment (-- ... \n or \r per PostgreSQL scan.l non_newline [^\n\r])
     if (ch === '-' && i + 1 < len && sql[i + 1] === '-') {
       i += 2;
-      while (i < len && sql[i] !== '\n') {
+      while (i < len && sql[i] !== '\n' && sql[i] !== '\r') {
         i += 1;
       }
       continue;
@@ -266,8 +274,8 @@ export function tokenizeSqlForValidation(rawSql: string, options?: SqlLexerOptio
       continue;
     }
 
-    // 8. Backtick / bracket quoted identifiers (SQLite compatibility)
-    if (ch === '`') {
+    // 8. Backtick quoted identifiers (SQLite compatibility only — disabled in PostgreSQL)
+    if (ch === '`' && dialect !== 'postgres') {
       const start = i;
       i += 1;
       let value = '';

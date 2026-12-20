@@ -438,7 +438,7 @@ export class GeminiAdapter implements ProviderAdapter {
           emittedTruncated = true;
           yield { type: 'truncated', reason: 'MAX_TOKENS' };
         } else if (finishReason && BLOCKED_FINISH_REASONS.has(finishReason)) {
-          if (!emittedOutput) {
+          if (finishReason === 'MALFORMED_FUNCTION_CALL' || !emittedOutput) {
             yield {
               type: 'error',
               code: finishReason === 'MALFORMED_FUNCTION_CALL' ? 'TOOL_ARGS_TRUNCATED' : 'UNKNOWN',

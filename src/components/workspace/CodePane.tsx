@@ -236,10 +236,11 @@ export function CodePane({
   const lastRequestedSeqRef = useRef(0);
   useEffect(() => {
     if (!requestedFile || requestedFile.seq === lastRequestedSeqRef.current) return;
-    lastRequestedSeqRef.current = requestedFile.seq;
     const targetPath = requestedFile.path;
+    const seq = requestedFile.seq;
     if (!files.some((f) => f.path === targetPath)) return;
     const frame = requestAnimationFrame(() => {
+      lastRequestedSeqRef.current = seq;
       setOpenTabs((prev) => (prev.includes(targetPath) ? prev : [...prev, targetPath]));
       setActivePath(targetPath);
       setAllTabsClosed(false);
@@ -588,6 +589,14 @@ export function CodePane({
     setRenamingPath(null);
     try {
       if (!original || !target || target === sourcePath) return;
+      if (fileMap.has(target)) {
+        setActionError(
+          locale === 'id'
+            ? `File "${target}" sudah ada. Pilih nama file lain.`
+            : `File "${target}" already exists. Choose a different name.`
+        );
+        return;
+      }
       setActionError(null);
       const content = drafts[sourcePath] ?? original.content;
       await onSaveFile(target, content);
@@ -602,7 +611,7 @@ export function CodePane({
           // Ignore URI/model disposal edge cases
         }
       }
-      setOpenTabs((prev) => prev.map((p) => (p === sourcePath ? target : p)));
+      setOpenTabs((prev) => Array.from(new Set(prev.map((p) => (p === sourcePath ? target : p)))));
       if (effectiveActivePath === sourcePath) setActivePath(target);
       setDrafts((prev) => {
         if (!(sourcePath in prev)) return prev;
@@ -760,7 +769,7 @@ export function CodePane({
       if (node.type === 'folder') {
         const isCollapsed = Boolean(collapsedFolders[node.path]);
         return (
-          <div key={`folder:${node.path}`}>
+          <div key={`folder:${node.path}`} role="treeitem" aria-expanded={!isCollapsed} aria-selected={false}>
             <button
               type="button"
               onClick={() =>
@@ -790,7 +799,9 @@ export function CodePane({
               )}
               <span className="truncate">{node.name}</span>
             </button>
-            {!isCollapsed && node.children && renderNodes(node.children, depth + 1)}
+            {!isCollapsed && node.children && (
+              <div role="group">{renderNodes(node.children, depth + 1)}</div>
+            )}
           </div>
         );
       }
@@ -838,6 +849,8 @@ export function CodePane({
       return (
         <div
           key={`file:${node.path}`}
+          role="treeitem"
+          aria-selected={active}
           onContextMenu={(e) => {
             e.preventDefault();
             setContextMenu({

@@ -21,6 +21,7 @@
 set -euo pipefail
 umask 077
 
+ORIG_PWD="$PWD"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
@@ -82,7 +83,7 @@ Usage:
   ./carmen.sh <command> [options]
 
 Commands:
-  install                     Full automated, idempotent installation (18-step workflow)
+  install                     Full automated, idempotent installation (6-stage workflow)
   start                       Start CARMEN services and wait until healthy
   stop                        Gracefully stop CARMEN services
   restart                     Gracefully restart CARMEN services and verify health
@@ -201,11 +202,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# Resolve ENV_FILE to absolute path so docker compose always resolves it consistently
+# Resolve relative paths against the caller's original working directory
 case "$ENV_FILE" in
   /*) ;;
-  *)  ENV_FILE="$SCRIPT_DIR/$ENV_FILE" ;;
+  *)  ENV_FILE="$ORIG_PWD/$ENV_FILE" ;;
 esac
+if [ -n "$BACKUP_DIR" ]; then
+  case "$BACKUP_DIR" in
+    /*) ;;
+    *)  BACKUP_DIR="$ORIG_PWD/$BACKUP_DIR" ;;
+  esac
+fi
 
 # ── Secret & .env Helpers (NEVER print secret values) ─────────────────────────
 generate_hex_secret() {
@@ -251,15 +258,17 @@ upsert_env_value() {
   local file="$3"
   local tmp="${file}.tmp.$$"
   if [ -f "$file" ] && grep -Eq "^[[:space:]]*${key}=" "$file"; then
-    awk -v k="$key" -v v="$val" '
-      BEGIN { replaced = 0 }
+    K="$key" V="$val" awk '
+      BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"]; replaced = 0 }
       {
-        if (!replaced && $0 ~ "^[[:space:]]*" k "=") {
-          print k "=" v
-          replaced = 1
-        } else {
-          print $0
+        if ($0 ~ "^[[:space:]]*" k "=") {
+          if (!replaced) {
+            print k "=" v
+            replaced = 1
+          }
+          next
         }
+        print $0
       }
     ' "$file" > "$tmp"
   else
@@ -592,7 +601,12 @@ prepare_env_file() {
       ok "Generated strong random CARMEN_REMOTE_RUNTIME_TOKEN."
     fi
     rr_url="$(read_env_value CARMEN_REMOTE_RUNTIME_URL "$ENV_FILE")"
-    [ -n "$rr_url" ] || upsert_env_value CARMEN_REMOTE_RUNTIME_URL "http://remote-runner:8787" "$ENV_FILE"
+    if [ -z "$rr_url" ]; then
+      upsert_env_value CARMEN_REMOTE_RUNTIME_URL "http://remote-runner:8787" "$ENV_FILE"
+      upsert_env_value CARMEN_REMOTE_RUNTIME_ALLOW_INTERNAL_HTTP "1" "$ENV_FILE"
+    elif [[ "$rr_url" == http://remote-runner:* || "$rr_url" == "http://remote-runner" ]]; then
+      upsert_env_value CARMEN_REMOTE_RUNTIME_ALLOW_INTERNAL_HTTP "1" "$ENV_FILE"
+    fi
     upsert_env_value CARMEN_RUNTIME_ADAPTER "remote-runner" "$ENV_FILE"
   fi
 
@@ -662,10 +676,10 @@ prepare_env_file() {
     fi
   fi
 
-  # Compute default APP_URL if blank
+  # Compute default APP_URL if blank or when --domain / --http-port was explicitly supplied
   local app_url
   app_url="$(read_env_value APP_URL "$ENV_FILE")"
-  if [ -z "$app_url" ]; then
+  if [ -z "$app_url" ] || [ -n "$CUSTOM_DOMAIN" ] || [ -n "$CUSTOM_HTTP_PORT" ]; then
     if [ -n "$domain" ] && [ "$domain" != "localhost" ]; then
       if [[ "$domain" == http://* || "$domain" == https://* ]]; then
         app_url="$domain"
@@ -820,6 +834,38 @@ run_db_migrations() {
   ok "PostgreSQL schema and migrations verified."
 }
 
+is_profile_enabled_pgbouncer() {
+  local v
+  v="$(read_env_value PGBOUNCER_ENABLED "$ENV_FILE")"
+  [ "$WITH_PGBOUNCER" -eq 1 ] || [ "$v" = "1" ] || [ "$v" = "true" ]
+}
+
+is_profile_enabled_remote_runner() {
+  local v
+  v="$(read_env_value CARMEN_RUNTIME_ADAPTER "$ENV_FILE")"
+  [ "$WITH_REMOTE_RUNNER" -eq 1 ] || [ "$v" = "remote-runner" ]
+}
+
+build_app_images() {
+  if is_profile_enabled_remote_runner; then
+    compose_cmd build app remote-runner
+  else
+    compose_cmd build app
+  fi
+}
+
+wait_for_optional_profiles() {
+  if [ "$WITH_REDIS" -eq 1 ] || [[ "$(read_env_value REDIS_URL "$ENV_FILE")" == *"://redis:"* ]]; then
+    wait_for_service_healthy redis 60 || warn "Redis service health check did not pass within 60s."
+  fi
+  if is_profile_enabled_pgbouncer; then
+    wait_for_service_healthy pgbouncer 60 || die "PgBouncer service failed to become healthy." "Check './carmen.sh logs pgbouncer'."
+  fi
+  if is_profile_enabled_remote_runner; then
+    wait_for_service_healthy remote-runner 90 || die "RemoteRunner service failed to become healthy." "Check './carmen.sh logs remote-runner'."
+  fi
+}
+
 # ── Commands ──────────────────────────────────────────────────────────────────
 cmd_install() {
   step "1/6 Checking prerequisites (Docker, Compose, RAM, disk, network)"
@@ -834,7 +880,7 @@ cmd_install() {
   step "3/6 Pulling infrastructure images and building CARMEN"
   compose_cmd pull --ignore-buildable || warn "Image pull returned a warning; continuing with available local images."
   if [ "$NO_BUILD" -eq 0 ]; then
-    compose_cmd build app
+    build_app_images
     ok "CARMEN application Docker image built successfully."
   else
     warn "Skipping image build (--no-build)."
@@ -843,6 +889,10 @@ cmd_install() {
   step "4/6 Starting PostgreSQL and waiting for readiness"
   compose_cmd up -d postgres
   wait_for_service_healthy postgres 90 || die "PostgreSQL did not become ready." "Check './carmen.sh logs postgres'."
+  if is_profile_enabled_pgbouncer; then
+    compose_cmd up -d pgbouncer
+    wait_for_service_healthy pgbouncer 60 || die "PgBouncer did not become ready." "Check './carmen.sh logs pgbouncer'."
+  fi
 
   step "5/6 Running idempotent database bootstrap and migrations"
   run_db_migrations
@@ -851,9 +901,7 @@ cmd_install() {
   compose_cmd up -d
   wait_for_service_healthy app 120 || die "CARMEN application failed to start." "Check './carmen.sh logs app'."
   wait_for_service_healthy caddy 60 || die "Caddy reverse proxy failed to start." "Check './carmen.sh logs caddy'."
-  if [ "$WITH_REDIS" -eq 1 ] || [[ "$(read_env_value REDIS_URL "$ENV_FILE")" == *"://redis:"* ]]; then
-    wait_for_service_healthy redis 60 || warn "Redis service health check did not pass within 60s."
-  fi
+  wait_for_optional_profiles
   verify_http_health
 
   local access_url
@@ -984,7 +1032,10 @@ cmd_backup() {
     ok "Data volume archive created."
   else
     warn "Docker volume '$data_vol' does not exist yet; creating empty placeholder archive."
-    tar -czf "$out_dir/carmen_data.tar.gz" -T /dev/null
+    local empty_dir
+    empty_dir="$(mktemp -d)"
+    tar -czf "$out_dir/carmen_data.tar.gz" -C "$empty_dir" .
+    rmdir "$empty_dir" 2>/dev/null || true
     chmod 600 "$out_dir/carmen_data.tar.gz" 2>/dev/null || true
   fi
 
@@ -1032,7 +1083,7 @@ cmd_restore() {
   local src_dir="${EXTRA_ARGS[0]}"
   case "$src_dir" in
     /*) ;;
-    *)  src_dir="$SCRIPT_DIR/$src_dir" ;;
+    *)  src_dir="$ORIG_PWD/$src_dir" ;;
   esac
 
   [ -d "$src_dir" ] || die "Backup directory does not exist: $src_dir"
@@ -1052,6 +1103,9 @@ cmd_restore() {
         sha256sum -c SHA256SUMS >/dev/null
       elif command -v shasum >/dev/null 2>&1; then
         shasum -a 256 -c SHA256SUMS >/dev/null
+      else
+        err "SHA256SUMS exists but neither sha256sum nor shasum is installed; refusing to skip integrity verification."
+        exit 1
       fi
     ) || die "SHA-256 checksum verification FAILED for $src_dir. Aborting restore before touching live data."
     ok "SHA-256 checksums verified."
@@ -1069,7 +1123,7 @@ cmd_restore() {
   ok "Backup archives verified."
 
   step "2/5 Stopping application writers cleanly"
-  compose_cmd stop app caddy remote-runner 2>/dev/null || compose_cmd stop app caddy || true
+  compose_cmd stop app caddy remote-runner pgbouncer 2>/dev/null || compose_cmd stop app caddy || true
 
   step "3/5 Restoring PostgreSQL database"
   local pg_user pg_db
@@ -1106,6 +1160,7 @@ cmd_restore() {
   compose_cmd up -d
   wait_for_service_healthy app 120 || die "CARMEN app failed to start after restore."
   wait_for_service_healthy caddy 60 || die "Caddy failed to start after restore."
+  wait_for_optional_profiles
   verify_http_health
   ok "Restore completed and verified at $(get_access_url)"
 }
@@ -1136,7 +1191,7 @@ cmd_update() {
   prepare_env_file
   validate_env_file
   if [ "$NO_BUILD" -eq 0 ]; then
-    compose_cmd build app
+    build_app_images
     ok "Updated CARMEN image built."
   else
     warn "Skipping image build (--no-build)."
@@ -1145,12 +1200,17 @@ cmd_update() {
   step "4/6 Ensuring PostgreSQL is ready and applying migrations"
   compose_cmd up -d postgres
   wait_for_service_healthy postgres 90 || die "PostgreSQL is not healthy."
+  if is_profile_enabled_pgbouncer; then
+    compose_cmd up -d pgbouncer
+    wait_for_service_healthy pgbouncer 60 || die "PgBouncer is not healthy."
+  fi
   run_db_migrations
 
   step "5/6 Restarting services with updated image"
   compose_cmd up -d --remove-orphans
   wait_for_service_healthy app 120 || die "Updated CARMEN app failed to start." "Inspect logs with './carmen.sh logs app' or restore from the pre-update backup."
   wait_for_service_healthy caddy 60 || die "Caddy failed to start after update."
+  wait_for_optional_profiles
 
   step "6/6 Verifying post-update health"
   verify_http_health

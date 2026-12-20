@@ -179,11 +179,14 @@ export function normalizeLegacyProjectSchemaSql(rawSql: string): string {
     const ch = rawSql[i];
     const next = i + 1 < len ? rawSql[i + 1] : '';
 
-    // Single-line comment --
+    // Single-line comment -- (PostgreSQL terminates on either \n or \r)
     if (ch === '-' && next === '-') {
       out.push(transformSegment(rawSql.slice(chunkStart, i)));
-      const nl = rawSql.indexOf('\n', i + 2);
-      const end = nl === -1 ? len : nl + 1;
+      let end = i + 2;
+      while (end < len && rawSql[end] !== '\n' && rawSql[end] !== '\r') {
+        end += 1;
+      }
+      if (end < len) end += 1;
       out.push(rawSql.slice(i, end));
       i = end;
       chunkStart = i;
@@ -460,14 +463,30 @@ const SEQUENCE_AND_REGCLASS_FUNCTIONS = new Set([
   'to_regclass',
   'to_regnamespace',
   'to_regrole',
+  'to_regproc',
+  'to_regprocedure',
+  'to_regoper',
+  'to_regoperator',
+  'to_regtype',
+  'to_regcollation',
 ]);
 
-const REGCLASS_CAST_TYPES = new Set(['regclass', 'regnamespace', 'regrole']);
-
-const UNWRAPPABLE_STRING_CAST_TYPES = new Set([
+const REGCLASS_CAST_TYPES = new Set([
   'regclass',
   'regnamespace',
   'regrole',
+  'regproc',
+  'regprocedure',
+  'regoper',
+  'regoperator',
+  'regtype',
+  'regconfig',
+  'regdictionary',
+  'regcollation',
+]);
+
+const UNWRAPPABLE_STRING_CAST_TYPES = new Set([
+  ...REGCLASS_CAST_TYPES,
   'text',
   'varchar',
   'name',
@@ -1060,12 +1079,20 @@ export function validateTenantQuerySql(
       ) {
         startIdx = cur - 1;
       }
+      const castTypeTok = tokens[i + 2];
+      if (tokens[i + 3]?.type === 'symbol' && tokens[i + 3]?.value === '[') {
+        return {
+          safe: false,
+          tenantSchema,
+          reason: `Cast array OID ::${castTypeTok.lower}[] ditolak demi isolasi skema "${tenantSchema}".`,
+        };
+      }
       const operandTokens = startIdx >= 0 ? tokens.slice(startIdx, i) : [];
-      const regErr = validateRegclassExprTokens(operandTokens, tenantSchema, `::${tokens[i + 2].lower}`);
+      const regErr = validateRegclassExprTokens(operandTokens, tenantSchema, `::${castTypeTok.lower}`);
       if (regErr) return regErr;
     }
 
-    // 5d. Validate ANSI `CAST(<expr> AS regclass|regnamespace|regrole)`
+    // 5d. Validate ANSI `CAST(<expr> AS regclass|regnamespace|regrole|reg*...)` (including array variants)
     if (tok.type === 'word' && tok.upper === 'CAST' && tokens[i + 1]?.type === 'symbol' && tokens[i + 1]?.value === '(') {
       const closeIdx = findMatchingCloseParen(tokens, i + 1);
       if (closeIdx > i + 2) {
@@ -1080,11 +1107,22 @@ export function validateTenantQuerySql(
         }
         if (asIdx > i + 2) {
           const typeToks = tokens.slice(asIdx + 1, closeIdx);
-          if (typeToks.length === 1 && isIdentToken(typeToks[0]) && REGCLASS_CAST_TYPES.has(typeToks[0].lower)) {
+          const matchedRegTok = typeToks.find((t) => isIdentToken(t) && REGCLASS_CAST_TYPES.has(t.lower));
+          if (matchedRegTok) {
+            const isArrayCast =
+              typeToks.length > 1 &&
+              typeToks.some((t) => (t.type === 'symbol' && t.value === '[') || (t.type === 'word' && t.upper === 'ARRAY'));
+            if (isArrayCast) {
+              return {
+                safe: false,
+                tenantSchema,
+                reason: `CAST array OID (${matchedRegTok.lower}[]) ditolak demi isolasi skema "${tenantSchema}".`,
+              };
+            }
             const regErr = validateRegclassExprTokens(
               tokens.slice(i + 2, asIdx),
               tenantSchema,
-              `CAST(... AS ${typeToks[0].lower})`
+              `CAST(... AS ${matchedRegTok.lower})`
             );
             if (regErr) return regErr;
           }

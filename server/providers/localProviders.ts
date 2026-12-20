@@ -603,7 +603,14 @@ export class LocalProviderAdapter implements ProviderAdapter {
         if (tc.function?.arguments && typeof tc.function.arguments === 'object' && !Array.isArray(tc.function.arguments)) {
           args = tc.function.arguments;
         } else if (typeof tc.function?.arguments === 'string' && tc.function.arguments.trim()) {
-          args = JSON.parse(tc.function.arguments) as Record<string, unknown>;
+          try {
+            const parsedArgs = JSON.parse(tc.function.arguments);
+            if (parsedArgs && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs)) {
+              args = parsedArgs as Record<string, unknown>;
+            }
+          } catch {
+            args = {};
+          }
         }
         toolCalls.push({
           id: tc.id || `ollama_tc_${idx}_${Date.now()}`,

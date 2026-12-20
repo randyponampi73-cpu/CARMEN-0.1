@@ -208,6 +208,8 @@ test('SMTP password reset prevents account enumeration, hashes tokens, revokes s
     // Only the existing active user should have received an email
     assert.equal(smtp.messages.length, 1);
     assert.ok(smtp.messages[0].rcptTo.some((r) => r.includes(uniqueEmail)));
+    assert.match(smtp.messages[0].data, /\/#reset_token=/, 'Reset link must pass token in URL fragment, not query string');
+    assert.equal(smtp.messages[0].data.includes('/?reset_token='), false, 'Reset link must not leak token in query string');
     const rawToken = extractResetToken(smtp.messages[0].data);
 
     // 2. Database must store only the SHA-256 hash, never the raw token

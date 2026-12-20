@@ -8,7 +8,7 @@ import {
   UserX,
   Users,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { formatDateTime } from '../i18n';
 import type {
@@ -37,6 +37,19 @@ const PROVIDER_LABELS: Record<BuiltInProviderId, string> = {
 
 export function AdminView({ user, onPlatformKeysChanged }: AdminViewProps) {
   const isId = user.locale === 'id';
+  const isIdRef = useRef(isId);
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  useEffect(() => {
+    isIdRef.current = isId;
+  }, [isId]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -54,52 +67,39 @@ export function AdminView({ user, onPlatformKeysChanged }: AdminViewProps) {
   const [resetPasswordDraft, setResetPasswordDraft] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const fetchAdminSnapshot = useCallback(async (seq: number) => {
     try {
       const [overview, usersRes, logsRes] = await Promise.all([
         api.adminGetOverview(),
         api.adminListUsers(),
         api.adminListAuditLogs(100),
       ]);
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setSettings(overview.settings);
       setPlatformKeys(overview.platformKeys);
       setUsers(usersRes.users);
       setAuditLogs(logsRes.logs);
     } catch (err) {
-      setError(err instanceof Error ? err.message : isId ? 'Gagal memuat data admin.' : 'Failed to load admin data.');
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      setError(err instanceof Error ? err.message : isIdRef.current ? 'Gagal memuat data admin.' : 'Failed to load admin data.');
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [isId]);
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    setLoading(true);
+    setError(null);
+    await fetchAdminSnapshot(seq);
+  }, [fetchAdminSnapshot]);
 
   useEffect(() => {
-    let active = true;
-    Promise.all([
-      api.adminGetOverview(),
-      api.adminListUsers(),
-      api.adminListAuditLogs(100),
-    ])
-      .then(([overview, usersRes, logsRes]) => {
-        if (!active) return;
-        setSettings(overview.settings);
-        setPlatformKeys(overview.platformKeys);
-        setUsers(usersRes.users);
-        setAuditLogs(logsRes.logs);
-        setError(null);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : isId ? 'Gagal memuat data admin.' : 'Failed to load admin data.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [isId]);
+    const seq = ++loadSeqRef.current;
+    void fetchAdminSnapshot(seq);
+  }, [fetchAdminSnapshot]);
 
   async function handleSavePlatformKey(provider: BuiltInProviderId) {
     if (!keyDraft.trim()) return;
@@ -125,6 +125,12 @@ export function AdminView({ user, onPlatformKeysChanged }: AdminViewProps) {
   }
 
   async function handleDeletePlatformKey(provider: BuiltInProviderId) {
+    const confirmMsg = isId
+      ? `Hapus API key database untuk ${PROVIDER_LABELS[provider]}? Sistem akan kembali menggunakan .env jika tersedia.`
+      : `Remove database API key for ${PROVIDER_LABELS[provider]}? The platform will fall back to .env if configured.`;
+    if (typeof window !== 'undefined' && !window.confirm(confirmMsg)) {
+      return;
+    }
     setBusyAction(`del-key-${provider}`);
     setError(null);
     setNotice(null);
@@ -318,6 +324,7 @@ export function AdminView({ user, onPlatformKeysChanged }: AdminViewProps) {
                       value={keyDraft}
                       onChange={(e) => setKeyDraft(e.target.value)}
                       placeholder={isId ? 'Masukkan API key baru...' : 'Enter new API key...'}
+                      aria-label={isId ? `API key platform ${PROVIDER_LABELS[item.provider]}` : `${PROVIDER_LABELS[item.provider]} platform API key`}
                       autoComplete="off"
                       className="w-full h-9 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] text-[12px] font-mono text-[var(--text)]"
                     />
@@ -421,6 +428,7 @@ export function AdminView({ user, onPlatformKeysChanged }: AdminViewProps) {
                             value={resetPasswordDraft}
                             onChange={(e) => setResetPasswordDraft(e.target.value)}
                             placeholder={isId ? 'Sandi baru (min 8)' : 'New password (8+)'}
+                            aria-label={isId ? `Kata sandi baru untuk ${u.email}` : `New password for ${u.email}`}
                             className="h-8 w-40 px-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] text-[12px] text-[var(--text)]"
                           />
                           <Button
@@ -443,16 +451,18 @@ export function AdminView({ user, onPlatformKeysChanged }: AdminViewProps) {
                         </div>
                       ) : (
                         <div className="inline-flex items-center gap-1.5">
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            onClick={() => {
-                              setResetUserId(u.id);
-                              setResetPasswordDraft('');
-                            }}
-                          >
-                            {isId ? 'Reset Sandi' : 'Reset Password'}
-                          </Button>
+                          {!isSelf && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => {
+                                setResetUserId(u.id);
+                                setResetPasswordDraft('');
+                              }}
+                            >
+                              {isId ? 'Reset Sandi' : 'Reset Password'}
+                            </Button>
+                          )}
                           {!isSelf && (
                             <Button
                               size="sm"

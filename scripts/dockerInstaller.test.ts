@@ -17,6 +17,7 @@ test('Dockerfile and package.json ensure production runtime tsx binary, migratio
 
   const dockerfile = fs.readFileSync(path.join(REPO_ROOT, 'Dockerfile'), 'utf8');
   assert.match(dockerfile, /fonts-liberation/);
+  assert.match(dockerfile, /iproute2/);
   assert.match(dockerfile, /test -x \/app\/node_modules\/\.bin\/tsx/);
   assert.match(dockerfile, /test -f \/app\/server\/db\/runMigrations\.ts/);
   assert.match(dockerfile, /USER node/);
@@ -32,8 +33,15 @@ test('docker-compose.yml enforces network isolation, non-root services, Chromium
   assert.match(composeText, /seccomp=\.\/docker\/seccomp-unshare\.json/);
   assert.match(composeText, /profiles:\s*\["redis"\]\s*\n\s*user:\s*redis/);
   assert.match(composeText, /profiles:\s*\["pgbouncer"\]/);
+  assert.match(composeText, /IGNORE_STARTUP_PARAMETERS:\s*extra_float_digits,statement_timeout/);
   assert.match(composeText, /profiles:\s*\["remote-runner"\]/);
+  assert.match(composeText, /Authorization:'Bearer '\+t/);
   assert.match(composeText, /CARMEN_HTTP_PORT:-80/);
+
+  // app service must not forcibly override external DB PGSSLMODE to disable
+  const appBlock = composeText.split(/\n {2}app:/)[1].split(/\n {2}remote-runner:/)[0];
+  assert.doesNotMatch(appBlock, /PGSSLMODE:\s*\$\{PGSSLMODE:-disable\}/, 'app must not force PGSSLMODE:-disable for external DBs');
+  assert.doesNotMatch(appBlock, /PGSSL_ALLOW_INSECURE_IN_PROD:\s*\$\{PGSSL_ALLOW_INSECURE_IN_PROD:-1\}/, 'app must not force insecure PGSSL in prod');
 
   // Ensure Caddyfile does not clobber X-Forwarded-Host port via {host}
   const caddyfile = fs.readFileSync(path.join(REPO_ROOT, 'Caddyfile'), 'utf8');
@@ -60,6 +68,22 @@ test('docker-compose.yml enforces network isolation, non-root services, Chromium
     });
     assert.equal(check.status, 0, `docker compose config failed: ${check.stderr}`);
   }
+});
+
+test('buildPgPoolConfig omits statement_timeout startup parameter for PgBouncer pooled connections while preserving it for direct URLs', async () => {
+  const { buildPgPoolConfig } = await import('../server/db/client');
+  const { parsePostgresConfig } = await import('../server/db/postgres');
+  const cfg = parsePostgresConfig({
+    DATABASE_URL: 'postgresql://carmen:secret@pgbouncer:6432/carmen?pgbouncer=true',
+    DIRECT_URL: 'postgresql://carmen:secret@postgres:5432/carmen',
+    PGSSLMODE: 'disable',
+  });
+  assert.ok(cfg, 'parsePostgresConfig should return a valid PostgresPoolConfig');
+  assert.equal(cfg.pgBouncer, true);
+  const pooled = buildPgPoolConfig(cfg);
+  assert.equal('statement_timeout' in pooled, false, 'PgBouncer pooled config must omit statement_timeout startup parameter');
+  const direct = buildPgPoolConfig(cfg, { useDirectUrl: true });
+  assert.equal(direct.statement_timeout, cfg.statementTimeoutMs, 'Direct connection config should keep statement_timeout');
 });
 
 test('carmen.sh and install.sh pass bash syntax validation and print help cleanly', () => {

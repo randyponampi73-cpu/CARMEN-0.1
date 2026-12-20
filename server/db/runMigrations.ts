@@ -14,7 +14,9 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const client = new PostgresAsyncDbClient(pgCfg);
+  const client = new PostgresAsyncDbClient(pgCfg, {
+    useDirectUrl: Boolean(pgCfg.directConnectionString),
+  });
   try {
     const result = await bootstrapPostgresDatabase(client);
     console.log(

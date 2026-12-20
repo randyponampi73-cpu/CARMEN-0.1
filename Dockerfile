@@ -39,9 +39,10 @@ ENV NODE_ENV=production \
 WORKDIR /app
 
 # util-linux provides unshare/setpriv/prlimit for Linux namespace workspace isolation;
+# iproute2 provides `ip link set lo up` for loopback inside network-isolated sandboxes;
 # git supports workspace git workflows; chromium + liberation fonts enable isolated verify_browser checks
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates util-linux git chromium fonts-liberation \
+      ca-certificates util-linux iproute2 git chromium fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=prod-deps /app/node_modules ./node_modules

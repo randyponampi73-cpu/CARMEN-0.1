@@ -516,10 +516,12 @@ export async function executeTool(
   }
 
   const formatSandboxIsolationNotice = (cmdLabel: string, rawOutput: string, driver?: string): string => {
+    const activeCaps = runtimeManager.getActiveAdapter().getCapabilities();
+    const isRemoteAdapter = activeCaps.id === 'remote-runner' && activeCaps.available;
     if (
       driver === 'restricted-host' ||
       rawOutput.includes('SANDBOX_ISOLATION_UNAVAILABLE') ||
-      !projectRuntime.getIsolationCapabilities().osLevelIsolation
+      (!isRemoteAdapter && !projectRuntime.getIsolationCapabilities().osLevelIsolation)
     ) {
       return (
         `[SANDBOX_ISOLATION_UNAVAILABLE] Perintah "${cmdLabel}" tidak dapat dieksekusi karena isolasi sandbox tingkat OS (Docker/Podman atau Linux namespaces) tidak aktif di host ini. ` +

@@ -11,8 +11,8 @@ Docker automatically installs and runs everything CARMEN needs: the web applicat
 | Resource | Minimum | Recommended |
 |---|---|---|
 | **Operating System** | Windows 10/11 (64-bit) or Linux/Ubuntu 20.04+ | Windows 11 (WSL 2) or Ubuntu 22.04/24.04 LTS |
-| **RAM** | 2 GB | 4 GB or more (for Chromium & workspace sandboxes) |
-| **Free Disk Space** | 5 GB | 10 GB or more |
+| **RAM** | 1 GB (hard installer floor; 2 GB+ for smooth builds) | 4 GB or more (for Chromium & workspace sandboxes) |
+| **Free Disk Space** | 2 GB (hard installer floor) | 5–10 GB or more |
 | **Software** | Docker + Docker Compose v2 | Latest Docker Desktop (Windows) or Docker Engine (Linux) |
 
 ---

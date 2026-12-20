@@ -1,6 +1,7 @@
 import type { Express } from 'express';
 import type { AuthMiddleware, AuthedRequest } from '../middleware/auth';
 import { asyncHandler } from '../middleware/httpHelpers';
+import { adminRateLimiter } from '../middleware/rateLimiter';
 import {
   adminResetUserPasswordAsync,
   deletePlatformProviderKeyAsync,
@@ -20,6 +21,7 @@ export interface AdminRoutesDeps {
 
 export function registerAdminRoutes(app: Express, deps: AdminRoutesDeps): void {
   const { requireAdmin } = deps.auth;
+  app.use('/api/admin', requireAdmin, adminRateLimiter);
 
   app.get('/api/admin/overview', requireAdmin, asyncHandler(async (_req: AuthedRequest, res) => {
     const [settings, platformKeys, users] = await Promise.all([

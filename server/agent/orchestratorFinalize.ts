@@ -138,6 +138,7 @@ export async function finalizeAgentTurnAsync(input: FinalizeAgentTurnInput): Pro
     backendRuntimeManager.stopBackend(projectId);
     projectRuntime.clearError(projectId);
     await projectRuntime.ensureReadyAsync(projectId);
+    await refreshProjectCodeIndexAsync(projectId, Array.from(activeSecrets)).catch(() => {});
     rolledBackOnVerifyFail = true;
     emit('status', {
       warning:
@@ -145,8 +146,10 @@ export async function finalizeAgentTurnAsync(input: FinalizeAgentTurnInput): Pro
     });
   }
 
+  const effectiveFilesMutated = filesMutated && !rolledBackOnVerifyFail;
+
   let previewRunning = false;
-  if (filesMutated && isStillSessionOwner()) {
+  if (effectiveFilesMutated && isStillSessionOwner()) {
     try {
       const entryHealth = await inspectPreviewEntryHealth(projectId);
       const hasBackend = await backendRuntimeManager.hasRunnableBackend(projectId);
@@ -161,16 +164,17 @@ export async function finalizeAgentTurnAsync(input: FinalizeAgentTurnInput): Pro
     }
   }
 
-  const compiledPassed = passedChecks.some((c) => c.startsWith('build_project(') || c.startsWith('validate_project('));
+  const compiledPassed = passedChecks.some((c) => c.startsWith('build_project('));
   const testsPassed = passedChecks.some((c) => c.startsWith('run_tests('));
-  const runtimeVerified = verificationGateStatus === 'verified_pass' && (compiledPassed || testsPassed);
+  const runtimeVerified =
+    verificationGateStatus === 'verified_pass' && !rolledBackOnVerifyFail && (previewRunning || testsPassed);
 
   emit('verification_gate', {
     status: verificationGateStatus,
     passedChecks,
     failedChecks,
     stages: {
-      codeWritten: filesMutated,
+      codeWritten: effectiveFilesMutated,
       compiled: compiledPassed,
       testsPassed,
       previewRunning,
@@ -181,7 +185,7 @@ export async function finalizeAgentTurnAsync(input: FinalizeAgentTurnInput): Pro
 
   const assistantMessageId = `msg_${crypto.randomUUID().slice(0, 10)}`;
   let versionId: string | null = null;
-  if (filesMutated && !rolledBackOnVerifyFail && isStillSessionOwner()) {
+  if (effectiveFilesMutated && isStillSessionOwner()) {
     const versionLabel = verificationGateStatus === 'verified_fail' ? `[VERIFY FAILED] ${prompt}` : prompt;
     versionId = await createVersionSnapshotIfChangedAsync(projectId, assistantMessageId, versionLabel);
     if (versionId) {
@@ -199,11 +203,11 @@ export async function finalizeAgentTurnAsync(input: FinalizeAgentTurnInput): Pro
       finalText = lastStreamError.message;
     } else if (lastStreamError) {
       finalText = lastStreamError.message;
+    } else if (effectiveFilesMutated) {
+      finalText = 'Perubahan file selesai diterapkan dan pratinjau telah diperbarui.';
     } else if (mode === 'build' && !hasSuccessfulWriteOrEdit) {
       finalText = NO_CHANGE_WARNING_TEXT;
       emit('status', { warning: NO_CHANGE_WARNING_TEXT });
-    } else if (filesMutated) {
-      finalText = 'Perubahan file selesai diterapkan dan pratinjau telah diperbarui.';
     } else {
       finalText = 'Tidak ada respons teks dari model.';
     }

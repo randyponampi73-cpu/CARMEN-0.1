@@ -81,9 +81,10 @@ function getPreviewSigningKey(): Buffer {
  * without requiring allow-same-origin or exposing main app cookies.
  */
 export function createPreviewToken(projectId: string, userId: string, ttlSeconds = 3600): string {
-  const iat = Math.floor(Date.now() / 1000);
+  const iatMs = Date.now();
+  const iat = Math.floor(iatMs / 1000);
   const exp = iat + ttlSeconds;
-  const payload = Buffer.from(JSON.stringify({ pid: projectId, uid: userId, iat, exp }), 'utf8').toString('base64url');
+  const payload = Buffer.from(JSON.stringify({ pid: projectId, uid: userId, iat, iatMs, exp }), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', getPreviewSigningKey()).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
@@ -91,7 +92,7 @@ export function createPreviewToken(projectId: string, userId: string, ttlSeconds
 export function verifyPreviewToken(
   token: string | undefined | null,
   expectedProjectId: string
-): { valid: boolean; userId?: string; projectId?: string; iat?: number } {
+): { valid: boolean; userId?: string; projectId?: string; iat?: number; iatMs?: number } {
   if (!token || typeof token !== 'string') return { valid: false };
   const parts = token.trim().split('.');
   if (parts.length !== 2) return { valid: false };
@@ -110,16 +111,24 @@ export function verifyPreviewToken(
       pid?: string;
       uid?: string;
       iat?: number;
+      iatMs?: number;
       exp?: number;
     };
     if (!decoded.pid || !decoded.uid || typeof decoded.exp !== 'number') return { valid: false };
     if (decoded.pid !== expectedProjectId) return { valid: false };
     if (decoded.exp < Math.floor(Date.now() / 1000)) return { valid: false };
+    const iatMs =
+      typeof decoded.iatMs === 'number'
+        ? decoded.iatMs
+        : typeof decoded.iat === 'number'
+          ? decoded.iat * 1000
+          : undefined;
     return {
       valid: true,
       userId: decoded.uid,
       projectId: decoded.pid,
       iat: typeof decoded.iat === 'number' ? decoded.iat : undefined,
+      iatMs,
     };
   } catch {
     return { valid: false };

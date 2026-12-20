@@ -203,8 +203,9 @@ function detectFrameworksFromDeps(
   if (hasDep('@nestjs/core')) frameworks.push('nestjs');
   if (hasDep('prisma') || hasDep('@prisma/client') || hasFilePattern(/schema\.prisma$/)) frameworks.push('prisma');
   if (hasDep('drizzle-orm')) frameworks.push('drizzle');
-  if (hasDep('pg')) frameworks.push('postgresql');
-  if (hasDep('better-sqlite3') || hasFilePattern(/(^|\/)schema\.sql$/)) frameworks.push('sqlite');
+  const hasSqliteDriver = hasDep('better-sqlite3') || hasDep('sqlite3');
+  if (hasDep('pg') || (hasFilePattern(/(^|\/)schema\.sql$/) && !hasSqliteDriver)) frameworks.push('postgresql');
+  if (hasSqliteDriver) frameworks.push('sqlite');
 
   return frameworks;
 }

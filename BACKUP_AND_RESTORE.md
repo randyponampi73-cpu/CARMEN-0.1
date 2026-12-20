@@ -1,6 +1,6 @@
 # Backing Up and Restoring CARMEN
 
-CARMEN stores your data in two places:
+CARMEN stores your data in three places:
 1. **PostgreSQL 16 (`postgres_data` volume)** — users, sessions, encrypted API keys, projects, files, workflows, audit logs, and per-project tenant databases.
 2. **Application Data (`carmen_data` volume)** — workspace sandboxes and build/deployment artifacts.
 3. **Configuration (`.env` file)** — contains `ENCRYPTION_SECRET`, which is required to decrypt stored BYOK provider keys, GitHub tokens, and deployment tokens.

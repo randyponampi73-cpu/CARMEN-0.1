@@ -163,31 +163,35 @@ export default function App() {
     };
   }, []);
 
+  const clearAuthenticatedClientState = useCallback(() => {
+    clearLocalOnlyKeySession();
+    setUser(null);
+    userRef.current = null;
+    setRoute('home');
+    setActiveProjectId(null);
+    setShowOnboarding(false);
+    setKeys([]);
+    setModels([]);
+    setSelectedModelKey('');
+    setModelWarnings([]);
+    setKeysDecryptionWarning(null);
+    setPendingPrompt(null);
+    setProjects([]);
+    setRecentActivity([]);
+    setActivityLog([]);
+    clearAllToasts();
+  }, [clearAllToasts]);
+
   // Keep unauthorized messages aligned with active locale
   useEffect(() => {
     const t = COPY[effectiveLocale];
     setDefaultUnauthorizedMessage(t.sessionMissing);
     setUnauthorizedHandler((msg) => {
-      clearLocalOnlyKeySession();
-      setUser(null);
-      userRef.current = null;
-      setRoute('home');
-      setActiveProjectId(null);
-      setShowOnboarding(false);
-      setKeys([]);
-      setModels([]);
-      setSelectedModelKey('');
-      setModelWarnings([]);
-      setKeysDecryptionWarning(null);
-      setPendingPrompt(null);
-      setProjects([]);
-      setRecentActivity([]);
-      setActivityLog([]);
-      clearAllToasts();
+      clearAuthenticatedClientState();
       setAuthNotice(msg || t.sessionExpired);
     });
     return () => setUnauthorizedHandler(null);
-  }, [effectiveLocale, clearAllToasts]);
+  }, [effectiveLocale, clearAuthenticatedClientState]);
 
   // Dynamic document title across top-level routes (WorkspaceView manages its own title)
   useEffect(() => {
@@ -201,6 +205,8 @@ export default function App() {
       document.title = t.titleSkills;
     } else if (route === 'settings') {
       document.title = t.titleSettings;
+    } else if (route === 'admin') {
+      document.title = effectiveLocale === 'id' ? 'Admin — CARMEN' : 'Admin — CARMEN';
     } else {
       document.title = t.titleHome;
     }
@@ -500,22 +506,7 @@ export default function App() {
     } catch {
       // Token is already cleared client-side; always complete local sign-out even if server is unreachable
     }
-    clearLocalOnlyKeySession();
-    setUser(null);
-    userRef.current = null;
-    setRoute('home');
-    setActiveProjectId(null);
-    setShowOnboarding(false);
-    setKeys([]);
-    setModels([]);
-    setSelectedModelKey('');
-    setModelWarnings([]);
-    setKeysDecryptionWarning(null);
-    setPendingPrompt(null);
-    setProjects([]);
-    setRecentActivity([]);
-    setActivityLog([]);
-    clearAllToasts();
+    clearAuthenticatedClientState();
   }
 
   async function handleDeleteAccount(password: string) {
@@ -527,21 +518,7 @@ export default function App() {
     } catch {
       // Ignore storage access restrictions
     }
-    setUser(null);
-    userRef.current = null;
-    setRoute('home');
-    setActiveProjectId(null);
-    setShowOnboarding(false);
-    setKeys([]);
-    setModels([]);
-    setSelectedModelKey('');
-    setModelWarnings([]);
-    setKeysDecryptionWarning(null);
-    setPendingPrompt(null);
-    setProjects([]);
-    setRecentActivity([]);
-    setActivityLog([]);
-    clearAllToasts();
+    clearAuthenticatedClientState();
   }
 
   const toastPortal = (
@@ -711,92 +688,96 @@ export default function App() {
       )}
 
       {route === 'projects' && (
-        <Suspense
-          fallback={
-            <div className="flex-1 mx-auto w-full max-w-[1120px] p-6 space-y-4">
-              <Skeleton className="h-8 w-48" />
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                <Skeleton className="h-32" />
-                <Skeleton className="h-32" />
-                <Skeleton className="h-32" />
+        <ErrorBoundary locale={user.locale} resetKey="projects" onReset={() => setRoute('home')}>
+          <Suspense
+            fallback={
+              <div className="flex-1 mx-auto w-full max-w-[1120px] p-6 space-y-4">
+                <Skeleton className="h-8 w-48" />
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <Skeleton className="h-32" />
+                  <Skeleton className="h-32" />
+                  <Skeleton className="h-32" />
+                </div>
               </div>
-            </div>
-          }
-        >
-          <ProjectsView
-            locale={user.locale}
-            projects={projects}
-            loading={projectsLoading}
-            onRefresh={async () => {
-              await Promise.all([loadProjects(), loadActivity()]);
-            }}
-            onOpenProject={(id) => setActiveProjectId(id)}
-            onImportWarning={(warning) =>
-              pushToast({
-                id: `zip_scrub_${Date.now()}`,
-                type: 'error',
-                title: user.locale === 'id' ? 'Peringatan Impor ZIP' : 'ZIP Import Warning',
-                message: warning,
-              })
             }
-          />
-        </Suspense>
+          >
+            <ProjectsView
+              locale={user.locale}
+              projects={projects}
+              loading={projectsLoading}
+              onRefresh={async () => {
+                await Promise.all([loadProjects(), loadActivity()]);
+              }}
+              onOpenProject={(id) => setActiveProjectId(id)}
+              onImportWarning={(warning) =>
+                pushToast({
+                  id: `zip_scrub_${Date.now()}`,
+                  type: 'error',
+                  title: user.locale === 'id' ? 'Peringatan Impor ZIP' : 'ZIP Import Warning',
+                  message: warning,
+                })
+              }
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {route === 'skills' && (
-        <Suspense
-          fallback={
-            <div className="flex-1 mx-auto w-full max-w-[1120px] p-6 space-y-4">
-              <Skeleton className="h-8 w-56" />
-              <Skeleton className="h-44 w-full" />
-            </div>
-          }
-        >
-          <SkillsView locale={user.locale} />
-        </Suspense>
+        <ErrorBoundary locale={user.locale} resetKey="skills" onReset={() => setRoute('home')}>
+          <Suspense
+            fallback={
+              <div className="flex-1 mx-auto w-full max-w-[1120px] p-6 space-y-4">
+                <Skeleton className="h-8 w-56" />
+                <Skeleton className="h-44 w-full" />
+              </div>
+            }
+          >
+            <SkillsView locale={user.locale} />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {route === 'settings' && (
-        <Suspense
-          fallback={
-            <div className="flex-1 mx-auto w-full max-w-[1040px] p-6 space-y-4">
-              <Skeleton className="h-8 w-44" />
-              <Skeleton className="h-56 w-full" />
-            </div>
-          }
-        >
-          <SettingsView
-            user={user}
-            keys={keys}
-            masterKeyConfigured={masterKeyConfigured}
-            decryptionWarning={keysDecryptionWarning}
-            models={models}
-            modelWarnings={modelWarnings}
-            accentColor={accentColor}
-            onSelectAccentColor={setAccentColor}
-            onRefreshKeysAndModels={(refresh) => loadKeysAndModels(refresh)}
-            onUpdateProfile={handleUpdateProfile}
-            onDeleteAccount={handleDeleteAccount}
-            onLoggedOutAll={() => {
-              setUser(null);
-              setActiveProjectId(null);
-              setRoute('home');
-            }}
-          />
-        </Suspense>
+        <ErrorBoundary locale={user.locale} resetKey="settings" onReset={() => setRoute('home')}>
+          <Suspense
+            fallback={
+              <div className="flex-1 mx-auto w-full max-w-[1040px] p-6 space-y-4">
+                <Skeleton className="h-8 w-44" />
+                <Skeleton className="h-56 w-full" />
+              </div>
+            }
+          >
+            <SettingsView
+              user={user}
+              keys={keys}
+              masterKeyConfigured={masterKeyConfigured}
+              decryptionWarning={keysDecryptionWarning}
+              models={models}
+              modelWarnings={modelWarnings}
+              accentColor={accentColor}
+              onSelectAccentColor={setAccentColor}
+              onRefreshKeysAndModels={(refresh) => loadKeysAndModels(refresh)}
+              onUpdateProfile={handleUpdateProfile}
+              onDeleteAccount={handleDeleteAccount}
+              onLoggedOutAll={clearAuthenticatedClientState}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {route === 'admin' && user.role === 'admin' && (
-        <Suspense
-          fallback={
-            <div className="flex-1 mx-auto w-full max-w-[1120px] p-6 space-y-4">
-              <Skeleton className="h-8 w-52" />
-              <Skeleton className="h-56 w-full" />
-            </div>
-          }
-        >
-          <AdminView user={user} onPlatformKeysChanged={() => void loadKeysAndModels(true)} />
-        </Suspense>
+        <ErrorBoundary locale={user.locale} resetKey="admin" onReset={() => setRoute('home')}>
+          <Suspense
+            fallback={
+              <div className="flex-1 mx-auto w-full max-w-[1120px] p-6 space-y-4">
+                <Skeleton className="h-8 w-52" />
+                <Skeleton className="h-56 w-full" />
+              </div>
+            }
+          >
+            <AdminView user={user} onPlatformKeysChanged={() => void loadKeysAndModels(true)} />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {isMobile && (

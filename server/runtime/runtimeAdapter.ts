@@ -200,7 +200,16 @@ export interface RemoteRuntimeConfig {
    * or dedicated local sidecar deployments). Defaults to false (strict SSRF-hardened HTTPS policy).
    */
   allowLoopbackHttp?: boolean;
+  /**
+   * Explicitly allow internal container-network HTTP runner endpoints (e.g., http://remote-runner:8787
+   * on an isolated Docker Compose bridge network). Restricts HTTP to loopback or single-label internal
+   * service hostnames (never IP literals or cloud metadata endpoints). Defaults to false.
+   */
+  allowInternalHttp?: boolean;
 }
+
+const SINGLE_LABEL_INTERNAL_HOST_RE = /^[a-z][a-z0-9-]{0,62}$/i;
+const BLOCKED_INTERNAL_HOSTNAMES = new Set(['metadata', 'metadata-server', 'instance-data']);
 
 /**
  * External user-owned or managed remote execution runner adapter.
@@ -217,6 +226,7 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
       authToken: (process.env.CARMEN_REMOTE_RUNTIME_TOKEN || '').trim() || null,
       timeoutMs: 30_000,
       allowLoopbackHttp: process.env.CARMEN_REMOTE_RUNTIME_ALLOW_LOOPBACK === '1',
+      allowInternalHttp: process.env.CARMEN_REMOTE_RUNTIME_ALLOW_INTERNAL_HTTP === '1',
     }),
     storageDelegate: ProjectRuntime = projectRuntime
   ) {
@@ -225,7 +235,7 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
   }
 
   private resolveValidatedEndpoint():
-    | { ok: true; url: string; token: string | null; timeoutMs: number; allowLoopbackHttp: boolean }
+    | { ok: true; url: string; token: string | null; timeoutMs: number; allowDirectInternalHttp: boolean }
     | { ok: false; reason: string } {
     const cfg = this.getConfig();
     if (!cfg.endpointUrl) {
@@ -235,17 +245,29 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
       };
     }
     const allowLoopbackHttp = Boolean(cfg.allowLoopbackHttp);
-    if (allowLoopbackHttp) {
+    const allowInternalHttp = Boolean(cfg.allowInternalHttp);
+    if (allowLoopbackHttp || allowInternalHttp) {
       try {
         const parsed = new URL(cfg.endpointUrl);
-        const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '::1';
-        if (isLoopback && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
+        if (parsed.username || parsed.password) {
+          return {
+            ok: false,
+            reason: 'REMOTE_RUNTIME_INVALID_URL: Credentials in remote runtime URL are not allowed.',
+          };
+        }
+        const hostLower = parsed.hostname.toLowerCase();
+        const isLoopback = hostLower === '127.0.0.1' || hostLower === 'localhost' || hostLower === '::1';
+        const isSingleLabelInternal =
+          allowInternalHttp &&
+          SINGLE_LABEL_INTERNAL_HOST_RE.test(hostLower) &&
+          !BLOCKED_INTERNAL_HOSTNAMES.has(hostLower);
+        if ((isLoopback || isSingleLabelInternal) && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
           return {
             ok: true,
             url: parsed.toString().replace(/\/+$/, ''),
             token: cfg.authToken,
             timeoutMs: cfg.timeoutMs ?? 30_000,
-            allowLoopbackHttp: true,
+            allowDirectInternalHttp: true,
           };
         }
       } catch {
@@ -268,18 +290,18 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
       url: validation.normalized.replace(/\/+$/, ''),
       token: cfg.authToken,
       timeoutMs: cfg.timeoutMs ?? 30_000,
-      allowLoopbackHttp: false,
+      allowDirectInternalHttp: false,
     };
   }
 
   private async remoteFetch(
-    resolved: { url: string; token: string | null; timeoutMs: number; allowLoopbackHttp: boolean },
+    resolved: { url: string; token: string | null; timeoutMs: number; allowDirectInternalHttp: boolean },
     endpointPath: string,
     init: RequestInit,
     timeoutMs: number
   ): Promise<Response> {
     const fullUrl = `${resolved.url}${endpointPath}`;
-    if (resolved.allowLoopbackHttp) {
+    if (resolved.allowDirectInternalHttp) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       const onOuterAbort = () => controller.abort();
@@ -423,7 +445,10 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
         durationMs: Date.now() - startedAt,
         timedOut: Boolean(parsed.timedOut),
         killed: Boolean(parsed.killed),
-        isolationDriver: parsed.isolationDriver || 'restricted-host',
+        isolationDriver: parsed.isolationDriver || (ok ? 'linux-namespace' : 'restricted-host'),
+        ...(Array.isArray(parsed.syncedFiles)
+          ? { syncedFiles: parsed.syncedFiles.filter((f): f is string => typeof f === 'string') }
+          : {}),
       };
     } catch (err) {
       const msg = scrubSecrets(
@@ -497,8 +522,8 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
   getIsolationCapabilities(): SandboxIsolationCapabilities {
     const resolved = this.resolveValidatedEndpoint();
     return {
-      driver: 'restricted-host',
-      osLevelIsolation: false,
+      driver: resolved.ok ? 'linux-namespace' : 'restricted-host',
+      osLevelIsolation: resolved.ok,
       filesystemIsolated: resolved.ok,
       pidIsolated: resolved.ok,
       pidLimitEnforced: resolved.ok,
@@ -510,9 +535,9 @@ export class RemoteRuntimeAdapter implements RuntimeAdapter {
         : resolved.reason,
       dockerAvailable: false,
       podmanAvailable: false,
-      linuxNamespacesAvailable: false,
-      prlimitAvailable: false,
-      setprivAvailable: false,
+      linuxNamespacesAvailable: resolved.ok,
+      prlimitAvailable: resolved.ok,
+      setprivAvailable: resolved.ok,
     };
   }
   getActiveProcesses(projectId: string): TrackedProcessInfo[] {

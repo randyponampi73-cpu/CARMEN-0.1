@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { asyncDb } from '../db';
+import { toIsoTimestamp } from '../db/dialect';
 import { SESSION_COOKIE, type AuthMiddleware } from '../middleware/auth';
 import { asyncHandler, type ProxyHelpers } from '../middleware/httpHelpers';
 import { previewRateLimiter } from '../middleware/rateLimiter';
@@ -188,18 +189,31 @@ export function registerPreviewRoutes(app: Express, deps: PreviewRoutesDeps): vo
           error: 'Token pratinjau tidak valid, kedaluwarsa, atau bukan untuk proyek ini.',
         };
       }
-      const owned = await asyncDb.get<{ id: string; sessions_revoked_at?: unknown }>(
-        'SELECT p.id, u.sessions_revoked_at FROM projects p JOIN users u ON u.id = p.user_id WHERE p.id = ? AND p.user_id = ?',
+      const owned = await asyncDb.get<{ id: string; is_active?: unknown; sessions_revoked_at?: unknown }>(
+        'SELECT p.id, u.is_active, u.sessions_revoked_at FROM projects p JOIN users u ON u.id = p.user_id WHERE p.id = ? AND p.user_id = ?',
         projectId,
         verified.userId
       );
       if (!owned) {
         return { ok: false, status: 403, code: 'FORBIDDEN', error: 'Akses pratinjau proyek ditolak.' };
       }
+      if (owned.is_active === false || owned.is_active === 0) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'ACCOUNT_DISABLED',
+          error: 'Akun pemilik proyek telah dinonaktifkan oleh administrator.',
+        };
+      }
       if (owned.sessions_revoked_at) {
-        const revokedMs = new Date(String(owned.sessions_revoked_at)).getTime();
-        const tokenIssuedMs = typeof verified.iat === 'number' ? verified.iat * 1000 : 0;
-        if (Number.isFinite(revokedMs) && tokenIssuedMs < revokedMs) {
+        const revokedMs = new Date(toIsoTimestamp(owned.sessions_revoked_at)).getTime();
+        const tokenIssuedMs =
+          typeof verified.iatMs === 'number'
+            ? verified.iatMs
+            : typeof verified.iat === 'number'
+              ? verified.iat * 1000
+              : 0;
+        if (Number.isFinite(revokedMs) && tokenIssuedMs <= revokedMs) {
           return {
             ok: false,
             status: 403,
@@ -622,7 +636,14 @@ export function registerPreviewRoutes(app: Express, deps: PreviewRoutesDeps): vo
       res.setHeader('X-Carmen-Preview-Installing', '1');
     }
     res.setHeader('Content-Type', result.contentType);
-    res.setHeader('Content-Security-Policy', csp);
+    const isSameOriginTopLevelHtml =
+      !String(process.env.PREVIEW_ORIGIN || '').trim() &&
+      result.contentType.toLowerCase().includes('text/html') &&
+      String(req.headers['sec-fetch-dest'] || '').toLowerCase() === 'document';
+    const effectiveCsp = isSameOriginTopLevelHtml
+      ? `${csp}; sandbox allow-scripts allow-forms allow-downloads allow-popups`
+      : csp;
+    res.setHeader('Content-Security-Policy', effectiveCsp);
     res.setHeader('Cache-Control', 'no-store');
 
     if (isRootRequest || result.status >= 400 || result.installing) {

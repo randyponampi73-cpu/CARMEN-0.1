@@ -50,6 +50,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+$OrigPwd = (Get-Location).Path
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $ScriptDir
 
@@ -60,7 +61,11 @@ if ([string]::IsNullOrWhiteSpace($EnvFile)) {
     $EnvFile = Join-Path $ScriptDir ".env"
   }
 } elseif (-not [System.IO.Path]::IsPathRooted($EnvFile)) {
-  $EnvFile = Join-Path $ScriptDir $EnvFile
+  $EnvFile = Join-Path $OrigPwd $EnvFile
+}
+
+if (-not [string]::IsNullOrWhiteSpace($BackupDir) -and -not [System.IO.Path]::IsPathRooted($BackupDir)) {
+  $BackupDir = Join-Path $OrigPwd $BackupDir
 }
 
 if ([string]::IsNullOrWhiteSpace($ProjectName) -and $env:COMPOSE_PROJECT_NAME) {
@@ -68,6 +73,32 @@ if ([string]::IsNullOrWhiteSpace($ProjectName) -and $env:COMPOSE_PROJECT_NAME) {
 }
 
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+# ── Native Command Helpers (PS 5.1 safe under $ErrorActionPreference = "Stop") ─
+function Invoke-NativeQuiet([string]$Exe, [string[]]$NativeArgs) {
+  $prevPref = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    & $Exe @NativeArgs *> $null
+    return $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevPref
+  }
+}
+
+function Invoke-NativeCapture([string]$Exe, [string[]]$NativeArgs) {
+  $prevPref = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $out = & $Exe @NativeArgs 2>$null
+    return [PSCustomObject]@{
+      ExitCode = $LASTEXITCODE
+      Output   = ($out -join "`n")
+    }
+  } finally {
+    $ErrorActionPreference = $prevPref
+  }
+}
 
 # ── Output Helpers (NEVER print secrets) ──────────────────────────────────────
 function Write-Info([string]$Msg) { Write-Host "[CARMEN] $Msg" -ForegroundColor Cyan }
@@ -92,7 +123,7 @@ Usage:
   .\carmen.ps1 <command> [options]
 
 Commands:
-  install                     Full automated, idempotent installation (18-step workflow)
+  install                     Full automated, idempotent installation (6-stage workflow)
   start                       Start CARMEN services and wait until healthy
   stop                        Gracefully stop CARMEN services
   restart                     Gracefully restart CARMEN services and verify health
@@ -152,9 +183,9 @@ function Set-RestrictiveAcl([string]$PathToLock) {
     if (Get-Command icacls.exe -ErrorAction SilentlyContinue) {
       $user = "$env:USERDOMAIN\$env:USERNAME"
       if (Test-Path $PathToLock -PathType Container) {
-        & icacls.exe $PathToLock /inheritance:r /grant:r "${user}:(OI)(CI)F" /grant:r "SYSTEM:(OI)(CI)F" | Out-Null
+        [void](Invoke-NativeQuiet "icacls.exe" @($PathToLock, "/inheritance:r", "/grant:r", "${user}:(OI)(CI)F", "/grant:r", "SYSTEM:(OI)(CI)F"))
       } else {
-        & icacls.exe $PathToLock /inheritance:r /grant:r "${user}:F" /grant:r "SYSTEM:F" | Out-Null
+        [void](Invoke-NativeQuiet "icacls.exe" @($PathToLock, "/inheritance:r", "/grant:r", "${user}:F", "/grant:r", "SYSTEM:F"))
       }
     }
   } catch {
@@ -181,16 +212,17 @@ function Read-EnvValue([string]$Key, [string]$Path) {
 
 function Set-EnvValue([string]$Key, [string]$Value, [string]$Path) {
   $lines = New-Object System.Collections.Generic.List[string]
+  $replaced = $false
   if (Test-Path $Path) {
     foreach ($l in [System.IO.File]::ReadAllLines($Path, $Utf8NoBom)) {
+      if ($l -match "^\s*$([regex]::Escape($Key))=") {
+        if (-not $replaced) {
+          $lines.Add("$Key=$Value")
+          $replaced = $true
+        }
+        continue
+      }
       $lines.Add($l)
-    }
-  }
-  $replaced = $false
-  for ($i = 0; $i -lt $lines.Count; $i++) {
-    if (-not $replaced -and $lines[$i] -match "^\s*$([regex]::Escape($Key))=") {
-      $lines[$i] = "$Key=$Value"
-      $replaced = $true
     }
   }
   if (-not $replaced) {
@@ -206,7 +238,7 @@ function Test-PlaceholderSecret([string]$Val) {
   $lower = $Val.ToLowerInvariant()
   if ($lower -match "change[-_]?me|replace[-_]?me|your[-_]?(secret|key|password)|ganti[-_]?dengan") { return $true }
   if ($lower -match "^(example|secret|password|test|dummy|default|123456)") { return $true }
-  $distinct = ($Val.ToCharArray() | Select-Object -Unique).Count
+  $distinct = @($Val.ToCharArray() | Select-Object -Unique).Count
   if ($distinct -lt 6) { return $true }
   return $false
 }
@@ -231,9 +263,9 @@ function Test-PortInUse([int]$Port) {
 function Test-PortOwnedByCarmen([int]$Port) {
   $cid = (Invoke-ComposeCapture @("ps", "-q", "caddy")).Trim()
   if ([string]::IsNullOrWhiteSpace($cid)) { return $false }
-  $portsOut = & docker port $cid 2>$null
-  if ($LASTEXITCODE -ne 0) { return $false }
-  return ($portsOut -join "`n") -match ":$Port(\r|\n|$)"
+  $res = Invoke-NativeCapture "docker" @("port", $cid)
+  if ($res.ExitCode -ne 0) { return $false }
+  return $res.Output -match ":$Port(\r|\n|$)"
 }
 
 function Find-FreePort([int[]]$Candidates) {
@@ -249,18 +281,16 @@ function Test-DockerPrereqs {
     Stop-WithError "Docker is not installed or not on PATH." `
       "Install Docker Desktop for Windows (https://docs.docker.com/desktop/install/windows-install/), enable WSL 2, and re-run .\install.ps1."
   }
-  & docker info *> $null
-  if ($LASTEXITCODE -ne 0) {
+  if ((Invoke-NativeQuiet "docker" @("info")) -ne 0) {
     Stop-WithError "Docker Desktop daemon is not running." `
       "Open Docker Desktop from the Start Menu, wait until the engine shows 'Running', and re-run .\install.ps1."
   }
-  & docker compose version *> $null
-  if ($LASTEXITCODE -ne 0) {
+  if ((Invoke-NativeQuiet "docker" @("compose", "version")) -ne 0) {
     Stop-WithError "Docker Compose v2 ('docker compose') is unavailable." `
       "Update Docker Desktop to the latest version and retry."
   }
-  $dVer = (& docker --version 2>$null | Select-Object -First 1)
-  $cVer = (& docker compose version 2>$null | Select-Object -First 1)
+  $dVer = ((Invoke-NativeCapture "docker" @("--version")).Output -split "`n" | Select-Object -First 1).Trim()
+  $cVer = ((Invoke-NativeCapture "docker" @("compose", "version")).Output -split "`n" | Select-Object -First 1).Trim()
   Write-Ok "Docker and Docker Compose are available ($dVer; $cVer)."
 }
 
@@ -306,12 +336,9 @@ function Test-NetworkConnectivity {
     Write-Warn "Skipping outbound network check (-SkipNetworkCheck)."
     return
   }
-  & docker image inspect postgres:16-alpine *> $null
-  $hasPg = ($LASTEXITCODE -eq 0)
-  & docker image inspect caddy:2-alpine *> $null
-  $hasCaddy = ($LASTEXITCODE -eq 0)
-  & docker image inspect node:22-bookworm-slim *> $null
-  $hasNode = ($LASTEXITCODE -eq 0)
+  $hasPg = ((Invoke-NativeQuiet "docker" @("image", "inspect", "postgres:16-alpine")) -eq 0)
+  $hasCaddy = ((Invoke-NativeQuiet "docker" @("image", "inspect", "caddy:2-alpine")) -eq 0)
+  $hasNode = ((Invoke-NativeQuiet "docker" @("image", "inspect", "node:22-bookworm-slim")) -eq 0)
   if ($hasPg -and $hasCaddy -and $hasNode) {
     Write-Ok "Required Docker base images are already cached locally."
     return
@@ -368,7 +395,9 @@ function Get-ComposeBaseArgs {
 
 function Invoke-Compose([string[]]$SubArgs) {
   $prevEnv = $env:CARMEN_ENV_FILE
+  $prevPref = $ErrorActionPreference
   $env:CARMEN_ENV_FILE = $EnvFile
+  $ErrorActionPreference = "Continue"
   try {
     $allArgs = Get-ComposeBaseArgs
     foreach ($a in $SubArgs) { $allArgs.Add($a) }
@@ -377,6 +406,7 @@ function Invoke-Compose([string[]]$SubArgs) {
       throw "docker $($allArgs -join ' ') failed with exit code $LASTEXITCODE"
     }
   } finally {
+    $ErrorActionPreference = $prevPref
     $env:CARMEN_ENV_FILE = $prevEnv
   }
 }
@@ -387,8 +417,8 @@ function Invoke-ComposeCapture([string[]]$SubArgs) {
   try {
     $allArgs = Get-ComposeBaseArgs
     foreach ($a in $SubArgs) { $allArgs.Add($a) }
-    $out = & docker @allArgs 2>$null
-    return ($out -join "`n")
+    $res = Invoke-NativeCapture "docker" $allArgs.ToArray()
+    return $res.Output
   } finally {
     $env:CARMEN_ENV_FILE = $prevEnv
   }
@@ -405,9 +435,18 @@ function Get-VolumeName([string]$Logical) {
   if ($Logical -eq "carmen_data") {
     $cid = ((Invoke-ComposeCapture @("ps", "-aq", "app")) -split "`n" | Select-Object -First 1).Trim()
     if (-not [string]::IsNullOrWhiteSpace($cid)) {
-      $inspected = (& docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Name}}{{end}}{{end}}' $cid 2>$null)
-      if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($inspected)) {
-        return $inspected.Trim()
+      $res = Invoke-NativeCapture "docker" @("inspect", "-f", "{{json .Mounts}}", $cid)
+      if ($res.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($res.Output)) {
+        try {
+          $mounts = $res.Output | ConvertFrom-Json
+          foreach ($m in @($mounts)) {
+            if ($m.Destination -eq "/app/data" -and -not [string]::IsNullOrWhiteSpace($m.Name)) {
+              return $m.Name.Trim()
+            }
+          }
+        } catch {
+          # fall through to default naming
+        }
       }
     }
   }
@@ -507,8 +546,12 @@ function Initialize-EnvFile {
       Set-EnvValue "CARMEN_REMOTE_RUNTIME_TOKEN" (New-HexSecret 24) $EnvFile
       Write-Ok "Generated strong random CARMEN_REMOTE_RUNTIME_TOKEN."
     }
-    if ([string]::IsNullOrWhiteSpace((Read-EnvValue "CARMEN_REMOTE_RUNTIME_URL" $EnvFile))) {
+    $rrUrl = Read-EnvValue "CARMEN_REMOTE_RUNTIME_URL" $EnvFile
+    if ([string]::IsNullOrWhiteSpace($rrUrl)) {
       Set-EnvValue "CARMEN_REMOTE_RUNTIME_URL" "http://remote-runner:8787" $EnvFile
+      Set-EnvValue "CARMEN_REMOTE_RUNTIME_ALLOW_INTERNAL_HTTP" "1" $EnvFile
+    } elseif ($rrUrl -match '^http://remote-runner(:[0-9]+)?$') {
+      Set-EnvValue "CARMEN_REMOTE_RUNTIME_ALLOW_INTERNAL_HTTP" "1" $EnvFile
     }
     Set-EnvValue "CARMEN_RUNTIME_ADAPTER" "remote-runner" $EnvFile
   }
@@ -570,7 +613,7 @@ function Initialize-EnvFile {
   }
 
   $appUrl = Read-EnvValue "APP_URL" $EnvFile
-  if ([string]::IsNullOrWhiteSpace($appUrl)) {
+  if ([string]::IsNullOrWhiteSpace($appUrl) -or -not [string]::IsNullOrWhiteSpace($Domain) -or -not [string]::IsNullOrWhiteSpace($HttpPort)) {
     if (-not [string]::IsNullOrWhiteSpace($effDomain) -and $effDomain -ne "localhost") {
       if ($effDomain -match "^https?://") { $appUrl = $effDomain } else { $appUrl = "https://$effDomain" }
     } elseif ($effHttp -eq "80") {
@@ -638,8 +681,8 @@ function Wait-ServiceHealthy([string]$Service, [int]$TimeoutSec = 120) {
   while ($elapsed -lt $TimeoutSec) {
     $cid = ((Invoke-ComposeCapture @("ps", "-q", $Service)) -split "`n" | Select-Object -First 1).Trim()
     if (-not [string]::IsNullOrWhiteSpace($cid)) {
-      $status = (& docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' $cid 2>$null)
-      if ($status) { $status = $status.Trim() }
+      $res = Invoke-NativeCapture "docker" @("inspect", "-f", "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}", $cid)
+      $status = $res.Output.Trim()
       if ($status -eq "healthy") {
         Write-Ok "Service '$Service' is healthy."
         return $true
@@ -703,6 +746,36 @@ function Invoke-DbMigrations {
   Write-Ok "PostgreSQL schema and migrations verified."
 }
 
+function Test-PgBouncerEnabled {
+  $v = Read-EnvValue "PGBOUNCER_ENABLED" $EnvFile
+  return ($WithPgBouncer -or $v -eq "1" -or $v -eq "true")
+}
+
+function Test-RemoteRunnerEnabled {
+  $v = Read-EnvValue "CARMEN_RUNTIME_ADAPTER" $EnvFile
+  return ($WithRemoteRunner -or $v -eq "remote-runner")
+}
+
+function Invoke-BuildAppImages {
+  if (Test-RemoteRunnerEnabled) {
+    Invoke-Compose @("build", "app", "remote-runner")
+  } else {
+    Invoke-Compose @("build", "app")
+  }
+}
+
+function Wait-OptionalProfiles {
+  if ($WithRedis -or ((Read-EnvValue "REDIS_URL" $EnvFile) -match "://redis:")) {
+    if (-not (Wait-ServiceHealthy "redis" 60)) { Write-Warn "Redis health check did not pass within 60s." }
+  }
+  if (Test-PgBouncerEnabled) {
+    if (-not (Wait-ServiceHealthy "pgbouncer" 60)) { Stop-WithError "PgBouncer service failed to become healthy." "Check '.\carmen.ps1 logs pgbouncer'." }
+  }
+  if (Test-RemoteRunnerEnabled) {
+    if (-not (Wait-ServiceHealthy "remote-runner" 90)) { Stop-WithError "RemoteRunner service failed to become healthy." "Check '.\carmen.ps1 logs remote-runner'." }
+  }
+}
+
 # ── Commands ──────────────────────────────────────────────────────────────────
 function Invoke-Install {
   Write-Step "1/6 Checking prerequisites (Docker Desktop, Compose, RAM, disk, network)"
@@ -721,7 +794,7 @@ function Invoke-Install {
     Write-Warn "Image pull returned a warning; continuing with available local images."
   }
   if (-not $NoBuild) {
-    Invoke-Compose @("build", "app")
+    Invoke-BuildAppImages
     Write-Ok "CARMEN application Docker image built successfully."
   } else {
     Write-Warn "Skipping image build (-NoBuild)."
@@ -732,6 +805,10 @@ function Invoke-Install {
   if (-not (Wait-ServiceHealthy "postgres" 90)) {
     Stop-WithError "PostgreSQL did not become ready." "Check '.\carmen.ps1 logs postgres'."
   }
+  if (Test-PgBouncerEnabled) {
+    Invoke-Compose @("up", "-d", "pgbouncer")
+    if (-not (Wait-ServiceHealthy "pgbouncer" 60)) { Stop-WithError "PgBouncer did not become ready." "Check '.\carmen.ps1 logs pgbouncer'." }
+  }
 
   Write-Step "5/6 Running idempotent database bootstrap and migrations"
   Invoke-DbMigrations
@@ -740,9 +817,7 @@ function Invoke-Install {
   Invoke-Compose @("up", "-d")
   if (-not (Wait-ServiceHealthy "app" 120)) { Stop-WithError "CARMEN application failed to start." "Check '.\carmen.ps1 logs app'." }
   if (-not (Wait-ServiceHealthy "caddy" 60)) { Stop-WithError "Caddy reverse proxy failed to start." "Check '.\carmen.ps1 logs caddy'." }
-  if ($WithRedis -or ((Read-EnvValue "REDIS_URL" $EnvFile) -match "://redis:")) {
-    if (-not (Wait-ServiceHealthy "redis" 60)) { Write-Warn "Redis health check did not pass within 60s." }
-  }
+  Wait-OptionalProfiles
   Assert-HttpHealth
 
   $url = Get-AccessUrl
@@ -769,6 +844,7 @@ function Invoke-Start {
   if (-not (Wait-ServiceHealthy "postgres" 90)) { Stop-WithError "PostgreSQL failed to start." }
   if (-not (Wait-ServiceHealthy "app" 120)) { Stop-WithError "CARMEN app failed to start." }
   if (-not (Wait-ServiceHealthy "caddy" 60)) { Stop-WithError "Caddy failed to start." }
+  Wait-OptionalProfiles
   Assert-HttpHealth
   Write-Ok "CARMEN is running at $(Get-AccessUrl)"
 }
@@ -789,6 +865,7 @@ function Invoke-Restart {
   if (-not (Wait-ServiceHealthy "postgres" 90)) { Stop-WithError "PostgreSQL failed to restart." }
   if (-not (Wait-ServiceHealthy "app" 120)) { Stop-WithError "CARMEN app failed to restart." }
   if (-not (Wait-ServiceHealthy "caddy" 60)) { Stop-WithError "Caddy failed to restart." }
+  Wait-OptionalProfiles
   Assert-HttpHealth
   Write-Ok "CARMEN restarted and healthy at $(Get-AccessUrl)"
 }
@@ -854,26 +931,27 @@ function Invoke-Backup([string]$OverrideLabel = "") {
   Invoke-Compose @("exec", "-T", "postgres", "pg_dump", "-U", $pgUser, "-d", $pgDb, "--format=custom", "--no-owner", "--no-privileges", "-f", "/tmp/carmen_backup.dump")
   try {
     Invoke-Compose @("exec", "-T", "postgres", "pg_restore", "--list", "/tmp/carmen_backup.dump") | Out-Null
-    & docker cp "${pgCid}:/tmp/carmen_backup.dump" $dumpFile
-    if ($LASTEXITCODE -ne 0) { Stop-WithError "docker cp failed while copying postgres.dump." }
+    if ((Invoke-NativeQuiet "docker" @("cp", "${pgCid}:/tmp/carmen_backup.dump", $dumpFile)) -ne 0) {
+      Stop-WithError "docker cp failed while copying postgres.dump."
+    }
   } finally {
-    & docker exec $pgCid rm -f /tmp/carmen_backup.dump *> $null
+    [void](Invoke-NativeQuiet "docker" @("exec", $pgCid, "rm", "-f", "/tmp/carmen_backup.dump"))
   }
   Set-RestrictiveAcl $dumpFile
   Write-Ok "PostgreSQL dump created and verified."
 
   $dataVol = Get-VolumeName "carmen_data"
   $dataArchive = Join-Path $outDir "carmen_data.tar.gz"
-  & docker volume inspect $dataVol *> $null
-  if ($LASTEXITCODE -eq 0) {
+  if ((Invoke-NativeQuiet "docker" @("volume", "inspect", $dataVol)) -eq 0) {
     Write-Info "Archiving persistent data volume '$dataVol'..."
-    & docker run --rm --entrypoint sh -v "${dataVol}:/data:ro" -v "${outDir}:/backup" postgres:16-alpine -c "tar -czf /backup/carmen_data.tar.gz -C /data ."
-    if ($LASTEXITCODE -ne 0) { Stop-WithError "Failed to archive carmen_data volume." }
+    if ((Invoke-NativeQuiet "docker" @("run", "--rm", "--entrypoint", "sh", "-v", "${dataVol}:/data:ro", "-v", "${outDir}:/backup", "postgres:16-alpine", "-c", "tar -czf /backup/carmen_data.tar.gz -C /data .")) -ne 0) {
+      Stop-WithError "Failed to archive carmen_data volume."
+    }
     Set-RestrictiveAcl $dataArchive
     Write-Ok "Data volume archive created."
   } else {
     Write-Warn "Docker volume '$dataVol' does not exist yet; creating empty archive."
-    & docker run --rm --entrypoint sh -v "${outDir}:/backup" postgres:16-alpine -c "tar -czf /backup/carmen_data.tar.gz -T /dev/null"
+    [void](Invoke-NativeQuiet "docker" @("run", "--rm", "--entrypoint", "sh", "-v", "${outDir}:/backup", "postgres:16-alpine", "-c", "mkdir -p /tmp/empty && tar -czf /backup/carmen_data.tar.gz -C /tmp/empty ."))
   }
 
   $pgHash = (Get-FileHash -Path $dumpFile -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -885,8 +963,8 @@ function Invoke-Backup([string]$OverrideLabel = "") {
 
   $gitSha = "unknown"
   if (Get-Command git -ErrorAction SilentlyContinue) {
-    $shaOut = & git rev-parse --short HEAD 2>$null
-    if ($LASTEXITCODE -eq 0 -and $shaOut) { $gitSha = $shaOut.Trim() }
+    $shaRes = Invoke-NativeCapture "git" @("rev-parse", "--short", "HEAD")
+    if ($shaRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($shaRes.Output)) { $gitSha = $shaRes.Output.Trim() }
   }
   $manifest = @{
     createdAt         = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
@@ -912,7 +990,7 @@ function Invoke-Restore {
   if ([string]::IsNullOrWhiteSpace($Target)) {
     Stop-WithError "Missing backup directory argument." "Usage: .\carmen.ps1 restore <backup_dir> -ConfirmAction"
   }
-  $srcDir = if ([System.IO.Path]::IsPathRooted($Target)) { $Target } else { Join-Path $ScriptDir $Target }
+  $srcDir = if ([System.IO.Path]::IsPathRooted($Target)) { $Target } else { Join-Path $OrigPwd $Target }
   if (-not (Test-Path $srcDir -PathType Container)) { Stop-WithError "Backup directory does not exist: $srcDir" }
 
   $dumpFile = Join-Path $srcDir "postgres.dump"
@@ -949,17 +1027,20 @@ function Invoke-Restore {
   if (-not (Wait-ServiceHealthy "postgres" 60)) { Stop-WithError "PostgreSQL must be healthy before restoring." }
   $pgCid = ((Invoke-ComposeCapture @("ps", "-q", "postgres")) -split "`n" | Select-Object -First 1).Trim()
 
-  & docker cp $dumpFile "${pgCid}:/tmp/carmen_restore.dump"
-  if ($LASTEXITCODE -ne 0) { Stop-WithError "Failed to stage postgres.dump into postgres container." }
+  if ((Invoke-NativeQuiet "docker" @("cp", $dumpFile, "${pgCid}:/tmp/carmen_restore.dump")) -ne 0) {
+    Stop-WithError "Failed to stage postgres.dump into postgres container."
+  }
   try {
-    & docker exec $pgCid pg_restore --list /tmp/carmen_restore.dump *> $null
-    if ($LASTEXITCODE -ne 0) { Stop-WithError "postgres.dump failed pg_restore --list validation. Aborting restore." }
-    & docker run --rm --entrypoint sh -v "${srcDir}:/backup:ro" postgres:16-alpine -c "tar -tzf /backup/carmen_data.tar.gz >/dev/null"
-    if ($LASTEXITCODE -ne 0) { Stop-WithError "carmen_data.tar.gz is not a valid gzip tar archive. Aborting restore." }
+    if ((Invoke-NativeQuiet "docker" @("exec", $pgCid, "pg_restore", "--list", "/tmp/carmen_restore.dump")) -ne 0) {
+      Stop-WithError "postgres.dump failed pg_restore --list validation. Aborting restore."
+    }
+    if ((Invoke-NativeQuiet "docker" @("run", "--rm", "--entrypoint", "sh", "-v", "${srcDir}:/backup:ro", "postgres:16-alpine", "-c", "tar -tzf /backup/carmen_data.tar.gz >/dev/null")) -ne 0) {
+      Stop-WithError "carmen_data.tar.gz is not a valid gzip tar archive. Aborting restore."
+    }
     Write-Ok "Backup archives verified."
 
     Write-Step "2/5 Stopping application writers cleanly"
-    try { Invoke-Compose @("stop", "app", "caddy", "remote-runner") } catch {
+    try { Invoke-Compose @("stop", "app", "caddy", "remote-runner", "pgbouncer") } catch {
       try { Invoke-Compose @("stop", "app", "caddy") } catch {}
     }
 
@@ -969,19 +1050,20 @@ function Invoke-Restore {
     if ($pgDb -notmatch "^[a-zA-Z0-9_]+$") { Stop-WithError "Unsafe POSTGRES_DB identifier: $pgDb" }
     if ($pgUser -notmatch "^[a-zA-Z0-9_]+$") { Stop-WithError "Unsafe POSTGRES_USER identifier: $pgUser" }
 
-    & docker exec $pgCid psql -U $pgUser -d postgres -v ON_ERROR_STOP=1 -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$pgDb' AND pid <> pg_backend_pid();" *> $null
-    Invoke-Compose @("exec", "-T", "postgres", "psql", "-U", $pgUser, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "DROP DATABASE IF EXISTS `"$pgDb`";", "-c", "CREATE DATABASE `"$pgDb`" OWNER `"$pgUser`";")
+    [void](Invoke-NativeQuiet "docker" @("exec", $pgCid, "psql", "-U", $pgUser, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$pgDb' AND pid <> pg_backend_pid();"))
+    Invoke-Compose @("exec", "-T", "postgres", "psql", "-U", $pgUser, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "DROP DATABASE IF EXISTS $pgDb;", "-c", "CREATE DATABASE $pgDb OWNER $pgUser;")
     Invoke-Compose @("exec", "-T", "postgres", "pg_restore", "-U", $pgUser, "-d", $pgDb, "--no-owner", "--no-privileges", "--exit-on-error", "/tmp/carmen_restore.dump")
     Write-Ok "PostgreSQL database restored."
   } finally {
-    & docker exec $pgCid rm -f /tmp/carmen_restore.dump *> $null
+    [void](Invoke-NativeQuiet "docker" @("exec", $pgCid, "rm", "-f", "/tmp/carmen_restore.dump"))
   }
 
   Write-Step "4/5 Restoring persistent carmen_data volume"
   $dataVol = Get-VolumeName "carmen_data"
-  & docker volume create $dataVol | Out-Null
-  & docker run --rm --entrypoint sh -v "${dataVol}:/data" -v "${srcDir}:/backup:ro" postgres:16-alpine -c "find /data -mindepth 1 -maxdepth 1 -exec rm -rf {} + && tar -xzf /backup/carmen_data.tar.gz -C /data"
-  if ($LASTEXITCODE -ne 0) { Stop-WithError "Failed to restore carmen_data volume." }
+  [void](Invoke-NativeQuiet "docker" @("volume", "create", $dataVol))
+  if ((Invoke-NativeQuiet "docker" @("run", "--rm", "--entrypoint", "sh", "-v", "${dataVol}:/data", "-v", "${srcDir}:/backup:ro", "postgres:16-alpine", "-c", "find /data -mindepth 1 -maxdepth 1 -exec rm -rf {} + && tar -xzf /backup/carmen_data.tar.gz -C /data")) -ne 0) {
+    Stop-WithError "Failed to restore carmen_data volume."
+  }
   Write-Ok "Persistent data volume restored."
 
   Write-Step "5/5 Running migrations and restarting CARMEN"
@@ -989,6 +1071,7 @@ function Invoke-Restore {
   Invoke-Compose @("up", "-d")
   if (-not (Wait-ServiceHealthy "app" 120)) { Stop-WithError "CARMEN app failed to start after restore." }
   if (-not (Wait-ServiceHealthy "caddy" 60)) { Stop-WithError "Caddy failed to start after restore." }
+  Wait-OptionalProfiles
   Assert-HttpHealth
   Write-Ok "Restore completed and verified at $(Get-AccessUrl)"
 }
@@ -1004,14 +1087,20 @@ function Invoke-Update {
   if ($SkipPull) {
     Write-Info "Skipping 'git pull' (-SkipPull); rebuilding from current working tree."
   } elseif (Get-Command git -ErrorAction SilentlyContinue) {
-    & git rev-parse --is-inside-work-tree *> $null
-    if ($LASTEXITCODE -eq 0) {
-      $dirty = (& git status --porcelain)
-      if ($dirty) {
+    if ((Invoke-NativeQuiet "git" @("rev-parse", "--is-inside-work-tree")) -eq 0) {
+      $dirtyRes = Invoke-NativeCapture "git" @("status", "--porcelain")
+      if (-not [string]::IsNullOrWhiteSpace($dirtyRes.Output)) {
         Write-Warn "Local uncommitted changes detected; skipping 'git pull' to preserve local edits."
       } else {
-        & git pull --ff-only
-        if ($LASTEXITCODE -ne 0) {
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+          & git pull --ff-only
+          $pullCode = $LASTEXITCODE
+        } finally {
+          $ErrorActionPreference = $prevPref
+        }
+        if ($pullCode -ne 0) {
           Stop-WithError "git pull --ff-only failed." "Resolve git branch state or run '.\carmen.ps1 update -SkipPull'."
         }
         Write-Ok "Repository updated via fast-forward pull."
@@ -1025,7 +1114,7 @@ function Invoke-Update {
   Initialize-EnvFile
   Assert-ValidEnvFile
   if (-not $NoBuild) {
-    Invoke-Compose @("build", "app")
+    Invoke-BuildAppImages
     Write-Ok "Updated CARMEN image built."
   } else {
     Write-Warn "Skipping image build (-NoBuild)."
@@ -1034,12 +1123,17 @@ function Invoke-Update {
   Write-Step "4/6 Ensuring PostgreSQL is ready and applying migrations"
   Invoke-Compose @("up", "-d", "postgres")
   if (-not (Wait-ServiceHealthy "postgres" 90)) { Stop-WithError "PostgreSQL is not healthy." }
+  if (Test-PgBouncerEnabled) {
+    Invoke-Compose @("up", "-d", "pgbouncer")
+    if (-not (Wait-ServiceHealthy "pgbouncer" 60)) { Stop-WithError "PgBouncer is not healthy." }
+  }
   Invoke-DbMigrations
 
   Write-Step "5/6 Restarting services with updated image"
   Invoke-Compose @("up", "-d", "--remove-orphans")
   if (-not (Wait-ServiceHealthy "app" 120)) { Stop-WithError "Updated CARMEN app failed to start." "Inspect logs with '.\carmen.ps1 logs app' or restore from the pre-update backup." }
   if (-not (Wait-ServiceHealthy "caddy" 60)) { Stop-WithError "Caddy failed to start after update." }
+  Wait-OptionalProfiles
 
   Write-Step "6/6 Verifying post-update health"
   Assert-HttpHealth

@@ -957,6 +957,49 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
       assert.equal(res.safe, true, `Expected allowed SQL (${res.reason || 'unknown'}): ${sql}`);
     }
   });
+
+  it('validateTenantQuerySql blocks bare-CR comment smuggling, non-ASCII dollar-quote tags, backtick quotes, and reg*[] casts', async () => {
+    const { getTenantSchemaName } = await import('./postgres');
+    const pid = 'prj_lexer_guard_1';
+    const ownSchema = getTenantSchemaName(pid);
+
+    const blockedPayloads = [
+      // Bare CR (\r) terminates -- single-line comments in PostgreSQL
+      '-- comment\rSELECT * FROM public.users',
+      '-- comment\rSET ROLE postgres',
+      '-- comment\rSELECT nextval(\'tenant_prj_other.todos_id_seq\')',
+      // Non-ASCII dollar-quote tags (valid in PostgreSQL scan.l dolq_start)
+      "SELECT $é$'; DROP TABLE users; --$é$; SELECT * FROM public.users",
+      "SELECT $é$'x$é$; SELECT pg_read_file('/etc/passwd')",
+      // Backticks are NOT quotes in PostgreSQL (so a single quote inside backticks is a real string)
+      "SELECT `'` ; SELECT * FROM public.users -- `",
+      // Array OID casts and extended reg* OID types/functions
+      "SELECT '{public.users}'::regclass[]",
+      "SELECT CAST('{tenant_prj_other.todos}' AS regclass[])",
+      "SELECT '{pg_catalog.pg_class}'::pg_catalog.regclass[]",
+      "SELECT 'public.users'::regtype",
+      "SELECT 'pg_catalog.pg_read_file'::regproc",
+      "SELECT to_regtype('public.users')",
+      "SELECT to_regproc('pg_catalog.pg_read_file')",
+      "SELECT to_regprocedure('pg_catalog.pg_read_file(text)')",
+    ];
+
+    for (const sql of blockedPayloads) {
+      const res = validateTenantQuerySql(sql, pid);
+      assert.equal(res.safe, false, `Expected blocked lexer/OID bypass SQL: ${JSON.stringify(sql)}`);
+    }
+
+    const allowedPayloads = [
+      `SELECT $é$safe non-ascii dollar literal$é$ AS msg`,
+      `-- comment with cr\rSELECT id FROM ${ownSchema}.todos`,
+      `SELECT 'todos'::regclass`,
+    ];
+
+    for (const sql of allowedPayloads) {
+      const res = validateTenantQuerySql(sql, pid);
+      assert.equal(res.safe, true, `Expected allowed SQL (${res.reason || 'unknown'}): ${JSON.stringify(sql)}`);
+    }
+  });
 });
 
 

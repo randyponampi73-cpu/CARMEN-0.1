@@ -26,6 +26,10 @@ on:
       - 'public/**'
       - 'docker-compose.yml'
       - 'Caddyfile'
+      - 'carmen.sh'
+      - 'install.sh'
+      - 'carmen.ps1'
+      - 'install.ps1'
       - '.github/workflows/ci.yml'
   pull_request:
     branches:
@@ -51,6 +55,10 @@ on:
       - 'public/**'
       - 'docker-compose.yml'
       - 'Caddyfile'
+      - 'carmen.sh'
+      - 'install.sh'
+      - 'carmen.ps1'
+      - 'install.ps1'
       - '.github/workflows/ci.yml'
 
 permissions:
@@ -103,20 +111,25 @@ jobs:
       - name: Gate 2 — ESLint check
         run: npm run lint
 
-      - name: Gate 3 — Security & adversarial tests
+      - name: Gate 3 — Production Vite frontend build
+        run: |
+          npm run build
+          test -s dist/index.html
+
+      - name: Gate 4 — Security & adversarial tests
         run: |
           npx tsx --test server/security.test.ts server/runtime/isolation.test.ts
           npm run test:security
 
-      - name: Gate 4 — Skill engine & skill-optional invariant tests
+      - name: Gate 5 — Skill engine & skill-optional invariant tests
         run: npm run test:skills
 
-      - name: Gate 5 — Core unit & runtime conformance tests
+      - name: Gate 6 — Core unit & runtime conformance tests
         run: |
           npm run test:unit
           npm run test:runtime
 
-      - name: Gate 6 — Concurrency, reliability, Git, benchmarks, integration & acceptance tests
+      - name: Gate 7 — Concurrency, reliability, Git, benchmarks, integration & acceptance tests
         run: |
           npm run test:concurrency
           npm run test:reliability
@@ -125,11 +138,6 @@ jobs:
           npm run test:competitive
           npm run test:integration
           npm run test:acceptance
-
-      - name: Gate 7 — Production Vite frontend build
-        run: |
-          npm run build
-          test -s dist/index.html
 
       - name: Upload built web bundle
         uses: actions/upload-artifact@v4

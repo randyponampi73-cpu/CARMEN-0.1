@@ -58,11 +58,38 @@ export async function ensureBootstrapAdminAsync(env: NodeJS.ProcessEnv = process
 
   if (existing) {
     const id = String(existing.id);
-    await asyncDb.run(
-      `UPDATE users SET role = 'admin', is_active = TRUE, email_canonical = COALESCE(email_canonical, ?) WHERE id = ?`,
-      emailCanonical,
-      id
-    );
+    const wasAdmin = String(existing.role || '').toLowerCase() === 'admin';
+    if (!wasAdmin) {
+      const passwordHash = await hashPasswordAsync(rawPassword);
+      const nowIso = new Date().toISOString();
+      await asyncDb.transaction(async (tx) => {
+        await tx.run(
+          `UPDATE users
+           SET role = 'admin', is_active = TRUE, password_hash = ?, sessions_revoked_at = ?, email_canonical = COALESCE(email_canonical, ?)
+           WHERE id = ?`,
+          passwordHash,
+          nowIso,
+          emailCanonical,
+          id
+        );
+        await tx.run('DELETE FROM sessions WHERE user_id = ?', id);
+        await tx.run('DELETE FROM password_reset_tokens WHERE user_id = ? AND used_at IS NULL', id);
+      });
+      await recordAdminAuditLogAsync({
+        actorUserId: null,
+        actorEmail: 'system:bootstrap',
+        action: 'admin.bootstrap_promoted',
+        targetType: 'user',
+        targetId: id,
+        details: { email: cleanEmail, sessionsRevoked: true, passwordSynced: true },
+      }).catch(() => {});
+    } else {
+      await asyncDb.run(
+        `UPDATE users SET role = 'admin', is_active = TRUE, email_canonical = COALESCE(email_canonical, ?) WHERE id = ?`,
+        emailCanonical,
+        id
+      );
+    }
     return true;
   }
 
@@ -81,28 +108,49 @@ export async function ensureBootstrapAdminAsync(env: NodeJS.ProcessEnv = process
   return true;
 }
 
+let lastPlatformKeyCacheRefreshAt = 0;
+let platformKeyRefreshInFlight: Promise<void> | null = null;
+
 /**
  * Loads encrypted platform provider keys from PostgreSQL into the in-memory resolver cache.
  */
 export async function refreshPlatformDbKeyCacheAsync(): Promise<void> {
-  resetPlatformDbKeyOverrides();
-  if (getMasterKeyConfigurationError()) {
-    return;
+  if (platformKeyRefreshInFlight) {
+    return platformKeyRefreshInFlight;
   }
-  const rows = await asyncDb.all<{ provider: string; encrypted_key: string }>(
-    'SELECT provider, encrypted_key FROM platform_provider_keys'
-  );
-  for (const row of rows) {
-    if (!isAdminManagedProvider(row.provider)) continue;
-    try {
-      const decrypted = decryptSecret(row.encrypted_key);
-      if (decrypted.trim()) {
-        setPlatformDbKeyOverride(row.provider, decrypted.trim());
-      }
-    } catch {
-      // Skip undecryptable entry rather than crashing server startup
+  const run = (async () => {
+    resetPlatformDbKeyOverrides();
+    if (getMasterKeyConfigurationError()) {
+      lastPlatformKeyCacheRefreshAt = Date.now();
+      return;
     }
-  }
+    const rows = await asyncDb.all<{ provider: string; encrypted_key: string }>(
+      'SELECT provider, encrypted_key FROM platform_provider_keys'
+    );
+    for (const row of rows) {
+      if (!isAdminManagedProvider(row.provider)) continue;
+      try {
+        const decrypted = decryptSecret(row.encrypted_key);
+        if (decrypted.trim()) {
+          setPlatformDbKeyOverride(row.provider, decrypted.trim());
+        }
+      } catch {
+        // Skip undecryptable entry rather than crashing server startup
+      }
+    }
+    lastPlatformKeyCacheRefreshAt = Date.now();
+  })().finally(() => {
+    if (platformKeyRefreshInFlight === run) {
+      platformKeyRefreshInFlight = null;
+    }
+  });
+  platformKeyRefreshInFlight = run;
+  return run;
+}
+
+export async function refreshPlatformDbKeyCacheIfStaleAsync(ttlMs = 30_000): Promise<void> {
+  if (Date.now() - lastPlatformKeyCacheRefreshAt < ttlMs) return;
+  await refreshPlatformDbKeyCacheAsync();
 }
 
 export async function listAdminPlatformKeysAsync(
@@ -317,6 +365,7 @@ export async function setUserActiveStatusAsync(params: {
     if (!params.isActive) {
       await tx.run('UPDATE users SET sessions_revoked_at = ? WHERE id = ?', nowIso, params.targetUserId);
       await tx.run('DELETE FROM sessions WHERE user_id = ?', params.targetUserId);
+      await tx.run('DELETE FROM password_reset_tokens WHERE user_id = ? AND used_at IS NULL', params.targetUserId);
     }
   });
 
@@ -371,6 +420,7 @@ export async function adminResetUserPasswordAsync(params: {
       params.targetUserId
     );
     await tx.run('DELETE FROM sessions WHERE user_id = ?', params.targetUserId);
+    await tx.run('DELETE FROM password_reset_tokens WHERE user_id = ? AND used_at IS NULL', params.targetUserId);
   });
 
   await recordAdminAuditLogAsync({

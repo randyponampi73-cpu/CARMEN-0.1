@@ -189,9 +189,17 @@ export class CoarenaAdapter implements ProviderAdapter {
 
     return {
       toolCalling:
-        config?.supportsTools && config.supportsTools !== 'unknown' ? config.supportsTools : cached.toolCalling,
+        cached.toolCalling === 'no'
+          ? 'no'
+          : config?.supportsTools && config.supportsTools !== 'unknown'
+            ? config.supportsTools
+            : cached.toolCalling,
       vision:
-        config?.supportsVision && config.supportsVision !== 'unknown' ? config.supportsVision : cached.vision,
+        cached.vision === 'no'
+          ? 'no'
+          : config?.supportsVision && config.supportsVision !== 'unknown'
+            ? config.supportsVision
+            : cached.vision,
       maxContext: cached.maxContext,
       maxOutput: cached.maxOutput,
     };

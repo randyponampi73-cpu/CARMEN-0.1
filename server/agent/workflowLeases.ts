@@ -220,9 +220,15 @@ export function startWorkflowLeaseHeartbeat(params: {
       leaseId: params.leaseId,
       ttlMs: params.ttlMs,
     })
-      .then((stillOwned) => {
+      .then(async (stillOwned) => {
         if (stillOwned) {
           lastConfirmedAt = Date.now();
+          const wfRow = await asyncDb
+            .get<{ status?: string }>('SELECT status FROM project_workflows WHERE id = ?', params.workflowId)
+            .catch(() => undefined);
+          if (wfRow?.status === 'cancelled' && !params.controller.signal.aborted) {
+            params.controller.abort(new Error('Workflow cancelled externally'));
+          }
           return;
         }
         if (!params.controller.signal.aborted) {

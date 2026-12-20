@@ -306,6 +306,7 @@ export function DeployModal({ projectId, projectName, locale, onClose }: DeployM
                         type="button"
                         onClick={() => void handleDeleteSavedToken(activeSavedToken.target)}
                         title={isId ? 'Hapus token tersimpan' : 'Delete saved token'}
+                        aria-label={isId ? 'Hapus token tersimpan' : 'Delete saved token'}
                         className="text-[var(--text-muted)] hover:text-[var(--error-text)] cursor-pointer"
                       >
                         <Trash2 className="w-3 h-3" strokeWidth={1.6} />

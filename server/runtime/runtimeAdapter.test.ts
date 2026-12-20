@@ -63,6 +63,38 @@ describe('Pluggable RuntimeAdapter & RuntimeAdapterRegistry', () => {
     assert.ok(!res.stderr.includes('secret-token'), 'Must never leak auth token in error output');
   });
 
+  it('RemoteRuntimeAdapter supports opt-in internal single-label HTTP hostnames while blocking IP literals and metadata hosts', () => {
+    const blockedByDefault = new RemoteRuntimeAdapter(() => ({
+      endpointUrl: 'http://remote-runner:8787',
+      authToken: 'secret-token',
+    }));
+    assert.equal(blockedByDefault.getCapabilities().available, false);
+    assert.match(blockedByDefault.getCapabilities().reason || '', /REMOTE_RUNTIME_INVALID_URL/);
+
+    const allowedInternal = new RemoteRuntimeAdapter(() => ({
+      endpointUrl: 'http://remote-runner:8787',
+      authToken: 'secret-token',
+      allowInternalHttp: true,
+    }));
+    assert.equal(allowedInternal.getCapabilities().available, true);
+
+    for (const unsafeUrl of [
+      'http://169.254.169.254/latest/meta-data',
+      'http://metadata.google.internal/',
+      'http://metadata:80/',
+      'http://10.0.0.5:8787',
+      'http://user:pass@remote-runner:8787',
+    ]) {
+      const blocked = new RemoteRuntimeAdapter(() => ({
+        endpointUrl: unsafeUrl,
+        authToken: 'secret-token',
+        allowInternalHttp: true,
+      }));
+      assert.equal(blocked.getCapabilities().available, false, `Expected ${unsafeUrl} to be rejected`);
+      assert.match(blocked.getCapabilities().reason || '', /REMOTE_RUNTIME_INVALID_URL/);
+    }
+  });
+
   it('exposes factual WEBCONTAINER_FEASIBILITY metadata in RuntimeAdapterRegistry overview', () => {
     const overview = runtimeAdapterRegistry.getOverview({});
     assert.ok(overview.webContainerFeasibility);

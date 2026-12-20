@@ -681,18 +681,33 @@ export function detectSandboxIsolation(forceRefresh = false): SandboxIsolationCa
       3000
     );
 
-  // Test unprivileged user+mount+net+pid namespace fallback (when running as non-root)
+  // Test unprivileged user+mount+net+pid namespace fallback (when running as non-root).
+  // Requires setpriv to permanently drop all capabilities (including CAP_SYS_ADMIN inside userns)
+  // so untrusted sandbox code cannot call umount2() to unmask host directories.
   const unprivNamespacesWithMountProcAvailable =
     isLinux &&
     testCommandOk(
       'unshare',
-      ['-Urnm', '-pf', '--mount-proc', '--kill-child', 'true'],
+      [
+        '-Urnm',
+        '-pf',
+        '--mount-proc',
+        '--kill-child',
+        'setpriv',
+        '--bounding-set=-all',
+        '--inh-caps=-all',
+        '--ambient-caps=-all',
+        '--no-new-privs',
+        '--',
+        'true',
+      ],
       3000
     );
 
   // Inside hardened Docker/OCI containers (USER node, cap_drop ALL, default MaskedPaths),
-  // Linux kernel fs_fully_visible() rejects nested `mount -t proc` (--mount-proc) with EPERM,
-  // while full user+mount+net+pid namespaces with a read-only tmpfs over /proc isolate processes cleanly.
+  // Linux kernel fs_fully_visible() rejects nested `mount -t proc` (--mount-proc) with EPERM.
+  // Selectively overmount every foreign /proc/<pid> directory (keeping /proc/self, /dev/fd,
+  // /proc/cpuinfo, and /proc/meminfo intact) and drop all capabilities via setpriv.
   const unprivNamespacesMaskedProcAvailable =
     isLinux &&
     !setprivAvailable &&
@@ -705,7 +720,7 @@ export function detectSandboxIsolation(forceRefresh = false): SandboxIsolationCa
         '--kill-child',
         'sh',
         '-c',
-        'mount -n -t tmpfs -o size=4m,mode=555,nosuid,nodev,noexec tmpfs /proc && test ! -e /proc/1',
+        'mount -n --make-rprivate / && self_pid="" && while IFS= read -r _line; do case "$_line" in Pid:*) self_pid=${_line#Pid:}; self_pid=${self_pid#"${self_pid%%[! 	]*}"}; break ;; esac; done < /proc/self/status && for p in /proc/[0-9]*; do bn=${p#/proc/}; if [ "$bn" != "$self_pid" ] && [ -d "$p" ]; then mount -n -t tmpfs -o size=64k,mode=000,nosuid,nodev,noexec tmpfs "$p" 2>/dev/null || true; fi; done && test ! -e /proc/1/cmdline && test -r /proc/self/status && exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- true',
       ],
       3000
     );
@@ -1173,7 +1188,8 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
       });
     } else {
       const tmpfsSizeMb = opts.tmpfsSizeMb ?? getSandboxTmpfsSizeMb();
-      const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), `carmen-stage-${safeProject}-`));
+      const hostTmpBase = fs.existsSync('/tmp') ? '/tmp' : path.resolve(os.tmpdir());
+      const stageDir = fs.mkdtempSync(path.join(hostTmpBase, `carmen-stage-${safeProject}-`));
       jailDir = stageDir;
 
       const resolvedWorkspace = path.resolve(opts.workspaceDir);
@@ -1182,6 +1198,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
       const resolvedHostAppDir = path.resolve(process.cwd());
       const resolvedBridgeDir = opts.hostBridgeDir ? path.resolve(opts.hostBridgeDir) : null;
       const isUnderHostTmp = (p: string) => p === '/tmp' || p.startsWith('/tmp/');
+      const coreSensitiveDirs = [resolvedDataDir, resolvedSandboxDir, resolvedHostAppDir];
 
       // Build list of sensitive host directories outside /tmp to overmount with empty read-only tmpfs.
       // Any sensitive host directory inside /tmp is automatically hidden when the private tmpfs moves onto /tmp.
@@ -1194,7 +1211,14 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
       ];
       for (const maskPath of candidateMasks) {
         if (!maskPath || maskPath === '/' || maskPath === '/usr' || isUnderHostTmp(maskPath)) continue;
-        if (resolvedBridgeDir && (resolvedBridgeDir === maskPath || resolvedBridgeDir.startsWith(maskPath + path.sep))) {
+        // Never allow hostBridgeDir (e.g., via misconfigured TMPDIR) to disable masking of core sensitive host directories.
+        const isCoreSensitive = coreSensitiveDirs.includes(maskPath);
+        if (
+          !isCoreSensitive &&
+          resolvedBridgeDir &&
+          !isUnderHostTmp(resolvedBridgeDir) &&
+          (resolvedBridgeDir === maskPath || resolvedBridgeDir.startsWith(maskPath + path.sep))
+        ) {
           continue;
         }
         if (fs.existsSync(maskPath)) {
@@ -1214,10 +1238,12 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
       }
 
       // Ensure host canary files exist before spawn so the namespace setup script verifies masking & /tmp isolation.
-      const canaryChecks: Array<{ dir: string; canaryPath: string }> = [
-        // After moving the private tmpfs onto /tmp, the host staging dir path must no longer exist inside /tmp.
-        { dir: '/tmp', canaryPath: stageDir },
-      ];
+      const canaryChecks: Array<{ dir: string; canaryPath: string }> = isUnderHostTmp(stageDir)
+        ? [
+            // After moving the private tmpfs onto /tmp, the host staging dir path must no longer exist inside /tmp.
+            { dir: '/tmp', canaryPath: stageDir },
+          ]
+        : [];
       const dataCanaryPath = path.join(resolvedDataDir, '.carmen-mask-canary');
       if (rawMaskedCandidates.has(resolvedDataDir) || isUnderHostTmp(resolvedDataDir)) {
         try {
@@ -1353,12 +1379,14 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         }
         const procMaskCommands = caps.linuxNamespaceMaskProc
           ? [
-              'mount -n -t tmpfs -o size=4m,mode=555,nosuid,nodev,noexec tmpfs /proc',
-              "if [ -e /proc/1 ]; then echo 'SANDBOX_MASK_VERIFICATION_FAILED: /proc still exposed' >&2; exit 97; fi",
+              'self_pid=""',
+              'while IFS= read -r _line; do case "$_line" in Pid:*) self_pid=${_line#Pid:}; self_pid=${self_pid#"${self_pid%%[! \t]*}"}; break ;; esac; done < /proc/self/status',
+              'for p in /proc/[0-9]*; do bn=${p#/proc/}; if [ "$bn" != "$self_pid" ] && [ -d "$p" ]; then mount -n -t tmpfs -o size=64k,mode=000,nosuid,nodev,noexec tmpfs "$p" 2>/dev/null || true; fi; done',
+              "if [ -e /proc/1/cmdline ]; then echo 'SANDBOX_MASK_VERIFICATION_FAILED: /proc/1 still exposed' >&2; exit 97; fi",
             ]
           : [];
         const execLine =
-          'if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- "$@"; else exec "$@"; fi';
+          'exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- "$@"';
         const setupScript = [
           'set -e',
           ...buildPrivateTmpMountCommands(),

@@ -102,12 +102,14 @@ export function buildPgPoolConfig(
     ssl = sslObj;
   }
 
+  const usingPgBouncer = Boolean(cfg.pgBouncer && !options?.useDirectUrl);
+
   return {
     connectionString,
     max: options?.useDirectUrl ? Math.min(cfg.maxConnections, 4) : cfg.maxConnections,
     idleTimeoutMillis: cfg.idleTimeoutMs,
     connectionTimeoutMillis: cfg.connectionTimeoutMs,
-    statement_timeout: cfg.statementTimeoutMs,
+    ...(usingPgBouncer ? {} : { statement_timeout: cfg.statementTimeoutMs }),
     query_timeout: cfg.queryTimeoutMs,
     ssl,
   };

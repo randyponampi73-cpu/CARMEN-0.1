@@ -103,6 +103,106 @@ export function clearLoginFailures(req: Request, canonicalEmail: string): void {
   loginFailureBuckets.delete(getEmailFailureKey(canonicalEmail));
 }
 
+async function getReadyRateLimitRedis(): Promise<IORedis | null> {
+  const redisCfg = validateRedisConfiguration();
+  if (!redisCfg.configured || !redisCfg.url) return null;
+  if (Date.now() < rateLimitRedisCooldownUntil) return null;
+  try {
+    if (!rateLimitRedisConn || rateLimitRedisUrl !== redisCfg.url || rateLimitRedisConn.status === 'end') {
+      if (rateLimitRedisConn) {
+        try {
+          rateLimitRedisConn.disconnect();
+        } catch {
+          // ignore disconnect cleanup failure
+        }
+      }
+      rateLimitRedisConnectPromise = null;
+      rateLimitRedisUrl = redisCfg.url;
+      const conn = new IORedis(redisCfg.url, {
+        maxRetriesPerRequest: 1,
+        connectTimeout: 500,
+        enableOfflineQueue: false,
+        lazyConnect: true,
+      });
+      conn.on('error', (err) => {
+        rateLimitRedisDegraded = true;
+        rateLimitRedisLastError = err.message;
+        rateLimitRedisCooldownUntil = Date.now() + 15_000;
+      });
+      rateLimitRedisConn = conn;
+    }
+    if (rateLimitRedisConn.status === 'wait') {
+      if (!rateLimitRedisConnectPromise) {
+        const connectPromise = rateLimitRedisConn.connect().finally(() => {
+          if (rateLimitRedisConnectPromise === connectPromise) {
+            rateLimitRedisConnectPromise = null;
+          }
+        });
+        rateLimitRedisConnectPromise = connectPromise;
+      }
+      await rateLimitRedisConnectPromise;
+    } else if (rateLimitRedisConn.status === 'connecting' && rateLimitRedisConnectPromise) {
+      await rateLimitRedisConnectPromise;
+    }
+    return rateLimitRedisConn;
+  } catch (err) {
+    rateLimitRedisDegraded = true;
+    rateLimitRedisLastError = err instanceof Error ? err.message : String(err);
+    rateLimitRedisCooldownUntil = Date.now() + 15_000;
+    return null;
+  }
+}
+
+export async function isLoginThrottledAsync(req: Request, canonicalEmail: string): Promise<boolean> {
+  if (isLoginThrottled(req, canonicalEmail)) return true;
+  const redis = await getReadyRateLimitRedis();
+  if (!redis) return false;
+  try {
+    const ipKey = `carmen:loginfail:${getLoginFailureKey(req, canonicalEmail)}`;
+    const emailKey = `carmen:loginfail:${getEmailFailureKey(canonicalEmail)}`;
+    const [ipRaw, emailRaw] = await redis.mget(ipKey, emailKey);
+    const ipCount = Number(ipRaw || 0);
+    const emailCount = Number(emailRaw || 0);
+    return ipCount >= LOGIN_FAILURE_MAX_ATTEMPTS || emailCount >= LOGIN_EMAIL_GLOBAL_MAX_ATTEMPTS;
+  } catch (err) {
+    rateLimitRedisDegraded = true;
+    rateLimitRedisLastError = err instanceof Error ? err.message : String(err);
+    rateLimitRedisCooldownUntil = Date.now() + 15_000;
+    return false;
+  }
+}
+
+export async function recordLoginFailureAsync(req: Request, canonicalEmail: string): Promise<void> {
+  recordLoginFailure(req, canonicalEmail);
+  const redis = await getReadyRateLimitRedis();
+  if (!redis) return;
+  try {
+    const ipKey = `carmen:loginfail:${getLoginFailureKey(req, canonicalEmail)}`;
+    const emailKey = `carmen:loginfail:${getEmailFailureKey(canonicalEmail)}`;
+    await Promise.all([
+      redis.eval(RATE_LIMIT_INCR_LUA, 1, ipKey, String(LOGIN_FAILURE_WINDOW_MS)),
+      redis.eval(RATE_LIMIT_INCR_LUA, 1, emailKey, String(LOGIN_FAILURE_WINDOW_MS)),
+    ]);
+  } catch (err) {
+    rateLimitRedisDegraded = true;
+    rateLimitRedisLastError = err instanceof Error ? err.message : String(err);
+    rateLimitRedisCooldownUntil = Date.now() + 15_000;
+  }
+}
+
+export async function clearLoginFailuresAsync(req: Request, canonicalEmail: string): Promise<void> {
+  clearLoginFailures(req, canonicalEmail);
+  const redis = await getReadyRateLimitRedis();
+  if (!redis) return;
+  try {
+    const ipKey = `carmen:loginfail:${getLoginFailureKey(req, canonicalEmail)}`;
+    const emailKey = `carmen:loginfail:${getEmailFailureKey(canonicalEmail)}`;
+    await redis.del(ipKey, emailKey);
+  } catch {
+    // Best-effort Redis cleanup
+  }
+}
+
 export function resetRateLimitsForTest(): void {
   for (const bucket of rateBuckets.values()) {
     bucket.clear();
@@ -382,4 +482,12 @@ export const passwordResetRateLimiter = createCategoryRateLimiter({
   getMax: () => readRateLimitNumber('CARMEN_PASSWORD_RESET_RATE_LIMIT_PER_15M', 5, 1, 100),
   keyBy: 'ip',
   errorMessage: 'Terlalu banyak permintaan pengaturan ulang kata sandi. Coba lagi dalam 15 menit.',
+});
+
+export const adminRateLimiter = createCategoryRateLimiter({
+  category: 'admin',
+  windowMs: 60_000,
+  getMax: () => readRateLimitNumber('CARMEN_ADMIN_RATE_LIMIT_PER_MIN', 120, 10, 2_000),
+  keyBy: 'userOrIp',
+  errorMessage: 'Terlalu banyak permintaan administrasi dalam satu menit.',
 });

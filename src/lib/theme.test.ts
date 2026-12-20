@@ -146,4 +146,20 @@ test('Dark glass, silver glass, and maroon tokens exist with @supports fallback 
     const ratio = contrastRatio(fg, bg);
     assert.ok(ratio >= minRatio, `WCAG AA failed for ${label}: ${ratio.toFixed(2)}:1 < ${minRatio}:1`);
   }
+
+  // Verify ALL accent presets (crimson, cobalt, emerald, amber, indigo) meet WCAG AA >= 4.5:1
+  for (const preset of ACCENT_PRESETS) {
+    const presetChecks: Array<[string, Rgb, Rgb]> = [
+      [`dark white on ${preset.id} accent`, white, parseColor(preset.dark.accent)],
+      [`dark white on ${preset.id} accentHover`, white, parseColor(preset.dark.accentHover)],
+      [`dark ${preset.id} accentText on --surface-2`, parseColor(preset.dark.accentText), darkSilverGlass],
+      [`light white on ${preset.id} accent`, white, parseColor(preset.light.accent)],
+      [`light white on ${preset.id} accentHover`, white, parseColor(preset.light.accentHover)],
+      [`light ${preset.id} accentText on --surface-2`, parseColor(preset.light.accentText), lightSilver],
+    ];
+    for (const [label, fg, bg] of presetChecks) {
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(ratio >= 4.5, `WCAG AA failed for ${label}: ${ratio.toFixed(2)}:1 < 4.5:1`);
+    }
+  }
 });

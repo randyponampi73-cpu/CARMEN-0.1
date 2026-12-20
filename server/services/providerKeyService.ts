@@ -90,6 +90,8 @@ export function resolveAdapterConfigFromRow(row: Record<string, unknown>): Provi
 }
 
 export async function getUserByokAdapterConfigs(userId: string): Promise<ProviderAdapterConfig[]> {
+  const { refreshPlatformDbKeyCacheIfStaleAsync } = await import('./adminService');
+  await refreshPlatformDbKeyCacheIfStaleAsync().catch(() => {});
   const rows = await asyncDb.all<Record<string, unknown>>(
     'SELECT * FROM provider_keys WHERE user_id = ? AND is_server_env = 0 ORDER BY created_at DESC',
     userId
@@ -108,6 +110,8 @@ export async function getUserByokAdapterConfigs(userId: string): Promise<Provide
 }
 
 export async function getAllUserSecrets(userId: string): Promise<string[]> {
+  const { refreshPlatformDbKeyCacheIfStaleAsync } = await import('./adminService');
+  await refreshPlatformDbKeyCacheIfStaleAsync().catch(() => {});
   const rows = await asyncDb.all<{ encrypted_key: string; extra_headers_enc: string | null; is_server_env: unknown }>(
     'SELECT encrypted_key, extra_headers_enc, is_server_env FROM provider_keys WHERE user_id = ?',
     userId

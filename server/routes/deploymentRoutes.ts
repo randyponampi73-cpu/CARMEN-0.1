@@ -124,7 +124,7 @@ export function registerDeploymentRoutes(app: Express, deps: DeploymentRoutesDep
       serviceId: typeof serviceId === 'string' ? serviceId.trim() : undefined,
       clearCache: Boolean(clearCache),
       teamId: typeof teamId === 'string' ? teamId.trim() : undefined,
-      production: Boolean(production),
+      production: typeof production === 'boolean' ? production : undefined,
     });
 
     let selfHostedArtifacts: Record<string, string> | undefined;

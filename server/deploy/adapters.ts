@@ -193,7 +193,7 @@ export function generateSelfHostedArtifacts(
       '      NODE_ENV: production',
       '      HOST: 0.0.0.0',
       '      PORT: 8080',
-      `      DATABASE_URL: \${DATABASE_URL:-postgresql://app:changeme@postgres:5432/${slug.replace(/-/g, '_')}}`,
+      `      DATABASE_URL: \${DATABASE_URL:-postgresql://\${POSTGRES_USER:-app}:\${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${slug.replace(/-/g, '_')}}`,
       '    depends_on:',
       '      postgres:',
       '        condition: service_healthy',
@@ -205,7 +205,7 @@ export function generateSelfHostedArtifacts(
       '    image: postgres:16-alpine',
       '    environment:',
       '      POSTGRES_USER: ${POSTGRES_USER:-app}',
-      '      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}',
+      '      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}',
       `      POSTGRES_DB: \${POSTGRES_DB:-${slug.replace(/-/g, '_')}}`,
       '    volumes:',
       `      - ${slug}_pgdata:/var/lib/postgresql/data`,
@@ -651,7 +651,10 @@ export async function executeDeployment(
       if (options?.buildProjectFn) {
         buildResult = await options.buildProjectFn(req.projectId);
       } else {
-        await ensureProjectDependenciesInstalled(req.projectId).catch((depErr) => {
+        await ensureProjectDependenciesInstalled(req.projectId, {
+          includeHostProvided: true,
+          includeDevDependencies: true,
+        }).catch((depErr) => {
           const msg = scrubSecrets(depErr instanceof Error ? depErr.message : String(depErr), secretList);
           logs.push(makeLog('warn', `Peringatan pra-build instalasi dependensi: ${msg}`));
         });

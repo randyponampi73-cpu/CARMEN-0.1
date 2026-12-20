@@ -303,7 +303,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     settled,
   });
   if (previousSession) {
-    await Promise.race([previousSession.settled, new Promise<void>((r) => setTimeout(r, 1500))]);
+    await Promise.race([previousSession.settled, new Promise<void>((r) => setTimeout(r, 2500))]);
   }
 
   // Capture pre-turn workspace checkpoint for safe rollback in build mode (bounded LRU + TTL)
@@ -895,52 +895,59 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     }
 
     const verifyPolicy = getActivePolicy();
-    if (failedReports.length > 0) {
-      // Do NOT dispatch infrastructure errors (Docker pull, sandbox unavailable, OOM/timeout, ENOSPC)
-      // to the AI as code-repair cycles.
-      const allInfraFailures = failedReports.every((rep) => classifyInfrastructureError(rep).isInfrastructure);
-      if (allInfraFailures) {
-        const infraSummary = classifyInfrastructureError(failedReports.join('\n\n'));
-        loopBrokenReason = `[ERROR INFRASTRUKTUR: ${infraSummary.code}] ${infraSummary.userMessageId}`;
-        emit('status', { warning: loopBrokenReason });
-        return 'done';
-      }
-
-      // One repair cycle per verification pass, regardless of how many checks failed in it
-      failedVerificationCycles += 1;
-      setTaskState('repairing', 'verification');
-      if (Number.isFinite(verifyPolicy.maxAutoFixCycles) && failedVerificationCycles > verifyPolicy.maxAutoFixCycles) {
-        loopBrokenReason = `Batas maksimal perbaikan otomatis (${verifyPolicy.maxAutoFixCycles} siklus build/test) tercapai. Periksa log error di tab Terminal.`;
-        emit('status', { warning: loopBrokenReason });
-        return 'done';
-      }
-    }
-
     if (failedReports.length === 0) {
       lastVerificationFailureCount = 0;
       preRepairSnapshot = null;
       return 'done';
     }
 
-    // Rollback-on-regression: if a repair attempt worsened failure count, restore pre-repair snapshot cleanly
+    // Do NOT dispatch infrastructure errors (Docker pull, sandbox unavailable, OOM/timeout, ENOSPC)
+    // to the AI as code-repair cycles.
+    const allInfraFailures = failedReports.every((rep) => classifyInfrastructureError(rep).isInfrastructure);
+    if (allInfraFailures) {
+      const infraSummary = classifyInfrastructureError(failedReports.join('\n\n'));
+      loopBrokenReason = `[ERROR INFRASTRUKTUR: ${infraSummary.code}] ${infraSummary.userMessageId}`;
+      emit('status', { warning: loopBrokenReason });
+      return 'done';
+    }
+
+    // Count both failing verification checks and concrete error lines so regressions inside a single check (e.g. 1 -> 20 TS errors) are caught
+    const currentErrorScore =
+      failedReports.length * 1000 +
+      failedReports.reduce((acc, rep) => {
+        const matches = rep.match(/\b(?:error\s+TS\d+|SyntaxError|TypeError|ReferenceError|FAIL\b|not ok \d+)/gi);
+        return acc + (matches ? matches.length : 0);
+      }, 0);
+
+    // Rollback-on-regression: run BEFORE maxAutoFixCycles exit so even a worsening final repair attempt restores the last clean pre-repair snapshot
     let regressionNotice = '';
     if (
       lastVerificationFailureCount !== null &&
-      failedReports.length > lastVerificationFailureCount &&
+      currentErrorScore > lastVerificationFailureCount &&
       preRepairSnapshot
     ) {
       await restoreWorkspaceSnapshotMapAsync(projectId, preRepairSnapshot);
       readCache.clear();
+      const prevCheckCount = Math.max(1, Math.floor(lastVerificationFailureCount / 1000));
       regressionNotice =
-        `[ROLLBACK_ON_REGRESSION] Perbaikan terakhir meningkatkan jumlah kegagalan (${lastVerificationFailureCount} -> ${failedReports.length}); ` +
+        `[ROLLBACK_ON_REGRESSION] Perbaikan terakhir meningkatkan tingkat kegagalan (${prevCheckCount} -> ${failedReports.length} pemeriksaan gagal); ` +
         `workspace dipulihkan ke checkpoint pra-perbaikan agar tidak menimbulkan regresi.\n\n`;
       emit('status', {
         stage: 'repairing',
-        warning: `Regresi terdeteksi saat self-repair (${lastVerificationFailureCount} -> ${failedReports.length}); dipulihkan ke checkpoint pra-perbaikan.`,
+        warning: `Regresi terdeteksi saat self-repair (${prevCheckCount} -> ${failedReports.length}); dipulihkan ke checkpoint pra-perbaikan.`,
       });
     } else {
-      lastVerificationFailureCount = failedReports.length;
+      lastVerificationFailureCount = currentErrorScore;
       preRepairSnapshot = await captureWorkspaceSnapshotMapAsync(projectId);
+    }
+
+    // One repair cycle per verification pass, regardless of how many checks failed in it
+    failedVerificationCycles += 1;
+    setTaskState('repairing', 'verification');
+    if (Number.isFinite(verifyPolicy.maxAutoFixCycles) && failedVerificationCycles > verifyPolicy.maxAutoFixCycles) {
+      loopBrokenReason = `Batas maksimal perbaikan otomatis (${verifyPolicy.maxAutoFixCycles} siklus build/test) tercapai. Periksa log error di tab Terminal.`;
+      emit('status', { warning: loopBrokenReason });
+      return 'done';
     }
 
     if (failedReports.length > 0 && stepCount < verifyPolicy.maxSteps && !abortController.signal.aborted) {
@@ -1167,7 +1174,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
 
     if (turnDurationExceeded && !abortController.signal.aborted) {
       const secs = Math.max(1, Math.round(stepPolicy.maxTurnDurationMs / 1000));
-      fullAssistantText = assistantTextBeforeStep || fullAssistantText;
+      fullAssistantText = assistantTextBeforeStep;
       emit('text_reset', { reason: 'turn_duration_limit', text: fullAssistantText });
       loopBrokenReason = `Batas durasi maksimal per giliran (${secs} detik) tercapai. Kirim "lanjutkan" untuk meneruskan dari checkpoint ini.`;
       emit('status', { warning: loopBrokenReason });
@@ -1301,7 +1308,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       }
 
       // Preserve any non-mutated rollback before terminating on fatal stream error
-      fullAssistantText = assistantTextBeforeStep || fullAssistantText;
+      fullAssistantText = assistantTextBeforeStep;
       emit('error', streamError);
       break;
     }

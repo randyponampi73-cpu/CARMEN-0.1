@@ -267,17 +267,22 @@ export async function sendPasswordResetEmail(params: {
   resetUrl: string;
   expiresMinutes: number;
 }): Promise<void> {
-  const text = [
+  const lines = [
     'CARMEN Password Reset',
     '',
     'We received a request to reset your CARMEN account password.',
     `Open the link below or paste the one-time token in the reset form (valid for ${params.expiresMinutes} minutes):`,
     '',
-    `Reset link: ${params.resetUrl}`,
+  ];
+  if (params.resetUrl.trim()) {
+    lines.push(`Reset link: ${params.resetUrl.trim()}`);
+  }
+  lines.push(
     `Token: ${params.token}`,
     '',
-    'If you did not request a password reset, you can safely ignore this email.',
-  ].join('\n');
+    'If you did not request a password reset, you can safely ignore this email.'
+  );
+  const text = lines.join('\n');
 
   await sendSmtpEmail({
     to: params.to,

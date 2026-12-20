@@ -22,10 +22,10 @@ import {
 import { asyncHandler, type ProxyHelpers } from '../middleware/httpHelpers';
 import {
   authRateLimiter,
-  clearLoginFailures,
-  isLoginThrottled,
+  clearLoginFailuresAsync,
+  isLoginThrottledAsync,
   passwordResetRateLimiter,
-  recordLoginFailure,
+  recordLoginFailureAsync,
   registerRateLimiter,
 } from '../middleware/rateLimiter';
 import { buildPlatformFallbackAdapterConfig } from '../providers';
@@ -37,7 +37,9 @@ import { projectRuntime } from '../runtime/sandbox';
 import {
   evaluateCsrfOrigin,
   hashPasswordAsync,
+  normalizeHttpOrigin,
   passwordNeedsRehash,
+  resolveExplicitTrustedAppOrigins,
   verifyDummyPasswordAsync,
   verifyPasswordAsync,
 } from '../security';
@@ -135,7 +137,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
       return res.status(400).json({ error: 'Email dan kata sandi wajib diisi.' });
     }
     const emailCanonical = canonicalEmailKey(cleanEmail);
-    if (isLoginThrottled(req, emailCanonical)) {
+    if (await isLoginThrottledAsync(req, emailCanonical)) {
       return res.status(429).json({
         error: 'Terlalu banyak percobaan login gagal untuk akun ini. Coba lagi dalam 15 menit.',
         code: 'LOGIN_THROTTLED',
@@ -144,7 +146,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
     const row = await findUserByAuthEmail(cleanEmail);
     if (!row) {
       await verifyDummyPasswordAsync(password);
-      recordLoginFailure(req, emailCanonical);
+      await recordLoginFailureAsync(req, emailCanonical);
       return res.status(401).json({ error: 'Email atau kata sandi salah.' });
     }
     if (String(row.id) === 'usr_demo_carmen' && !isDemoLoginEnabled()) {
@@ -153,19 +155,19 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
         code: 'DEMO_LOGIN_DISABLED',
       });
     }
+    const storedHash = String(row.password_hash || '');
+    const valid = await verifyPasswordAsync(password, storedHash);
+    if (!valid) {
+      await recordLoginFailureAsync(req, emailCanonical);
+      return res.status(401).json({ error: 'Email atau kata sandi salah.' });
+    }
     if (row.is_active === false || row.is_active === 0) {
       return res.status(403).json({
         error: 'Akun ini telah dinonaktifkan oleh administrator.',
         code: 'ACCOUNT_DISABLED',
       });
     }
-    const storedHash = String(row.password_hash || '');
-    const valid = await verifyPasswordAsync(password, storedHash);
-    if (!valid) {
-      recordLoginFailure(req, emailCanonical);
-      return res.status(401).json({ error: 'Email atau kata sandi salah.' });
-    }
-    clearLoginFailures(req, emailCanonical);
+    await clearLoginFailuresAsync(req, emailCanonical);
     if (passwordNeedsRehash(storedHash)) {
       try {
         const upgradedHash = await hashPasswordAsync(password);
@@ -306,6 +308,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
         u.id
       );
       await tx.run('DELETE FROM sessions WHERE user_id = ?', u.id);
+      await tx.run('DELETE FROM password_reset_tokens WHERE user_id = ? AND used_at IS NULL', u.id);
     });
     const sessionToken = await createSession(u.id, req, res);
     const payload: Record<string, unknown> = { ok: true, revokedAt };
@@ -315,6 +318,36 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
 
   const FORGOT_PASSWORD_GENERIC_MESSAGE =
     'Jika alamat email terdaftar dan aktif, instruksi serta token pengaturan ulang kata sandi telah dikirim.';
+
+  function resolveTrustedPasswordResetOrigin(req: Parameters<typeof proxy.isHttpsRequest>[0]): string {
+    const appUrlOrigin = normalizeHttpOrigin(process.env.APP_URL || '');
+    if (appUrlOrigin) return appUrlOrigin;
+
+    const rawDomain = (process.env.CARMEN_DOMAIN || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+    if (rawDomain && /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawDomain)) {
+      const domainProto = /^(?:localhost|127\.0\.0\.1)(?::|$)/i.test(rawDomain) ? 'http' : 'https';
+      const domainOrigin = normalizeHttpOrigin(`${domainProto}://${rawDomain}`);
+      if (domainOrigin) return domainOrigin;
+    }
+
+    const explicitTrusted = Array.from(resolveExplicitTrustedAppOrigins(process.env));
+    if (explicitTrusted.length > 0) return explicitTrusted[0];
+
+    if (process.env.NODE_ENV !== 'production') {
+      const rawHost = String(req.headers.host || '').trim();
+      if (/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(rawHost)) {
+        const localOrigin = normalizeHttpOrigin(`${proxy.isHttpsRequest(req) ? 'https' : 'http'}://${rawHost}`);
+        if (localOrigin) return localOrigin;
+      }
+      const port = Number(process.env.PORT || 3000);
+      return `http://localhost:${Number.isInteger(port) && port > 0 ? port : 3000}`;
+    }
+
+    console.warn(
+      '[CARMEN][SMTP] APP_URL or CARMEN_DOMAIN is not configured in production; omitting reset URL from password reset email to prevent Host header poisoning.'
+    );
+    return '';
+  }
 
   app.post('/api/auth/forgot-password', passwordResetRateLimiter, asyncHandler(async (req, res) => {
     if (!isSmtpConfigured()) {
@@ -355,10 +388,8 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
         );
       });
 
-      const configuredOrigin = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
-      const fallbackOrigin = `${proxy.isHttpsRequest(req) ? 'https' : 'http'}://${req.headers.host || 'localhost:3000'}`;
-      const baseOrigin = configuredOrigin || fallbackOrigin;
-      const resetUrl = `${baseOrigin}/?reset_token=${encodeURIComponent(rawToken)}`;
+      const baseOrigin = resolveTrustedPasswordResetOrigin(req);
+      const resetUrl = baseOrigin ? `${baseOrigin}/#reset_token=${encodeURIComponent(rawToken)}` : '';
 
       try {
         await sendPasswordResetEmail({
@@ -438,7 +469,7 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
       });
     }
 
-    clearLoginFailures(req, canonicalEmailKey(resetOutcome.email));
+    await clearLoginFailuresAsync(req, canonicalEmailKey(resetOutcome.email));
     clearSessionCookieAllVariants(req, res);
     return res.json({ ok: true });
   }));

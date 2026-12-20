@@ -131,7 +131,7 @@
 
   .dark body {
     background-image:
-      radial-gradient(ellipse 68% 42% at 50% -6%, rgba(143, 29, 54, 0.18), transparent 68%),
+      radial-gradient(ellipse 68% 42% at 50% -6%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 68%),
       radial-gradient(ellipse 46% 34% at 88% 12%, rgba(208, 218, 234, 0.06), transparent 65%);
     background-attachment: fixed;
   }

@@ -11,7 +11,6 @@ const ALLOWED_SANDBOX_BINARIES = new Set([
   'sqlite',
   'db:sync',
   'git',
-  'tsc',
 ]);
 
 const COMMAND_DENYLIST: RegExp[] = [

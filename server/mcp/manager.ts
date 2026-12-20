@@ -320,6 +320,23 @@ export async function approveProjectMcpServerAsync(
           error: `Nama tool MCP tidak valid untuk persetujuan: "${clean.slice(0, 40)}".`,
         };
       }
+      if (clean === '*') {
+        if (discoveredByName.size === 0) {
+          return {
+            ok: false,
+            status: 400,
+            error: 'Tidak ada tool MCP yang terdeteksi untuk disetujui. Jalankan pemeriksaan server terlebih dahulu.',
+          };
+        }
+        for (const [discName, disc] of discoveredByName.entries()) {
+          if (existingApproved.size >= 100 && !existingApproved.has(discName)) {
+            return { ok: false, status: 400, error: 'Batas maksimal 100 approved tool per server MCP tercapai.' };
+          }
+          existingApproved.add(discName);
+          existingHashes[discName] = disc.definitionHash || computeMcpToolDefinitionHash(disc);
+        }
+        continue;
+      }
       if (existingApproved.size >= 100 && !existingApproved.has(clean)) {
         return { ok: false, status: 400, error: 'Batas maksimal 100 approved tool per server MCP tercapai.' };
       }
@@ -596,7 +613,7 @@ export async function callApprovedMcpToolAsync(params: {
   const actualToolName = matchedDiscovered.name;
 
   const approvedTools = new Set(parseJsonColumn<string[]>(row.approved_tools_json, []));
-  if (!approvedTools.has(actualToolName) && !approvedTools.has(parsed.toolName) && !approvedTools.has('*')) {
+  if (!approvedTools.has(actualToolName) && !approvedTools.has(parsed.toolName)) {
     return {
       ok: false,
       result: `[MCP_TOOL_APPROVAL_REQUIRED] Tool MCP "${params.fullToolName}" memerlukan persetujuan pengguna sebelum pemakaian pertama kali.`,
@@ -604,12 +621,12 @@ export async function callApprovedMcpToolAsync(params: {
     };
   }
   const approvedHashes = parseJsonColumn<Record<string, string>>(row.approved_tool_hashes_json, {});
-  const pinnedHash = approvedHashes[actualToolName];
+  const pinnedHash = approvedHashes[actualToolName] || approvedHashes[parsed.toolName];
   const currentHash = matchedDiscovered.definitionHash || computeMcpToolDefinitionHash(matchedDiscovered);
-  if (pinnedHash && pinnedHash !== currentHash) {
+  if (!pinnedHash || pinnedHash !== currentHash) {
     return {
       ok: false,
-      result: `[MCP_TOOL_APPROVAL_REQUIRED] Definisi tool MCP "${params.fullToolName}" berubah sejak persetujuan terakhir; persetujuan ulang diperlukan.`,
+      result: `[MCP_TOOL_APPROVAL_REQUIRED] Definisi tool MCP "${params.fullToolName}" belum dipin atau berubah sejak persetujuan terakhir; persetujuan ulang diperlukan.`,
       errorClass: 'permission',
     };
   }

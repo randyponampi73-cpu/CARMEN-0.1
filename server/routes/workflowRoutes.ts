@@ -279,10 +279,12 @@ export function registerWorkflowRoutes(app: Express, deps: WorkflowRoutesDeps): 
                   ) {
                     changedFiles.add(p.target.trim());
                   }
-                  if (p.tool === 'build_project' || p.tool === 'validate_project') {
+                  if (p.tool === 'build_project') {
                     buildRan = true;
                     buildOk = p.status === 'success';
-                    if (p.status === 'success') verificationEvidence.push(`${p.tool}:success`);
+                    if (p.status === 'success') verificationEvidence.push('build_project:success');
+                  } else if (p.tool === 'validate_project') {
+                    if (p.status === 'success') verificationEvidence.push('validate_project:success');
                   }
                   if (p.tool === 'run_tests') {
                     testRan = true;

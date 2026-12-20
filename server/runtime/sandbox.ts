@@ -125,6 +125,11 @@ export function validateProjectNpmrc(workspaceDir: string): { ok: true } | { ok:
       if (ent.name.toLowerCase() === '.npmrc') {
         const res = validateSingleNpmrcFile(full, rel);
         if (!res.ok) return res;
+      } else if (ent.name.toLowerCase() === 'bunfig.toml') {
+        return {
+          ok: false,
+          reason: `File "${rel}" tidak diizinkan pada sandbox install karena dapat mengalihkan registry atau mengaktifkan lifecycle script bun.`,
+        };
       } else if (ent.isDirectory() && !ent.isSymbolicLink()) {
         const res = walk(full, rel, depth + 1);
         if (!res.ok) return res;
@@ -246,6 +251,38 @@ export function validatePackageLockRegistryUrls(
       }
     } catch {
       // package.json JSON syntax handled by npm/validate_project
+    }
+  }
+
+  const bunBinaryLockPath = path.join(workspaceDir, 'bun.lockb');
+  if (fs.existsSync(bunBinaryLockPath)) {
+    return {
+      ok: false,
+      reason: 'File lock biner "bun.lockb" ditolak oleh kebijakan sandbox karena URL registry di dalamnya tidak dapat diverifikasi (gunakan package-lock.json atau bun.lock teks).',
+    };
+  }
+
+  const bunTextLockPath = path.join(workspaceDir, 'bun.lock');
+  if (fs.existsSync(bunTextLockPath)) {
+    try {
+      const stat = fs.lstatSync(bunTextLockPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        return { ok: false, reason: 'bun.lock berbentuk symlink atau tidak valid.' };
+      }
+      const rawBunLock = fs.readFileSync(bunTextLockPath, 'utf8');
+      const urlMatches = rawBunLock.match(/https?:\/\/[^\s"',}\]]+/gi) || [];
+      for (const matchedUrl of urlMatches) {
+        const err = checkResolvedUrl(matchedUrl, 'bun.lock', 'bun-entry');
+        if (err) return { ok: false, reason: err };
+      }
+      if (/\b(?:git\+https?:|git\+ssh:|ssh:\/\/|github:|file:|link:)/i.test(rawBunLock)) {
+        return {
+          ok: false,
+          reason: 'Entri non-registry (git/file/link/github) pada bun.lock ditolak oleh kebijakan keamanan sandbox.',
+        };
+      }
+    } catch {
+      return { ok: false, reason: 'bun.lock tidak dapat dibaca atau diverifikasi.' };
     }
   }
 
@@ -1498,6 +1535,11 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
         if (!finalArgs.some((a) => a.startsWith('--registry'))) {
           finalArgs.splice(1, 0, `--registry=${forcedRegistry}`);
         }
+      } else if (isBunInstall) {
+        effectiveEnv.BUN_CONFIG_REGISTRY = forcedRegistry;
+        if (!finalArgs.some((a) => a.startsWith('--config'))) {
+          finalArgs.splice(1, 0, '--config=/dev/null');
+        }
       }
       if (allowNetwork) {
         const isolationDriver = detectSandboxIsolation().driver;
@@ -2078,7 +2120,7 @@ function isPackagePresentInNodeModules(workspaceDir: string, pkgName: string): b
 
 export function inspectMissingDependencies(
   workspaceDir: string,
-  options?: { checkBunAvailable?: () => boolean; includeHostProvided?: boolean }
+  options?: { checkBunAvailable?: () => boolean; includeHostProvided?: boolean; includeDevDependencies?: boolean }
 ): DependencyInstallInspection {
   const pkgPath = path.join(workspaceDir, 'package.json');
   let rawPkg: string;
@@ -2109,9 +2151,12 @@ export function inspectMissingDependencies(
 
   const runtimeDeps = Object.keys(parsed.dependencies || {});
   const devDeps = Object.keys(parsed.devDependencies || {});
+  const candidateDeps = options?.includeDevDependencies
+    ? Array.from(new Set([...runtimeDeps, ...devDeps]))
+    : runtimeDeps;
   const toCheck = options?.includeHostProvided
-    ? runtimeDeps
-    : runtimeDeps.filter((pkg) => !HOST_PROVIDED_PREVIEW_PACKAGES.has(pkg));
+    ? candidateDeps
+    : candidateDeps.filter((pkg) => !HOST_PROVIDED_PREVIEW_PACKAGES.has(pkg));
   const allPackages = Array.from(new Set([...runtimeDeps, ...devDeps]));
 
   const missingPackages: string[] = [];
@@ -2163,6 +2208,7 @@ export async function ensureProjectDependenciesInstalled(
     checkBunAvailable?: () => boolean;
     forceRetry?: boolean;
     includeHostProvided?: boolean;
+    includeDevDependencies?: boolean;
     onProgress?: (message: string) => void;
   }
 ): Promise<DependencyInstallResult> {
@@ -2175,6 +2221,7 @@ export async function ensureProjectDependenciesInstalled(
         const inspection = inspectMissingDependencies(workspaceDir, {
           checkBunAvailable: options?.checkBunAvailable,
           includeHostProvided: options?.includeHostProvided,
+          includeDevDependencies: options?.includeDevDependencies,
         });
 
         if (!inspection.hasPackageJson || inspection.missingPackages.length === 0) {

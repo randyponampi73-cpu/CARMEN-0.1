@@ -675,7 +675,6 @@ export async function rollbackEngineeringWorkflowAsync(params: {
       );
     }
 
-    await restoreSnapshot(snapshot);
     const restoredFiles = Object.keys(snapshot).length;
     const rolledBackAt = new Date().toISOString();
 
@@ -755,6 +754,9 @@ export async function rollbackEngineeringWorkflowAsync(params: {
           `Atomic rollback status update failed for workflow "${workflowId}" due to concurrent modification.`
         );
       }
+
+      // Restore files only after lease ownership and atomic CAS status transition succeeded
+      await restoreSnapshot(snapshot);
     });
 
     await refreshProjectCodeIndexAsync(projectId, activeSecrets).catch(() => {});
@@ -959,11 +961,15 @@ export async function executePersistedStateMachineAsync(params: {
       ttlMs: leaseTtlMs,
     });
     dbLeaseAcquired = true;
+    let leaseLost = false;
     stopHeartbeat = startWorkflowLeaseHeartbeat({
       workflowId: params.workflowId,
       leaseId,
       ttlMs: leaseTtlMs,
       controller: execController,
+      onLeaseLost: () => {
+        leaseLost = true;
+      },
     });
 
     let snapshot: PersistedStateMachineSnapshot;
@@ -991,6 +997,11 @@ export async function executePersistedStateMachineAsync(params: {
     let trackedRevision = wf.revision;
 
     const persistWithCas = async (snap: PersistedStateMachineSnapshot): Promise<void> => {
+      if (leaseLost) {
+        throw new WorkflowConcurrencyError(
+          `Workflow execution lease lost for "${params.workflowId}"; skipping stale state persistence.`
+        );
+      }
       try {
         const res = await updateWorkflowStateAsync({
           workflowId: params.workflowId,
@@ -1008,6 +1019,11 @@ export async function executePersistedStateMachineAsync(params: {
           snap.revision = res.revision;
         }
       } catch (err) {
+        if (leaseLost) {
+          throw new WorkflowConcurrencyError(
+            `Workflow execution lease lost for "${params.workflowId}"; aborting stale worker.`
+          );
+        }
         // If another request already cancelled the workflow in DB while our abort was propagating,
         // stop cleanly without overwriting the cancelled DB state.
         const latest = await getEngineeringWorkflowAsync(params.projectId, params.workflowId);
@@ -1041,6 +1057,12 @@ export async function executePersistedStateMachineAsync(params: {
         activeSecrets: params.activeSecrets,
         onPersist: persistWithCas,
       });
+
+      if (leaseLost) {
+        throw new WorkflowConcurrencyError(
+          `Workflow execution lease expired or was reclaimed for "${params.workflowId}".`
+        );
+      }
 
       // Only persist final snapshot if not already persisted at latest revision or cancelled externally
       const latestAfter = await getEngineeringWorkflowAsync(params.projectId, params.workflowId);

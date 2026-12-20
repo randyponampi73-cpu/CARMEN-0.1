@@ -39,6 +39,7 @@ export async function cleanupExpiredSessionsAsync(): Promise<number> {
   const nowIso = new Date().toISOString();
   const res = await asyncDb.run('DELETE FROM sessions WHERE expires_at < ?', nowIso);
   await asyncDb.run('DELETE FROM magic_link_tokens WHERE expires_at < ?', nowIso);
+  await asyncDb.run('DELETE FROM password_reset_tokens WHERE expires_at < ? OR used_at IS NOT NULL', nowIso);
   return res.changes;
 }
 

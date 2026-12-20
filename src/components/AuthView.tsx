@@ -38,12 +38,18 @@ interface AuthViewProps {
 
 function readInitialResetToken(): string {
   try {
-    const params = new URLSearchParams(window.location.search);
-    const token = (params.get('reset_token') || '').trim();
+    const rawHash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : window.location.hash;
+    const hashParams = new URLSearchParams(rawHash);
+    const hashToken = (hashParams.get('reset_token') || '').trim();
+    const searchParams = new URLSearchParams(window.location.search);
+    const searchToken = (searchParams.get('reset_token') || '').trim();
+    const token = hashToken || searchToken;
     if (token) {
-      params.delete('reset_token');
-      const nextSearch = params.toString();
-      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      hashParams.delete('reset_token');
+      searchParams.delete('reset_token');
+      const nextSearch = searchParams.toString();
+      const nextHash = hashParams.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${nextHash ? `#${nextHash}` : ''}`;
       window.history.replaceState({}, '', nextUrl);
     }
     return token;
@@ -442,7 +448,7 @@ export function AuthView({
                       setMagicNotice(null);
                       setError(null);
                     }}
-                    className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                    className="text-[11px] text-[var(--accent-text)] hover:underline cursor-pointer"
                   >
                     {locale === 'id' ? 'Ganti email / kirim ulang' : 'Change email / resend'}
                   </button>

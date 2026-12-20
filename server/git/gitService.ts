@@ -175,8 +175,8 @@ const ALLOWED_GIT_CONFIG_KEYS: Record<string, Set<string>> = {
   init: new Set(['defaultbranch']),
   user: new Set(['name', 'email']),
   branch: new Set(['remote', 'merge', 'rebase', 'description', 'vscode-merge-base']),
-  remote: new Set(['url', 'fetch', 'pushurl', 'tagopt', 'promisor', 'partialclonefilter']),
-  extensions: new Set(['objectformat', 'partialclone']),
+  remote: new Set(['url', 'fetch', 'tagopt']),
+  extensions: new Set(['objectformat']),
 };
 
 const FORBIDDEN_GIT_INTERNAL_RELPATHS = new Set([
@@ -288,17 +288,14 @@ function validateGitConfigAllowlist(cfgText: string): void {
         throw new Error(`Konfigurasi .git/config mengandung nilai berbahaya pada "core.${key}" dan diblokir.`);
       }
     }
-    if (section === 'remote' && (key === 'url' || key === 'pushurl')) {
-      if (!/^https:\/\/[a-zA-Z0-9.-]+(?:\/|$)/.test(val)) {
-        throw new Error(`URL remote non-HTTPS pada .git/config ("remote.${key}") diblokir demi keamanan host.`);
+    if (section === 'remote' && key === 'url') {
+      if (!parseGitHubRepoUrl(val)) {
+        throw new Error(`URL remote tidak valid atau bukan repositori GitHub HTTPS pada .git/config ("remote.${key}") dan diblokir demi keamanan host.`);
       }
     }
     if (section === 'extensions') {
       if (key === 'objectformat' && !/^(?:sha1|sha256)$/i.test(val)) {
         throw new Error('Konfigurasi extensions.objectformat tidak valid dan diblokir.');
-      }
-      if (key === 'partialclone' && !/^[a-zA-Z0-9._-]+$/.test(val)) {
-        throw new Error('Konfigurasi extensions.partialclone tidak valid dan diblokir.');
       }
     }
   };
@@ -888,6 +885,7 @@ export async function ensureProjectGitRepoAsync(projectId: string): Promise<stri
     } catch {
       await execConfinedGit(workspaceDir, ['remote', 'add', 'origin', remote.repoUrl]).catch(() => {});
     }
+    await execConfinedGit(workspaceDir, ['config', '--unset-all', 'remote.origin.pushurl']).catch(() => {});
   }
   return workspaceDir;
 }
