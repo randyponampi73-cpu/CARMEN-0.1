@@ -1321,3 +1321,92 @@ test('Backend rejects encoded /preview/* traversal, isolates /api/* from preview
   const rowsJson = (await validBridgeGet.json()) as { rows?: Array<{ name: string }> };
   assert.equal(rowsJson.rows?.[0]?.name, 'scoped-ok');
 });
+
+test('Fresh full-stack todo project starts cleanly on first backend/start via auto-install and formats backend failures without mid-word truncation', async () => {
+  resetRateLimitsForTest();
+  const { formatBackendExitError } = await import('./runtime/backendRuntime');
+
+  // 1) Unit verification: formatBackendExitError preserves leading error and truncates cleanly on line boundaries with "...dan N baris lainnya"
+  const longStack = [
+    "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'express' imported from /workspace/.carmen-runtime/server.mjs",
+    '    at Object.getPackageJSONURL (node:internal/modules/package_json_reader:256:9)',
+    '    at packageResolve (node:internal/modules/esm/resolve:768:81)',
+    '    at moduleResolve (node:internal/modules/esm/resolve:854:18)',
+    '    at defaultResolve (node:internal/modules/esm/resolve:989:11)',
+    '    at ModuleLoader.defaultResolve (node:internal/modules/esm/loader:780:12)',
+    '    at #cachedDefaultResolve (node:internal/modules/esm/loader:704:25)',
+    '    at ModuleLoader.resolve (node:internal/modules/esm/loader:687:38)',
+    '    at ModuleLoader.getModuleJobForImport (node:internal/modules/esm/loader:305:38)',
+    '    at onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:643:36)',
+  ].join('\n');
+  const formatted = formatBackendExitError(longStack, 1, [], 340);
+  assert.match(formatted, /^Backend berhenti \(exit 1\): Error \[ERR_MODULE_NOT_FOUND\]: Cannot find package 'express'/);
+  assert.doesNotMatch(formatted, /\baultResolve\b/, 'Error message must never be truncated mid-word');
+  assert.match(formatted, /\.\.\.dan \d+ baris lainnya$/, 'Truncated multi-line error must include omitted line count marker');
+
+  // 2) End-to-end HTTP verification: brand new full-stack todo template starts on FIRST backend/start with zero manual install
+  const reg = await apiJson('/api/auth/register', {
+    method: 'POST',
+    body: { email: `todo-autostart-${Date.now()}@example.com`, password: 'Password123!@#', name: 'AutoStart Tester' },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.cookieToken;
+  assert.ok(token);
+
+  const created = await apiJson('/api/projects', {
+    method: 'POST',
+    token,
+    body: { name: 'Fresh Fullstack Todo', type: 'web', templateId: 'web-todo-sqlite' },
+  });
+  assert.equal(created.status, 201);
+  const projectId = String((created.json.project as { id?: string } | undefined)?.id || '');
+  assert.ok(projectId);
+
+  try {
+    const startRes = await apiJson(`/api/projects/${projectId}/backend/start`, {
+      method: 'POST',
+      token,
+    });
+    assert.equal(
+      startRes.status,
+      200,
+      `First backend/start must succeed via auto-install, got ${startRes.status}: ${JSON.stringify(startRes.json)}`
+    );
+    assert.equal(startRes.json.ok, true);
+    const backend = startRes.json.backend as { status?: string; healthy?: boolean; lastError?: string | null };
+    assert.equal(backend.status, 'running');
+    assert.equal(backend.healthy, true);
+    const logs = Array.isArray(startRes.json.logs) ? (startRes.json.logs as string[]) : [];
+    assert.ok(
+      logs.some((line) => /Memasang dependensi otomatis/i.test(line)),
+      `Expected dependency auto-install progress log in backend logs, got: ${JSON.stringify(logs)}`
+    );
+
+    // 3) Real HTTP failure case: crash on startup with multi-line error must return intact, non-mid-word-truncated message
+    const stopRes = await apiJson(`/api/projects/${projectId}/backend/stop`, { method: 'POST', token });
+    assert.equal(stopRes.status, 200);
+
+    const brokenEntry = `import missingPkg from 'nonexistent-undeclared-pkg-for-error-test';\nconsole.log(missingPkg);\n`;
+    const putBroken = await apiJson(`/api/projects/${projectId}/files`, {
+      method: 'PUT',
+      token,
+      body: { path: 'server/routes.ts', content: brokenEntry },
+    });
+    assert.equal(putBroken.status, 200);
+
+    const failStart = await apiJson(`/api/projects/${projectId}/backend/start`, {
+      method: 'POST',
+      token,
+    });
+    assert.equal(failStart.status, 500);
+    assert.equal(failStart.json.ok, false);
+    const failBackend = failStart.json.backend as { status?: string; lastError?: string };
+    assert.equal(failBackend.status, 'error');
+    const lastError = String(failBackend.lastError || '');
+    assert.match(lastError, /ERR_MODULE_NOT_FOUND|Cannot find package 'nonexistent-undeclared-pkg-for-error-test'/);
+    assert.doesNotMatch(lastError, /Backend berhenti \(exit \d+\): [a-z]{1,8}Resolve\b/);
+  } finally {
+    await apiJson(`/api/projects/${projectId}/backend/stop`, { method: 'POST', token }).catch(() => {});
+  }
+});
+

@@ -1021,6 +1021,19 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     });
 
     const assistantTextBeforeStep = fullAssistantText;
+    let needsStepSeparator = assistantTextBeforeStep.length > 0 && !/\s$/.test(assistantTextBeforeStep);
+    const appendStepVisibleText = (chunk: string) => {
+      if (!chunk) return;
+      if (needsStepSeparator) {
+        needsStepSeparator = false;
+        if (!/^\s/.test(chunk)) {
+          fullAssistantText += '\n';
+          emit('text_delta', { text: '\n' });
+        }
+      }
+      fullAssistantText += chunk;
+      emit('text_delta', { text: chunk });
+    };
     const structuredFilter = mode === 'build' && useStructuredFallback ? new StructuredActionStreamFilter() : null;
     let stepText = '';
     const stepToolCalls: Array<{
@@ -1090,12 +1103,10 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
           if (structuredFilter) {
             const visibleText = structuredFilter.push(evt.text);
             if (visibleText) {
-              fullAssistantText += visibleText;
-              emit('text_delta', { text: visibleText });
+              appendStepVisibleText(visibleText);
             }
           } else {
-            fullAssistantText += evt.text;
-            emit('text_delta', { text: evt.text });
+            appendStepVisibleText(evt.text);
           }
         } else if (evt.type === 'tool_call') {
           stepToolCalls.push({
@@ -1138,8 +1149,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       if (structuredFilter && !streamError && !abortController.signal.aborted && !stepIdleTimedOut && !turnDurationExceeded) {
         const tailVisible = structuredFilter.flush();
         if (tailVisible) {
-          fullAssistantText += tailVisible;
-          emit('text_delta', { text: tailVisible });
+          appendStepVisibleText(tailVisible);
         }
       }
     } catch (err) {

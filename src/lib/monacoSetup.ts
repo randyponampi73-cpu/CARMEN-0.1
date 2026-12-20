@@ -61,31 +61,18 @@ import 'monaco-editor/editor/contrib/wordOperations/browser/wordOperations';
 import 'monaco-editor/editor/contrib/wordPartOperations/browser/wordPartOperations';
 import 'monaco-editor/features/find/register';
 
-// Full-stack language services (TypeScript/JavaScript, CSS/SCSS/LESS, HTML, JSON)
+// Core web language services (TypeScript/JavaScript, JSON, CSS, HTML)
 import 'monaco-editor/languages/features/css/register';
 import 'monaco-editor/languages/features/html/register';
 import 'monaco-editor/languages/features/json/register';
 import 'monaco-editor/languages/features/typescript/register';
 
-// Web & full-stack syntax highlighting grammars
+// Selective syntax highlighting grammars (TypeScript, JavaScript, JSON via feature, CSS, HTML, Markdown)
 import 'monaco-editor/languages/definitions/css/register';
-import 'monaco-editor/languages/definitions/dockerfile/register';
-import 'monaco-editor/languages/definitions/graphql/register';
 import 'monaco-editor/languages/definitions/html/register';
-import 'monaco-editor/languages/definitions/ini/register';
 import 'monaco-editor/languages/definitions/javascript/register';
-import 'monaco-editor/languages/definitions/less/register';
 import 'monaco-editor/languages/definitions/markdown/register';
-import 'monaco-editor/languages/definitions/mdx/register';
-import 'monaco-editor/languages/definitions/mysql/register';
-import 'monaco-editor/languages/definitions/pgsql/register';
-import 'monaco-editor/languages/definitions/python/register';
-import 'monaco-editor/languages/definitions/scss/register';
-import 'monaco-editor/languages/definitions/shell/register';
-import 'monaco-editor/languages/definitions/sql/register';
 import 'monaco-editor/languages/definitions/typescript/register';
-import 'monaco-editor/languages/definitions/xml/register';
-import 'monaco-editor/languages/definitions/yaml/register';
 
 import editorWorker from 'monaco-editor/editor/editor.worker.js?worker';
 import cssWorker from 'monaco-editor/language/css/css.worker.js?worker';

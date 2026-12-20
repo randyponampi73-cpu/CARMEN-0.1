@@ -452,6 +452,310 @@ function isDisallowedSchemaName(schemaLower: string, tenantSchema: string): bool
   return false;
 }
 
+const SEQUENCE_AND_REGCLASS_FUNCTIONS = new Set([
+  'nextval',
+  'setval',
+  'currval',
+  'lastval',
+  'to_regclass',
+  'to_regnamespace',
+  'to_regrole',
+]);
+
+const REGCLASS_CAST_TYPES = new Set(['regclass', 'regnamespace', 'regrole']);
+
+const UNWRAPPABLE_STRING_CAST_TYPES = new Set([
+  'regclass',
+  'regnamespace',
+  'regrole',
+  'text',
+  'varchar',
+  'name',
+  'bpchar',
+  'character',
+]);
+
+/**
+ * Parses a PostgreSQL relation/sequence/schema name string (e.g. `todos_id_seq`,
+ * `tenant_abc.todos_id_seq`, or `"tenant_abc"."todos_id_seq"`) into lowercase identifier parts.
+ */
+function parsePostgresQualifiedIdentLiteral(
+  raw: string
+): { ok: true; parts: string[] } | { ok: false; reason: string } {
+  const input = raw.trim();
+  if (!input) {
+    return { ok: false, reason: 'Nama relasi/sequence tidak boleh kosong.' };
+  }
+
+  const parts: string[] = [];
+  let idx = 0;
+  const len = input.length;
+
+  while (idx < len) {
+    while (idx < len && /\s/.test(input[idx])) idx += 1;
+    if (idx >= len) {
+      return { ok: false, reason: 'Nama relasi/sequence tidak valid.' };
+    }
+
+    if (input[idx] === '"') {
+      idx += 1;
+      let ident = '';
+      let closed = false;
+      while (idx < len) {
+        if (input[idx] === '"') {
+          if (idx + 1 < len && input[idx + 1] === '"') {
+            ident += '"';
+            idx += 2;
+            continue;
+          }
+          idx += 1;
+          closed = true;
+          break;
+        }
+        ident += input[idx];
+        idx += 1;
+      }
+      if (!closed || !ident) {
+        return { ok: false, reason: 'Quoted identifier dalam nama relasi/sequence tidak valid.' };
+      }
+      parts.push(ident.toLowerCase());
+    } else if (/[A-Za-z_]/.test(input[idx])) {
+      const start = idx;
+      idx += 1;
+      while (idx < len && /[A-Za-z0-9_$]/.test(input[idx])) idx += 1;
+      parts.push(input.slice(start, idx).toLowerCase());
+    } else {
+      return { ok: false, reason: 'Format nama relasi/sequence tidak valid.' };
+    }
+
+    while (idx < len && /\s/.test(input[idx])) idx += 1;
+    if (idx < len) {
+      if (input[idx] !== '.') {
+        return { ok: false, reason: 'Pemisah nama relasi/sequence tidak valid.' };
+      }
+      idx += 1;
+      while (idx < len && /\s/.test(input[idx])) idx += 1;
+      if (idx >= len) {
+        return { ok: false, reason: 'Nama relasi/sequence tidak boleh diakhiri titik.' };
+      }
+    }
+  }
+
+  if (parts.length === 0 || parts.length > 2) {
+    return { ok: false, reason: 'Nama relasi/sequence lintas katalog/database tidak diizinkan.' };
+  }
+
+  return { ok: true, parts };
+}
+
+function validateRegclassLiteral(
+  rawLiteral: string,
+  tenantSchema: string,
+  contextLabel: string
+): { safe: false; tenantSchema: string; reason: string } | null {
+  const parsed = parsePostgresQualifiedIdentLiteral(rawLiteral);
+  if (!parsed.ok) {
+    return {
+      safe: false,
+      tenantSchema,
+      reason: `Argumen ${contextLabel} ditolak demi isolasi tenant: ${parsed.reason}`,
+    };
+  }
+
+  if (parsed.parts.length === 1) {
+    const obj = parsed.parts[0];
+    const normalizedCtx = contextLabel.toLowerCase();
+    if (normalizedCtx.includes('regrole')) {
+      return {
+        safe: false,
+        tenantSchema,
+        reason: `Akses role PostgreSQL melalui ${contextLabel} ditolak demi isolasi tenant.`,
+      };
+    }
+    if (normalizedCtx.includes('regnamespace')) {
+      if (obj !== tenantSchema) {
+        return {
+          safe: false,
+          tenantSchema,
+          reason: `Akses namespace "${obj}" melalui ${contextLabel} ditolak; proyek dibatasi pada skema "${tenantSchema}".`,
+        };
+      }
+      return null;
+    }
+    if (CORE_PLATFORM_TABLE_SET.has(obj) || obj.startsWith('pg_') || isDisallowedSchemaName(obj, tenantSchema)) {
+      return {
+        safe: false,
+        tenantSchema,
+        reason: `Akses objek inti/katalog "${obj}" melalui ${contextLabel} ditolak demi isolasi multi-tenant.`,
+      };
+    }
+    return null;
+  }
+
+  const [schema, obj] = parsed.parts;
+  if (schema !== tenantSchema) {
+    return {
+      safe: false,
+      tenantSchema,
+      reason: `Akses sequence/relasi lintas skema "${schema}" pada ${contextLabel} ditolak; proyek dibatasi pada skema "${tenantSchema}".`,
+    };
+  }
+  if (CORE_PLATFORM_TABLE_SET.has(obj) || obj.startsWith('pg_')) {
+    return {
+      safe: false,
+      tenantSchema,
+      reason: `Akses objek inti/katalog "${obj}" melalui ${contextLabel} ditolak demi isolasi multi-tenant.`,
+    };
+  }
+  return null;
+}
+
+function findMatchingCloseParen(tokens: SqlToken[], openIdx: number): number {
+  let depth = 0;
+  for (let idx = openIdx; idx < tokens.length; idx += 1) {
+    if (tokens[idx].type === 'symbol' && tokens[idx].value === '(') {
+      depth += 1;
+    } else if (tokens[idx].type === 'symbol' && tokens[idx].value === ')') {
+      depth -= 1;
+      if (depth === 0) return idx;
+    }
+  }
+  return -1;
+}
+
+function findMatchingOpenParen(tokens: SqlToken[], closeIdx: number): number {
+  let depth = 0;
+  for (let idx = closeIdx; idx >= 0; idx -= 1) {
+    if (tokens[idx].type === 'symbol' && tokens[idx].value === ')') {
+      depth += 1;
+    } else if (tokens[idx].type === 'symbol' && tokens[idx].value === '(') {
+      depth -= 1;
+      if (depth === 0) return idx;
+    }
+  }
+  return -1;
+}
+
+function unwrapRegclassExprTokens(input: SqlToken[]): SqlToken[] {
+  let cur = input.slice();
+  let changed = true;
+
+  while (changed && cur.length > 0) {
+    changed = false;
+
+    // 1. Strip balanced outer parentheses: (`expr`)
+    if (
+      cur.length >= 2 &&
+      cur[0].type === 'symbol' &&
+      cur[0].value === '(' &&
+      findMatchingCloseParen(cur, 0) === cur.length - 1
+    ) {
+      cur = cur.slice(1, -1);
+      changed = true;
+      continue;
+    }
+
+    // 2. Strip trailing `:: character varying` or `:: <string/regclass type>`
+    if (
+      cur.length >= 4 &&
+      cur[cur.length - 4].type === 'symbol' &&
+      cur[cur.length - 4].value === ':' &&
+      cur[cur.length - 3].type === 'symbol' &&
+      cur[cur.length - 3].value === ':' &&
+      cur[cur.length - 2].type === 'word' &&
+      cur[cur.length - 2].lower === 'character' &&
+      cur[cur.length - 1].type === 'word' &&
+      cur[cur.length - 1].lower === 'varying'
+    ) {
+      cur = cur.slice(0, -4);
+      changed = true;
+      continue;
+    }
+
+    if (
+      cur.length >= 3 &&
+      cur[cur.length - 3].type === 'symbol' &&
+      cur[cur.length - 3].value === ':' &&
+      cur[cur.length - 2].type === 'symbol' &&
+      cur[cur.length - 2].value === ':' &&
+      isIdentToken(cur[cur.length - 1]) &&
+      UNWRAPPABLE_STRING_CAST_TYPES.has(cur[cur.length - 1].lower)
+    ) {
+      cur = cur.slice(0, -3);
+      changed = true;
+      continue;
+    }
+
+    // 3. Unwrap `CAST(expr AS <string/regclass type>)`
+    if (
+      cur.length >= 5 &&
+      cur[0].type === 'word' &&
+      cur[0].upper === 'CAST' &&
+      cur[1].type === 'symbol' &&
+      cur[1].value === '(' &&
+      findMatchingCloseParen(cur, 1) === cur.length - 1
+    ) {
+      let depth = 0;
+      let asIdx = -1;
+      for (let k = 2; k < cur.length - 1; k += 1) {
+        if (cur[k].type === 'symbol' && cur[k].value === '(') depth += 1;
+        else if (cur[k].type === 'symbol' && cur[k].value === ')') depth -= 1;
+        else if (depth === 0 && cur[k].type === 'word' && cur[k].upper === 'AS') {
+          asIdx = k;
+        }
+      }
+      if (asIdx > 2) {
+        const typeToks = cur.slice(asIdx + 1, cur.length - 1);
+        const isKnownCastType =
+          (typeToks.length === 1 && isIdentToken(typeToks[0]) && UNWRAPPABLE_STRING_CAST_TYPES.has(typeToks[0].lower)) ||
+          (typeToks.length === 2 &&
+            typeToks[0].type === 'word' &&
+            typeToks[0].lower === 'character' &&
+            typeToks[1].type === 'word' &&
+            typeToks[1].lower === 'varying');
+        if (isKnownCastType) {
+          cur = cur.slice(2, asIdx);
+          changed = true;
+          continue;
+        }
+      }
+    }
+
+    // 4. Unwrap PostgreSQL typed literal syntax: `regclass 'seq_name'` or `text 'seq_name'`
+    if (
+      cur.length === 2 &&
+      isIdentToken(cur[0]) &&
+      UNWRAPPABLE_STRING_CAST_TYPES.has(cur[0].lower) &&
+      (cur[1].type === 'string' || cur[1].type === 'dollar_string')
+    ) {
+      cur = [cur[1]];
+      changed = true;
+      continue;
+    }
+  }
+
+  return cur;
+}
+
+function validateRegclassExprTokens(
+  exprTokens: SqlToken[],
+  tenantSchema: string,
+  contextLabel: string
+): { safe: false; tenantSchema: string; reason: string } | null {
+  const unwrapped = unwrapRegclassExprTokens(exprTokens);
+  if (
+    unwrapped.length === 1 &&
+    (unwrapped[0].type === 'string' || unwrapped[0].type === 'dollar_string')
+  ) {
+    return validateRegclassLiteral(unwrapped[0].literalText ?? '', tenantSchema, contextLabel);
+  }
+  return {
+    safe: false,
+    tenantSchema,
+    reason: `Argumen ${contextLabel} harus berupa string literal statis dalam skema "${tenantSchema}" demi isolasi tenant.`,
+  };
+}
+
 /**
  * Validates SQL executed for a tenant project database using a single-pass lexical scanner
  * so string literals, dollar-quoted strings, nested comments, and quoted identifiers cannot
@@ -667,6 +971,135 @@ export function validateTenantQuerySql(
         tenantSchema,
         reason: `Fungsi sistem "${tok.lower}()" diblokir demi isolasi tenant.`,
       };
+    }
+
+    // 5b. Validate sequence & regclass lookup functions (nextval/setval/currval/lastval/to_regclass)
+    if (
+      isIdentToken(tok) &&
+      SEQUENCE_AND_REGCLASS_FUNCTIONS.has(tok.lower) &&
+      tokens[i + 1]?.type === 'symbol' &&
+      tokens[i + 1]?.value === '('
+    ) {
+      const closeIdx = findMatchingCloseParen(tokens, i + 1);
+      if (closeIdx === -1) {
+        return {
+          safe: false,
+          tenantSchema,
+          reason: `Pemanggilan "${tok.lower}()" tidak memiliki tanda kurung penutup yang valid.`,
+        };
+      }
+      let firstArgEnd = closeIdx;
+      let depth = 0;
+      for (let k = i + 2; k < closeIdx; k += 1) {
+        if (tokens[k].type === 'symbol' && tokens[k].value === '(') depth += 1;
+        else if (tokens[k].type === 'symbol' && tokens[k].value === ')') depth -= 1;
+        else if (depth === 0 && tokens[k].type === 'symbol' && tokens[k].value === ',') {
+          firstArgEnd = k;
+          break;
+        }
+      }
+      const firstArg = tokens.slice(i + 2, firstArgEnd);
+      if (!(tok.lower === 'lastval' && firstArg.length === 0)) {
+        const regErr = validateRegclassExprTokens(firstArg, tenantSchema, `${tok.lower}()`);
+        if (regErr) return regErr;
+      }
+    }
+
+    // 5c. Validate PostgreSQL `::regclass` / `::regnamespace` / `::regrole` casts
+    if (
+      tok.type === 'symbol' &&
+      tok.value === ':' &&
+      tokens[i + 1]?.type === 'symbol' &&
+      tokens[i + 1]?.value === ':' &&
+      isIdentToken(tokens[i + 2]) &&
+      REGCLASS_CAST_TYPES.has(tokens[i + 2].lower)
+    ) {
+      let cur = i - 1;
+      // Walk past chained casts like `'seq'::text::regclass`
+      while (cur >= 2) {
+        if (
+          cur >= 3 &&
+          tokens[cur].type === 'word' &&
+          tokens[cur].lower === 'varying' &&
+          tokens[cur - 1]?.type === 'word' &&
+          tokens[cur - 1]?.lower === 'character' &&
+          tokens[cur - 2]?.type === 'symbol' &&
+          tokens[cur - 2]?.value === ':' &&
+          tokens[cur - 3]?.type === 'symbol' &&
+          tokens[cur - 3]?.value === ':'
+        ) {
+          cur -= 4;
+          continue;
+        }
+        if (
+          isIdentToken(tokens[cur]) &&
+          tokens[cur - 1]?.type === 'symbol' &&
+          tokens[cur - 1]?.value === ':' &&
+          tokens[cur - 2]?.type === 'symbol' &&
+          tokens[cur - 2]?.value === ':'
+        ) {
+          cur -= 3;
+          continue;
+        }
+        break;
+      }
+      let startIdx = cur;
+      if (cur >= 0 && tokens[cur].type === 'symbol' && tokens[cur].value === ')') {
+        const openIdx = findMatchingOpenParen(tokens, cur);
+        if (openIdx >= 0) {
+          startIdx = openIdx;
+          if (openIdx > 0 && isIdentToken(tokens[openIdx - 1])) {
+            startIdx = openIdx - 1;
+          }
+        }
+      } else if (
+        cur >= 1 &&
+        (tokens[cur].type === 'string' || tokens[cur].type === 'dollar_string') &&
+        isIdentToken(tokens[cur - 1]) &&
+        UNWRAPPABLE_STRING_CAST_TYPES.has(tokens[cur - 1].lower)
+      ) {
+        startIdx = cur - 1;
+      }
+      const operandTokens = startIdx >= 0 ? tokens.slice(startIdx, i) : [];
+      const regErr = validateRegclassExprTokens(operandTokens, tenantSchema, `::${tokens[i + 2].lower}`);
+      if (regErr) return regErr;
+    }
+
+    // 5d. Validate ANSI `CAST(<expr> AS regclass|regnamespace|regrole)`
+    if (tok.type === 'word' && tok.upper === 'CAST' && tokens[i + 1]?.type === 'symbol' && tokens[i + 1]?.value === '(') {
+      const closeIdx = findMatchingCloseParen(tokens, i + 1);
+      if (closeIdx > i + 2) {
+        let depth = 0;
+        let asIdx = -1;
+        for (let k = i + 2; k < closeIdx; k += 1) {
+          if (tokens[k].type === 'symbol' && tokens[k].value === '(') depth += 1;
+          else if (tokens[k].type === 'symbol' && tokens[k].value === ')') depth -= 1;
+          else if (depth === 0 && tokens[k].type === 'word' && tokens[k].upper === 'AS') {
+            asIdx = k;
+          }
+        }
+        if (asIdx > i + 2) {
+          const typeToks = tokens.slice(asIdx + 1, closeIdx);
+          if (typeToks.length === 1 && isIdentToken(typeToks[0]) && REGCLASS_CAST_TYPES.has(typeToks[0].lower)) {
+            const regErr = validateRegclassExprTokens(
+              tokens.slice(i + 2, asIdx),
+              tenantSchema,
+              `CAST(... AS ${typeToks[0].lower})`
+            );
+            if (regErr) return regErr;
+          }
+        }
+      }
+    }
+
+    // 5e. Validate PostgreSQL typed literal syntax: `regclass 'schema.seq'`
+    if (
+      isIdentToken(tok) &&
+      REGCLASS_CAST_TYPES.has(tok.lower) &&
+      (tokens[i + 1]?.type === 'string' || tokens[i + 1]?.type === 'dollar_string')
+    ) {
+      const regErr = validateRegclassLiteral(tokens[i + 1].literalText ?? '', tenantSchema, tok.lower);
+      if (regErr) return regErr;
     }
 
     // 6. Block any reserved or foreign schema qualifier (`schema.ident`) anywhere in the query

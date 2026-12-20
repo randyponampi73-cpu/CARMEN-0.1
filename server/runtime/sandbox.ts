@@ -2078,7 +2078,7 @@ function isPackagePresentInNodeModules(workspaceDir: string, pkgName: string): b
 
 export function inspectMissingDependencies(
   workspaceDir: string,
-  options?: { checkBunAvailable?: () => boolean }
+  options?: { checkBunAvailable?: () => boolean; includeHostProvided?: boolean }
 ): DependencyInstallInspection {
   const pkgPath = path.join(workspaceDir, 'package.json');
   let rawPkg: string;
@@ -2109,7 +2109,9 @@ export function inspectMissingDependencies(
 
   const runtimeDeps = Object.keys(parsed.dependencies || {});
   const devDeps = Object.keys(parsed.devDependencies || {});
-  const toCheck = runtimeDeps.filter((pkg) => !HOST_PROVIDED_PREVIEW_PACKAGES.has(pkg));
+  const toCheck = options?.includeHostProvided
+    ? runtimeDeps
+    : runtimeDeps.filter((pkg) => !HOST_PROVIDED_PREVIEW_PACKAGES.has(pkg));
   const allPackages = Array.from(new Set([...runtimeDeps, ...devDeps]));
 
   const missingPackages: string[] = [];
@@ -2160,6 +2162,8 @@ export async function ensureProjectDependenciesInstalled(
     runner?: (projectId: string, cmd: string) => Promise<CommandExecutionResult>;
     checkBunAvailable?: () => boolean;
     forceRetry?: boolean;
+    includeHostProvided?: boolean;
+    onProgress?: (message: string) => void;
   }
 ): Promise<DependencyInstallResult> {
   const inflight = inflightDependencyInstalls.get(projectId);
@@ -2170,6 +2174,7 @@ export async function ensureProjectDependenciesInstalled(
         const workspaceDir = await projectRuntime.syncWorkspaceToDiskAsync(projectId);
         const inspection = inspectMissingDependencies(workspaceDir, {
           checkBunAvailable: options?.checkBunAvailable,
+          includeHostProvided: options?.includeHostProvided,
         });
 
         if (!inspection.hasPackageJson || inspection.missingPackages.length === 0) {
@@ -2222,12 +2227,9 @@ export async function ensureProjectDependenciesInstalled(
           missingPackages: inspection.missingPackages,
           updatedAt: Date.now(),
         });
-        projectRuntime.appendLog(
-          projectId,
-          'install',
-          'info',
-          `Memasang dependensi otomatis (${installCmd}) untuk: ${inspection.missingPackages.join(', ')}`
-        );
+        const startMsg = `Memasang dependensi otomatis (${installCmd}) untuk: ${inspection.missingPackages.join(', ')}`;
+        projectRuntime.appendLog(projectId, 'install', 'info', startMsg);
+        options?.onProgress?.(startMsg);
 
         const runInstall =
           options?.runner ??
@@ -2239,6 +2241,7 @@ export async function ensureProjectDependenciesInstalled(
             failedInstallPackageHashes.delete(projectId);
             const postInspection = inspectMissingDependencies(workspaceDir, {
               checkBunAvailable: options?.checkBunAvailable,
+              includeHostProvided: options?.includeHostProvided,
             });
             dependencyInstallStates.set(projectId, {
               status: 'ready',
@@ -2247,6 +2250,9 @@ export async function ensureProjectDependenciesInstalled(
               updatedAt: Date.now(),
             });
             invalidatePreviewCache(projectId);
+            const doneMsg = `Dependensi proyek berhasil terpasang (${inspection.missingPackages.join(', ')}).`;
+            projectRuntime.appendLog(projectId, 'install', 'success', doneMsg);
+            options?.onProgress?.(doneMsg);
             return {
               ok: true,
               installed: true,

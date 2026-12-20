@@ -449,7 +449,40 @@ const shutdown = () => {
 process.once('SIGTERM', shutdown);
 process.once('SIGINT', shutdown);
 
-await import(pathToFileURL(entryAbs).href);
+const imported = await import(pathToFileURL(entryAbs).href);
+const defaultExport = imported?.default;
+if (typeof defaultExport === 'function') {
+  const isPortListening = () =>
+    new Promise((resolve) => {
+      const probe = net.connect({ port: targetPort, host: '127.0.0.1' });
+      probe.once('connect', () => {
+        probe.destroy();
+        resolve(true);
+      });
+      probe.once('error', () => {
+        probe.destroy();
+        resolve(false);
+      });
+    });
+  await new Promise((r) => setTimeout(r, 80));
+  if (!(await isPortListening())) {
+    const { default: http } = await import('node:http');
+    const host = process.env.HOST || '127.0.0.1';
+    const fallbackServer = http.createServer((req, res) => {
+      if (req.method === 'GET' && (req.url === '/api/health' || req.url === '/health')) {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      defaultExport(req, res, (err) => {
+        if (res.headersSent) return;
+        res.writeHead(err ? 500 : 404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: err ? err.message || 'Internal Server Error' : 'Not Found' }));
+      });
+    });
+    fallbackServer.listen(targetPort, host);
+  }
+}
 `;
   fs.writeFileSync(launcherPath, script, 'utf8');
   return `${RUNTIME_DIR_NAME}/launcher.mjs`;
@@ -533,6 +566,68 @@ export function filterSafeBackendProxySetCookies(cookies: string[]): string[] {
     const normalizedName = rawName.replace(/^__(?:host|secure)-/, '');
     return normalizedName !== 'carmen_session' && !normalizedName.startsWith('carmen_preview_');
   });
+}
+
+function truncateAtWordBoundary(line: string, maxChars: number): string {
+  if (line.length <= maxChars) return line;
+  const budget = Math.max(16, maxChars - 3);
+  const slice = line.slice(0, budget);
+  const lastSpace = slice.search(/\s+\S*$/);
+  if (lastSpace > Math.floor(budget * 0.4)) {
+    return `${slice.slice(0, lastSpace).trimEnd()}...`;
+  }
+  return `${slice.trimEnd()}...`;
+}
+
+/**
+ * Formats backend exit stderr cleanly on line/word boundaries (preserving the leading error
+ * headline and stack frame rather than slicing raw characters mid-token).
+ */
+export function formatBackendExitError(
+  rawStderr: string,
+  exitCodeOrSignal: number | string | null | undefined,
+  secretValues: string[] = [],
+  maxChars = 600
+): string {
+  const exitLabel = exitCodeOrSignal ?? 'unknown';
+  const cleaned = scrubSecrets(rawStderr.replace(/\r\n?/g, '\n').trim(), secretValues);
+  if (!cleaned) {
+    return `Backend berhenti secara tak terduga (exit ${exitLabel}).`;
+  }
+
+  const lines = cleaned
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+
+  if (lines.length === 0) {
+    return `Backend berhenti secara tak terduga (exit ${exitLabel}).`;
+  }
+
+  const kept: string[] = [];
+  let usedChars = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const separatorLen = kept.length > 0 ? 1 : 0;
+    if (kept.length === 0 && line.length > maxChars) {
+      kept.push(truncateAtWordBoundary(line, maxChars));
+      break;
+    }
+    if (usedChars + separatorLen + line.length > maxChars) {
+      break;
+    }
+    kept.push(line);
+    usedChars += separatorLen + line.length;
+  }
+
+  const omittedCount = Math.max(0, lines.length - kept.length);
+  const body =
+    omittedCount > 0
+      ? `${kept.join('\n')}\n...dan ${omittedCount} baris lainnya`
+      : kept.join('\n');
+
+  return `Backend berhenti (exit ${exitLabel}): ${body}`;
 }
 
 export class BackendRuntimeManager {
@@ -875,8 +970,16 @@ export class BackendRuntimeManager {
     };
     activeBackends.set(projectId, rec);
 
-    // 1. Sync workspace to disk
+    // 1. Sync workspace to disk and validate/sync tenant schema.sql before starting backend
     const workspaceDir = await projectRuntime.syncWorkspaceToDiskAsync(projectId);
+    const schemaSync = await projectRuntime.syncSchemaAsync(projectId);
+    if (!schemaSync.ok) {
+      const errMsg = schemaSync.error || 'Skema SQL ditolak oleh kebijakan isolasi skema PostgreSQL.';
+      rec.status = 'error';
+      rec.lastError = errMsg;
+      appendBackendLog(rec, 'error', errMsg);
+      return toPublicStatus(rec);
+    }
 
     // 2. Install isolated dependencies when package.json declares missing runtime packages
     const pkgHash = pkgRow?.hash ?? null;
@@ -887,7 +990,12 @@ export class BackendRuntimeManager {
 
     const runDepInstall =
       options.depInstaller ??
-      ((id: string, opts?: { forceRetry?: boolean }) => ensureProjectDependenciesInstalled(id, opts));
+      ((id: string, opts?: { forceRetry?: boolean }) =>
+        ensureProjectDependenciesInstalled(id, {
+          ...opts,
+          includeHostProvided: true,
+          onProgress: (msg) => appendBackendLog(rec, 'info', msg),
+        }));
     const depInstall = await runDepInstall(projectId, isRetryAfterBackoff ? { forceRetry: true } : undefined);
     if (!depInstall.ok) {
       const nextAttempts =
@@ -1040,6 +1148,7 @@ export class BackendRuntimeManager {
     appendBackendLog(rec, 'info', `Menjalankan backend ${entryRel} pada port internal ${port} (${handle.driver})...`);
 
     let stderrBuffer = '';
+    const MAX_STDERR_CAPTURE_BYTES = 32_768;
     handle.child.stdout?.on('data', (chunk: Buffer) => {
       appendBackendLog(rec, 'info', chunk.toString('utf8'));
     });
@@ -1047,8 +1156,10 @@ export class BackendRuntimeManager {
       const rawTxt = chunk.toString('utf8');
       const filtered = stripContainerPullProgressLines(rawTxt).cleaned;
       if (!filtered) return;
-      stderrBuffer += `${filtered}\n`;
-      if (stderrBuffer.length > 8192) stderrBuffer = stderrBuffer.slice(-8192);
+      if (stderrBuffer.length < MAX_STDERR_CAPTURE_BYTES) {
+        const remaining = MAX_STDERR_CAPTURE_BYTES - stderrBuffer.length;
+        stderrBuffer += `${filtered}\n`.slice(0, remaining);
+      }
       appendBackendLog(rec, 'error', filtered);
     });
 
@@ -1082,10 +1193,7 @@ export class BackendRuntimeManager {
       } else if (quota === 'process-limit') {
         rec.lastError = `Backend melebihi batas jumlah proses (${maxProcs}) dan dihentikan.`;
       } else {
-        const tailErr = scrubSecrets(stderrBuffer.trim(), rec.secretValues).slice(-400);
-        rec.lastError = tailErr
-          ? `Backend berhenti (exit ${code ?? signal ?? 'unknown'}): ${tailErr}`
-          : `Backend berhenti secara tak terduga (exit ${code ?? signal ?? 'unknown'}).`;
+        rec.lastError = formatBackendExitError(stderrBuffer, code ?? signal ?? 'unknown', rec.secretValues);
       }
     });
 

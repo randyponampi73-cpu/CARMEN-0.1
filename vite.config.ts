@@ -89,6 +89,7 @@ export default defineConfig(() => {
                 name: 'vendor-monaco',
                 test: /[\\/]node_modules[\\/]monaco-editor[\\/]/,
                 priority: 20,
+                includeDependenciesRecursively: false,
               },
             ],
           },

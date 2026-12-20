@@ -2575,6 +2575,98 @@ test('Oscillation circuit breaker, fail-closed unknown providerKeyId, and local 
   assert.equal(sawDone, true);
 });
 
+test('Multi-step assistant text inserts a newline separator between consecutive steps without gluing tokens or splitting intra-step chunks', async () => {
+  // 1) Two consecutive steps without tool calls ("A." then "B.") must be separated by "\n", never "A.B."
+  {
+    const { projectId } = await seedTestProject('Inter-Step Separator Test');
+    let step = 0;
+    const emittedDeltas: string[] = [];
+    const adapter: ProviderAdapter = {
+      id: 'anthropic',
+      capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 200_000, maxOutput: 16384 }),
+      async testConnection() {
+        return { ok: true, message: 'ok' };
+      },
+      async listModels() {
+        return [];
+      },
+      async *chatStream(): AsyncIterable<StreamEvent> {
+        step += 1;
+        if (step === 1) {
+          yield { type: 'text_delta', text: 'A' };
+          yield { type: 'text_delta', text: '.' };
+          yield { type: 'truncated', reason: 'max_tokens' };
+          yield { type: 'done' };
+          return;
+        }
+        yield { type: 'text_delta', text: 'B.' };
+        yield { type: 'done' };
+      },
+    };
+
+    const msg = await runAgentTurn({
+      projectId,
+      prompt: 'Jelaskan status proyek secara singkat',
+      mode: 'discuss',
+      adapterConfig: { ...mockAdapterConfig, provider: 'anthropic', label: 'Claude' },
+      modelId: 'claude-sonnet-4-5',
+      adapterOverride: adapter,
+      emit(event, data) {
+        if (event === 'text_delta' && data && typeof (data as { text?: unknown }).text === 'string') {
+          emittedDeltas.push((data as { text: string }).text);
+        }
+      },
+    });
+
+    assert.equal(step, 2, 'Expected exactly two consecutive model steps without tool calls');
+    assert.equal(msg.content.includes('A.B.'), false, `Text from consecutive steps must not glue together: ${msg.content}`);
+    assert.equal(msg.content.includes('A.\nB.'), true, `Expected newline separator between "A." and "B.", got: ${msg.content}`);
+    assert.equal(emittedDeltas.join(''), 'A.\nB.', 'Streamed text_delta events must preserve intra-step chunks and separate inter-step chunks');
+  }
+
+  // 2) If previous step already ends with whitespace, do not insert an extra newline
+  {
+    const { projectId } = await seedTestProject('Inter-Step Trailing Whitespace Test');
+    let step = 0;
+    const adapter: ProviderAdapter = {
+      id: 'anthropic',
+      capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 200_000, maxOutput: 16384 }),
+      async testConnection() {
+        return { ok: true, message: 'ok' };
+      },
+      async listModels() {
+        return [];
+      },
+      async *chatStream(): AsyncIterable<StreamEvent> {
+        step += 1;
+        if (step === 1) {
+          yield { type: 'text_delta', text: 'A.\n' };
+          yield { type: 'truncated', reason: 'max_tokens' };
+          yield { type: 'done' };
+          return;
+        }
+        yield { type: 'text_delta', text: 'B.' };
+        yield { type: 'done' };
+      },
+    };
+
+    const msg = await runAgentTurn({
+      projectId,
+      prompt: 'Jelaskan status proyek lagi',
+      mode: 'discuss',
+      adapterConfig: { ...mockAdapterConfig, provider: 'anthropic', label: 'Claude' },
+      modelId: 'claude-sonnet-4-5',
+      adapterOverride: adapter,
+      emit() {},
+    });
+
+    assert.equal(step, 2);
+    assert.equal(msg.content.includes('A.\nB.'), true);
+    assert.equal(msg.content.includes('A.\n\nB.'), false, 'Must not double-insert newline when previous step already ends with whitespace');
+  }
+});
+
+
 
 
 

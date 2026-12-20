@@ -4,9 +4,16 @@
 
 # Main CARMEN Workspace & API Reverse Proxy (automatic TLS via Let's Encrypt / internal CA)
 {$CARMEN_DOMAIN:localhost} {
+	# Enable HSTS only on non-localhost HTTPS production domains so local HTTP/localhost self-hosting never breaks
+	@https_prod {
+		protocol https
+		not host localhost 127.0.0.1 [::1]
+	}
+	header @https_prod {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+
 	header {
-		# Optional for production HTTPS-only deployments (do NOT enable on local HTTP/localhost):
-		# Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
@@ -46,6 +53,14 @@
 # Optional separate origin for cross-origin isolated preview iframes (set PREVIEW_DOMAIN=preview.example.com)
 {$PREVIEW_DOMAIN::8443} {
 	encode zstd gzip
+
+	@preview_https_prod {
+		protocol https
+		not host localhost 127.0.0.1 [::1]
+	}
+	header @preview_https_prod {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
 
 	header {
 		X-Content-Type-Options "nosniff"

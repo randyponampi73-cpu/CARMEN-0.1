@@ -16,6 +16,8 @@ export interface SqlToken {
   upper: string;
   lower: string;
   position: number;
+  /** Decoded raw content of single-quoted ('...'), escape (E'...'), or dollar-quoted ($tag$...$tag$) string literals. */
+  literalText?: string;
 }
 
 export type SqlLexResult =
@@ -134,13 +136,59 @@ export function tokenizeSqlForValidation(rawSql: string, options?: SqlLexerOptio
       const start = i;
       i += 2;
       let closed = false;
+      let decoded = '';
       while (i < len) {
         if (sql[i] === '\\' && i + 1 < len) {
-          i += 2;
+          const esc = sql[i + 1];
+          if (esc === 'n') {
+            decoded += '\n';
+            i += 2;
+          } else if (esc === 'r') {
+            decoded += '\r';
+            i += 2;
+          } else if (esc === 't') {
+            decoded += '\t';
+            i += 2;
+          } else if (esc === 'b') {
+            decoded += '\b';
+            i += 2;
+          } else if (esc === 'f') {
+            decoded += '\f';
+            i += 2;
+          } else if (esc === 'x') {
+            const hexMatch = /^[0-9a-fA-F]{1,2}/.exec(sql.slice(i + 2, i + 4));
+            if (hexMatch) {
+              decoded += String.fromCharCode(parseInt(hexMatch[0], 16));
+              i += 2 + hexMatch[0].length;
+            } else {
+              decoded += esc;
+              i += 2;
+            }
+          } else if (esc === 'u' && /^[0-9a-fA-F]{4}/.test(sql.slice(i + 2, i + 6))) {
+            decoded += String.fromCharCode(parseInt(sql.slice(i + 2, i + 6), 16));
+            i += 6;
+          } else if (esc === 'U' && /^[0-9a-fA-F]{8}/.test(sql.slice(i + 2, i + 10))) {
+            const cp = parseInt(sql.slice(i + 2, i + 10), 16);
+            decoded += cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+            i += 10;
+          } else if (esc >= '0' && esc <= '7') {
+            const octMatch = /^[0-7]{1,3}/.exec(sql.slice(i + 1, i + 4));
+            if (octMatch) {
+              decoded += String.fromCharCode(parseInt(octMatch[0], 8));
+              i += 1 + octMatch[0].length;
+            } else {
+              decoded += esc;
+              i += 2;
+            }
+          } else {
+            decoded += esc;
+            i += 2;
+          }
           continue;
         }
         if (sql[i] === "'") {
           if (i + 1 < len && sql[i + 1] === "'") {
+            decoded += "'";
             i += 2;
             continue;
           }
@@ -148,12 +196,13 @@ export function tokenizeSqlForValidation(rawSql: string, options?: SqlLexerOptio
           closed = true;
           break;
         }
+        decoded += sql[i];
         i += 1;
       }
       if (!closed) {
         return { ok: false, error: "String literal escape SQL (E'...') tidak ditutup." };
       }
-      tokens.push({ type: 'string', value: "''", upper: "''", lower: "''", position: start });
+      tokens.push({ type: 'string', value: "''", upper: "''", lower: "''", position: start, literalText: decoded });
       continue;
     }
 
@@ -162,9 +211,11 @@ export function tokenizeSqlForValidation(rawSql: string, options?: SqlLexerOptio
       const start = i;
       i += 1;
       let closed = false;
+      let decoded = '';
       while (i < len) {
         if (sql[i] === "'") {
           if (i + 1 < len && sql[i + 1] === "'") {
+            decoded += "'";
             i += 2;
             continue;
           }
@@ -172,12 +223,13 @@ export function tokenizeSqlForValidation(rawSql: string, options?: SqlLexerOptio
           closed = true;
           break;
         }
+        decoded += sql[i];
         i += 1;
       }
       if (!closed) {
         return { ok: false, error: 'String literal SQL tidak ditutup.' };
       }
-      tokens.push({ type: 'string', value: "''", upper: "''", lower: "''", position: start });
+      tokens.push({ type: 'string', value: "''", upper: "''", lower: "''", position: start, literalText: decoded });
       continue;
     }
 
@@ -285,6 +337,7 @@ export function tokenizeSqlForValidation(rawSql: string, options?: SqlLexerOptio
         if (closeIdx === -1) {
           return { ok: false, error: `Dollar-quoted SQL literal (${tag}) tidak ditutup.` };
         }
+        const literalText = sql.slice(i + tag.length, closeIdx);
         i = closeIdx + tag.length;
         tokens.push({
           type: 'dollar_string',
@@ -292,6 +345,7 @@ export function tokenizeSqlForValidation(rawSql: string, options?: SqlLexerOptio
           upper: tag.toUpperCase(),
           lower: tag.toLowerCase(),
           position: start,
+          literalText,
         });
         continue;
       }

@@ -878,5 +878,85 @@ describe('PostgreSQL Compatibility Layer & Repositories', () => {
     assert.equal(isoStatus.engine, 'postgres-tenant-schema');
     assert.equal(isoStatus.tenantSchema, 'tenant_prj_b2_pg');
   });
+
+  it('blocks cross-tenant sequence and regclass lookups while allowing own-tenant sequences', async () => {
+    const { getTenantSchemaName } = await import('./postgres');
+    const pid = 'prj_alpha_01';
+    const ownSchema = getTenantSchemaName(pid);
+
+    const blockedPayloads = [
+      // Direct cross-tenant sequence manipulation
+      "SELECT setval('tenant_prj_other.todos_id_seq', 1000)",
+      "SELECT nextval('tenant_prj_other.todos_id_seq')",
+      "SELECT currval('tenant_prj_other.todos_id_seq')",
+      "SELECT lastval('tenant_prj_other.todos_id_seq')",
+      "SELECT setval('tenant_prj_other.todos_id_seq', 1000, true)",
+      // Quoted identifiers and whitespace inside string literal
+      `SELECT nextval('"tenant_prj_other"."todos_id_seq"')`,
+      `SELECT setval('  "TENANT_PRJ_OTHER" . todos_id_seq  ', 500)`,
+      // Reserved/platform schemas
+      "SELECT nextval('public.users_id_seq')",
+      "SELECT setval('public.todos_id_seq', 1)",
+      "SELECT to_regclass('public.users')",
+      "SELECT to_regclass('tenant_prj_other.todos')",
+      "SELECT to_regclass('pg_catalog.pg_class')",
+      // Casts to regclass / regnamespace / regrole
+      "SELECT 'tenant_prj_other.todos_id_seq'::regclass",
+      "SELECT 'tenant_prj_other.todos_id_seq'::text::regclass",
+      "SELECT 'tenant_prj_other.todos_id_seq'::character varying::regclass",
+      "SELECT CAST('tenant_prj_other.todos_id_seq' AS regclass)",
+      "SELECT nextval('tenant_prj_other.todos_id_seq'::regclass)",
+      "SELECT setval(CAST('tenant_prj_other.todos_id_seq' AS regclass), 999)",
+      "SELECT regclass 'tenant_prj_other.todos_id_seq'",
+      "SELECT nextval(regclass 'tenant_prj_other.todos_id_seq')",
+      "SELECT 'public'::regnamespace",
+      "SELECT 'postgres'::regrole",
+      // Escape strings & dollar-quoted literals
+      "SELECT setval($$tenant_prj_other.todos_id_seq$$, 1000)",
+      "SELECT nextval($tag$tenant_prj_other.todos_id_seq$tag$)",
+      "SELECT setval(E'\\x74enant_prj_other.todos_id_seq', 1000)",
+      "SELECT nextval(E'\\164enant_prj_other.todos_id_seq')",
+      // Dynamic concatenation & OID bypass attempts
+      "SELECT setval('tenant_prj_' || 'other.todos_id_seq', 1000)",
+      "SELECT ('tenant_prj_' || 'other.todos_id_seq')::regclass",
+      "SELECT nextval(concat('tenant_prj_', 'other.todos_id_seq'))",
+      'SELECT setval(16384::regclass, 1000)',
+      'SELECT nextval(16384::oid::regclass)',
+      'SELECT nextval($1)',
+      // Catalog-qualified 3-part name
+      "SELECT nextval('postgres.tenant_prj_other.todos_id_seq')",
+    ];
+
+    for (const sql of blockedPayloads) {
+      const res = validateTenantQuerySql(sql, pid);
+      assert.equal(res.safe, false, `Expected blocked SQL: ${sql}`);
+    }
+
+    const allowedPayloads = [
+      // Unqualified own-tenant sequence operations
+      "SELECT nextval('todos_id_seq')",
+      "SELECT setval('todos_id_seq', 42)",
+      "SELECT setval('todos_id_seq', (SELECT COALESCE(MAX(id), 1) FROM todos), true)",
+      "SELECT currval('todos_id_seq')",
+      'SELECT lastval()',
+      "SELECT nextval('todos_id_seq'::regclass)",
+      "SELECT nextval(CAST('todos_id_seq' AS regclass))",
+      "SELECT 'todos_id_seq'::regclass",
+      "SELECT to_regclass('todos')",
+      // Explicitly qualified with own tenant schema
+      `SELECT nextval('${ownSchema}.todos_id_seq')`,
+      `SELECT setval('${ownSchema}.todos_id_seq', 100)`,
+      `SELECT currval('"${ownSchema}"."todos_id_seq"')`,
+      `SELECT '${ownSchema}.todos_id_seq'::regclass`,
+      `SELECT to_regclass('${ownSchema}.todos')`,
+      `CREATE TABLE items (id BIGINT DEFAULT nextval('items_id_seq'::regclass) PRIMARY KEY, name TEXT NOT NULL)`,
+    ];
+
+    for (const sql of allowedPayloads) {
+      const res = validateTenantQuerySql(sql, pid);
+      assert.equal(res.safe, true, `Expected allowed SQL (${res.reason || 'unknown'}): ${sql}`);
+    }
+  });
 });
+
 

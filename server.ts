@@ -84,11 +84,47 @@ app.use((req, res, next) => {
 app.use('/api', normalizeJsonBody);
 app.use(cookieParser());
 
-// Baseline security headers
-app.use((_req, res, next) => {
+export function buildMainUiCsp(env: NodeJS.ProcessEnv = process.env): string {
+  const frameSources = ["'self'", 'blob:', 'data:'];
+  const rawPreviewOrigin = (env.PREVIEW_ORIGIN || '').trim();
+  if (rawPreviewOrigin) {
+    try {
+      const parsed = new URL(rawPreviewOrigin);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        frameSources.push(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed PREVIEW_ORIGIN
+    }
+  }
+  const isDev = env.NODE_ENV !== 'production';
+  const scriptSrc = isDev ? "'self' 'unsafe-inline' 'unsafe-eval' blob:" : "'self' 'unsafe-inline' blob:";
+  return [
+    "default-src 'self'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "object-src 'none'",
+    "frame-ancestors 'none'",
+    `script-src ${scriptSrc}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "worker-src 'self' blob:",
+    "connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* wss://localhost:*",
+    `frame-src ${frameSources.join(' ')}`,
+  ].join('; ');
+}
+
+// Baseline security headers (keep /preview/* isolated CSP & frame policy untouched)
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  const isPreviewRoute = req.path === '/preview' || req.path.startsWith('/preview/');
+  if (!isPreviewRoute) {
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', buildMainUiCsp(process.env));
+  }
   next();
 });
 
