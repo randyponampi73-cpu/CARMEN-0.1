@@ -27,26 +27,18 @@
 	handle @sse {
 		reverse_proxy app:8080 {
 			flush_interval -1
-			header_up X-Forwarded-Proto {scheme}
-			header_up X-Forwarded-Host {host}
 		}
 	}
 
 	# Isolated live previews (header or HttpOnly session cookie; URL tokens forbidden)
 	handle /preview/* {
 		encode zstd gzip
-		reverse_proxy app:8080 {
-			header_up X-Forwarded-Proto {scheme}
-			header_up X-Forwarded-Host {host}
-		}
+		reverse_proxy app:8080
 	}
 
 	handle {
 		encode zstd gzip
-		reverse_proxy app:8080 {
-			header_up X-Forwarded-Proto {scheme}
-			header_up X-Forwarded-Host {host}
-		}
+		reverse_proxy app:8080
 	}
 }
 
@@ -70,10 +62,7 @@
 	}
 
 	handle /preview/* {
-		reverse_proxy app:8080 {
-			header_up X-Forwarded-Proto {scheme}
-			header_up X-Forwarded-Host {host}
-		}
+		reverse_proxy app:8080
 	}
 
 	handle {

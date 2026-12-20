@@ -1410,3 +1410,68 @@ test('Fresh full-stack todo project starts cleanly on first backend/start via au
   }
 });
 
+test('Preview CSP preserves non-default external port from X-Forwarded-Host and APP_URL fallback behind reverse proxies', async () => {
+  resetRateLimitsForTest();
+  const prevAppUrl = process.env.APP_URL;
+  const prevTrustProxy = process.env.CARMEN_TRUST_PROXY;
+  process.env.CARMEN_TRUST_PROXY = '1';
+
+  try {
+    const reg = await apiJson('/api/auth/register', {
+      method: 'POST',
+      body: { email: 'preview-port@example.com', password: 'Password123!', name: 'Preview Port Tester' },
+    });
+    assert.equal(reg.status, 201);
+    const token = reg.cookieToken;
+
+    const proj = await apiJson('/api/projects', {
+      method: 'POST',
+      token,
+      body: { name: 'Port Preview App', type: 'web' },
+    });
+    assert.equal(proj.status, 201);
+    const projectId = String((proj.json.project as { id: string }).id);
+
+    const tokRes = await apiJson(`/api/projects/${projectId}/preview-token`, { token });
+    assert.equal(tokRes.status, 200);
+    const previewTok = String(tokRes.json.token);
+
+    // 1) Proxy passes full host:port in X-Forwarded-Host (e.g. Caddy default reverse_proxy on port 8080)
+    const resWithPort = await fetch(`${baseUrl}/preview/${projectId}/`, {
+      headers: {
+        'X-Carmen-Preview-Token': previewTok,
+        'X-Forwarded-Proto': 'http',
+        'X-Forwarded-Host': 'localhost:8080',
+      },
+    });
+    assert.equal(resWithPort.status, 200);
+    const cspWithPort = resWithPort.headers.get('content-security-policy') || '';
+    assert.ok(
+      cspWithPort.includes(`default-src http://localhost:8080/preview/${projectId}/`),
+      `Expected :8080 in preview CSP, got: ${cspWithPort}`
+    );
+
+    // 2) Reverse proxy strips port from X-Forwarded-Host while APP_URL carries the non-default port
+    process.env.APP_URL = 'http://localhost:18090';
+    const resStrippedPort = await fetch(`${baseUrl}/preview/${projectId}/`, {
+      headers: {
+        'X-Carmen-Preview-Token': previewTok,
+        'X-Forwarded-Proto': 'http',
+        'X-Forwarded-Host': 'localhost',
+      },
+    });
+    assert.equal(resStrippedPort.status, 200);
+    const cspStripped = resStrippedPort.headers.get('content-security-policy') || '';
+    assert.ok(
+      cspStripped.includes(`default-src http://localhost:18090/preview/${projectId}/`),
+      `Expected :18090 fallback from APP_URL in preview CSP, got: ${cspStripped}`
+    );
+  } finally {
+    if (prevAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = prevAppUrl;
+    if (prevTrustProxy === undefined) delete process.env.CARMEN_TRUST_PROXY;
+    else process.env.CARMEN_TRUST_PROXY = prevTrustProxy;
+  }
+});
+
+

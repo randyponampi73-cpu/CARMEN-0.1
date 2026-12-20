@@ -35,6 +35,10 @@ test('docker-compose.yml enforces network isolation, non-root services, Chromium
   assert.match(composeText, /profiles:\s*\["remote-runner"\]/);
   assert.match(composeText, /CARMEN_HTTP_PORT:-80/);
 
+  // Ensure Caddyfile does not clobber X-Forwarded-Host port via {host}
+  const caddyfile = fs.readFileSync(path.join(REPO_ROOT, 'Caddyfile'), 'utf8');
+  assert.doesNotMatch(caddyfile, /header_up\s+X-Forwarded-Host\s+\{host\}/, 'Caddyfile must not strip external port via {host}');
+
   // Ensure postgres and redis never publish host ports
   const postgresBlock = composeText.split(/\n {2}pgbouncer:/)[0];
   assert.doesNotMatch(postgresBlock, /\n\s+ports:/, 'postgres must not publish host ports');

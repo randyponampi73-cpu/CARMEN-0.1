@@ -40,9 +40,33 @@ export function registerPreviewRoutes(app: Express, deps: PreviewRoutesDeps): vo
 
   function getPreviewOriginBase(req: Request): { proto: string; host: string; origin: string } {
     const proto: 'http' | 'https' = isHttpsRequest(req) ? 'https' : 'http';
-    const rawHost = getTrustedForwardedHeader(req, 'x-forwarded-host') || String(req.headers.host || 'localhost:3000');
+    const forwardedHost = getTrustedForwardedHeader(req, 'x-forwarded-host');
+    const rawHost = forwardedHost || String(req.headers.host || 'localhost:3000');
     const normalized = normalizeHostHeader(rawHost, proto);
     if (normalized) {
+      // If a reverse proxy stripped the external port from X-Forwarded-Host (e.g. "localhost"
+      // instead of "localhost:8080"), preserve the port from matching Host or APP_URL so
+      // per-project preview CSP directives match the browser's actual non-default port origin.
+      const hasExplicitPort = normalized.host.includes(':') && !normalized.host.endsWith(']');
+      if (forwardedHost && !hasExplicitPort) {
+        if (typeof req.headers.host === 'string') {
+          const direct = normalizeHostHeader(req.headers.host, proto);
+          if (direct && direct.hostname === normalized.hostname && direct.host.includes(':')) {
+            return { proto, host: direct.host, origin: direct.origin };
+          }
+        }
+        const appUrlRaw = (process.env.APP_URL || '').trim();
+        if (appUrlRaw) {
+          try {
+            const parsed = new URL(appUrlRaw);
+            if (parsed.protocol === `${proto}:` && parsed.hostname.toLowerCase() === normalized.hostname && parsed.port) {
+              return { proto, host: parsed.host, origin: parsed.origin };
+            }
+          } catch {
+            // Ignore malformed APP_URL
+          }
+        }
+      }
       return { proto, host: normalized.host, origin: normalized.origin };
     }
     return { proto, host: 'localhost:3000', origin: `${proto}://localhost:3000` };
