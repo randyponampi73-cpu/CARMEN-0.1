@@ -111,7 +111,7 @@ test('Authorization & IDOR protection: User B is blocked from User A projects, k
   const projRes = await apiJson('/api/projects', {
     method: 'POST',
     token: tokenA,
-    body: { name: 'Alice Private Todo', templateId: 'web-todo-sqlite' },
+    body: { name: 'Alice Private Todo', templateId: 'web-todo-postgres' },
   });
   assert.equal(projRes.status, 201);
   const projectAId = String((projRes.json.project as { id: string }).id);
@@ -560,7 +560,7 @@ test('Version restore creates an automatic pre-restore backup snapshot before ov
   const projRes = await apiJson('/api/projects', {
     method: 'POST',
     token: tokenA,
-    body: { name: 'Restore Backup Test', templateId: 'web-todo-sqlite' },
+    body: { name: 'Restore Backup Test', templateId: 'web-todo-postgres' },
   });
   assert.equal(projRes.status, 201);
   const projectId = String((projRes.json.project as { id: string }).id);

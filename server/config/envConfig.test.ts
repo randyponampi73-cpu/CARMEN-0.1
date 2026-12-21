@@ -202,7 +202,7 @@ test('Documented runtime env vars and PORT are documented cleanly without hardco
   const envExample = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
   const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
   const configDoc = fs.readFileSync(path.join(root, 'docs/CONFIGURATION.md'), 'utf8');
-  const gapDoc = fs.readFileSync(path.join(root, 'docs/ENGINEERING_GAP_ANALYSIS.md'), 'utf8');
+  const archDoc = fs.readFileSync(path.join(root, 'docs/ARCHITECTURE.md'), 'utf8');
 
   const requiredVars = [
     'CARMEN_WRITE_FILE_GUARD_MODE',
@@ -223,6 +223,6 @@ test('Documented runtime env vars and PORT are documented cleanly without hardco
   }
 
   assert.equal(configDoc.includes('file:///'), false, 'docs/CONFIGURATION.md must not contain local file:/// links');
-  assert.equal(gapDoc.includes('file:///'), false, 'docs/ENGINEERING_GAP_ANALYSIS.md must not contain local file:/// links');
+  assert.equal(archDoc.includes('file:///'), false, 'docs/ARCHITECTURE.md must not contain local file:/// links');
 });
 

@@ -1400,7 +1400,7 @@ test('Cross-tenant sequence manipulation via schema.sql is rejected before backe
   const projARes = await apiJson('/api/projects', {
     method: 'POST',
     token: tokenA,
-    body: { name: 'Victim Todos', type: 'web', templateId: 'web-todo-sqlite' },
+    body: { name: 'Victim Todos', type: 'web', templateId: 'web-todo-postgres' },
   });
   assert.equal(projARes.status, 201);
   const projectAId = String((projARes.json.project as { id: string }).id);
@@ -1422,7 +1422,7 @@ test('Cross-tenant sequence manipulation via schema.sql is rejected before backe
   const projBRes = await apiJson('/api/projects', {
     method: 'POST',
     token: tokenB,
-    body: { name: 'Attacker Project', type: 'web', templateId: 'web-todo-sqlite' },
+    body: { name: 'Attacker Project', type: 'web', templateId: 'web-todo-postgres' },
   });
   assert.equal(projBRes.status, 201);
   const projectBId = String((projBRes.json.project as { id: string }).id);

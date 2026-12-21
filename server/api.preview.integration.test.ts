@@ -376,7 +376,7 @@ test('Multi-tenant upgrades: preview sleep/wake lifecycle and isolated DB schema
   const p1Res = await apiJson('/api/projects', {
     method: 'POST',
     token,
-    body: { name: 'Tenant App One', type: 'web', templateId: 'web-todo-sqlite' },
+    body: { name: 'Tenant App One', type: 'web', templateId: 'web-todo-postgres' },
   });
   assert.equal(p1Res.status, 201);
   const project1Id = String((p1Res.json.project as { id: string }).id);
@@ -384,7 +384,7 @@ test('Multi-tenant upgrades: preview sleep/wake lifecycle and isolated DB schema
   const p2Res = await apiJson('/api/projects', {
     method: 'POST',
     token,
-    body: { name: 'Tenant App Two', type: 'web', templateId: 'web-todo-sqlite' },
+    body: { name: 'Tenant App Two', type: 'web', templateId: 'web-todo-postgres' },
   });
   assert.equal(p2Res.status, 201);
   const project2Id = String((p2Res.json.project as { id: string }).id);
@@ -940,7 +940,7 @@ test('Internal Preview Engine Repair: proxy origin/CSP/base alignment, code-spli
   const projRes = await apiJson('/api/projects', {
     method: 'POST',
     token: tokenA,
-    body: { name: 'Preview Engine Repair Suite', templateId: 'web-todo-sqlite' },
+    body: { name: 'Preview Engine Repair Suite', templateId: 'web-todo-postgres' },
   });
   assert.equal(projRes.status, 201);
   const projectId = String((projRes.json.project as { id: string }).id);
@@ -1356,7 +1356,7 @@ test('Fresh full-stack todo project starts cleanly on first backend/start via au
   const created = await apiJson('/api/projects', {
     method: 'POST',
     token,
-    body: { name: 'Fresh Fullstack Todo', type: 'web', templateId: 'web-todo-sqlite' },
+    body: { name: 'Fresh Fullstack Todo', type: 'web', templateId: 'web-todo-postgres' },
   });
   assert.equal(created.status, 201);
   const projectId = String((created.json.project as { id?: string } | undefined)?.id || '');

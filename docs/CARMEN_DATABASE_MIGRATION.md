@@ -1,25 +1,24 @@
-# CARMEN — Database & Migration Verification (PostgreSQL-Only Platform DB)
+# CARMEN — Database & Migration Verification (PostgreSQL 16+ Only)
 
-**Date:** `2026-12-07`  
-**Platform Database Driver:** **PostgreSQL 16+ ONLY** (`pg`, `DATABASE_URL` required; fail-closed without fallback)  
-**Generated User App Sandbox Exception:** Per-project isolated SQLite file (`data/sandboxes/<projectId>.db`) inside each project's execution sandbox, clearly reported as `sqlite-isolated-file` with `platformDatabase: "postgres"` on `GET /api/projects/:id/database`.
+**Platform & Project Database Driver:** **PostgreSQL 16+ ONLY** (`pg`, `DATABASE_URL` required; fail-closed without fallback)  
+**Per-Project Tenant Isolation:** Every generated application uses an isolated PostgreSQL 16+ tenant schema (`tenant_<projectId>`) with `REVOKE ALL ON SCHEMA ... FROM PUBLIC`, `SET LOCAL search_path`, `SET LOCAL statement_timeout`, `SET LOCAL lock_timeout`, and strict SQL validation (`validateTenantQuerySql`). Zero active SQLite runtime remains.
 
 ---
 
-## 1. PostgreSQL-Only Platform Architecture
+## 1. PostgreSQL-Only Architecture
 
-`[FAKTA]` Seluruh lapisan database platform CARMEN kini menggunakan **PostgreSQL secara eksklusif** (zero SQLite fallback untuk database platform; `server/db/migrations.ts` telah dihapus dan `CARMEN_DB_DRIVER=sqlite` ditolak fail-closed).
+`[FAKTA]` Seluruh lapisan database platform CARMEN maupun database aplikasi proyek pengguna menggunakan **PostgreSQL 16+ secara eksklusif** (zero SQLite fallback; `server/db/migrations.ts` telah dihapus dan `CARMEN_DB_DRIVER=sqlite` ditolak fail-closed).
 
 | Component | File | Verified Behavior |
 |---|---|---|
 | Driver & Fail-Closed Guard | `server/db/postgres.ts`, `server/config/envConfig.ts` | Mengunci `CarmenDbDriver = 'postgres'`; menolak `CARMEN_DB_DRIVER=sqlite` (`DB_DRIVER_INVALID`) dan menolak startup tanpa `DATABASE_URL` (`POSTGRES_CONFIG_INVALID`). |
 | Async Client & Pooling | `server/db/client.ts` | `PostgresAsyncDbClient` dan `LazyPostgresAsyncDbClient` (O(1) bound pool reuse) dengan konfigurasi pool (`PG_POOL_MAX`, `PG_IDLE_TIMEOUT_MS`), PgBouncer transaction-mode support, validasi TLS `PGSSLMODE`, dan transaction savepoints/cleanup. |
-| SQL Dialect & Lexer | `server/db/dialect.ts`, `server/db/sqlLexer.ts` | Translasi deterministik placeholder `?` -> `$1`, `datetime('now')`, `OCTET_LENGTH`, `ON CONFLICT`, dollar-quoted strings, E-strings, dan nested comments. |
+| SQL Dialect & Lexer | `server/db/dialect.ts`, `server/db/sqlLexer.ts` | Translasi deterministik placeholder `?` -> `$1`, `datetime('now')`, `OCTET_LENGTH`, `ON CONFLICT`, dollar-quoted strings, E-strings, nested comments, dan `normalizeLegacyProjectSchemaSql` untuk skema proyek. |
 | Repositories | `server/db/repositories.ts` | Lapisan repository async seragam berbasis `AsyncDbClient` di atas PostgreSQL. |
-| PostgreSQL Migrations & Schema | `server/db/postgresMigrations.ts`, `server/db/postgres-schema.sql` | 14 migrasi bernomor (`001..014_workflow_execution_leases`) yang idempoten & transactional dengan `rollbackLastPostgresMigration` dan `bootstrapPostgresDatabase`. |
-| Legacy SQLite One-Shot Importer | `scripts/migrate-sqlite-to-postgres.ts` | Migrasi read-only & transactional 28 tabel dalam urutan FK ketat, normalisasi boolean (`0/1 -> false/true`), fallback aman untuk JSONB rusak, `--dry-run`, dan idempoten (`ON CONFLICT DO NOTHING`). |
-| Backup & Restore Runbook | `scripts/pg-backup-restore.sh` | Backup `pg_dump --format=custom`, checksum SHA-256 + verifikasi `pg_restore --list`, dan restore transactional berpagar `--confirm`. |
-| Concurrency & Locking | `server/providers/sharedQuota.ts`, `server/agent/workflowEngine.ts`, `server/services/projectQuotaService.ts` | `pg_advisory_xact_lock` untuk shared quota; tabel `workflow_execution_leases` (migrasi `014`) dengan atomic `INSERT ... ON CONFLICT DO NOTHING` + heartbeat; `withUserStorageLock` untuk quota penyimpanan. |
+| PostgreSQL Migrations & Schema | `server/db/postgresMigrations.ts`, `server/db/postgres-schema.sql` | 18 migrasi bernomor (`001`..`018_user_deploy_tokens`) yang idempoten & transactional dengan `rollbackLastPostgresMigration` dan `bootstrapPostgresDatabase`. |
+| Legacy SQLite One-Shot Importer | `scripts/migrate-sqlite-to-postgres.ts` | Utilitas opsional sekali pakai (read-only & transactional) khusus untuk memigrasi file `carmen.db` lama ke PostgreSQL 16+ (`--dry-run`, idempoten `ON CONFLICT DO NOTHING`). |
+| Backup & Restore Runbook | `scripts/pg-backup-restore.sh` | Backup `pg_dump --format=custom`, checksum SHA-256 + verifikasi `pg_restore --list`, `umask 077` / `chmod 0600`, dan restore transactional berpagar `--confirm`. |
+| Concurrency & Locking | `server/providers/sharedQuota.ts`, `server/agent/workflowEngine.ts`, `server/services/projectQuotaService.ts` | `pg_advisory_xact_lock` untuk shared quota dan snapshot versi; tabel `workflow_execution_leases` dengan atomic `INSERT ... ON CONFLICT DO NOTHING` + heartbeat; `withUserStorageLock` untuk quota penyimpanan. |
 
 ---
 

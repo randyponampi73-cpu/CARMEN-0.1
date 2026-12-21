@@ -117,7 +117,7 @@ test('All local starter templates have valid metadata, safe paths/SQL, pass vali
     );
 
     // Verify runnable backend entrypoint metadata for backend API templates
-    if (tpl.id === 'web-node-api-sqlite' || tpl.id === 'web-express-api-sqlite') {
+    if (tpl.id === 'web-node-api-postgres' || tpl.id === 'web-express-api-postgres') {
       const entry = identifyBackendEntryFromFiles(Object.keys(tpl.files), tpl.files['package.json']);
       assert.equal(entry, 'server/index.ts', `Backend template "${tpl.id}" must resolve server/index.ts`);
       assert.equal(
@@ -140,10 +140,10 @@ test('selectStarterTemplate matches Indonesian (id) and English (en) keywords ac
     ['Buat website HTML statis dengan CSS dan JavaScript tanpa framework', 'web-static-html'],
     ['Buatkan landing page statis sederhana untuk portofolio', 'web-static-html'],
     ['Bangun starter Vanilla TypeScript Vite ringan', 'web-vanilla-vite-ts'],
-    ['Buatkan backend REST API dengan Node dan SQLite', 'web-node-api-sqlite'],
-    ['Buatkan server Express API untuk manajemen catatan', 'web-express-api-sqlite'],
+    ['Buatkan backend REST API dengan Node dan PostgreSQL', 'web-node-api-postgres'],
+    ['Buatkan server Express API untuk manajemen catatan', 'web-express-api-postgres'],
     ['Buat aplikasi kasir dan inventaris stok UMKM', 'web-umkm-inventory'],
-    ['Buatkan aplikasi daftar tugas todo harian', 'web-todo-sqlite'],
+    ['Buatkan aplikasi daftar tugas todo harian', 'web-todo-postgres'],
   ];
 
   for (const [prompt, expectedId] of idCases) {
@@ -156,10 +156,10 @@ test('selectStarterTemplate matches Indonesian (id) and English (en) keywords ac
     ['Create a React Vite TypeScript app with Tailwind', 'web-react-vite-ts'],
     ['Build a static HTML/CSS/JS landing page without a framework', 'web-static-html'],
     ['Scaffold a vanilla TypeScript Vite web app', 'web-vanilla-vite-ts'],
-    ['Create a Node REST API server with SQLite', 'web-node-api-sqlite'],
-    ['Build an Express.js API backend with SQLite persistence', 'web-express-api-sqlite'],
+    ['Create a Node REST API server with PostgreSQL', 'web-node-api-postgres'],
+    ['Build an Express.js API backend with PostgreSQL persistence', 'web-express-api-postgres'],
     ['Create a point of sale inventory app for a coffee shop', 'web-umkm-inventory'],
-    ['Build a task manager todo list web app', 'web-todo-sqlite'],
+    ['Build a task manager todo list web app', 'web-todo-postgres'],
   ];
 
   for (const [prompt, expectedId] of enCases) {

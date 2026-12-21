@@ -22,17 +22,17 @@ const KEYWORD_RULES: ReadonlyArray<{ pattern: RegExp; templateId: string }> = [
   // Express backend explicitly requested
   {
     pattern: /\bexpress(?:\.?js)?\b/i,
-    templateId: 'web-express-api-sqlite',
+    templateId: 'web-express-api-postgres',
   },
   // Node / REST backend API (id & en)
   {
     pattern: /\b(?:rest\s*api|backend\s*api|node\s*(?:rest\s*)?api|api\s*server|server\s*api|layanan\s*api|microservice)\b/i,
-    templateId: 'web-node-api-sqlite',
+    templateId: 'web-node-api-postgres',
   },
   // Todo / task list starter (id & en)
   {
     pattern: /\b(?:todo(?:\s*list)?|to-?do|daftar\s+tugas|task\s+manager|manajemen\s+tugas)\b/i,
-    templateId: 'web-todo-sqlite',
+    templateId: 'web-todo-postgres',
   },
   // Inventory / POS UMKM starter (id & en)
   {

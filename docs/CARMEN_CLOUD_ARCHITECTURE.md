@@ -14,7 +14,7 @@ Setiap layanan managed cloud gratis berikut diverifikasi terhadap dokumentasi re
 |---|---|---|---|---|
 | **Cloudflare Pages (Free)** | Unlimited bandwidth, 500 builds/mo, 20,000 files/site, 25 MiB/file, 100 projects | **No** (free static hosting) | **No** — static CDN + Pages Functions (subject to Workers Free limits) | `https://developers.cloudflare.com/pages/platform/limits/` |
 | **Cloudflare Workers (Free)** | 100,000 requests/day, **10 ms CPU time / invocation**, no persistent local FS, no OS child processes | **No** | **No** — cannot run Express monolith, `npm`, `tsc`, `git`, Docker, or Chromium; suitable only for lightweight Web-Standard edge API/proxy | `https://developers.cloudflare.com/workers/platform/pricing/` & `limits/` |
-| **Cloudflare D1 (Free)** | 5 GB total storage, 5M rows read/day, 100k rows written/day, max 10 databases (500 MB each) | **No** | Metadata DB only (requires rewriting `node:sqlite`/`pg` driver to D1 HTTP/binding API) | `https://developers.cloudflare.com/d1/platform/pricing/` & `limits/` |
+| **Cloudflare D1 (Free)** | 5 GB total storage, 5M rows read/day, 100k rows written/day, max 10 databases (500 MB each) | **No** | Metadata DB only (requires rewriting `pg` PostgreSQL driver & per-project tenant schemas to D1 HTTP/binding API) | `https://developers.cloudflare.com/d1/platform/pricing/` & `limits/` |
 | **Cloudflare R2 (Free)** | 10 GB storage/mo, 1M Class A ops, 10M Class B ops, \$0 egress | **YES (Credit Card / PayPal required to activate)** | Object storage only — **fails no-credit-card constraint** | `https://developers.cloudflare.com/r2/pricing/` & `billing-policy/` |
 | **Firebase Spark Plan** | Auth (50k MAU), Firestore (1 GiB, 50k reads/20k writes/day), Hosting (10 GB) | **No** for Spark; **YES (Blaze)** for Cloud Functions & default Cloud Storage buckets (post-Sept 2024 policy) | **No** — Cloud Functions disabled on Spark; cannot run persistent Node sandboxes or containers | `https://firebase.google.com/pricing` & `firebase-pricing-plans` |
 
@@ -30,7 +30,7 @@ CARMEN memisahkan 6 domain secara eksplisit agar setiap lapisan dapat di-host se
    - Mode Default: `IsolatedSandboxRuntimeAdapter` (Docker/Podman/Linux-namespace pada host CARMEN).
    - Mode Terpisah: `RemoteRuntimeAdapter` (`CARMEN_RUNTIME_ADAPTER=remote-runner`, `CARMEN_REMOTE_RUNTIME_URL`, `CARMEN_REMOTE_RUNTIME_TOKEN`) untuk mendelegasikan eksekusi ke runner terpisah milik pengguna (User-Owned Runtime) atau managed cloud runner.
    - Fail-closed jujur (`REMOTE_RUNTIME_NOT_CONFIGURED` / `SANDBOX_ISOLATION_UNAVAILABLE`) — tidak pernah membuat terminal palsu.
-4. **Persistence (`server/db/*`)**: SQLite (`node:sqlite`, Rp0 zero-ops) untuk single-instance atau PostgreSQL (`pg` + PgBouncer) untuk multi-instance.
+4. **Persistence (`server/db/*`)**: **PostgreSQL 16+ wajib** (`pg`, dengan dukungan opsional PgBouncer untuk pooling dan Redis untuk rate limit terdistribusi) baik untuk tabel platform maupun skema tenant per proyek (`tenant_<projectId>`).
 5. **Cloud AI Providers (`server/providers/*`)**: BYOK (Gemini, Groq, OpenRouter, Coarena, Anthropic, OpenAI, Custom) -> kunci terenkripsi AES-256-GCM di DB atau Local-Only di IndexedDB WebCrypto browser.
 6. **User-Owned Local AI (Ollama & LM Studio)**:
 

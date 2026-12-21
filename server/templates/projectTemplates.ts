@@ -350,7 +350,7 @@ const POS_PREVIEW_HTML = `<!doctype html>
 
 export const PROJECT_TEMPLATES: ProjectTemplate[] = [
   {
-    id: 'web-todo-sqlite',
+    id: 'web-todo-postgres',
     name: 'Aplikasi Todo Fullstack',
     nameEn: 'Fullstack Todo App',
     description: 'React + Vite + Express API + PostgreSQL dengan filter prioritas dan penyimpanan permanen.',
@@ -438,7 +438,7 @@ export const PROJECT_TEMPLATES: ProjectTemplate[] = [
     files: VANILLA_VITE_TS_FILES,
   },
   {
-    id: 'web-node-api-sqlite',
+    id: 'web-node-api-postgres',
     name: 'Node REST API + PostgreSQL',
     nameEn: 'Node REST API + PostgreSQL',
     description: 'Backend REST API Node 22 (node:http + PostgreSQL) dengan /api/health, query berparameter, dan UI uji.',
@@ -449,7 +449,7 @@ export const PROJECT_TEMPLATES: ProjectTemplate[] = [
     files: NODE_API_SQLITE_FILES,
   },
   {
-    id: 'web-express-api-sqlite',
+    id: 'web-express-api-postgres',
     name: 'Express API + PostgreSQL',
     nameEn: 'Express API + PostgreSQL',
     description: 'Backend Express REST API dengan PostgreSQL, validasi input, /api/health, dan halaman explorer.',
@@ -462,9 +462,9 @@ export const PROJECT_TEMPLATES: ProjectTemplate[] = [
 ];
 
 const TEMPLATE_ID_ALIASES: Record<string, string> = {
-  'web-node-api-postgres': 'web-node-api-sqlite',
-  'web-express-api-postgres': 'web-express-api-sqlite',
-  'web-todo-postgres': 'web-todo-sqlite',
+  'web-node-api-sqlite': 'web-node-api-postgres',
+  'web-express-api-sqlite': 'web-express-api-postgres',
+  'web-todo-sqlite': 'web-todo-postgres',
 };
 
 export function findProjectTemplateById(id: string): ProjectTemplate | undefined {

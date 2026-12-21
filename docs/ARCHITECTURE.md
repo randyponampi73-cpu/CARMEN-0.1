@@ -18,8 +18,8 @@ flowchart TD
   SAND["Pluggable Runtime & Sandbox (server/runtime/runtimeAdapter.ts, sandbox.ts, backendRuntime.ts)<br/>IsolatedSandbox (Docker/Podman/Namespace) · RemoteRunner · PostgreSQL 16+ Tenant Schemas"]
   PREV["Sandboxed Live Preview & Browser Verifier (server/runtime/preview.ts, browserVerifier.ts)<br/>Opaque-Origin iframe · Nonce Bridge · Revocable Tokens · Visual Inspector · Isolated Headless Chromium Verify"]
   GIT["Workspace Git & GitHub Engine (server/git/gitService.ts)<br/>Confined git CLI · Pre-Commit Review · Encrypted PAT Vault · Branch/Diff/Commit/Rollback/PR"]
-  DEP["Deployment Adapters (server/deploy/adapters.ts)<br/>Vercel · Netlify · Cloudflare Pages · Self-Hosted Docker (PostgreSQL 16 Compose)"]
-  DB[("PostgreSQL 16+ Only (Platform + Per-Project Tenant Schemas)<br/>Migrations 001–015 · Content-Addressed Blobs")]
+  DEP["Deployment Adapters (server/deploy/adapters.ts)<br/>Vercel · Netlify · Cloudflare Pages · Render · Self-Hosted Docker (PostgreSQL 16 Compose)"]
+  DB[("PostgreSQL 16+ Only (Platform + Per-Project Tenant Schemas)<br/>Migrations 001–018 · Content-Addressed Blobs")]
 
   UI <--> API
   API --> ORCH
@@ -46,7 +46,7 @@ flowchart TD
 ## 2. Core Engineering Subsystems
 
 ### 2.1 AI Agent Orchestrator & Security Core (`server/agent/*`, `server/security/*`)
-- **Modular Agent Core**: `orchestrator.ts` coordinates the turn loop while delegating cleanly to `orchestratorPolicy.ts`, `sessionState.ts`, `versionSnapshots.ts`, `contextCompaction.ts`, and `toolExecutor.ts` (0 circular dependencies). Security primitives are organized into `server/security/{vault,ssrf,redaction,paths,tokens,csrf}.ts` behind the `server/security.ts` barrel.
+- **Modular Agent Core**: `orchestrator.ts` coordinates the turn loop while delegating cleanly to `orchestratorPolicy.ts`, `sessionState.ts`, `versionSnapshots.ts`, `contextCompaction.ts`, `contextPreflight.ts`, `turnFinalization.ts`, and `toolExecutor.ts` (0 circular dependencies). Security primitives are organized into `server/security/{vault,ssrf,redaction,paths,tokens,csrf}.ts` behind the `server/security.ts` barrel.
 - **Modes**: `build` (full tool calling + structured fallback parser) and `discuss` (read-only analysis).
 - **23 Canonical Tools (`server/agent/toolRegistry.ts`)**: `list_files`, `read_file`, `search_files`, `write_file`, `edit_file`, `delete_file`, `create_directory`, `update_project_memory`, `inspect_dependencies`, `workspace_diff`, `validate_project`, `build_project`, `run_tests`, `read_logs`, `run_command`, `install_dependencies`, `rollback_checkpoint`, `query_code_index`, `inspect_runtime`, `verify_browser`, `check_migrations`, `web_search`, `web_fetch` (plus approved hash-pinned dynamic `mcp__<server>__<tool>` tools).
 - **Persisted File Lock Guard**: `checkProjectPathLockedAsync()` enforces `projects.locked_paths_json` on `write_file`, `edit_file`, and `delete_file`, returning `FILE_LOCKED` on exact or parent-directory lock matches.
@@ -56,7 +56,7 @@ flowchart TD
 ### 2.2 Multi-Stage Engineering Workflow Engine (`server/agent/workflowEngine.ts`)
 - **12 Engineering Roles (`server/agent/roles.ts`)**: `product_architect`, `database_engineer`, `backend_engineer`, `frontend_engineer`, `security_engineer`, `qa_engineer`, `debugger`, `devops_engineer`, `research_engineer`, `performance_engineer`, `integration_engineer`, `code_reviewer` — enforced fail-closed at tool execution time.
 - **State Machine**: Deterministic state transitions with optimistic Compare-And-Swap (`__revision`), HMAC-attested tool verification evidence, crash-recovery resume (`prepareStateMachineResume`), real-time `AbortController` cancellation (`cancelEngineeringWorkflowAsync`), and checkpoint rollback (`POST /api/projects/:id/workflows/:workflowId/rollback`).
-- **DAG Execution**: `POST /api/projects/:id/workflows/:workflowId/execute` resolves the user's configured provider/model (never fabricating mock runs), enforces per-task shared-key quota accounting, loads `projects.locked_paths_json`, and executes ready task batches via `runAgentTurn` with role-scoped prompts and automatic checkpoints.
+- **DAG Execution**: `POST /api/projects/:id/workflows/:workflowId/execute` resolves the user's configured provider/model (never fabricating mock runs), enforces per-task shared-key quota accounting, loads `projects.locked_paths_json`, and executes ready task batches in parallel (with file-lock conflict avoidance) via `runAgentTurn` with role-scoped prompts and automatic checkpoints.
 - **Frontend UI**: [`WorkflowModal.tsx`](../src/components/workspace/WorkflowModal.tsx) exposes plan creation, execution, resume, cancel, rollback, telemetry metrics, verified tool gate badges, and live AST Code Memory inspection.
 
 ### 2.3 AST-Based Project Intelligence (`server/agent/codeMemory.ts`, `astIndexer.ts`, `astGraph.ts`)
@@ -81,11 +81,11 @@ flowchart TD
 
 ### 2.6 Database & Migrations (`server/db/*`)
 - **PostgreSQL 16+ Only**: Both CARMEN platform tables (`public`) and per-project tenant sandboxes (`tenant_<projectId>`) run strictly on PostgreSQL (`pg`) via `DATABASE_URL` (fail-closed if unset; zero active SQLite runtime). A read-only legacy importer ([`scripts/migrate-sqlite-to-postgres.ts`](../scripts/migrate-sqlite-to-postgres.ts)) is retained exclusively for one-shot migration from legacy `carmen.db` files.
-- Idempotent, reversible numbered PostgreSQL migrations `001` through `015_security_and_session_hardening` in [`server/db/postgresMigrations.ts`](../server/db/postgresMigrations.ts) and canonical schema [`server/db/postgres-schema.sql`](../server/db/postgres-schema.sql).
+- Idempotent, reversible numbered PostgreSQL migrations `001` through `018_user_deploy_tokens` in [`server/db/postgresMigrations.ts`](../server/db/postgresMigrations.ts) and canonical schema [`server/db/postgres-schema.sql`](../server/db/postgres-schema.sql).
 - Version snapshots use content-addressed blob deduplication (`project_version_blobs`) serialized per project with `pg_advisory_xact_lock`.
 
 ### 2.7 Deployment Adapters (`server/deploy/adapters.ts`)
-- Supports **Vercel**, **Netlify**, **Cloudflare Pages**, and **Self-Hosted Docker** (persists `Dockerfile`, PostgreSQL 16 `docker-compose.yml`, and `.dockerignore` into `project_files` for immediate ZIP export).
+- Supports **Vercel**, **Netlify**, **Cloudflare Pages**, **Render** (REST API v1 deploy trigger & status polling), and **Self-Hosted Docker** (persists `Dockerfile`, PostgreSQL 16 `docker-compose.yml`, and `.dockerignore` into `project_files` for immediate ZIP export).
 - Automatically runs `npm run build` in the sandbox when `scripts.build` is present, rejects custom Node.js backends on static-only hosting targets, strips secrets/dev artifacts, validates cloud deployment URLs, and polls remote deployment status until terminal `READY`/`ERROR` (with fast-fail on HTTP 401/403/404).
 
 ### Audit Notes (Master Engineering Audit)
