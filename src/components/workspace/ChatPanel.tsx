@@ -368,14 +368,14 @@ export function ChatPanel({
   }
 
   return (
-    <section aria-label={t.chatPanelAria} className="h-full flex flex-col bg-[var(--surface)] min-w-0 relative">
+    <section aria-label={t.chatPanelAria} className="h-full flex flex-col carmen-glass min-w-0 relative">
       {/* Mode bar (Build vs Discuss — WS-10) + Skill Mode */}
-      <div className="h-9 px-3 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
+      <div className="h-9 px-3 border-b border-[var(--border)] carmen-glass-bar flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
         <div className="flex items-center gap-2 shrink-0">
           <div
             role="group"
             aria-label={t.agentModeAria}
-            className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] p-0.5"
+            className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver p-0.5"
           >
             <button
               type="button"
@@ -383,8 +383,8 @@ export function ChatPanel({
               aria-pressed={mode === 'build'}
               className={`h-7 px-2.5 rounded-[6px] text-[12px] font-medium cursor-pointer ${
                 mode === 'build'
-                  ? 'bg-[var(--surface)] text-[var(--text)] border border-[var(--border)]'
-                  : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)]'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text)] border border-transparent'
               }`}
             >
               {t.modeBuild}
@@ -395,8 +395,8 @@ export function ChatPanel({
               aria-pressed={mode === 'discuss'}
               className={`h-7 px-2.5 rounded-[6px] text-[12px] font-medium cursor-pointer ${
                 mode === 'discuss'
-                  ? 'bg-[var(--surface)] text-[var(--text)] border border-[var(--border)]'
-                  : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)]'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text)] border border-transparent'
               }`}
             >
               {t.modeDiscuss}
@@ -412,7 +412,7 @@ export function ChatPanel({
                 const v = e.target.value;
                 onSkillModeOptionChange(v === 'manual' ? 'manual' : v === 'builtin' ? 'builtin' : 'auto');
               }}
-              className="h-7 px-2 rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] text-[12px] text-[var(--text)] cursor-pointer"
+              className="h-7 px-2 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver text-[12px] text-[var(--text)] cursor-pointer"
             >
               <option value="auto">{t.skillsModeLabel}: {t.skillsModeAuto}</option>
               <option value="manual">{t.skillsModeLabel}: {t.skillsModeManual}</option>
@@ -816,7 +816,7 @@ export function ChatPanel({
           type="button"
           onClick={scrollToBottom}
           aria-label={t.scrollToBottom}
-          className="absolute right-4 bottom-28 z-10 h-7 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] hover:bg-[var(--surface-2)] text-[12px] font-medium text-[var(--text)] flex items-center gap-1 cursor-pointer"
+          className="absolute right-4 bottom-28 z-10 h-7 px-2.5 rounded-[6px] border border-[var(--border-strong)] carmen-glass hover:bg-[var(--surface-hover)] text-[12px] font-medium text-[var(--text)] flex items-center gap-1 cursor-pointer"
           style={{ boxShadow: 'var(--shadow-float)' }}
         >
           <ArrowDown className="w-3.5 h-3.5" strokeWidth={1.5} />
@@ -825,9 +825,9 @@ export function ChatPanel({
       )}
 
       {/* Bottom prompt box */}
-      <div className="p-2.5 border-t border-[var(--border)] bg-[var(--surface)] space-y-1.5 shrink-0 relative">
+      <div className="p-2.5 border-t border-[var(--border)] carmen-glass-bar space-y-1.5 shrink-0 relative">
         {!streaming && lastTurnSkillTrace.length > 0 && (
-          <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1.5 text-[11px] flex flex-wrap items-center gap-x-3 gap-y-1">
+          <div className="rounded-[6px] border border-[var(--border)] carmen-glass-silver px-2.5 py-1.5 text-[11px] flex flex-wrap items-center gap-x-3 gap-y-1">
             <span className="font-medium text-[var(--text-muted)]">{t.skillsActiveTraceTitle}:</span>
             {lastTurnSkillTrace.map((item) => (
               <span
@@ -848,7 +848,7 @@ export function ChatPanel({
           <div
             role="listbox"
             aria-label={t.skillsSlashHint}
-            className="absolute left-2.5 right-2.5 bottom-full mb-1 z-30 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-1 divide-y divide-[var(--border)]"
+            className="absolute left-2.5 right-2.5 bottom-full mb-1 z-30 rounded-[var(--radius-md)] border border-[var(--border-strong)] carmen-glass p-1 divide-y divide-[var(--border)]"
             style={{ boxShadow: 'var(--shadow-float)' }}
           >
             {slashSuggestions.map((sk) => (
@@ -873,7 +873,7 @@ export function ChatPanel({
           <div className="text-[12px] text-[var(--text-muted)] px-0.5">{t.promptDiscussHint}</div>
         )}
         {attachedImage && (
-          <div className="flex items-center justify-between gap-2 rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5">
+          <div className="flex items-center justify-between gap-2 rounded-[6px] border border-[var(--border)] carmen-glass-silver px-2 py-1.5">
             <div className="flex items-center gap-2 min-w-0">
               <img
                 src={attachedImage.previewUrl}
@@ -897,7 +897,7 @@ export function ChatPanel({
             )}
           </div>
         )}
-        <div className="rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] focus-within:ring-2 focus-within:ring-[var(--accent)] focus-within:border-[var(--accent)]">
+        <div className="rounded-[var(--radius-md)] border border-[var(--border-strong)] carmen-glass-silver focus-within:ring-2 focus-within:ring-[var(--accent)] focus-within:border-[var(--accent)]">
           <label htmlFor="workspace-chat-input" className="sr-only">
             {t.promptForAiAria}
           </label>

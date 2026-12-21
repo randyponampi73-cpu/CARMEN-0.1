@@ -441,7 +441,8 @@ export function SkillsView({ locale }: SkillsViewProps) {
   }
 
   return (
-    <main className="flex-1 w-full max-w-[1200px] mx-auto px-4 sm:px-6 py-6 space-y-5">
+    <main className="flex-1 w-full carmen-hero-glow overflow-y-auto">
+      <div className="w-full max-w-[1160px] mx-auto px-4 sm:px-6 py-6 space-y-5 carmen-fade-in">
       {/* Top Bar */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-[var(--border)] pb-4">
         <div className="space-y-1 min-w-0">
@@ -464,7 +465,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="h-10 sm:h-8 px-3 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:border-[var(--text-muted)] text-[13px] font-medium text-[var(--text)] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="h-10 sm:h-8 px-3 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver hover:bg-[var(--surface-hover)] text-[13px] font-medium text-[var(--text)] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <Upload className="w-3.5 h-3.5" strokeWidth={1.5} />
             <span>{t.skillsImportZip}</span>
@@ -472,7 +473,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
           <button
             type="button"
             onClick={() => setTab('create')}
-            className="h-10 sm:h-8 px-3 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[13px] font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="h-10 sm:h-8 px-3 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[13px] font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-[var(--shadow-xs)]"
           >
             <Plus className="w-3.5 h-3.5" strokeWidth={1.6} />
             <span>{t.skillsCreateBtn}</span>
@@ -481,18 +482,18 @@ export function SkillsView({ locale }: SkillsViewProps) {
       </div>
 
       {/* Concise Metric Strip */}
-      <div className="grid grid-cols-3 gap-2 sm:gap-3">
-        <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-2.5 sm:px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-baseline justify-between gap-0.5 sm:gap-2 min-w-0">
+      <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
+        <div className="rounded-[var(--radius-lg)] border border-[var(--border)] carmen-glass px-3 sm:px-4 py-3 flex flex-col sm:flex-row sm:items-baseline justify-between gap-0.5 sm:gap-2 min-w-0">
           <span className="text-[11px] sm:text-[12px] text-[var(--text-muted)] capitalize truncate">{t.skillsRegisteredCount}</span>
-          <span className="text-[17px] sm:text-[18px] font-semibold font-mono tabular-nums text-[var(--text)]">{skills.length}</span>
+          <span className="text-[18px] sm:text-[20px] font-semibold font-mono tabular-nums text-[var(--text)]">{skills.length}</span>
         </div>
-        <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-2.5 sm:px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-baseline justify-between gap-0.5 sm:gap-2 min-w-0">
+        <div className="rounded-[var(--radius-lg)] border border-[var(--border-strong)] carmen-glass-silver px-3 sm:px-4 py-3 flex flex-col sm:flex-row sm:items-baseline justify-between gap-0.5 sm:gap-2 min-w-0">
           <span className="text-[11px] sm:text-[12px] text-[var(--text-muted)] capitalize truncate">{t.skillsEnabledCount}</span>
-          <span className="text-[17px] sm:text-[18px] font-semibold font-mono tabular-nums text-[var(--success-text)]">{enabledCount}</span>
+          <span className="text-[18px] sm:text-[20px] font-semibold font-mono tabular-nums text-[var(--success-text)]">{enabledCount}</span>
         </div>
-        <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] px-2.5 sm:px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-baseline justify-between gap-0.5 sm:gap-2 min-w-0">
+        <div className="rounded-[var(--radius-lg)] border border-[var(--border)] carmen-glass px-3 sm:px-4 py-3 flex flex-col sm:flex-row sm:items-baseline justify-between gap-0.5 sm:gap-2 min-w-0">
           <span className="text-[11px] sm:text-[12px] text-[var(--text-muted)] capitalize truncate">{t.skillsToolsCount}</span>
-          <span className="text-[17px] sm:text-[18px] font-semibold font-mono tabular-nums text-[var(--text)]">{tools.length}</span>
+          <span className="text-[18px] sm:text-[20px] font-semibold font-mono tabular-nums text-[var(--accent-text)]">{tools.length}</span>
         </div>
       </div>
 
@@ -529,7 +530,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
       {error && (
         <div
           role="alert"
-          className="rounded-[8px] border border-[var(--error)] bg-[var(--surface)] px-3.5 py-2.5 text-[13px] text-[var(--error-text)] flex items-start gap-2"
+          className="rounded-[var(--radius-lg)] border border-[var(--error)] carmen-glass px-3.5 py-2.5 text-[13px] text-[var(--error-text)] flex items-start gap-2"
         >
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.6} />
           <span>{error}</span>
@@ -537,7 +538,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
       )}
 
       {notice && (
-        <div className="rounded-[8px] border border-[var(--success)] bg-[var(--surface)] px-3.5 py-2.5 text-[13px] text-[var(--success-text)] flex items-start gap-2">
+        <div className="rounded-[var(--radius-lg)] border border-[var(--success)] carmen-glass px-3.5 py-2.5 text-[13px] text-[var(--success-text)] flex items-start gap-2">
           <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.6} />
           <span>{notice}</span>
         </div>
@@ -556,7 +557,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder={t.skillsSearchPlaceholder}
                   aria-label={t.skillsSearchPlaceholder}
-                  className="w-full h-10 sm:h-9 pl-8 pr-3 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] text-[16px] sm:text-[13px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
+                  className="w-full h-10 sm:h-9 pl-8 pr-3 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver text-[16px] sm:text-[13px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
                 />
               </div>
 
@@ -565,7 +566,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
                   aria-label={locale === 'id' ? 'Filter framework' : 'Filter by framework'}
                   value={frameworkFilter}
                   onChange={(e) => setFrameworkFilter(e.target.value)}
-                  className="h-9 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] text-[12px] text-[var(--text)]"
+                  className="h-9 px-2.5 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver text-[12px] text-[var(--text)]"
                 >
                   <option value="all">{locale === 'id' ? 'Semua Framework' : 'All Frameworks'}</option>
                   {availableFrameworks.map((fw) => (
@@ -578,7 +579,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
                   aria-label={locale === 'id' ? 'Filter asal skill' : 'Filter by origin'}
                   value={originFilter}
                   onChange={(e) => setOriginFilter(e.target.value as 'all' | 'builtin' | 'created' | 'imported')}
-                  className="h-9 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] text-[12px] text-[var(--text)]"
+                  className="h-9 px-2.5 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver text-[12px] text-[var(--text)]"
                 >
                   <option value="all">{locale === 'id' ? 'Semua Sumber' : 'All Sources'}</option>
                   <option value="builtin">Built-in</option>
@@ -597,8 +598,8 @@ export function SkillsView({ locale }: SkillsViewProps) {
                 onClick={() => setCategoryFilter('all')}
                 className={`h-8 sm:h-7 px-2.5 rounded-[6px] text-[12px] font-medium whitespace-nowrap cursor-pointer border ${
                   categoryFilter === 'all'
-                    ? 'border-[var(--accent)] bg-[var(--surface-2)] text-[var(--text)]'
-                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text)]'
+                    ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                    : 'border-[var(--border)] carmen-glass-silver text-[var(--text-muted)] hover:text-[var(--text)]'
                 }`}
               >
                 {t.skillsCategoryAll}
@@ -610,8 +611,8 @@ export function SkillsView({ locale }: SkillsViewProps) {
                   onClick={() => setCategoryFilter(cat)}
                   className={`h-8 sm:h-7 px-2.5 rounded-[6px] text-[12px] font-medium capitalize whitespace-nowrap cursor-pointer border ${
                     categoryFilter === cat
-                      ? 'border-[var(--accent)] bg-[var(--surface-2)] text-[var(--text)]'
-                      : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text)]'
+                      ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                      : 'border-[var(--border)] carmen-glass-silver text-[var(--text-muted)] hover:text-[var(--text)]'
                   }`}
                 >
                   {cat}
@@ -626,7 +627,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
           </div>
 
           {loading ? (
-            <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)] animate-pulse">
+            <div className="rounded-[var(--radius-xl)] border border-[var(--border)] carmen-glass divide-y divide-[var(--border)] animate-pulse">
               {[1, 2, 3, 4].map((row) => (
                 <div key={row} className="p-4 flex items-center justify-between gap-4">
                   <div className="space-y-2 flex-1">
@@ -638,12 +639,12 @@ export function SkillsView({ locale }: SkillsViewProps) {
               ))}
             </div>
           ) : filteredSkills.length === 0 ? (
-            <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-8 text-center space-y-2">
+            <div className="rounded-[var(--radius-xl)] border border-[var(--border)] carmen-glass p-8 text-center space-y-2">
               <div className="text-[14px] font-medium text-[var(--text)]">{t.skillsEmptyTitle}</div>
               <div className="text-[13px] text-[var(--text-muted)]">{t.skillsEmptyBody}</div>
             </div>
           ) : (
-            <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]">
+            <div className="rounded-[var(--radius-xl)] border border-[var(--border)] carmen-glass divide-y divide-[var(--border)]">
               {filteredSkills.map((skill) => {
                 const needsApproval = skill.trustLevel === 'UNTRUSTED' || skill.trustLevel === 'DRAFT';
                 const quality = skill.manifest.quality;
@@ -651,7 +652,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
                 return (
                   <div
                     key={skill.id}
-                    className="p-3.5 sm:px-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 hover:bg-[var(--surface-2)]/50"
+                    className="p-3.5 sm:px-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 hover:bg-[var(--surface-hover)]"
                   >
                     <div className="min-w-0 space-y-1 flex-1">
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -1393,6 +1394,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
           setDeleteTarget(null);
         }}
       />
+      </div>
     </main>
   );
 }

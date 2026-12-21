@@ -25,11 +25,14 @@
   --text-muted: #4A5366;
 
   /* Brand Accent — Deep Architectural Maroon */
+  --color-maroon: #7F1A30;
+  --color-maroon-dim: #681326;
+  --color-maroon-glow: rgba(127, 26, 48, 0.14);
   --accent: #7F1A30;
   --accent-text: #78182D;
   --accent-hover: #681326;
-  --accent-soft: color-mix(in srgb, var(--accent) 11%, transparent);
-  --accent-border: color-mix(in srgb, var(--accent) 30%, transparent);
+  --accent-soft: color-mix(in oklab, var(--accent) 11%, transparent);
+  --accent-border: color-mix(in oklab, var(--accent) 30%, transparent);
 
   /* Semantic Status Tokens */
   --success: #1B7447;
@@ -83,11 +86,14 @@
   --text-muted: #A4AEBF;
 
   /* Brand Accent — Deep Architectural Maroon */
+  --color-maroon: #8F1D36;
+  --color-maroon-dim: #73162B;
+  --color-maroon-glow: rgba(143, 29, 54, 0.24);
   --accent: #8F1D36;
   --accent-text: #F07D95;
   --accent-hover: #A52440;
-  --accent-soft: color-mix(in srgb, var(--accent) 22%, transparent);
-  --accent-border: color-mix(in srgb, var(--accent) 44%, transparent);
+  --accent-soft: color-mix(in oklab, var(--accent) 22%, transparent);
+  --accent-border: color-mix(in oklab, var(--accent) 44%, transparent);
 
   /* Semantic Status Tokens */
   --success: #34A466;
@@ -131,8 +137,9 @@
 
   .dark body {
     background-image:
-      radial-gradient(ellipse 68% 42% at 50% -6%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 68%),
-      radial-gradient(ellipse 46% 34% at 88% 12%, rgba(208, 218, 234, 0.06), transparent 65%);
+      radial-gradient(ellipse 68% 42% at 50% -6%, var(--color-maroon-glow), transparent 68%),
+      radial-gradient(ellipse 46% 34% at 88% 12%, rgba(208, 218, 234, 0.06), transparent 65%),
+      radial-gradient(ellipse 42% 32% at 12% 88%, color-mix(in oklab, var(--color-maroon) 10%, transparent), transparent 68%);
     background-attachment: fixed;
   }
 
@@ -274,6 +281,82 @@
 /* Subtle architectural maroon + silver ambient header accent */
 .carmen-hero-glow {
   background-image:
-    radial-gradient(ellipse 68% 44% at 50% 0%, var(--accent-soft), transparent 72%),
-    radial-gradient(ellipse 40% 30% at 80% 10%, var(--glass-silver), transparent 70%);
+    radial-gradient(ellipse 72% 46% at 50% -4%, var(--color-maroon-glow), transparent 72%),
+    radial-gradient(ellipse 42% 32% at 84% 10%, var(--glass-silver), transparent 70%);
 }
+
+/* Lightweight inline SVG fractal-noise grain overlay strictly on the background layer */
+.carmen-grain {
+  position: relative;
+  isolation: isolate;
+}
+
+.carmen-grain::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  opacity: 0.026;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
+  background-repeat: repeat;
+  background-size: 180px 180px;
+}
+
+.dark .carmen-grain::before {
+  opacity: 0.042;
+  mix-blend-mode: overlay;
+}
+
+@media (forced-colors: active) {
+  .carmen-grain::before {
+    display: none;
+  }
+}
+
+/* Bento dashboard layout — single column on mobile, asymmetric multi-span Bento on tablet & desktop */
+.carmen-bento-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas:
+    "prompt"
+    "stats"
+    "recent"
+    "velocity"
+    "activity"
+    "templates";
+  gap: 1rem;
+}
+
+@media (min-width: 768px) {
+  .carmen-bento-grid {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    grid-template-areas:
+      "prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt"
+      "stats     stats     stats     stats     stats     stats     stats     stats     stats     stats     stats     stats"
+      "recent    recent    recent    recent    recent    recent    recent    recent    recent    recent    recent    recent"
+      "velocity  velocity  velocity  velocity  velocity  velocity  activity  activity  activity  activity  activity  activity"
+      "templates templates templates templates templates templates templates templates templates templates templates templates";
+    gap: 1.125rem;
+  }
+}
+
+@media (min-width: 1024px) {
+  .carmen-bento-grid {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    grid-template-areas:
+      "prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt    stats     stats     stats     stats"
+      "recent    recent    recent    recent    recent    recent    recent    recent    recent    recent    recent    recent"
+      "velocity  velocity  velocity  velocity  velocity  velocity  velocity  activity  activity  activity  activity  activity"
+      "templates templates templates templates templates templates templates templates templates templates templates templates";
+    gap: 1.25rem;
+  }
+}
+
+.carmen-bento-prompt { grid-area: prompt; min-width: 0; }
+.carmen-bento-stats { grid-area: stats; min-width: 0; }
+.carmen-bento-recent { grid-area: recent; min-width: 0; }
+.carmen-bento-velocity { grid-area: velocity; min-width: 0; }
+.carmen-bento-activity { grid-area: activity; min-width: 0; }
+.carmen-bento-templates { grid-area: templates; min-width: 0; }
+

@@ -222,7 +222,7 @@ export function AuthView({
   }
 
   return (
-    <div className="min-h-dvh bg-[var(--bg)] text-[var(--text)] flex flex-col items-center justify-center px-3 sm:px-4 py-6 sm:py-8 pt-safe pb-safe carmen-hero-glow">
+    <div className="min-h-dvh bg-transparent text-[var(--text)] flex flex-col items-center justify-center px-3 sm:px-4 py-6 sm:py-8 pt-safe pb-safe carmen-hero-glow">
       <div className="w-full max-w-[408px] rounded-[var(--radius-lg)] border border-[var(--border-strong)] carmen-glass p-5 sm:p-6">
         <div className="flex items-center justify-between gap-2 mb-6">
           <div className="flex items-center gap-2.5">

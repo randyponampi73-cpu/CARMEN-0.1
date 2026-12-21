@@ -627,7 +627,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-dvh flex flex-col bg-[var(--bg)] text-[var(--text)] pb-[62px] sm:pb-0">
+    <div className="min-h-dvh flex flex-col bg-transparent text-[var(--text)] pb-[62px] sm:pb-0">
       <AppHeader
         user={user}
         route={route}

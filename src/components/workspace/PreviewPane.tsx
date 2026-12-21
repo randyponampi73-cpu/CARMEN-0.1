@@ -1081,7 +1081,7 @@ export function PreviewPane({
       {activeError && !effectiveInstalling && !isEmptyApp && !showFullErrorStage && (
         <div
           role="alert"
-          className="px-3 py-2 border-b border-[var(--error)] bg-[var(--surface)] flex flex-wrap items-center justify-between gap-2 text-[12px]"
+          className="px-3 py-2 border-b border-[var(--error)] carmen-glass flex flex-wrap items-center justify-between gap-2 text-[12px]"
         >
           <div className="flex items-center gap-2 text-[var(--error-text)] min-w-0">
             <AlertCircle className="w-4 h-4 shrink-0" strokeWidth={1.5} />
@@ -1097,7 +1097,7 @@ export function PreviewPane({
             <button
               type="button"
               onClick={onRefresh}
-              className="h-7 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:bg-[var(--bg)] text-[12px] text-[var(--text)] flex items-center gap-1.5 shrink-0 cursor-pointer"
+              className="h-7 px-2.5 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver hover:bg-[var(--surface-hover)] text-[12px] text-[var(--text)] flex items-center gap-1.5 shrink-0 cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
               <span>{t.previewRetryButton}</span>
@@ -1119,14 +1119,14 @@ export function PreviewPane({
       <div className={`flex-1 overflow-auto flex justify-center ${viewport === 'desktop' ? '' : 'p-4 items-start'}`}>
         <div className={`${frameClass} flex flex-col overflow-hidden relative`}>
           {viewport === 'mobile' && (
-            <div className="h-7 border-b border-[var(--border)] bg-[var(--surface)] px-3 flex items-center justify-between text-[12px] font-mono text-[var(--text-muted)] shrink-0">
+            <div className="h-7 border-b border-[var(--border)] carmen-glass-bar px-3 flex items-center justify-between text-[12px] font-mono text-[var(--text-muted)] shrink-0">
               <span>Mobile · 390px</span>
             </div>
           )}
           {isEmptyApp ? (
             <div
               data-testid="preview-empty-state"
-              className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-[var(--bg)] text-[var(--text)]"
+              className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-transparent text-[var(--text)]"
             >
               {isAiWorking ? (
                 <>
@@ -1144,13 +1144,13 @@ export function PreviewPane({
           ) : effectiveInstalling ? (
             <div
               data-testid="preview-installing-state"
-              className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-[var(--bg)] text-[var(--text)]"
+              className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-transparent text-[var(--text)]"
             >
               <Loader2 className="w-6 h-6 text-[var(--accent-text)] animate-spin mb-3" strokeWidth={1.75} />
               <p className="text-[14px] font-medium text-[var(--text)]">{t.previewInstallingDeps}</p>
               <p className="text-[12px] text-[var(--text-muted)] mt-1 max-w-md">{t.previewInstallingDepsSub}</p>
               <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5 max-w-md">
-                <span className="px-2 py-0.5 rounded-[4px] border border-[var(--border-strong)] bg-[var(--surface)] font-mono text-[11px] text-[var(--text)]">
+                <span className="px-2 py-0.5 rounded-[4px] border border-[var(--border-strong)] carmen-glass-silver font-mono text-[11px] text-[var(--text)]">
                   {effectivePackageManager} install
                 </span>
                 {effectiveMissingPackages.slice(0, 6).map((pkg) => (
@@ -1173,7 +1173,7 @@ export function PreviewPane({
               {isLoadingOverlayVisible && (
                 <div
                   data-testid="preview-loading-overlay"
-                  className="absolute inset-0 z-10 bg-[var(--bg)] flex flex-col items-center justify-center gap-2 text-[12px] text-[var(--text-muted)] animate-pulse"
+                  className="absolute inset-0 z-10 carmen-glass flex flex-col items-center justify-center gap-2 text-[12px] text-[var(--text-muted)] animate-pulse"
                 >
                   <Loader2 className="w-5 h-5 animate-spin text-[var(--accent-text)]" strokeWidth={1.5} />
                   <span>{lifecycleState === 'sleeping' || lifecycleState === 'waking' ? t.previewWaking : t.previewLoading}</span>
@@ -1182,9 +1182,9 @@ export function PreviewPane({
               {showFullErrorStage && (
                 <div
                   data-testid="preview-error-stage"
-                  className="absolute inset-0 z-20 bg-[var(--bg)] flex items-center justify-center p-6"
+                  className="absolute inset-0 z-20 bg-[var(--bg)]/85 backdrop-blur-sm flex items-center justify-center p-6"
                 >
-                  <div className="max-w-lg w-full rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3">
+                  <div className="max-w-lg w-full rounded-[var(--radius-lg)] border border-[var(--border-strong)] carmen-glass p-5 space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-[14px] font-semibold text-[var(--error-text)]">
                         <AlertCircle className="w-4 h-4 shrink-0" strokeWidth={1.6} />
@@ -1197,7 +1197,7 @@ export function PreviewPane({
                         </span>
                       </div>
                       {errorStatusCode !== null && (
-                        <span className="px-2 py-0.5 rounded-[4px] border border-[var(--border-strong)] bg-[var(--surface-2)] font-mono text-[11px] text-[var(--text-muted)]">
+                        <span className="px-2 py-0.5 rounded-[4px] border border-[var(--border-strong)] carmen-glass-silver font-mono text-[11px] text-[var(--text-muted)]">
                           HTTP {errorStatusCode}
                         </span>
                       )}
@@ -1214,7 +1214,7 @@ export function PreviewPane({
                       <button
                         type="button"
                         onClick={onRefresh}
-                        className="h-8 px-3 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface)] text-[12px] text-[var(--text)] flex items-center gap-1.5 cursor-pointer"
+                        className="h-8 px-3 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver hover:bg-[var(--surface-hover)] text-[12px] text-[var(--text)] flex items-center gap-1.5 cursor-pointer"
                       >
                         <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
                         <span>{t.previewRetryButton}</span>

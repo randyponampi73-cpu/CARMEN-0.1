@@ -82,10 +82,17 @@ test('Dark glass, silver glass, and maroon tokens exist with @supports fallback 
   const darkVars = extractCssBlockVars(css, '.dark');
   const lightVars = extractCssBlockVars(css, ':root');
 
-  // Verify glass & silver glass tokens + @supports fallback exist
+  // Verify glass, silver glass, maroon brand tokens, grain utility & @supports fallback exist
   assert.ok(darkVars['--glass-silver'], 'Expected --glass-silver token in .dark');
   assert.ok(darkVars['--glass-highlight'], 'Expected --glass-highlight token in .dark');
   assert.ok(darkVars['--glass-blur'], 'Expected --glass-blur token in .dark');
+  assert.ok(darkVars['--color-maroon'], 'Expected --color-maroon token in .dark');
+  assert.ok(darkVars['--color-maroon-dim'], 'Expected --color-maroon-dim token in .dark');
+  assert.ok(darkVars['--color-maroon-glow'], 'Expected --color-maroon-glow token in .dark');
+  assert.ok(lightVars['--color-maroon'], 'Expected --color-maroon token in :root');
+  assert.ok(lightVars['--color-maroon-dim'], 'Expected --color-maroon-dim token in :root');
+  assert.ok(lightVars['--color-maroon-glow'], 'Expected --color-maroon-glow token in :root');
+  assert.match(css, /\.carmen-grain\b/, 'Expected .carmen-grain background texture utility');
   assert.match(css, /@supports\s+not\s*\(\s*\(?backdrop-filter:/i, 'Expected @supports not backdrop-filter fallback');
   assert.match(darkVars['--surface'], /^rgba\(/i, 'Dark --surface must be semi-transparent glass');
   assert.match(darkVars['--surface-2'], /^rgba\(/i, 'Dark --surface-2 must be semi-transparent silver glass');
@@ -93,23 +100,29 @@ test('Dark glass, silver glass, and maroon tokens exist with @supports fallback 
   // Verify primary maroon preset matches CSS tokens
   const primaryPreset = ACCENT_PRESETS[0];
   assert.equal(primaryPreset.dark.accent.toLowerCase(), darkVars['--accent'].toLowerCase());
+  assert.equal(primaryPreset.dark.accent.toLowerCase(), darkVars['--color-maroon'].toLowerCase());
   assert.equal(primaryPreset.dark.accentText.toLowerCase(), darkVars['--accent-text'].toLowerCase());
   assert.equal(primaryPreset.light.accent.toLowerCase(), lightVars['--accent'].toLowerCase());
+  assert.equal(primaryPreset.light.accent.toLowerCase(), lightVars['--color-maroon'].toLowerCase());
   assert.equal(primaryPreset.light.accentText.toLowerCase(), lightVars['--accent-text'].toLowerCase());
 
   // Compute WCAG AA contrast ratios for Dark Glass theme
   const darkBg = parseColor(darkVars['--bg']);
   const darkSurface = compositeOver(parseColor(darkVars['--surface']), darkBg);
   const darkSilverGlass = compositeOver(parseColor(darkVars['--surface-2']), darkSurface);
+  const darkMaroonGlowSurface = compositeOver(parseColor(darkVars['--color-maroon-glow']), darkBg);
   const white: Rgb = { r: 255, g: 255, b: 255 };
 
   const darkChecks: Array<[string, Rgb, Rgb, number]> = [
     ['dark --text on --bg', parseColor(darkVars['--text']), darkBg, 4.5],
     ['dark --text on --surface (glass)', parseColor(darkVars['--text']), darkSurface, 4.5],
     ['dark --text on --surface-2 (silver glass)', parseColor(darkVars['--text']), darkSilverGlass, 4.5],
+    ['dark --text on --color-maroon-glow over --bg', parseColor(darkVars['--text']), darkMaroonGlowSurface, 4.5],
     ['dark --text-muted on --bg', parseColor(darkVars['--text-muted']), darkBg, 4.5],
     ['dark --text-muted on --surface (glass)', parseColor(darkVars['--text-muted']), darkSurface, 4.5],
     ['dark --text-muted on --surface-2 (silver glass)', parseColor(darkVars['--text-muted']), darkSilverGlass, 4.5],
+    ['dark white on --color-maroon', white, parseColor(darkVars['--color-maroon']), 4.5],
+    ['dark white on --color-maroon-dim', white, parseColor(darkVars['--color-maroon-dim']), 4.5],
     ['dark white on --accent (maroon)', white, parseColor(darkVars['--accent']), 4.5],
     ['dark white on --accent-hover (maroon)', white, parseColor(darkVars['--accent-hover']), 4.5],
     ['dark --accent-text on --surface', parseColor(darkVars['--accent-text']), darkSurface, 4.5],
@@ -129,6 +142,7 @@ test('Dark glass, silver glass, and maroon tokens exist with @supports fallback 
   const lightBg = parseColor(lightVars['--bg']);
   const lightSurface = compositeOver(parseColor(lightVars['--surface']), lightBg);
   const lightSilver = compositeOver(parseColor(lightVars['--surface-2']), lightSurface);
+  const lightGlassSilver = compositeOver(parseColor(lightVars['--glass-silver']), lightBg);
 
   const lightChecks: Array<[string, Rgb, Rgb, number]> = [
     ['light --text on --bg', parseColor(lightVars['--text']), lightBg, 4.5],
@@ -136,6 +150,10 @@ test('Dark glass, silver glass, and maroon tokens exist with @supports fallback 
     ['light --text on --surface-2', parseColor(lightVars['--text']), lightSilver, 4.5],
     ['light --text-muted on --surface', parseColor(lightVars['--text-muted']), lightSurface, 4.5],
     ['light --text-muted on --surface-2', parseColor(lightVars['--text-muted']), lightSilver, 4.5],
+    ['light white on --color-maroon', white, parseColor(lightVars['--color-maroon']), 4.5],
+    ['light white on --color-maroon-dim', white, parseColor(lightVars['--color-maroon-dim']), 4.5],
+    ['light --color-maroon on --glass-silver', parseColor(lightVars['--color-maroon']), lightGlassSilver, 4.5],
+    ['light --color-maroon-dim on --glass-silver', parseColor(lightVars['--color-maroon-dim']), lightGlassSilver, 4.5],
     ['light white on --accent (maroon)', white, parseColor(lightVars['--accent']), 4.5],
     ['light white on --accent-hover (maroon)', white, parseColor(lightVars['--accent-hover']), 4.5],
     ['light --accent-text on --surface', parseColor(lightVars['--accent-text']), lightSurface, 4.5],

@@ -220,7 +220,8 @@ export function AdminView({ user, onPlatformKeysChanged }: AdminViewProps) {
   }
 
   return (
-    <main className="flex-1 mx-auto w-full max-w-[1120px] px-4 sm:px-6 py-6 pb-20 sm:pb-10 space-y-6">
+    <main className="flex-1 w-full carmen-hero-glow overflow-y-auto">
+      <div className="mx-auto w-full max-w-[1160px] px-4 sm:px-6 py-6 pb-20 sm:pb-10 space-y-6 carmen-fade-in">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
@@ -295,7 +296,7 @@ export function AdminView({ user, onPlatformKeysChanged }: AdminViewProps) {
             return (
               <div
                 key={item.provider}
-                className="rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface-2)]/70 p-3.5 space-y-2.5"
+                className="rounded-[var(--radius-md)] border border-[var(--border-strong)] carmen-glass-silver p-3.5 space-y-2.5"
               >
                 <div className="flex items-center justify-between gap-2">
                   <div>
@@ -541,6 +542,7 @@ export function AdminView({ user, onPlatformKeysChanged }: AdminViewProps) {
           </div>
         )}
       </Card>
+      </div>
     </main>
   );
 }

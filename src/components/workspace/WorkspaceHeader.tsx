@@ -81,7 +81,7 @@ export function WorkspaceHeader({
   const t = COPY[locale];
 
   return (
-    <header className="min-h-11 pt-safe px-2 sm:px-3 border-b border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur-sm flex items-center justify-between gap-1.5 sm:gap-3 shrink-0">
+    <header className="min-h-11 pt-safe px-2 sm:px-3 border-b border-[var(--border)] carmen-glass-bar flex items-center justify-between gap-1.5 sm:gap-3 shrink-0">
       <div className="flex items-center gap-1 sm:gap-2 min-w-0">
         <button
           type="button"
@@ -98,7 +98,7 @@ export function WorkspaceHeader({
             onClick={onToggleChatPane}
             title={t.toggleChatAria}
             aria-label={t.toggleChatAria}
-            className="h-7 w-7 rounded-[var(--radius-sm)] border border-[var(--border-strong)] text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] flex items-center justify-center shrink-0 cursor-pointer"
+            className="h-7 w-7 rounded-[var(--radius-sm)] border border-[var(--border-strong)] carmen-glass-silver text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] flex items-center justify-center shrink-0 cursor-pointer"
           >
             <PanelLeft className="w-4 h-4" strokeWidth={1.6} />
           </button>
@@ -149,7 +149,7 @@ export function WorkspaceHeader({
             aria-expanded={versionsOpen}
             aria-haspopup="menu"
             aria-label={t.versionsButtonAria}
-            className="h-8 sm:h-7 px-1.5 sm:px-2 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:border-[var(--text-muted)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text)] flex items-center gap-1 whitespace-nowrap cursor-pointer"
+            className="h-8 sm:h-7 px-1.5 sm:px-2 rounded-[var(--radius-sm)] border border-[var(--border-strong)] carmen-glass-silver hover:bg-[var(--surface-hover)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text)] flex items-center gap-1 whitespace-nowrap cursor-pointer"
           >
             <History className="w-3.5 h-3.5" strokeWidth={1.55} />
             <span className="font-mono tabular-nums">v{versions.length}</span>
@@ -160,7 +160,7 @@ export function WorkspaceHeader({
             <div
               role="menu"
               aria-label={t.versions}
-              className="absolute left-0 top-9 z-40 w-[min(300px,calc(100vw-24px))] rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-1.5 space-y-0.5"
+              className="absolute left-0 top-9 z-40 w-[min(300px,calc(100vw-24px))] rounded-[var(--radius-md)] border border-[var(--border-strong)] carmen-glass p-1.5 space-y-0.5"
               style={{ boxShadow: 'var(--shadow-float)' }}
             >
               <div className="px-2 py-1 text-[12px] font-medium text-[var(--text-muted)]">{t.versions}</div>
@@ -180,7 +180,7 @@ export function WorkspaceHeader({
                       type="button"
                       role="menuitem"
                       onClick={() => onRequestRestoreVersion(ver.id)}
-                      className="h-7 px-2 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface)] text-[12px] text-[var(--text)] shrink-0 cursor-pointer"
+                      className="h-7 px-2 rounded-[var(--radius-sm)] border border-[var(--border-strong)] carmen-glass-silver text-[12px] text-[var(--text)] shrink-0 cursor-pointer"
                     >
                       {t.restoreConfirmButton}
                     </button>
@@ -216,7 +216,7 @@ export function WorkspaceHeader({
             onClick={onOpenCommandPalette}
             title={locale === 'id' ? 'Palet Perintah (Ctrl+K / ⌘K)' : 'Command Palette (Ctrl+K / ⌘K)'}
             aria-label={locale === 'id' ? 'Buka palet perintah' : 'Open command palette'}
-            className="h-8 sm:h-7 px-2 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:border-[var(--text-muted)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text)] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="h-8 sm:h-7 px-2 rounded-[var(--radius-sm)] border border-[var(--border-strong)] carmen-glass-silver hover:bg-[var(--surface-hover)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text)] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <Search className="w-3.5 h-3.5" strokeWidth={1.6} />
             <span className="hidden md:inline font-mono text-[11px]">⌘K</span>
@@ -228,7 +228,7 @@ export function WorkspaceHeader({
             onClick={onToggleProjectMenu}
             aria-expanded={projectMenuOpen}
             aria-haspopup="menu"
-            className="h-8 sm:h-7 px-2 sm:px-2.5 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:border-[var(--text-muted)] text-[12px] font-medium text-[var(--text)] flex items-center gap-1 whitespace-nowrap cursor-pointer"
+            className="h-8 sm:h-7 px-2 sm:px-2.5 rounded-[var(--radius-sm)] border border-[var(--border-strong)] carmen-glass-silver hover:bg-[var(--surface-hover)] text-[12px] font-medium text-[var(--text)] flex items-center gap-1 whitespace-nowrap cursor-pointer"
           >
             <span>{t.projectMenu}</span>
             <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.55} />
@@ -238,7 +238,7 @@ export function WorkspaceHeader({
             <div
               role="menu"
               aria-label={t.projectMenu}
-              className="absolute right-0 top-9 z-40 w-[220px] rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-1 space-y-0.5 text-[12px]"
+              className="absolute right-0 top-9 z-40 w-[220px] rounded-[var(--radius-md)] border border-[var(--border-strong)] carmen-glass p-1 space-y-0.5 text-[12px]"
               style={{ boxShadow: 'var(--shadow-float)' }}
             >
               <button
@@ -296,7 +296,7 @@ export function WorkspaceHeader({
           type="button"
           onClick={() => onOpenModal('git')}
           title="Git & GitHub"
-          className="hidden sm:flex h-7 px-2 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:border-[var(--text-muted)] text-[12px] font-medium text-[var(--text)] items-center gap-1 whitespace-nowrap cursor-pointer"
+          className="hidden sm:flex h-7 px-2 rounded-[var(--radius-sm)] border border-[var(--border-strong)] carmen-glass-silver hover:bg-[var(--surface-hover)] text-[12px] font-medium text-[var(--text)] items-center gap-1 whitespace-nowrap cursor-pointer"
         >
           <GitBranch className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.55} />
           <span>Git</span>

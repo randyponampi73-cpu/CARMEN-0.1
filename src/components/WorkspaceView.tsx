@@ -1095,7 +1095,7 @@ export function WorkspaceView({
   };
 
   return (
-    <div className="h-dvh w-full flex flex-col bg-[var(--bg)] text-[var(--text)] overflow-hidden">
+    <div className="h-dvh w-full flex flex-col bg-transparent text-[var(--text)] overflow-hidden">
       <WorkspaceHeader
         locale={locale}
         isMobile={isMobile}
@@ -1219,7 +1219,7 @@ export function WorkspaceView({
           )}
 
           {tabletChatOpen && (
-            <div className="lg:hidden absolute inset-y-0 left-0 z-30 w-[340px] max-w-[85vw] border-r border-[var(--border)] bg-[var(--surface)]">
+            <div className="lg:hidden absolute inset-y-0 left-0 z-30 w-[340px] max-w-[85vw] border-r border-[var(--border-strong)] carmen-glass">
               {chatPanelElement}
             </div>
           )}
@@ -1228,7 +1228,7 @@ export function WorkspaceView({
             <div
               role="tablist"
               aria-label={t.workspaceTabsAria}
-              className="h-9 px-3 border-b border-[var(--border)] bg-[var(--surface)] flex items-center gap-1 shrink-0"
+              className="h-9 px-3 border-b border-[var(--border)] carmen-glass-bar flex items-center gap-1 shrink-0"
             >
               {(
                 [
@@ -1247,8 +1247,8 @@ export function WorkspaceView({
                   onClick={() => setActiveTab(id)}
                   className={`h-7 px-2.5 rounded-[6px] text-[12px] font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                     activeTab === id
-                      ? 'bg-[var(--surface-2)] text-[var(--text)] border border-[var(--border)]'
-                      : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text)] border border-transparent'
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5" strokeWidth={1.5} />
@@ -1295,7 +1295,7 @@ export function WorkspaceView({
             <div
               role="tablist"
               aria-label={t.workspaceTabsAria}
-              className="h-9 px-2.5 border-b border-[var(--border)] bg-[var(--surface)] flex items-center gap-1.5 shrink-0"
+              className="h-9 px-2.5 border-b border-[var(--border)] carmen-glass-bar flex items-center gap-1.5 shrink-0"
             >
               <button
                 type="button"

@@ -221,8 +221,8 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
   }
 
   return (
-    <main className="flex-1 overflow-y-auto px-4 sm:px-8 pt-5 pb-24 sm:py-8">
-      <div className="mx-auto max-w-[1080px] space-y-5">
+    <main className="flex-1 overflow-y-auto carmen-hero-glow px-4 sm:px-8 pt-5 pb-24 sm:py-8">
+      <div className="mx-auto max-w-[1160px] space-y-5 carmen-fade-in">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-[20px] font-semibold text-[var(--text)]">{t.projectsTitle}</h1>
@@ -240,7 +240,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
                 setGhImportError(null);
                 setGithubImportOpen(true);
               }}
-              className="h-10 sm:h-8 px-3 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] hover:bg-[var(--surface-2)] text-[13px] font-medium text-[var(--text)] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              className="h-10 sm:h-8 px-3 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver hover:bg-[var(--surface-hover)] text-[13px] font-medium text-[var(--text)] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
             >
               <GitBranch className="w-3.5 h-3.5" strokeWidth={1.5} />
               <span>{locale === 'id' ? 'Impor GitHub' : 'Import GitHub'}</span>
@@ -249,7 +249,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
               type="button"
               onClick={() => zipInputRef.current?.click()}
               disabled={busyId === 'import'}
-              className="h-10 sm:h-8 px-3 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] hover:bg-[var(--surface-2)] text-[13px] font-medium text-[var(--text)] flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 cursor-pointer"
+              className="h-10 sm:h-8 px-3 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver hover:bg-[var(--surface-hover)] text-[13px] font-medium text-[var(--text)] flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 cursor-pointer"
             >
               {busyId === 'import' ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.5} />
@@ -265,7 +265,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
                 setNewName('');
                 setCreateOpen(true);
               }}
-              className="h-10 sm:h-8 px-3.5 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[13px] font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              className="h-10 sm:h-8 px-3.5 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[13px] font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-[var(--shadow-xs)]"
             >
               <Plus className="w-4 h-4" strokeWidth={1.5} />
               <span>{t.newProject}</span>
@@ -286,14 +286,14 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
               onChange={(e) => setSearch(e.target.value)}
               placeholder={t.searchProjects}
               aria-label={t.searchProjects}
-              className="w-full h-10 sm:h-8 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] pl-9 pr-3 text-[16px] sm:text-[13px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
+              className="w-full h-10 sm:h-8 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver pl-9 pr-3 text-[16px] sm:text-[13px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
             />
           </div>
 
           <div
             role="group"
             aria-label={t.filterProjectsAria}
-            className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] p-0.5 overflow-x-auto no-scrollbar max-w-full"
+            className="inline-flex items-center gap-1 rounded-[var(--radius-md)] border border-[var(--border-strong)] carmen-glass-silver p-0.5 overflow-x-auto no-scrollbar max-w-full"
           >
             {(
               [
@@ -308,8 +308,8 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
                 onClick={() => setFilter(id)}
                 className={`h-8 sm:h-7 px-2.5 rounded-[5px] text-[12px] font-medium whitespace-nowrap cursor-pointer ${
                   filter === id
-                    ? 'bg-[var(--surface-2)] text-[var(--text)] border border-[var(--border)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text)] border border-transparent'
                 }`}
               >
                 {label}
@@ -319,13 +319,13 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
         </div>
 
         {error && (
-          <div role="alert" className="rounded-[6px] border border-[var(--error)] bg-[var(--surface)] px-3 py-2 text-[13px] text-[var(--error-text)]">
+          <div role="alert" className="rounded-[var(--radius-md)] border border-[var(--error)] carmen-glass px-3 py-2 text-[13px] text-[var(--error-text)]">
             {error}
           </div>
         )}
 
         {loading ? (
-          <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border)]">
+          <div className="rounded-[var(--radius-xl)] border border-[var(--border)] carmen-glass divide-y divide-[var(--border)]">
             {[1, 2, 3].map((row) => (
               <div key={row} className="h-12 px-4 flex items-center justify-between animate-pulse">
                 <div className="h-3.5 w-48 rounded-[6px] bg-[var(--surface-2)]" />
@@ -334,7 +334,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
             ))}
           </div>
         ) : filtered.length === 0 ? (
-          <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-8 text-center">
+          <div className="rounded-[var(--radius-xl)] border border-[var(--border)] carmen-glass p-8 text-center">
             <p className="text-[13px] text-[var(--text-muted)] mb-3">
               {baseBucketEmpty && !search.trim() ? t.emptyProjects : t.emptyFilteredProjects}
             </p>
@@ -345,7 +345,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
                   setSearch('');
                   setFilter('all');
                 }}
-                className="h-8 px-3.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] text-[13px] font-medium text-[var(--text)] cursor-pointer"
+                className="h-8 px-3.5 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver text-[13px] font-medium text-[var(--text)] cursor-pointer"
               >
                 {t.clearFilters}
               </button>
@@ -371,7 +371,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
                 return (
                   <article
                     key={proj.id}
-                    className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-3.5 space-y-3"
+                    className="rounded-[var(--radius-lg)] border border-[var(--border)] carmen-glass p-3.5 space-y-3"
                   >
                     <div className="space-y-1.5">
                       {renamingId === proj.id ? (
@@ -452,7 +452,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
                         type="button"
                         disabled={rowBusy}
                         onClick={() => onOpenProject(proj.id)}
-                        className="h-9 px-3.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:border-[var(--text-muted)] text-[13px] font-medium text-[var(--text)] disabled:opacity-50 cursor-pointer"
+                        className="h-9 px-3.5 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver hover:bg-[var(--surface-hover)] text-[13px] font-medium text-[var(--text)] disabled:opacity-50 cursor-pointer"
                       >
                         {t.open}
                       </button>
@@ -470,7 +470,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
                             setRenamingId(proj.id);
                             setRenameValue(proj.name);
                           }}
-                          className="h-9 w-9 rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-muted)] hover:text-[var(--text)] disabled:opacity-50 flex items-center justify-center cursor-pointer"
+                          className="h-9 w-9 rounded-[6px] border border-[var(--border)] carmen-glass-silver text-[var(--text-muted)] hover:text-[var(--text)] disabled:opacity-50 flex items-center justify-center cursor-pointer"
                         >
                           <Edit3 className="w-4 h-4" strokeWidth={1.5} />
                         </button>
@@ -480,7 +480,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
                           aria-label={`${t.duplicate} ${proj.name}`}
                           title={t.duplicate}
                           onClick={() => void handleDuplicate(proj)}
-                          className="h-9 w-9 rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-muted)] hover:text-[var(--text)] disabled:opacity-50 flex items-center justify-center cursor-pointer"
+                          className="h-9 w-9 rounded-[6px] border border-[var(--border)] carmen-glass-silver text-[var(--text-muted)] hover:text-[var(--text)] disabled:opacity-50 flex items-center justify-center cursor-pointer"
                         >
                           <Copy className="w-4 h-4" strokeWidth={1.5} />
                         </button>
@@ -490,7 +490,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
                           aria-label={`${proj.archived ? t.unarchive : t.archive} ${proj.name}`}
                           title={proj.archived ? t.unarchive : t.archive}
                           onClick={() => void handleToggleArchive(proj)}
-                          className="h-9 w-9 rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-muted)] hover:text-[var(--text)] disabled:opacity-50 flex items-center justify-center cursor-pointer"
+                          className="h-9 w-9 rounded-[6px] border border-[var(--border)] carmen-glass-silver text-[var(--text-muted)] hover:text-[var(--text)] disabled:opacity-50 flex items-center justify-center cursor-pointer"
                         >
                           <Archive className="w-4 h-4" strokeWidth={1.5} />
                         </button>
@@ -503,7 +503,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
                             setDeleteError(null);
                             setDeleteTarget(proj);
                           }}
-                          className="h-9 w-9 rounded-[6px] border border-[var(--error)]/40 bg-[var(--surface-2)] text-[var(--error-text)] hover:bg-[var(--error)]/10 disabled:opacity-50 flex items-center justify-center cursor-pointer"
+                          className="h-9 w-9 rounded-[6px] border border-[var(--error)]/40 carmen-glass-silver text-[var(--error-text)] hover:bg-[var(--error)]/10 disabled:opacity-50 flex items-center justify-center cursor-pointer"
                         >
                           <Trash2 className="w-4 h-4" strokeWidth={1.5} />
                         </button>
@@ -515,7 +515,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
             </div>
 
             {/* Desktop & Tablet table */}
-            <div className="hidden sm:block rounded-[8px] border border-[var(--border)] bg-[var(--surface)] overflow-x-auto">
+            <div className="hidden sm:block rounded-[var(--radius-xl)] border border-[var(--border)] carmen-glass overflow-x-auto">
               <table aria-label={t.projectsTableAria} className="w-full text-left border-collapse text-[13px]">
                 <thead>
                   <tr className="border-b border-[var(--border)] text-[12px] text-[var(--text-muted)]">
@@ -531,7 +531,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
                   {filtered.map((proj) => {
                     const rowBusy = busyId === proj.id;
                     return (
-                      <tr key={proj.id} className="hover:bg-[var(--surface-2)] group">
+                      <tr key={proj.id} className="hover:bg-[var(--surface-hover)] group">
                         <td className="py-2.5 px-4 font-medium text-[var(--text)] max-w-[320px]">
                           {renamingId === proj.id ? (
                             <form
@@ -593,7 +593,7 @@ export function ProjectsView({ locale, projects, loading, onRefresh, onOpenProje
                               type="button"
                               disabled={rowBusy}
                               onClick={() => onOpenProject(proj.id)}
-                              className="h-7 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] hover:border-[var(--text-muted)] text-[12px] font-medium text-[var(--text)] disabled:opacity-50 cursor-pointer"
+                              className="h-7 px-2.5 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver hover:bg-[var(--surface-hover)] text-[12px] font-medium text-[var(--text)] disabled:opacity-50 cursor-pointer"
                             >
                               {t.open}
                             </button>
