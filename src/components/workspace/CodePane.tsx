@@ -1231,6 +1231,47 @@ export function CodePane({
             </div>
           </div>
 
+          {currentFile && (
+            <nav
+              aria-label={locale === 'id' ? 'Lokasi file' : 'File breadcrumb'}
+              className="h-7 px-3 border-b border-[var(--border)] bg-[var(--surface)]/80 flex items-center justify-between gap-2 text-[11px] font-mono text-[var(--text-muted)] shrink-0 overflow-hidden"
+            >
+              <div className="flex items-center gap-1 min-w-0 truncate">
+                {currentFile.path.split('/').map((segment, idx, arr) => {
+                  const isLast = idx === arr.length - 1;
+                  return (
+                    <span key={`${idx}-${segment}`} className="inline-flex items-center gap-1 min-w-0 shrink-0">
+                      {idx > 0 && <ChevronRight className="w-3 h-3 opacity-60 shrink-0" strokeWidth={1.6} />}
+                      <span className={isLast ? 'text-[var(--text)] font-medium' : 'text-[var(--text-muted)]'}>
+                        {segment}
+                      </span>
+                    </span>
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {currentDirty && (
+                  <span
+                    className="inline-flex items-center gap-1 text-[var(--warning-text)]"
+                    title={locale === 'id' ? 'Perubahan belum disimpan' : 'Unsaved changes'}
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--warning)]" aria-hidden="true" />
+                    <span className="hidden sm:inline">{locale === 'id' ? 'Belum disimpan' : 'Modified'}</span>
+                  </span>
+                )}
+                {isPathLocked(currentFile.path) && (
+                  <span
+                    className="inline-flex items-center gap-1 text-[var(--accent-text)]"
+                    title={locale === 'id' ? 'File dikunci dari perubahan AI' : 'File locked from AI edits'}
+                  >
+                    <Lock className="w-3 h-3" strokeWidth={1.6} />
+                    <span className="hidden sm:inline">{locale === 'id' ? 'Terkunci' : 'Locked'}</span>
+                  </span>
+                )}
+              </div>
+            </nav>
+          )}
+
           <div className="flex-1 min-h-0 relative bg-[var(--bg)]">
             {currentFile ? (
               <Editor

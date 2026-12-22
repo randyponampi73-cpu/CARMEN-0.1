@@ -12,23 +12,9 @@
 
 <br />
 
-<img src="docs/assets/hero-workspace.png" alt="Workspace CARMEN menampilkan panel chat AI Agent berdampingan dengan preview live aplikasi web full-stack" width="100%" />
+<img src="docs/assets/dashboard.png" alt="Dashboard Beranda CARMEN menampilkan prompt composer, proyek terakhir, grafik aktivitas, dan template starter" width="100%" />
 
 </div>
-
----
-
-## Tampilan Aplikasi
-
-| Dashboard Utama | Workspace & Preview Live |
-| :---: | :---: |
-| ![Dashboard CARMEN dengan tata letak Bento Grid, prompt composer, ringkasan metrik, proyek terakhir, dan template awal](docs/assets/dashboard.png) | ![Workspace CARMEN dengan panel chat AI, toolbar verifikasi browser, dan preview live aplikasi web](docs/assets/hero-workspace.png) |
-| *Dashboard utama dengan prompt composer, ringkasan proyek, grafik aktivitas, dan template starter.* | *Workspace terintegrasi dengan AI chat, preview live terisolasi, dan kontrol viewport responsif.* |
-
-| Editor Kode (Monaco) | Antarmuka Deploy |
-| :---: | :---: |
-| ![Editor kode Monaco terintegrasi di CARMEN dengan file explorer dan syntax highlighting TypeScript](docs/assets/code-editor.png) | ![Modal Deploy CARMEN untuk Vercel, Netlify, Cloudflare Pages, Render, dan Self-Hosted Docker](docs/assets/deployment-modal.png) |
-| *Editor Monaco terintegrasi dengan pohon file proyek, pencarian global, dan kunci proteksi file.* | *Deploy langsung ke Vercel, Netlify, Cloudflare Pages, Render, atau paket Self-Hosted Docker.* |
 
 ---
 

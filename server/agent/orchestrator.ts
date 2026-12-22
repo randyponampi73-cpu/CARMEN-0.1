@@ -637,6 +637,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       tc.name === 'validate_project' ||
       tc.name === 'build_project' ||
       tc.name === 'run_tests' ||
+      tc.name === 'verify_browser' ||
       tc.name === 'read_logs' ||
       tc.name === 'run_command'
     ) {
@@ -828,6 +829,8 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   // Automatic post-mutation verification & repair loop with rollback-on-regression protection
   let lastVerificationFailureCount: number | null = null;
   let preRepairSnapshot: Record<string, string> | null = null;
+  const attemptedRepairSignatures = new Set<string>();
+  const repairAttemptHistory: Array<{ cycle: number; category: string; signature: string }> = [];
 
   const runAutoPostMutationVerification = async (
     secretList: string[],
@@ -953,6 +956,35 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     if (failedReports.length > 0 && stepCount < verifyPolicy.maxSteps && !abortController.signal.aborted) {
       const currentSnapshot = preRepairSnapshot ?? (await captureWorkspaceSnapshotMapAsync(projectId));
       const diagnosis = diagnoseFailure(failedReports.join('\n\n'), currentSnapshot);
+      const failureSignature = `${diagnosis.category}:${crypto
+        .createHash('sha1')
+        .update(failedReports.join('\n').replace(/\s+/g, ' ').trim().slice(0, 1200))
+        .digest('hex')
+        .slice(0, 12)}`;
+      if (attemptedRepairSignatures.has(failureSignature)) {
+        const priorAttempts = repairAttemptHistory
+          .map((item) => `#${item.cycle} (${item.category}, sig=${item.signature.split(':')[1] || item.signature})`)
+          .join(', ');
+        loopBrokenReason =
+          `Perbaikan otomatis dihentikan karena kegagalan identik terulang tanpa progres (kategori=${diagnosis.category}; riwayat=${priorAttempts}). ` +
+          `Periksa log error di tab Terminal.`;
+        emit('status', { warning: loopBrokenReason });
+        return 'done';
+      }
+      attemptedRepairSignatures.add(failureSignature);
+      repairAttemptHistory.push({
+        cycle: failedVerificationCycles,
+        category: diagnosis.category,
+        signature: failureSignature,
+      });
+
+      const historyNotice =
+        repairAttemptHistory.length > 1
+          ? `Riwayat percobaan perbaikan sebelumnya:\n${repairAttemptHistory
+              .slice(0, -1)
+              .map((item) => `- Siklus ${item.cycle}: kategori=${item.category} (${item.signature.split(':')[1] || item.signature})`)
+              .join('\n')}\n\n`
+          : '';
       const formattedDiag = formatDiagnosisForPrompt(diagnosis);
       const cycleBudgetLabel = Number.isFinite(verifyPolicy.maxAutoFixCycles)
         ? `${failedVerificationCycles}/${verifyPolicy.maxAutoFixCycles}`
@@ -967,7 +999,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       loopMessages.push({
         role: 'user',
         content:
-          `${regressionNotice}Verifikasi otomatis setelah perubahan terakhirmu GAGAL:\n\n${formattedDiag}\n\nDetail output:\n${failedReports.join('\n\n')}\n\n` +
+          `${regressionNotice}${historyNotice}Verifikasi otomatis setelah perubahan terakhirmu GAGAL:\n\n${formattedDiag}\n\nDetail output:\n${failedReports.join('\n\n')}\n\n` +
           `Perbaiki akar masalahnya secara minimal dan terarah (jangan menimpa file membabi buta), lalu verifikasi ulang sampai seluruh pengujian lulus.`,
       });
       return 'retry';

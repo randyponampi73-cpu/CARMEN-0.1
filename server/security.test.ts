@@ -170,6 +170,20 @@ test('Sandbox command validator blocks destructive operations and shell chaining
   assert.equal(validateSandboxCommand('node -v $(id)').allowed, false);
   assert.equal(validateSandboxCommand('npm run build').allowed, true);
   assert.equal(validateSandboxCommand('ls').allowed, true);
+  assert.equal(validateSandboxCommand('ls -la').allowed, true);
+  assert.equal(validateSandboxCommand('cat package.json').allowed, true);
+  assert.equal(validateSandboxCommand('ls -la && cat package.json').allowed, true);
+  assert.equal(validateSandboxCommand('ls && cat .env').allowed, false);
+  assert.equal(validateSandboxCommand('ls && cat /etc/passwd').allowed, false);
+  assert.equal(validateSandboxCommand('cat ../secret.txt').allowed, false);
+  assert.equal(validateSandboxCommand('cat /app/server.ts').allowed, false);
+  assert.equal(validateSandboxCommand('ls & whoami').allowed, false);
+  assert.equal(validateSandboxCommand('ls &&').allowed, false);
+  assert.equal(validateSandboxCommand('cat "src/my file.txt"').allowed, true);
+  assert.equal(validateSandboxCommand('ls -la src').allowed, true);
+  assert.equal(validateSandboxCommand('ls /etc').allowed, false);
+  assert.equal(validateSandboxCommand('ls ../').allowed, false);
+  assert.equal(validateSandboxCommand('ls --color').allowed, false);
 });
 
 test('normalizeProjectPath rejects path traversal and null bytes while allowing legitimate double-dot filenames (C4)', () => {

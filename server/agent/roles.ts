@@ -93,7 +93,7 @@ export const ENGINEERING_ROLES: Record<EngineeringRole, EngineeringRoleSpec> = {
     title: 'Product Architect',
     responsibilities: [
       'Translate business requirements into a coherent PRD and modular architecture',
-      'Select only runtime-verified dependencies compatible with CARMEN Node 22 + SQLite sandbox',
+      'Select only runtime-verified dependencies compatible with CARMEN Node 22 + PostgreSQL sandbox',
       'Decompose large systems into non-overlapping modules with explicit contracts and ADRs',
     ],
     promptDirective:

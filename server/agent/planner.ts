@@ -228,7 +228,7 @@ export function analyzePromptAmbiguities(
     missingTechnicalInfo.push('Endpoint/URL API eksternal tidak disebutkan secara eksplisit.');
   }
   if (existingFiles.length === 0 && FULLSTACK_KEYWORDS.test(text) && !/\b(sqlite|postgres|postgresql|mysql)\b/i.test(text)) {
-    missingTechnicalInfo.push('Mesin database tidak disebutkan; gunakan SQLite bawaan workspace (kompatibel PostgreSQL).');
+    missingTechnicalInfo.push('Mesin database tidak disebutkan; gunakan PostgreSQL 16+ bawaan workspace (skema tenant terisolasi).');
   }
 
   return { ambiguities, missingTechnicalInfo };
@@ -549,7 +549,7 @@ export function buildExecutionPlan(params: {
         ? [{
             id: 'step_2',
             phase: 'implement' as const,
-            title: 'Tulis skema SQLite (schema.sql) & antarmuka penuh (index.html)',
+            title: 'Tulis skema PostgreSQL (schema.sql) & antarmuka penuh (index.html)',
             status: 'pending' as const,
             dependsOn: ['step_1'],
             expectedModifications: ['schema.sql', 'index.html'],
@@ -588,7 +588,7 @@ export function buildExecutionPlan(params: {
       steps,
       verificationCriteria: [
         'index.html lengkap, responsif, dan bebas template starter',
-        ...(needsDb ? ['Skema SQLite valid bila aplikasi menggunakan database'] : []),
+        ...(needsDb ? ['Skema PostgreSQL valid bila aplikasi menggunakan database'] : []),
         'validate_project lulus tanpa error maupun kebocoran secret',
       ],
     };

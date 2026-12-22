@@ -240,7 +240,7 @@ export function HomeView({
   }
 
   return (
-    <main className="flex-1 overflow-y-auto carmen-hero-glow px-4 sm:px-8 py-6 sm:py-9">
+    <main className="flex-1 overflow-y-auto carmen-hero-glow px-4 sm:px-8 pt-6 pb-24 sm:py-9">
       <div className="mx-auto max-w-[1160px] space-y-6 carmen-fade-in">
         {/* Hero heading & Home Dashboard Tabs */}
         <section className="flex flex-wrap items-end justify-between gap-4">
@@ -285,7 +285,7 @@ export function HomeView({
             {/* BENTO TILE 1 (Dominant): Prompt Composer + Suggestions */}
             <section
               aria-label={t.heroTitle}
-              className="carmen-bento-prompt carmen-glass rounded-[var(--radius-xl)] border border-[var(--border-strong)] p-4 sm:p-5 flex flex-col justify-between gap-3.5 relative overflow-hidden"
+              className="carmen-bento-prompt carmen-glass rounded-[var(--radius-xl)] border border-[var(--border-strong)] p-4 sm:p-5 flex flex-col justify-between gap-3.5 relative"
             >
               {!hasValidKey && (
                 <div
@@ -467,54 +467,7 @@ export function HomeView({
               </div>
             </section>
 
-            {/* BENTO TILE 2 (Compact Telemetry Cluster): 2x2 on desktop & mobile, 4-across on tablet */}
-            <section
-              aria-label={locale === 'id' ? 'Ringkasan metrik ruang kerja' : 'Workspace telemetry summary'}
-              className="carmen-bento-stats grid grid-cols-2 md:grid-cols-4 lg:grid-cols-2 gap-3"
-            >
-              <div className="carmen-glass rounded-[var(--radius-xl)] border border-[var(--border)] px-4 py-3.5 flex flex-col justify-between gap-2">
-                <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                  {locale === 'id' ? 'Proyek Aktif' : 'Active Projects'}
-                </div>
-                <div className="text-[28px] leading-none font-bold text-[var(--text)] tabular-nums">
-                  {projects.filter((p) => !p.archived).length}
-                </div>
-              </div>
-              <div className="carmen-glass-silver rounded-[var(--radius-xl)] border border-[var(--border-strong)] px-4 py-3.5 flex flex-col justify-between gap-2">
-                <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                  {locale === 'id' ? 'Provider Terhubung' : 'Connected Providers'}
-                </div>
-                <div className="text-[28px] leading-none font-bold text-[var(--text)] tabular-nums">
-                  {keys.length}
-                </div>
-              </div>
-              <div className="carmen-glass-silver rounded-[var(--radius-xl)] border border-[var(--border-strong)] px-4 py-3.5 flex flex-col justify-between gap-2">
-                <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                  {locale === 'id' ? 'Model Tersedia' : 'Models Ready'}
-                </div>
-                <div className="text-[28px] leading-none font-bold text-[var(--text)] tabular-nums">
-                  {models.length}
-                </div>
-              </div>
-              <div className="carmen-glass rounded-[var(--radius-xl)] border border-[var(--accent-border)] px-4 py-3.5 flex flex-col justify-between gap-2 relative overflow-hidden">
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 opacity-60"
-                  style={{
-                    backgroundImage:
-                      'radial-gradient(ellipse 90% 80% at 100% 0%, var(--color-maroon-glow), transparent 70%)',
-                  }}
-                />
-                <div className="relative text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                  {locale === 'id' ? 'Dibuat (14 Hari)' : 'Created (14d)'}
-                </div>
-                <div className="relative text-[28px] leading-none font-bold text-[var(--accent-text)] tabular-nums">
-                  {totalCreated14d}
-                </div>
-              </div>
-            </section>
-
-            {/* BENTO TILE 3 (Medium-Large): Recent Projects */}
+            {/* BENTO TILE 2 (Medium-Large): Recent Projects */}
             <section className="carmen-bento-recent carmen-glass rounded-[var(--radius-xl)] border border-[var(--border)] p-4 sm:p-5 flex flex-col">
               <div className="flex items-center justify-between gap-2 mb-3.5">
                 <h2 className="text-[15px] font-semibold text-[var(--text)]">{t.recentProjects}</h2>
@@ -819,79 +772,142 @@ export function HomeView({
                 {t.activityLogEmpty}
               </div>
             ) : (
-              <div className="rounded-[var(--radius-lg)] border border-[var(--border)] carmen-glass overflow-x-auto">
-                <table aria-label={t.activityLogTitle} className="w-full text-left border-collapse text-[13px]">
-                  <thead>
-                    <tr className="border-b border-[var(--border)] text-[12px] text-[var(--text-muted)]">
-                      <th scope="col" className="py-2.5 px-4 font-medium">{t.colActivityType}</th>
-                      <th scope="col" className="py-2.5 px-3 font-medium">{t.colProject}</th>
-                      <th scope="col" className="py-2.5 px-3 font-medium">{t.colStatus}</th>
-                      <th scope="col" className="py-2.5 px-4 font-medium text-right">{t.colTimestamp}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[var(--border)]">
-                    {activityLog.map((entry) => {
-                      const statusLabel =
-                        entry.status === 'success'
-                          ? t.statusSuccess
-                          : entry.status === 'failed'
-                            ? t.statusFailed
-                            : entry.status === 'running'
-                              ? t.statusRunning
-                              : t.statusInfo;
-                      return (
-                        <tr key={entry.id} className="hover:bg-[var(--surface-2)]">
-                          <td className="py-2.5 px-4 whitespace-nowrap text-[var(--text)]">
-                            <span className="inline-flex items-center gap-2">
-                              <FolderPlus className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
-                              <span>{t.activityTypeProjectCreated}</span>
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3">
-                            <button
-                              type="button"
-                              onClick={() => onOpenProject(entry.projectId)}
-                              className="font-medium text-[var(--text)] hover:underline text-left cursor-pointer"
-                            >
-                              {entry.projectName}
-                            </button>
-                            <div className="text-[12px] text-[var(--text-muted)] truncate max-w-[260px]">
-                              {entry.detail}
-                            </div>
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap text-[12px]">
-                            <span className="inline-flex items-center gap-1.5">
-                              {entry.status === 'success' && (
-                                <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success-text)]" strokeWidth={1.75} />
-                              )}
-                              {entry.status === 'failed' && (
-                                <AlertCircle className="w-3.5 h-3.5 text-[var(--error-text)]" strokeWidth={1.75} />
-                              )}
-                              {entry.status === 'running' && (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)]" strokeWidth={1.75} />
-                              )}
-                              <span
-                                className={
-                                  entry.status === 'success'
-                                    ? 'text-[var(--success-text)]'
-                                    : entry.status === 'failed'
-                                      ? 'text-[var(--error-text)]'
-                                      : 'text-[var(--text-muted)]'
-                                }
-                              >
-                                {statusLabel}
+              <>
+                <div className="hidden sm:block rounded-[var(--radius-lg)] border border-[var(--border)] carmen-glass overflow-x-auto">
+                  <table aria-label={t.activityLogTitle} className="w-full text-left border-collapse text-[13px]">
+                    <thead>
+                      <tr className="border-b border-[var(--border)] text-[12px] text-[var(--text-muted)]">
+                        <th scope="col" className="py-2.5 px-4 font-medium">{t.colActivityType}</th>
+                        <th scope="col" className="py-2.5 px-3 font-medium">{t.colProject}</th>
+                        <th scope="col" className="py-2.5 px-3 font-medium">{t.colStatus}</th>
+                        <th scope="col" className="py-2.5 px-4 font-medium text-right">{t.colTimestamp}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border)]">
+                      {activityLog.map((entry) => {
+                        const statusLabel =
+                          entry.status === 'success'
+                            ? t.statusSuccess
+                            : entry.status === 'failed'
+                              ? t.statusFailed
+                              : entry.status === 'running'
+                                ? t.statusRunning
+                                : t.statusInfo;
+                        return (
+                          <tr key={entry.id} className="hover:bg-[var(--surface-2)]">
+                            <td className="py-2.5 px-4 whitespace-nowrap text-[var(--text)]">
+                              <span className="inline-flex items-center gap-2">
+                                <FolderPlus className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
+                                <span>{t.activityTypeProjectCreated}</span>
                               </span>
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <button
+                                type="button"
+                                onClick={() => onOpenProject(entry.projectId)}
+                                className="font-medium text-[var(--text)] hover:underline text-left cursor-pointer"
+                              >
+                                {entry.projectName}
+                              </button>
+                              <div className="text-[12px] text-[var(--text-muted)] truncate max-w-[260px]">
+                                {entry.detail}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap text-[12px]">
+                              <span className="inline-flex items-center gap-1.5">
+                                {entry.status === 'success' && (
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success-text)]" strokeWidth={1.75} />
+                                )}
+                                {entry.status === 'failed' && (
+                                  <AlertCircle className="w-3.5 h-3.5 text-[var(--error-text)]" strokeWidth={1.75} />
+                                )}
+                                {entry.status === 'running' && (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)]" strokeWidth={1.75} />
+                                )}
+                                <span
+                                  className={
+                                    entry.status === 'success'
+                                      ? 'text-[var(--success-text)]'
+                                      : entry.status === 'failed'
+                                        ? 'text-[var(--error-text)]'
+                                        : 'text-[var(--text-muted)]'
+                                  }
+                                >
+                                  {statusLabel}
+                                </span>
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono text-[12px] text-[var(--text-muted)] tabular-nums whitespace-nowrap">
+                              {formatDateTime(entry.createdAt, locale)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="sm:hidden space-y-2.5" aria-label={t.activityLogTitle}>
+                  {activityLog.map((entry) => {
+                    const statusLabel =
+                      entry.status === 'success'
+                        ? t.statusSuccess
+                        : entry.status === 'failed'
+                          ? t.statusFailed
+                          : entry.status === 'running'
+                            ? t.statusRunning
+                            : t.statusInfo;
+                    return (
+                      <div
+                        key={`${entry.id}-card`}
+                        className="rounded-[var(--radius-lg)] border border-[var(--border)] carmen-glass p-3.5 space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text-muted)] min-w-0">
+                            <FolderPlus className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
+                            <span className="truncate">{t.activityTypeProjectCreated}</span>
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-[12px] shrink-0">
+                            {entry.status === 'success' && (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success-text)]" strokeWidth={1.75} />
+                            )}
+                            {entry.status === 'failed' && (
+                              <AlertCircle className="w-3.5 h-3.5 text-[var(--error-text)]" strokeWidth={1.75} />
+                            )}
+                            {entry.status === 'running' && (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)]" strokeWidth={1.75} />
+                            )}
+                            <span
+                              className={
+                                entry.status === 'success'
+                                  ? 'text-[var(--success-text)]'
+                                  : entry.status === 'failed'
+                                    ? 'text-[var(--error-text)]'
+                                    : 'text-[var(--text-muted)]'
+                              }
+                            >
+                              {statusLabel}
                             </span>
-                          </td>
-                          <td className="py-2.5 px-4 text-right font-mono text-[12px] text-[var(--text-muted)] tabular-nums whitespace-nowrap">
-                            {formatDateTime(entry.createdAt, locale)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onOpenProject(entry.projectId)}
+                          className="font-medium text-[13px] text-[var(--text)] hover:underline text-left cursor-pointer block truncate max-w-full"
+                        >
+                          {entry.projectName}
+                        </button>
+                        {entry.detail && (
+                          <div className="text-[12px] text-[var(--text-muted)] line-clamp-2">{entry.detail}</div>
+                        )}
+                        <div className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
+                          {formatDateTime(entry.createdAt, locale)}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
             )}
           </section>
         )}

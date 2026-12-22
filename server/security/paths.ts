@@ -7,11 +7,14 @@ const ALLOWED_SANDBOX_BINARIES = new Set([
   'bun',
   'node',
   'ls',
+  'cat',
   'pwd',
   'sqlite',
   'db:sync',
   'git',
 ]);
+
+const MAX_CHAIN_SEGMENTS = 5;
 
 const COMMAND_DENYLIST: RegExp[] = [
   /\brm\s+-[a-z]*r[a-z]*f?\s+\//i,
@@ -27,13 +30,165 @@ const COMMAND_DENYLIST: RegExp[] = [
   /\/etc\/|\/proc\/|\/sys\/|\/app\/|\/var\/run\/|docker\.sock|carmen\.db/i,
   /(?:^|[\s/'"])\.env(?!\.example\b)(?:\.[a-z0-9_-]+)?(?=$|[\s'"])/i,
   /\.\.\//,
-  /[;`|<>]|&&|\|\||\$\(/,
+  /[;`|<>]|\|\||\$\(/,
   /^node\s+(?:.*\s)?(?:-(?:e|p|r)\b|--(?:eval|print|require|import|loader|experimental-loader|inspect|env-file)\b)/i,
 ];
 
 /**
+ * Splits a command string strictly on unquoted `&&` operators (outside single/double quotes).
+ * Returns null if quotes are unbalanced, any segment is empty, or segment count exceeds MAX_CHAIN_SEGMENTS.
+ * Never invokes a shell — callers must validate and execute each segment independently.
+ */
+export function splitSafeAndChain(cmd: string): string[] | null {
+  const segments: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '&' && cmd[i + 1] === '&') {
+      const seg = current.trim();
+      if (!seg) return null;
+      segments.push(seg);
+      current = '';
+      i += 1;
+      continue;
+    }
+    if (ch === '&') {
+      // Single background `&` operator is not allowed
+      return null;
+    }
+    current += ch;
+  }
+  if (quote) return null;
+  const tail = current.trim();
+  if (!tail) return null;
+  segments.push(tail);
+  if (segments.length > MAX_CHAIN_SEGMENTS) return null;
+  return segments;
+}
+
+function tokenizeSafeSegment(segment: string): string[] | null {
+  const tokens: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  let inToken = false;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = '';
+        inToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (quote) return null;
+  if (inToken) tokens.push(current);
+  return tokens;
+}
+
+function validateSingleSegment(segment: string): { allowed: boolean; reason?: string } {
+  for (const pattern of COMMAND_DENYLIST) {
+    if (pattern.test(segment)) {
+      return {
+        allowed: false,
+        reason: 'Perintah diblokir oleh kebijakan keamanan sandbox CARMEN.',
+      };
+    }
+  }
+  const parts = tokenizeSafeSegment(segment);
+  if (!parts || parts.length === 0) {
+    return {
+      allowed: false,
+      reason: 'Sintaks tanda kutip atau argumen perintah tidak valid.',
+    };
+  }
+  const firstToken = parts[0] || '';
+  if (!ALLOWED_SANDBOX_BINARIES.has(firstToken)) {
+    return {
+      allowed: false,
+      reason: `Perintah "${firstToken}" tidak termasuk dalam daftar binari sandbox yang diizinkan.`,
+    };
+  }
+  if (firstToken === 'cat') {
+    const args = parts.slice(1);
+    if (args.length === 0) {
+      return { allowed: false, reason: 'Perintah cat memerlukan minimal satu path file proyek.' };
+    }
+    for (const arg of args) {
+      if (
+        !arg ||
+        arg.startsWith('-') ||
+        arg.startsWith('/') ||
+        arg.startsWith('~') ||
+        arg.includes('..') ||
+        isSensitiveHostResourcePath(arg)
+      ) {
+        return {
+          allowed: false,
+          reason: 'Argumen path pada cat ditolak oleh kebijakan keamanan sandbox.',
+        };
+      }
+    }
+  }
+  if (firstToken === 'ls') {
+    for (const arg of parts.slice(1)) {
+      if (arg.startsWith('-')) {
+        if (!/^-[la]+$/i.test(arg)) {
+          return {
+            allowed: false,
+            reason: `Flag ls "${arg}" tidak didukung pada sandbox (gunakan -l, -a, atau -la).`,
+          };
+        }
+        continue;
+      }
+      if (
+        !arg ||
+        arg.startsWith('/') ||
+        arg.startsWith('~') ||
+        arg.includes('..') ||
+        isSensitiveHostResourcePath(arg)
+      ) {
+        return {
+          allowed: false,
+          reason: 'Argumen path pada ls ditolak oleh kebijakan keamanan sandbox.',
+        };
+      }
+    }
+  }
+  return { allowed: true };
+}
+
+/**
  * Sandbox command validator (PRD 8.9): enforces binary allowlist, filters destructive commands,
  * shell injection operators, and attempts to escape project directory.
+ * Permits safe `&&` chaining only when EVERY segment passes allowlist and denylist checks.
  */
 export function validateSandboxCommand(cmd: string): { allowed: boolean; reason?: string } {
   const trimmed = cmd.trim();
@@ -42,22 +197,21 @@ export function validateSandboxCommand(cmd: string): { allowed: boolean; reason?
   if (/[\r\n\0]/.test(trimmed)) {
     return { allowed: false, reason: 'Karakter kontrol atau baris baru tidak diizinkan pada perintah.' };
   }
-  for (const pattern of COMMAND_DENYLIST) {
-    if (pattern.test(trimmed)) {
+  if (trimmed.includes('&')) {
+    const segments = splitSafeAndChain(trimmed);
+    if (!segments) {
       return {
         allowed: false,
         reason: 'Perintah diblokir oleh kebijakan keamanan sandbox CARMEN.',
       };
     }
+    for (const seg of segments) {
+      const check = validateSingleSegment(seg);
+      if (!check.allowed) return check;
+    }
+    return { allowed: true };
   }
-  const firstToken = trimmed.split(/\s+/)[0] || '';
-  if (!ALLOWED_SANDBOX_BINARIES.has(firstToken)) {
-    return {
-      allowed: false,
-      reason: `Perintah "${firstToken}" tidak termasuk dalam daftar binari sandbox yang diizinkan.`,
-    };
-  }
-  return { allowed: true };
+  return validateSingleSegment(trimmed);
 }
 
 const BIDI_OVERRIDE_RE = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/;

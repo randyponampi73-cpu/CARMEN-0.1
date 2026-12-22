@@ -216,7 +216,7 @@ export function registerProjectRoutes(app: Express, deps: ProjectRoutesDeps): vo
       tpl?.name ||
       (safeInitialPrompt ? safeInitialPrompt.trim().slice(0, 42) : 'Proyek Web Baru');
 
-    const stack = tpl?.stack || 'React + Vite + Tailwind + Node API + SQLite';
+    const stack = tpl?.stack || 'React + Vite + Tailwind + Node API + PostgreSQL';
 
     const projectId = `prj_${crypto.randomUUID().slice(0, 10)}`;
     const files = tpl ? tpl.files : buildBlankProjectFiles(cleanName, projectType, safeInitialPrompt);

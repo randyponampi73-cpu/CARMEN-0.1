@@ -697,7 +697,39 @@ export async function verifyProjectInBrowserAsync(
   const blockedExternalRequests: string[] = [];
 
   try {
-    await projectRuntime.ensureReadyAsync(projectId);
+    const readyState = await projectRuntime.ensureReadyAsync(projectId);
+    if (readyState.status === 'error') {
+      const prepError = scrubSecrets(
+        readyState.error || 'Gagal menyiapkan workspace proyek sebelum verifikasi browser.',
+        activeSecrets
+      );
+      return {
+        status: 'FAIL',
+        projectId,
+        checkedAt,
+        durationMs: Date.now() - startedAt,
+        httpStatus: 0,
+        title: '',
+        routePath,
+        consoleErrors: [],
+        pageErrors: [],
+        failedRequests: [],
+        blockedExternalRequests: [],
+        brokenImages: [],
+        blankRoot: true,
+        desktopOverflowPx: 0,
+        mobileOverflowPx: 0,
+        interactiveCounts: { buttons: 0, links: 0, inputs: 0, forms: 0 },
+        checks: [
+          {
+            name: 'runtime_prepare',
+            status: 'FAIL',
+            detail: prepError,
+          },
+        ],
+        summary: `FAIL: Persiapan runtime proyek gagal sebelum membuka browser — ${prepError}`,
+      };
+    }
     const ephemeral = await startEphemeralPreviewServer(projectId, activeSecrets);
     server = ephemeral.server;
     const { origin, previewBasePath } = ephemeral;

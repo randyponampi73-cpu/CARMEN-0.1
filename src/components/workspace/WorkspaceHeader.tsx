@@ -81,7 +81,7 @@ export function WorkspaceHeader({
   const t = COPY[locale];
 
   return (
-    <header className="min-h-11 pt-safe px-2 sm:px-3 border-b border-[var(--border)] carmen-glass-bar flex items-center justify-between gap-1.5 sm:gap-3 shrink-0">
+    <header className="relative z-30 min-h-11 pt-safe px-2 sm:px-3 border-b border-[var(--border)] carmen-glass-bar flex items-center justify-between gap-1.5 sm:gap-3 shrink-0">
       <div className="flex items-center gap-1 sm:gap-2 min-w-0">
         <button
           type="button"
@@ -160,7 +160,7 @@ export function WorkspaceHeader({
             <div
               role="menu"
               aria-label={t.versions}
-              className="absolute left-0 top-9 z-40 w-[min(300px,calc(100vw-24px))] rounded-[var(--radius-md)] border border-[var(--border-strong)] carmen-glass p-1.5 space-y-0.5"
+              className="fixed left-3 right-3 top-12 sm:absolute sm:left-0 sm:right-auto sm:top-9 sm:w-[300px] z-40 rounded-[var(--radius-md)] border border-[var(--border-strong)] carmen-glass p-1.5 space-y-0.5"
               style={{ boxShadow: 'var(--shadow-float)' }}
             >
               <div className="px-2 py-1 text-[12px] font-medium text-[var(--text-muted)]">{t.versions}</div>
@@ -238,7 +238,7 @@ export function WorkspaceHeader({
             <div
               role="menu"
               aria-label={t.projectMenu}
-              className="absolute right-0 top-9 z-40 w-[220px] rounded-[var(--radius-md)] border border-[var(--border-strong)] carmen-glass p-1 space-y-0.5 text-[12px]"
+              className="absolute right-0 top-9 z-40 w-[min(220px,calc(100vw-24px))] rounded-[var(--radius-md)] border border-[var(--border-strong)] carmen-glass p-1 space-y-0.5 text-[12px]"
               style={{ boxShadow: 'var(--shadow-float)' }}
             >
               <button

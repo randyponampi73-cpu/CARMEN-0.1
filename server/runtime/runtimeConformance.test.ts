@@ -96,9 +96,34 @@ async function runAdapterContractChecks(name: string, adapter: RuntimeAdapter, e
     assert.equal(okRes.exitCode, 0);
     assert.match(okRes.stdout, /CONFORMANCE_OK/);
 
+    // Built-in safe `&&` chain: ls -la && cat package.json
+    const chainOk = await adapter.runCommandAsync(seededProjectId, 'ls -la && cat package.json', {
+      caller: 'terminal',
+      timeoutMs: 10_000,
+    });
+    assert.equal(chainOk.ok, true, `${name}: ls -la && cat package.json must succeed (stderr=${chainOk.stderr})`);
+    assert.equal(chainOk.exitCode, 0);
+    assert.match(chainOk.stdout, /package\.json/);
+    assert.match(chainOk.stdout, /rt-conformance-app/);
+
+    // Short-circuit: failing first segment must prevent second segment from executing
+    const chainFail = await adapter.runCommandAsync(seededProjectId, 'cat missing-file.txt && ls', {
+      caller: 'terminal',
+      timeoutMs: 10_000,
+    });
+    assert.equal(chainFail.ok, false, `${name}: failing first segment must fail chain`);
+    assert.notEqual(chainFail.exitCode, 0);
+    assert.ok(!chainFail.stdout.includes('index.html'), `${name}: second segment must not run after failure`);
+
     // Command validation: dangerous shell metacharacters / traversal must be blocked
     const blockedRes = await adapter.runCommandAsync(seededProjectId, 'rm -rf /', { caller: 'terminal', timeoutMs: 10_000 });
     assert.equal(blockedRes.ok, false, `${name}: destructive command must be rejected`);
+    const blockedLsAbs = await adapter.runCommandAsync(seededProjectId, 'ls /etc', { caller: 'terminal', timeoutMs: 10_000 });
+    assert.equal(blockedLsAbs.ok, false, `${name}: ls /etc must be rejected`);
+    assert.equal(blockedLsAbs.exitCode, 126);
+    const blockedCatEnv = await adapter.runCommandAsync(seededProjectId, 'cat .env', { caller: 'terminal', timeoutMs: 10_000 });
+    assert.equal(blockedCatEnv.ok, false, `${name}: cat .env must be rejected`);
+    assert.equal(blockedCatEnv.exitCode, 126);
 
     // Stop / cancellation returns boolean cleanly without throwing
     const stoppedIdle = await adapter.stopRunningProcessAsync(seededProjectId);

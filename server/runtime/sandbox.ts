@@ -15,6 +15,7 @@ import {
   isSensitiveHostResourcePath,
   normalizeProjectPath,
   scrubSecrets,
+  splitSafeAndChain,
   validateSandboxCommand,
   validateSqlSchemaSafe,
   validateTenantWorkspacePath,
@@ -1395,6 +1396,79 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     }
 
     const trimmed = cmd.trim();
+    if (trimmed.includes('&')) {
+      const segments = splitSafeAndChain(trimmed);
+      if (!segments || segments.length === 0) {
+        const reason = 'Perintah diblokir oleh kebijakan keamanan sandbox CARMEN.';
+        this.appendLog(projectId, 'build', 'error', `$ ${cmd} -> ${reason}`);
+        return { ok: false, output: reason, stdout: '', stderr: reason, exitCode: 126, durationMs: 0 };
+      }
+      if (segments.length > 1) {
+        const stdouts: string[] = [];
+        const stderrs: string[] = [];
+        const outputs: string[] = [];
+        const syncedSet = new Set<string>();
+        let lastDriver: SandboxIsolationDriver | undefined;
+        let lastExitCode = 0;
+        let timedOut = false;
+        let killed = false;
+        const deadline = options.timeoutMs ? Date.now() + options.timeoutMs : undefined;
+
+        for (const seg of segments) {
+          if (options.signal?.aborted) {
+            killed = true;
+            lastExitCode = 130;
+            stderrs.push('[Proses dihentikan]');
+            outputs.push('[Proses dihentikan]');
+            break;
+          }
+          if (deadline !== undefined && Date.now() >= deadline) {
+            timedOut = true;
+            lastExitCode = 124;
+            const timeoutMsg = '[Timeout: proses dihentikan karena melampaui batas waktu eksekusi]';
+            stderrs.push(timeoutMsg);
+            outputs.push(timeoutMsg);
+            break;
+          }
+          const remainingMs = deadline !== undefined ? Math.max(1, deadline - Date.now()) : options.timeoutMs;
+          const res = await this.runCommandOnce(projectId, seg, {
+            ...options,
+            timeoutMs: remainingMs,
+          });
+          if (res.stdout) stdouts.push(res.stdout);
+          if (res.stderr) stderrs.push(res.stderr);
+          if (res.output) outputs.push(res.output);
+          if (res.syncedFiles) {
+            for (const f of res.syncedFiles) syncedSet.add(f);
+          }
+          if (res.isolationDriver) lastDriver = res.isolationDriver;
+          lastExitCode = res.exitCode;
+          timedOut = Boolean(res.timedOut);
+          killed = Boolean(res.killed);
+          if (!res.ok) {
+            break;
+          }
+        }
+
+        const combinedOut = stdouts.join('\n').trim();
+        const combinedErr = stderrs.join('\n').trim();
+        const combined = outputs.join('\n').trim() || `(selesai dengan kode keluar ${lastExitCode})`;
+        const ok = lastExitCode === 0 && !timedOut && !killed;
+        return {
+          ok,
+          output: combined,
+          stdout: combinedOut,
+          stderr: combinedErr,
+          exitCode: lastExitCode,
+          durationMs: Date.now() - start,
+          timedOut,
+          killed,
+          ...(lastDriver ? { isolationDriver: lastDriver } : {}),
+          ...(syncedSet.size > 0 ? { syncedFiles: Array.from(syncedSet) } : {}),
+        };
+      }
+    }
+
     const processName: 'dev' | 'install' | 'build' = trimmed.includes('install')
       ? 'install'
       : trimmed.includes('dev')
@@ -1405,14 +1479,117 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
 
     // Built-in workspace-safe commands
     if (trimmed === 'ls' || trimmed.startsWith('ls ')) {
+      const tokens = tokenizeCommand(trimmed);
+      if (!tokens) {
+        const err = 'Sintaks tanda kutip pada perintah tidak seimbang.';
+        this.appendLog(projectId, processName, 'error', err);
+        return { ok: false, output: err, stdout: '', stderr: err, exitCode: 2, durationMs: Date.now() - start };
+      }
+      let longFormat = false;
+      let dirFilter = '';
+      for (const arg of tokens.slice(1)) {
+        if (arg.startsWith('-')) {
+          if (/^-[la]+$/i.test(arg)) {
+            if (arg.toLowerCase().includes('l')) longFormat = true;
+            continue;
+          }
+          const err = `Flag ls "${arg}" tidak didukung pada sandbox (gunakan -l, -a, atau -la).`;
+          this.appendLog(projectId, processName, 'error', err);
+          return { ok: false, output: err, stdout: '', stderr: err, exitCode: 2, durationMs: Date.now() - start };
+        }
+        if (arg.startsWith('/') || arg.startsWith('~') || arg.includes('..')) {
+          const err = 'Argumen path pada ls ditolak oleh kebijakan keamanan sandbox.';
+          this.appendLog(projectId, processName, 'error', err);
+          return { ok: false, output: err, stdout: '', stderr: err, exitCode: 126, durationMs: Date.now() - start };
+        }
+        const cleaned = arg.replace(/\/+$/g, '');
+        if (!cleaned || cleaned === '.') continue;
+        const norm = normalizeProjectPath(cleaned);
+        if (!norm || isSensitiveHostResourcePath(norm)) {
+          const err = 'Argumen path pada ls ditolak oleh kebijakan keamanan sandbox.';
+          this.appendLog(projectId, processName, 'error', err);
+          return { ok: false, output: err, stdout: '', stderr: err, exitCode: 126, durationMs: Date.now() - start };
+        }
+        dirFilter = norm;
+      }
+
       await this.syncWorkspaceToDiskAsync(projectId);
-      const files = await asyncDb.all<{ path: string }>(
-        'SELECT path FROM project_files WHERE project_id = ? ORDER BY path',
+      const files = await asyncDb.all<{ path: string; content: string; updated_at: string }>(
+        'SELECT path, content, updated_at FROM project_files WHERE project_id = ? ORDER BY path',
         projectId
       );
-      const out = files.map((f) => f.path).join('\n') || '(kosong)';
+      const filtered = dirFilter
+        ? files.filter((f) => f.path === dirFilter || f.path.startsWith(`${dirFilter}/`))
+        : files;
+      const out =
+        filtered.length > 0
+          ? filtered
+              .map((f) => {
+                if (!longFormat) return f.path;
+                const bytes = Buffer.byteLength(f.content || '', 'utf8');
+                const ts = String(f.updated_at || '').slice(0, 19).replace('T', ' ') || '-';
+                return `-rw-r--r--  ${String(bytes).padStart(8, ' ')}  ${ts}  ${f.path}`;
+              })
+              .join('\n')
+          : '(kosong)';
       this.appendLog(projectId, processName, 'info', out);
       return { ok: true, output: out, stdout: out, stderr: '', exitCode: 0, durationMs: Date.now() - start };
+    }
+
+    if (trimmed === 'cat' || trimmed.startsWith('cat ')) {
+      const tokens = tokenizeCommand(trimmed);
+      if (!tokens || tokens.length < 2) {
+        const err = !tokens
+          ? 'Sintaks tanda kutip pada perintah tidak seimbang.'
+          : 'Perintah cat memerlukan minimal satu path file proyek.';
+        this.appendLog(projectId, processName, 'error', err);
+        return { ok: false, output: err, stdout: '', stderr: err, exitCode: 2, durationMs: Date.now() - start };
+      }
+      const stdoutParts: string[] = [];
+      const stderrParts: string[] = [];
+      let hadMissing = false;
+      for (const rawArg of tokens.slice(1)) {
+        if (rawArg.startsWith('-') || rawArg.startsWith('/') || rawArg.startsWith('~') || rawArg.includes('..')) {
+          const err = `Argumen path "${rawArg}" pada cat ditolak oleh kebijakan keamanan sandbox.`;
+          this.appendLog(projectId, processName, 'error', err);
+          return { ok: false, output: err, stdout: '', stderr: err, exitCode: 126, durationMs: Date.now() - start };
+        }
+        const norm = normalizeProjectPath(rawArg);
+        if (!norm || isSensitiveHostResourcePath(norm)) {
+          const err = `Akses path "${rawArg}" pada cat ditolak oleh kebijakan keamanan sandbox.`;
+          this.appendLog(projectId, processName, 'error', err);
+          return { ok: false, output: err, stdout: '', stderr: err, exitCode: 126, durationMs: Date.now() - start };
+        }
+        const row = await asyncDb.get<{ content: string }>(
+          'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
+          projectId,
+          norm
+        );
+        if (!row) {
+          hadMissing = true;
+          stderrParts.push(`cat: ${norm}: File tidak ditemukan di workspace proyek.`);
+          continue;
+        }
+        const safeContent = scrubSecrets(row.content || '');
+        const maxCatBytes = Math.floor(MAX_OUTPUT_BYTES * 0.75);
+        stdoutParts.push(
+          safeContent.length > maxCatBytes
+            ? `${safeContent.slice(0, maxCatBytes)}\n[Output dipotong karena melebihi batas ukuran tampilan]`
+            : safeContent
+        );
+      }
+      const outText = stdoutParts.join('\n');
+      const errText = stderrParts.join('\n');
+      const combined = [outText, errText].filter(Boolean).join('\n');
+      this.appendLog(projectId, processName, hadMissing ? 'error' : 'info', combined || '(kosong)');
+      return {
+        ok: !hadMissing,
+        output: combined,
+        stdout: outText,
+        stderr: errText,
+        exitCode: hadMissing ? 1 : 0,
+        durationMs: Date.now() - start,
+      };
     }
 
     if (trimmed === 'pwd') {
@@ -1423,7 +1600,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     if (trimmed.startsWith('sqlite') || trimmed.startsWith('db:sync')) {
       lastSyncedSchemaHash.delete(projectId);
       const sync = await this.syncSchemaAsync(projectId);
-      const out = sync.ok ? 'Skema SQLite berhasil disinkronkan.' : sync.error || 'Error SQLite';
+      const out = sync.ok ? 'Skema PostgreSQL berhasil disinkronkan.' : sync.error || 'Error PostgreSQL';
       return {
         ok: sync.ok,
         output: out,

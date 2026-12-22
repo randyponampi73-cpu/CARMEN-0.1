@@ -17,7 +17,7 @@ interface TerminalPaneProps {
   backendStatus?: BackendRuntimeStatus | null;
   hasCustomBackend?: boolean;
   missingPackages?: string[];
-  onRunCommand: (cmd: string) => Promise<{ ok?: boolean; exitCode?: number } | void>;
+  onRunCommand: (cmd: string) => Promise<{ ok?: boolean; exitCode?: number; timedOut?: boolean; killed?: boolean } | void>;
   onStopProcess?: () => Promise<void>;
   onStartBackend?: () => Promise<void>;
   onRestartBackend?: () => Promise<void>;
@@ -31,6 +31,7 @@ interface TerminalSessionState {
   clearedCount: number;
   cmdHistory: string[];
   lastExitCode: number | null;
+  lastStatus: 'ok' | 'timeout' | 'stopped' | 'error' | null;
 }
 
 const QUICK_COMMANDS = ['ls', 'db:sync', 'node -v', 'npm --version', 'npm run build', 'npm test'];
@@ -52,7 +53,7 @@ export function TerminalPane({
   const t = COPY[locale];
   const isId = locale === 'id';
   const [sessions, setSessions] = useState<TerminalSessionState[]>([
-    { id: 'shell-1', label: 'Shell 1', procFilter: 'all', clearedCount: 0, cmdHistory: [], lastExitCode: null },
+    { id: 'shell-1', label: 'Shell 1', procFilter: 'all', clearedCount: 0, cmdHistory: [], lastExitCode: null, lastStatus: null },
   ]);
   const [activeSessionId, setActiveSessionId] = useState('shell-1');
   const sessionSeqRef = useRef(1);
@@ -67,6 +68,7 @@ export function TerminalPane({
   const procFilter = activeSession.procFilter;
   const cmdHistory = activeSession.cmdHistory;
   const lastExitCode = activeSession.lastExitCode;
+  const lastStatus = activeSession.lastStatus;
   const effectiveClearedCount = activeSession.clearedCount > logs.length ? 0 : activeSession.clearedCount;
   const slicedLogs = effectiveClearedCount > 0 ? logs.slice(effectiveClearedCount) : logs;
   const visible = procFilter === 'all' ? slicedLogs : slicedLogs.filter((l) => l.process === procFilter);
@@ -88,6 +90,7 @@ export function TerminalPane({
         clearedCount: logs.length,
         cmdHistory: [],
         lastExitCode: null,
+        lastStatus: null,
       },
     ]);
     setActiveSessionId(nextId);
@@ -120,12 +123,16 @@ export function TerminalPane({
     setHistoryIdx(-1);
     try {
       const res = await onRunCommand(clean);
-      if (res && typeof res.exitCode === 'number') {
-        const exitCode = res.exitCode;
-        updateActiveSession((s) => ({ ...s, lastExitCode: exitCode }));
-      } else if (res && typeof res.ok === 'boolean') {
-        const exitCode = res.ok ? 0 : 1;
-        updateActiveSession((s) => ({ ...s, lastExitCode: exitCode }));
+      if (res && (typeof res.exitCode === 'number' || typeof res.ok === 'boolean')) {
+        const exitCode = typeof res.exitCode === 'number' ? res.exitCode : res.ok ? 0 : 1;
+        const status: TerminalSessionState['lastStatus'] = res.timedOut
+          ? 'timeout'
+          : res.killed
+            ? 'stopped'
+            : exitCode === 0 && res.ok !== false
+              ? 'ok'
+              : 'error';
+        updateActiveSession((s) => ({ ...s, lastExitCode: exitCode, lastStatus: status }));
       }
       if (clearInput) {
         setCmd('');
@@ -296,12 +303,18 @@ export function TerminalPane({
           {lastExitCode !== null && (
             <span
               className={`px-1.5 py-0.5 rounded-[6px] border text-[12px] font-mono tabular-nums ${
-                lastExitCode === 0
-                  ? 'border-[var(--success)] text-[var(--success-text)]'
-                  : 'border-[var(--error)] text-[var(--error-text)]'
+                lastStatus === 'timeout' || lastStatus === 'stopped'
+                  ? 'border-[var(--warning)] text-[var(--warning-text)]'
+                  : lastExitCode === 0
+                    ? 'border-[var(--success)] text-[var(--success-text)]'
+                    : 'border-[var(--error)] text-[var(--error-text)]'
               }`}
             >
-              exit {lastExitCode}
+              {lastStatus === 'timeout'
+                ? `timeout (${lastExitCode})`
+                : lastStatus === 'stopped'
+                  ? `stopped (${lastExitCode})`
+                  : `exit ${lastExitCode}`}
             </span>
           )}
           {sandboxStatus && (

@@ -204,7 +204,7 @@ export function ModelsTab({
         </Alert>
       )}
 
-      <Card padding="none" className="overflow-x-auto">
+      <Card padding="none" className="hidden sm:block overflow-x-auto">
         <table aria-label={t.modelCatalogAria} className="w-full text-left border-collapse text-[13px]">
           <thead>
             <tr className="border-b border-[var(--border)] bg-[var(--surface-2)]/50 text-[12px] text-[var(--text-muted)]">
@@ -278,6 +278,55 @@ export function ModelsTab({
           </tbody>
         </table>
       </Card>
+
+      <div className="sm:hidden space-y-2.5" aria-label={t.modelCatalogAria}>
+        {filteredModels.length === 0 ? (
+          <Card className="py-8 px-4 text-center text-[13px] text-[var(--text-muted)]">
+            {t.noModelsForFilter}
+          </Card>
+        ) : (
+          filteredModels.map((m) => {
+            const identity =
+              m.identity ??
+              resolveModelIdentity({
+                provider: m.provider,
+                modelId: m.id,
+                modelName: m.name,
+              });
+            return (
+              <Card key={`${m.providerKeyId}::${m.id}-card`} padding="none" className="p-3.5 space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-7 h-7 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-2)] flex items-center justify-center shrink-0">
+                      <ModelCreatorLogo identity={identity} size={16} />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="font-medium text-[13px] text-[var(--text)] truncate">{m.name}</div>
+                      <div className="text-[11px] font-mono text-[var(--text-muted)] truncate">{m.id}</div>
+                    </div>
+                  </div>
+                  <TierBadge tier={m.tier} locale={user.locale} note={m.tierNote} />
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <ProviderBadge provider={m.provider} label={m.providerLabel} />
+                  <span className="text-[var(--text-muted)]">{identity.modelCreatorName}</span>
+                  <span className="font-mono text-[var(--text-muted)] tabular-nums ml-auto">
+                    {m.maxContext === 'unknown' ? t.unknown : `${formatCompactNumber(m.maxContext, user.locale)} ctx`}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <Badge tone={m.toolCalling === 'yes' ? 'success' : 'neutral'} size="xs">
+                    Tools: {m.toolCalling === 'yes' ? t.yes : m.toolCalling === 'no' ? t.no : t.unknown}
+                  </Badge>
+                  <Badge tone={m.vision === 'yes' ? 'info' : 'neutral'} size="xs">
+                    {t.colVision}: {m.vision === 'yes' ? t.yes : m.vision === 'no' ? t.no : t.unknown}
+                  </Badge>
+                </div>
+              </Card>
+            );
+          })
+        )}
+      </div>
     </div>
   );
 }

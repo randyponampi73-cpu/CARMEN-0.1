@@ -320,7 +320,6 @@
   grid-template-columns: minmax(0, 1fr);
   grid-template-areas:
     "prompt"
-    "stats"
     "recent"
     "velocity"
     "activity"
@@ -333,7 +332,6 @@
     grid-template-columns: repeat(12, minmax(0, 1fr));
     grid-template-areas:
       "prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt"
-      "stats     stats     stats     stats     stats     stats     stats     stats     stats     stats     stats     stats"
       "recent    recent    recent    recent    recent    recent    recent    recent    recent    recent    recent    recent"
       "velocity  velocity  velocity  velocity  velocity  velocity  activity  activity  activity  activity  activity  activity"
       "templates templates templates templates templates templates templates templates templates templates templates templates";
@@ -345,7 +343,7 @@
   .carmen-bento-grid {
     grid-template-columns: repeat(12, minmax(0, 1fr));
     grid-template-areas:
-      "prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt    stats     stats     stats     stats"
+      "prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt    prompt"
       "recent    recent    recent    recent    recent    recent    recent    recent    recent    recent    recent    recent"
       "velocity  velocity  velocity  velocity  velocity  velocity  velocity  activity  activity  activity  activity  activity"
       "templates templates templates templates templates templates templates templates templates templates templates templates";
@@ -354,7 +352,6 @@
 }
 
 .carmen-bento-prompt { grid-area: prompt; min-width: 0; }
-.carmen-bento-stats { grid-area: stats; min-width: 0; }
 .carmen-bento-recent { grid-area: recent; min-width: 0; }
 .carmen-bento-velocity { grid-area: velocity; min-width: 0; }
 .carmen-bento-activity { grid-area: activity; min-width: 0; }

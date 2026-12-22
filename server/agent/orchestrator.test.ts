@@ -2666,7 +2666,83 @@ test('Multi-step assistant text inserts a newline separator between consecutive 
   }
 });
 
+test('REV-02/REV-05: browser_unavailable infra classification, run_command status reporting, and identical-failure anti-loop guard', async () => {
+  // 1) classifyInfrastructureError recognizes verify_browser BLOCKED as browser_unavailable
+  const { classifyInfrastructureError } = await import('../../shared/infraErrors');
+  const infraRes = classifyInfrastructureError(
+    'Browser Verification Status: BLOCKED\nHeadless Chromium executable tidak ditemukan'
+  );
+  assert.equal(infraRes.isInfrastructure, true);
+  assert.equal(infraRes.code, 'browser_unavailable');
 
+  // 2) executeTool('run_command') never prepends SANDBOX_ISOLATION_UNAVAILABLE on successful built-ins and reports explicit status/exitCode on failure
+  const { projectId } = await seedTestProject('Run Command Status Test');
+  const okChain = await executeTool(projectId, 'run_command', { cmd: 'ls -la && cat index.html' }, []);
+  assert.equal(okChain.ok, true);
+  assert.equal(okChain.result.includes('[SANDBOX_ISOLATION_UNAVAILABLE]'), false);
+  assert.match(okChain.result, /index\.html/);
+  assert.match(okChain.result, /Hello SearchTarget/);
 
+  const missingCat = await executeTool(projectId, 'run_command', { cmd: 'cat missing.txt' }, []);
+  assert.equal(missingCat.ok, false);
+  assert.match(missingCat.result, /\[status=failed, exitCode=1\]/);
 
+  // 3) Auto-repair loop stops early when an identical failure signature recurs after a repair attempt
+  const { projectId: loopProjectId } = await seedTestProject('Anti-Loop Signature Test');
+  let step = 0;
+  const warnings: string[] = [];
+  const adapter: ProviderAdapter = {
+    id: 'gemini',
+    capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 100_000, maxOutput: 8192 }),
+    async testConnection() {
+      return { ok: true, message: 'ok' };
+    },
+    async listModels() {
+      return [];
+    },
+    async *chatStream(): AsyncIterable<StreamEvent> {
+      step += 1;
+      if (step === 1) {
+        yield {
+          type: 'tool_call',
+          id: 'tc_write_broken_pkg',
+          name: 'write_file',
+          arguments: { path: 'package.json', content: '{ invalid json' },
+        };
+        yield { type: 'done' };
+        return;
+      }
+      if (step === 2) {
+        yield { type: 'text_delta', text: 'Sudah menulis package.json.' };
+        yield { type: 'done' };
+        return;
+      }
+      // Repair attempt makes no real fix (leaves the exact same broken package.json)
+      yield {
+        type: 'text_delta',
+        text: 'Saya sudah mencoba memperbaiki tanpa mengubah isi file.',
+      };
+      yield { type: 'done' };
+    },
+  };
 
+  await runAgentTurn({
+    projectId: loopProjectId,
+    prompt: 'Tambahkan package.json baru untuk proyek ini',
+    mode: 'build',
+    adapterConfig: mockAdapterConfig,
+    modelId: 'gemini-2.5-flash',
+    adapterOverride: adapter,
+    emit(ev, payload) {
+      if (ev === 'status' && payload && typeof payload === 'object' && 'warning' in payload) {
+        warnings.push(String((payload as { warning: unknown }).warning));
+      }
+    },
+  });
+
+  assert.ok(
+    warnings.some((w) => /kegagalan identik terulang tanpa progres/i.test(w)),
+    `Expected identical-failure anti-loop warning, got warnings: ${JSON.stringify(warnings)}`
+  );
+  assert.ok(step <= 4, `Expected anti-loop guard to stop early before exhausting MAX_AUTO_FIX_CYCLES, ran ${step} steps`);
+});

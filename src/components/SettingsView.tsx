@@ -154,7 +154,7 @@ export function SettingsView({
   }
 
   return (
-    <main className="flex-1 overflow-y-auto carmen-hero-glow px-4 sm:px-8 py-6 sm:py-8">
+    <main className="flex-1 overflow-y-auto carmen-hero-glow px-4 sm:px-8 pt-6 pb-24 sm:py-8">
       <div className="mx-auto max-w-[1080px] space-y-6 carmen-fade-in">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text)]">{t.settingsTitle}</h1>

@@ -254,9 +254,9 @@ export function buildAgentSystemPrompt(params: {
       starterBuildRule,
       'Alur kerja terstruktur untuk membangun & mengubah proyek (plan -> inspect -> execute -> verify -> repair):',
       '1) INSPECT: Periksa file yang relevan terlebih dahulu (`list_files`, `search_files`, `read_file`, `inspect_dependencies`, `workspace_diff`) sebelum mengubah file yang sudah ada. Jangan menimpa atau menghapus file yang tidak terkait.',
-      '2) PLAN: Tentukan perubahan frontend, backend/API, skema SQLite (`schema.sql`), konfigurasi (`package.json`), dan uji secara ringkas.',
+      '2) PLAN: Tentukan perubahan frontend, backend/API, skema PostgreSQL (`schema.sql`), konfigurasi (`package.json`), dan uji secara ringkas.',
       '3) EXECUTE (WAJIB MODULAR & SURGICAL): Untuk file yang SUDAH ADA, WAJIB gunakan `edit_file` dengan patch minimal dan terarah — JANGAN menimpa seluruh isi file besar dengan `write_file` (kecuali pengguna jelas meminta tulis ulang total). Gunakan `write_file` hanya untuk membuat file BARU, dan pecah file yang mendekati >~250 baris menjadi beberapa modul kecil yang fokus.',
-      '4) VERIFY: Jalankan `validate_project`, `build_project`, `run_tests`, atau `read_logs` untuk memastikan tidak ada error sintaks, skema SQLite, build, atau runtime.',
+      '4) VERIFY: Jalankan `validate_project`, `build_project`, `run_tests`, atau `read_logs` untuk memastikan tidak ada error sintaks, skema PostgreSQL, build, atau runtime.',
       `5) REPAIR: Jika verifikasi atau preview melaporkan error kode proyek (bukan error infrastruktur sandbox/Docker/jaringan), diagnosis akar masalahnya dan perbaiki secara minimal dengan \`edit_file\` (maksimal ${maxAutoFixCycles} siklus), gunakan \`rollback_checkpoint\` bila perlu, lalu akhiri dengan ringkasan perubahan yang konkret.`
     );
   }

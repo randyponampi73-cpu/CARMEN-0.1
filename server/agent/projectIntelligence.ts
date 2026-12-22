@@ -574,7 +574,7 @@ export function decomposeIntoTaskGraph(prd: ProjectPrd, architecture: Architectu
     const acceptanceCriteria: string[] = [
       ...mod.responsibilities.slice(0, 2).map((r) => `Satisfies: ${r}`),
       ...(ownedFiles.length > 0 ? [`Produces valid, secret-free files: ${ownedFiles.join(', ')}`] : []),
-      ...(mod.layer === 'database' ? ['Additive SQLite schema passes validate_project & check_migrations'] : []),
+      ...(mod.layer === 'database' ? ['Additive PostgreSQL schema passes validate_project & check_migrations'] : []),
       ...(mod.layer === 'qa' ? ['All unit and HTTP integration tests pass via node --test'] : []),
       ...(mod.layer === 'devops' ? ['Build/validation succeeds and release artifact is clean'] : []),
     ];

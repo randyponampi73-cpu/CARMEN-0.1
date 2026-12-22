@@ -4,7 +4,7 @@ import path from 'node:path';
 import pg from 'pg';
 
 const CONTAINER_NAME = process.env.CARMEN_TEST_PG_CONTAINER || 'carmen-test-postgres';
-const IMAGE = 'postgres:16-alpine';
+const IMAGE = process.env.CARMEN_TEST_PG_IMAGE || 'postgres:16-alpine';
 const PG_USER = process.env.CARMEN_TEST_PG_USER || 'carmen';
 const PG_PASSWORD = process.env.CARMEN_TEST_PG_PASSWORD || 'carmen';
 const PG_DB = process.env.CARMEN_TEST_PG_DB || 'postgres';
@@ -84,21 +84,39 @@ async function startTestDb(): Promise<void> {
       runDocker(['start', CONTAINER_NAME]);
     }
   } else {
-    runDocker([
-      'run',
-      '-d',
-      '--name',
-      CONTAINER_NAME,
-      '-p',
-      `127.0.0.1:${PG_PORT}:5432`,
-      '-e',
-      `POSTGRES_USER=${PG_USER}`,
-      '-e',
-      `POSTGRES_PASSWORD=${PG_PASSWORD}`,
-      '-e',
-      `POSTGRES_DB=${PG_DB}`,
-      IMAGE,
-    ]);
+    const runRes = runDocker(
+      [
+        'run',
+        '-d',
+        '--name',
+        CONTAINER_NAME,
+        '-p',
+        `127.0.0.1:${PG_PORT}:5432`,
+        '-e',
+        `POSTGRES_USER=${PG_USER}`,
+        '-e',
+        `POSTGRES_PASSWORD=${PG_PASSWORD}`,
+        '-e',
+        `POSTGRES_DB=${PG_DB}`,
+        IMAGE,
+      ],
+      true
+    );
+    if (!runRes.ok) {
+      if (/port is already allocated|address already in use|bind.*failed/i.test(runRes.stderr)) {
+        throw new Error(
+          `Port host ${PG_PORT} sudah digunakan layanan lain sehingga container test ${CONTAINER_NAME} tidak dapat dijalankan. ` +
+            `Gunakan port kosong tanpa mengganggu database utama, contoh: CARMEN_TEST_PG_PORT=55432 npm run db:test:up\nDetail: ${runRes.stderr}`
+        );
+      }
+      if (/pull rate limit|toomanyrequests/i.test(runRes.stderr)) {
+        throw new Error(
+          `Gagal menarik image "${IMAGE}" karena batas rate limit registry Docker Hub. ` +
+            `Login ke Docker Hub atau gunakan mirror via CARMEN_TEST_PG_IMAGE (contoh: public.ecr.aws/docker/library/postgres:16-alpine).\nDetail: ${runRes.stderr}`
+        );
+      }
+      throw new Error(`Gagal menjalankan container ${CONTAINER_NAME}: ${runRes.stderr}`);
+    }
   }
 
   const testUrl = buildTestUrl();

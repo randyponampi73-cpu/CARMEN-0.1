@@ -214,7 +214,7 @@ export async function createEngineeringWorkflowAsync(params: {
     {
       title: `Stack & Runtime Contract (${prd.title})`,
       decision: `${architecture.stack.runtime}; DB: ${architecture.stack.database}; Backend: ${architecture.stack.backend}`,
-      rationale: 'Aligned with CARMEN isolated Node 22 sandbox (zero native C++ addons, additive SQLite migrations, real node:test verification).',
+      rationale: 'Aligned with CARMEN isolated Node 22 sandbox (zero native C++ addons, additive PostgreSQL migrations, real node:test verification).',
     },
     activeSecrets
   );

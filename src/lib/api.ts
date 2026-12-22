@@ -469,6 +469,8 @@ export const api = {
       stderr?: string;
       exitCode?: number;
       durationMs?: number;
+      timedOut?: boolean;
+      killed?: boolean;
       logs: TerminalLogEntry[];
     }>(`/api/projects/${projectId}/terminal/run`, {
       method: 'POST',

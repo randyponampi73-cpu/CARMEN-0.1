@@ -2,7 +2,8 @@ export type InfraErrorCode =
   | 'docker_image_pull'
   | 'sandbox_unavailable'
   | 'sandbox_timeout_or_killed'
-  | 'npm_network_or_disk';
+  | 'npm_network_or_disk'
+  | 'browser_unavailable';
 
 export interface InfrastructureErrorClassification {
   isInfrastructure: boolean;
@@ -88,7 +89,23 @@ export function classifyInfrastructureError(rawText: string): InfrastructureErro
     };
   }
 
-  // 3. Disk full (ENOSPC) or transient registry network/proxy failures during npm/bun install
+  // 3. Headless browser verification unavailable (Chromium / playwright-core missing or launch failure)
+  if (
+    /Browser Verification Status:\s*BLOCKED\b/i.test(text) ||
+    /Headless Chromium\s+(?:binary tidak tersedia|gagal diluncurkan|executable tidak ditemukan)/i.test(text) ||
+    /Paket playwright-core tidak tersedia/i.test(text)
+  ) {
+    return {
+      isInfrastructure: true,
+      code: 'browser_unavailable',
+      userMessageId:
+        'Verifikasi browser (verify_browser) tidak dapat dijalankan karena Headless Chromium atau playwright-core tidak tersedia/gagal diinisialisasi di lingkungan server. Ini kendala infrastruktur, bukan bug kode proyek.',
+      userMessageEn:
+        'Browser verification (verify_browser) could not run because Headless Chromium or playwright-core is unavailable or failed to launch on the server. This is an infrastructure issue, not a project code bug.',
+    };
+  }
+
+  // 4. Disk full (ENOSPC) or transient registry network/proxy failures during npm/bun install
   if (
     /\bENOSPC\b|no space left on device|npm error nospc/i.test(text) ||
     /\bEGRESS_PROXY\b|network timeout at:\s*https?:\/\/registry/i.test(text) ||
@@ -105,7 +122,7 @@ export function classifyInfrastructureError(rawText: string): InfrastructureErro
     };
   }
 
-  // 4. Sandbox watchdog timeout or cgroup OOM/process kill
+  // 5. Sandbox watchdog timeout or cgroup OOM/process kill
   if (
     /\[Timeout:\s*proses dihentikan/i.test(text) ||
     /\[Kuota (?:proses|memori)\s*\([^)]+\)\s*terlampaui/i.test(text) ||

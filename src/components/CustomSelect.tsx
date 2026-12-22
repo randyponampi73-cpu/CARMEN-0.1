@@ -1,5 +1,6 @@
 import { Check, ChevronDown, Search } from 'lucide-react';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { resolveModelIdentity } from '../../shared/modelIdentity';
 import { COPY } from '../i18n';
 import type { Locale, ModelTier, ProviderModel, ProviderType } from '../types';
@@ -66,8 +67,11 @@ export function CustomSelect({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
+  const [popoverStyle, setPopoverStyle] = useState<React.CSSProperties>({});
+  const [listMaxHeight, setListMaxHeight] = useState<number>(320);
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const listboxId = useId();
@@ -87,6 +91,69 @@ export function CustomSelect({
         o.value.toLowerCase().includes(q)
     );
   }, [options, query]);
+
+  const updatePopoverPosition = useCallback(() => {
+    const triggerEl = triggerRef.current;
+    if (!triggerEl) return;
+    const rect = triggerEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 8;
+    const gap = 6;
+    const maxWidth = Math.min(360, vw - margin * 2);
+    const preferredWidth = Math.min(maxWidth, Math.max(rect.width, 200));
+    const popoverRect = popoverRef.current?.getBoundingClientRect();
+    const measuredWidth = Math.min(maxWidth, popoverRect ? Math.max(popoverRect.width, rect.width) : preferredWidth);
+
+    const spaceBelow = vh - rect.bottom - margin - gap;
+    const spaceAbove = rect.top - margin - gap;
+    const openAbove =
+      placement === 'top'
+        ? spaceAbove >= 160 || spaceAbove >= spaceBelow
+        : spaceBelow < 180 && spaceAbove > spaceBelow;
+
+    const availableVertical = Math.max(120, openAbove ? spaceAbove : spaceBelow);
+    const chromeHeight = (showSearch ? 52 : 0) + (headerSlot ? 46 : 0) + (footerSlot ? 40 : 0) + 12;
+    setListMaxHeight(Math.max(110, Math.min(320, availableVertical - chromeHeight)));
+
+    let left = align === 'right' ? rect.right - measuredWidth : rect.left;
+    if (left + measuredWidth > vw - margin) {
+      left = Math.max(margin, vw - margin - measuredWidth);
+    }
+    if (left < margin) {
+      left = margin;
+    }
+
+    const style: React.CSSProperties = {
+      position: 'fixed',
+      zIndex: 120,
+      left: `${Math.round(left)}px`,
+      minWidth: `${Math.round(Math.min(rect.width, maxWidth))}px`,
+      maxWidth: `${Math.round(maxWidth)}px`,
+      maxHeight: `${Math.round(availableVertical)}px`,
+      boxShadow: 'var(--shadow-float)',
+    };
+    if (openAbove) {
+      style.bottom = `${Math.round(vh - rect.top + gap)}px`;
+    } else {
+      style.top = `${Math.round(rect.bottom + gap)}px`;
+    }
+    setPopoverStyle(style);
+  }, [align, footerSlot, headerSlot, placement, showSearch]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updatePopoverPosition();
+    const frame = requestAnimationFrame(updatePopoverPosition);
+    const onScrollOrResize = () => updatePopoverPosition();
+    window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+    };
+  }, [open, updatePopoverPosition, filteredOptions.length]);
 
   useEffect(() => {
     if (!open) {
@@ -110,9 +177,14 @@ export function CustomSelect({
   useEffect(() => {
     if (!open) return;
     function onDocMouseDown(e: MouseEvent) {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
+      const target = e.target as Node;
+      if (
+        containerRef.current?.contains(target) ||
+        popoverRef.current?.contains(target)
+      ) {
+        return;
       }
+      setOpen(false);
     }
     function onDocKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
@@ -185,8 +257,6 @@ export function CustomSelect({
     }
   }
 
-  const posClass = placement === 'top' ? 'bottom-full mb-1.5' : 'top-full mt-1.5';
-  const alignClass = align === 'right' ? 'right-0' : 'left-0';
   const activeOptionId =
     open && filteredOptions[safeActiveIndex] ? `${listboxId}-opt-${safeActiveIndex}` : undefined;
   const computedAriaLabel = ariaLabel
@@ -194,6 +264,99 @@ export function CustomSelect({
       ? `${ariaLabel}: ${selectedOption.label}`
       : ariaLabel
     : undefined;
+
+  const popoverNode = open ? (
+    <div
+      ref={popoverRef}
+      data-custom-select-popover="true"
+      className={`w-max max-w-[min(360px,calc(100vw-16px))] rounded-[8px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] flex flex-col overflow-hidden ${popoverClassName}`}
+      style={popoverStyle}
+      onKeyDown={handleKeyNavigation}
+    >
+      {showSearch && (
+        <div className="p-2 border-b border-[var(--border)] shrink-0">
+          <div className="relative flex items-center">
+            <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 pointer-events-none" strokeWidth={1.5} />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setActiveIndex(0);
+              }}
+              placeholder={resolvedSearchPlaceholder}
+              aria-label={resolvedSearchPlaceholder}
+              className="w-full h-8 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] pl-8 pr-2.5 text-[13px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
+            />
+          </div>
+        </div>
+      )}
+
+      {headerSlot && (
+        <div className="px-2 py-1.5 border-b border-[var(--border)] bg-[var(--surface)] shrink-0">{headerSlot}</div>
+      )}
+
+      <div
+        ref={listRef}
+        id={listboxId}
+        role="listbox"
+        aria-label={ariaLabel}
+        style={{ maxHeight: `${listMaxHeight}px` }}
+        className="overflow-y-auto p-1 space-y-0.5 min-h-0"
+      >
+        {filteredOptions.length === 0 ? (
+          <div className="px-2.5 py-4 text-[13px] text-[var(--text-muted)] text-center">{resolvedEmptyText}</div>
+        ) : (
+          filteredOptions.map((opt, idx) => {
+            const isSelected = opt.value === value;
+            const isActive = idx === safeActiveIndex;
+            return (
+              <button
+                key={opt.value}
+                id={`${listboxId}-opt-${idx}`}
+                type="button"
+                role="option"
+                tabIndex={-1}
+                aria-selected={isSelected}
+                disabled={opt.disabled}
+                data-opt-idx={idx}
+                onMouseEnter={() => setActiveIndex(idx)}
+                onClick={() => selectOption(opt)}
+                className={`w-full min-h-[40px] sm:min-h-[32px] px-2.5 sm:px-2 py-2 sm:py-1.5 rounded-[6px] text-[13px] flex items-center justify-between gap-2 text-left cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                  isSelected || isActive
+                    ? 'bg-[var(--surface-2)] text-[var(--text)]'
+                    : 'text-[var(--text)] hover:bg-[var(--surface-2)]'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <span className="w-3.5 h-3.5 shrink-0 flex items-center justify-center">
+                    {isSelected && <Check className="w-3.5 h-3.5 text-[var(--accent-text)]" strokeWidth={2} />}
+                  </span>
+                  {opt.icon && <span className="shrink-0 flex items-center justify-center">{opt.icon}</span>}
+                  <div className="min-w-0 flex-1">
+                    <div className={`truncate leading-tight ${isSelected ? 'font-medium' : ''}`}>{opt.label}</div>
+                    {opt.sublabelNode ? (
+                      <div className="mt-0.5 min-w-0">{opt.sublabelNode}</div>
+                    ) : opt.sublabel ? (
+                      <div className="text-[12px] text-[var(--text-muted)] font-mono truncate leading-tight mt-0.5">
+                        {opt.sublabel}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+                {opt.badge && <div className="shrink-0">{opt.badge}</div>}
+              </button>
+            );
+          })
+        )}
+      </div>
+
+      {footerSlot && (
+        <div className="px-2.5 py-2 border-t border-[var(--border)] bg-[var(--surface)] shrink-0">{footerSlot}</div>
+      )}
+    </div>
+  ) : null;
 
   return (
     <div ref={containerRef} className="relative" data-custom-select-open={open ? 'true' : undefined}>
@@ -226,95 +389,7 @@ export function CustomSelect({
         />
       </button>
 
-      {open && (
-        <div
-          className={`absolute ${posClass} ${alignClass} z-50 min-w-full w-max max-w-[min(360px,calc(100vw-24px))] rounded-[8px] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] overflow-hidden ${popoverClassName}`}
-          style={{ boxShadow: 'var(--shadow-float)' }}
-          onKeyDown={handleKeyNavigation}
-        >
-          {showSearch && (
-            <div className="p-2 border-b border-[var(--border)]">
-              <div className="relative flex items-center">
-                <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 pointer-events-none" strokeWidth={1.5} />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  value={query}
-                  onChange={(e) => {
-                    setQuery(e.target.value);
-                    setActiveIndex(0);
-                  }}
-                  placeholder={resolvedSearchPlaceholder}
-                  aria-label={resolvedSearchPlaceholder}
-                  className="w-full h-8 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] pl-8 pr-2.5 text-[13px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)] focus:outline-none"
-                />
-              </div>
-            </div>
-          )}
-
-          {headerSlot && (
-            <div className="px-2 py-1.5 border-b border-[var(--border)] bg-[var(--surface)]">{headerSlot}</div>
-          )}
-
-          <div
-            ref={listRef}
-            id={listboxId}
-            role="listbox"
-            aria-label={ariaLabel}
-            className="max-h-[320px] overflow-y-auto p-1 space-y-0.5"
-          >
-            {filteredOptions.length === 0 ? (
-              <div className="px-2.5 py-4 text-[13px] text-[var(--text-muted)] text-center">{resolvedEmptyText}</div>
-            ) : (
-              filteredOptions.map((opt, idx) => {
-                const isSelected = opt.value === value;
-                const isActive = idx === safeActiveIndex;
-                return (
-                  <button
-                    key={opt.value}
-                    id={`${listboxId}-opt-${idx}`}
-                    type="button"
-                    role="option"
-                    tabIndex={-1}
-                    aria-selected={isSelected}
-                    disabled={opt.disabled}
-                    data-opt-idx={idx}
-                    onMouseEnter={() => setActiveIndex(idx)}
-                    onClick={() => selectOption(opt)}
-                    className={`w-full min-h-[40px] sm:min-h-[32px] px-2.5 sm:px-2 py-2 sm:py-1.5 rounded-[6px] text-[13px] flex items-center justify-between gap-2 text-left cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                      isSelected || isActive
-                        ? 'bg-[var(--surface-2)] text-[var(--text)]'
-                        : 'text-[var(--text)] hover:bg-[var(--surface-2)]'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
-                      <span className="w-3.5 h-3.5 shrink-0 flex items-center justify-center">
-                        {isSelected && <Check className="w-3.5 h-3.5 text-[var(--accent-text)]" strokeWidth={2} />}
-                      </span>
-                      {opt.icon && <span className="shrink-0 flex items-center justify-center">{opt.icon}</span>}
-                      <div className="min-w-0 flex-1">
-                        <div className={`truncate leading-tight ${isSelected ? 'font-medium' : ''}`}>{opt.label}</div>
-                        {opt.sublabelNode ? (
-                          <div className="mt-0.5 min-w-0">{opt.sublabelNode}</div>
-                        ) : opt.sublabel ? (
-                          <div className="text-[12px] text-[var(--text-muted)] font-mono truncate leading-tight mt-0.5">
-                            {opt.sublabel}
-                          </div>
-                        ) : null}
-                      </div>
-                    </div>
-                    {opt.badge && <div className="shrink-0">{opt.badge}</div>}
-                  </button>
-                );
-              })
-            )}
-          </div>
-
-          {footerSlot && (
-            <div className="px-2.5 py-2 border-t border-[var(--border)] bg-[var(--surface)]">{footerSlot}</div>
-          )}
-        </div>
-      )}
+      {typeof document !== 'undefined' && popoverNode ? createPortal(popoverNode, document.body) : popoverNode}
     </div>
   );
 }

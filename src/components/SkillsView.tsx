@@ -442,7 +442,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
 
   return (
     <main className="flex-1 w-full carmen-hero-glow overflow-y-auto">
-      <div className="w-full max-w-[1160px] mx-auto px-4 sm:px-6 py-6 space-y-5 carmen-fade-in">
+      <div className="w-full max-w-[1160px] mx-auto px-4 sm:px-6 pt-6 pb-24 sm:py-6 space-y-5 carmen-fade-in">
       {/* Top Bar */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-[var(--border)] pb-4">
         <div className="space-y-1 min-w-0">
@@ -566,7 +566,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
                   aria-label={locale === 'id' ? 'Filter framework' : 'Filter by framework'}
                   value={frameworkFilter}
                   onChange={(e) => setFrameworkFilter(e.target.value)}
-                  className="h-9 px-2.5 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver text-[12px] text-[var(--text)]"
+                  className="h-9 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] text-[12px] text-[var(--text)]"
                 >
                   <option value="all">{locale === 'id' ? 'Semua Framework' : 'All Frameworks'}</option>
                   {availableFrameworks.map((fw) => (
@@ -579,7 +579,7 @@ export function SkillsView({ locale }: SkillsViewProps) {
                   aria-label={locale === 'id' ? 'Filter asal skill' : 'Filter by origin'}
                   value={originFilter}
                   onChange={(e) => setOriginFilter(e.target.value as 'all' | 'builtin' | 'created' | 'imported')}
-                  className="h-9 px-2.5 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver text-[12px] text-[var(--text)]"
+                  className="h-9 px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] text-[12px] text-[var(--text)]"
                 >
                   <option value="all">{locale === 'id' ? 'Semua Sumber' : 'All Sources'}</option>
                   <option value="builtin">Built-in</option>
@@ -857,11 +857,12 @@ export function SkillsView({ locale }: SkillsViewProps) {
             <div className="flex items-center gap-2 text-[12px]">
               <span className="text-[var(--text-muted)]">{t.skillsCreateModeLabel}:</span>
               <select
+                aria-label={t.skillsCreateModeLabel}
                 value={createExecutionMode}
                 onChange={(e) =>
                   setCreateExecutionMode(e.target.value === 'parallel-safe' ? 'parallel-safe' : 'sequential')
                 }
-                className="h-8 px-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-2)] text-[12px] text-[var(--text)]"
+                className="h-8 px-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] text-[12px] text-[var(--text)]"
               >
                 <option value="sequential">sequential</option>
                 <option value="parallel-safe">parallel-safe</option>

@@ -412,7 +412,7 @@ export function ChatPanel({
                 const v = e.target.value;
                 onSkillModeOptionChange(v === 'manual' ? 'manual' : v === 'builtin' ? 'builtin' : 'auto');
               }}
-              className="h-7 px-2 rounded-[6px] border border-[var(--border-strong)] carmen-glass-silver text-[12px] text-[var(--text)] cursor-pointer"
+              className="h-7 px-2 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] text-[12px] text-[var(--text)] cursor-pointer"
             >
               <option value="auto">{t.skillsModeLabel}: {t.skillsModeAuto}</option>
               <option value="manual">{t.skillsModeLabel}: {t.skillsModeManual}</option>
@@ -431,6 +431,7 @@ export function ChatPanel({
       </div>
 
       {/* Message history */}
+      <div className="flex-1 min-h-0 relative flex flex-col">
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
@@ -816,13 +817,14 @@ export function ChatPanel({
           type="button"
           onClick={scrollToBottom}
           aria-label={t.scrollToBottom}
-          className="absolute right-4 bottom-28 z-10 h-7 px-2.5 rounded-[6px] border border-[var(--border-strong)] carmen-glass hover:bg-[var(--surface-hover)] text-[12px] font-medium text-[var(--text)] flex items-center gap-1 cursor-pointer"
+          className="absolute right-3 bottom-3 z-10 h-7 px-2.5 rounded-[6px] border border-[var(--border-strong)] carmen-glass hover:bg-[var(--surface-hover)] text-[12px] font-medium text-[var(--text)] flex items-center gap-1 cursor-pointer"
           style={{ boxShadow: 'var(--shadow-float)' }}
         >
           <ArrowDown className="w-3.5 h-3.5" strokeWidth={1.5} />
           <span>{t.scrollToBottom}</span>
         </button>
       )}
+      </div>
 
       {/* Bottom prompt box */}
       <div className="p-2.5 border-t border-[var(--border)] carmen-glass-bar space-y-1.5 shrink-0 relative">

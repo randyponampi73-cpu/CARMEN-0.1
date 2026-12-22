@@ -1005,7 +1005,7 @@ export function WorkspaceView({
         setData((prev) => (prev ? { ...prev, logs: res.logs } : prev));
         void loadWorkspace();
         void handleRefreshPreview();
-        return { ok: res.ok, exitCode: res.exitCode };
+        return { ok: res.ok, exitCode: res.exitCode, timedOut: res.timedOut, killed: res.killed };
       }}
       onStopProcess={async () => {
         const res = await api.stopTerminalProcess(projectId);

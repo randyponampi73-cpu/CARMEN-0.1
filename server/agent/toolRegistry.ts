@@ -215,7 +215,7 @@ export const CANONICAL_AGENT_TOOLS: AdapterToolDefinition[] = [
   },
   {
     name: 'inspect_runtime',
-    description: 'Memeriksa status runtime proyek secara nyata: kesehatan entry preview, status & health backend kustom, tabel SQLite aktif, dan error terakhir.',
+    description: 'Memeriksa status runtime proyek secara nyata: kesehatan entry preview, status & health backend kustom, tabel PostgreSQL aktif, dan error terakhir.',
     parameters: {
       type: 'object',
       properties: {},
@@ -224,7 +224,7 @@ export const CANONICAL_AGENT_TOOLS: AdapterToolDefinition[] = [
   },
   {
     name: 'check_migrations',
-    description: 'Memvalidasi keamanan schema.sql, mendeteksi DDL destruktif (DROP/TRUNCATE), dan membandingkan tabel schema.sql dengan database SQLite proyek aktif.',
+    description: 'Memvalidasi keamanan schema.sql, mendeteksi DDL destruktif (DROP/TRUNCATE), dan membandingkan tabel schema.sql dengan skema PostgreSQL proyek aktif.',
     parameters: {
       type: 'object',
       properties: {},

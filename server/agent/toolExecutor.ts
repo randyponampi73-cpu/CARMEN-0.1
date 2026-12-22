@@ -540,13 +540,29 @@ export async function executeTool(
       res.syncedFiles && res.syncedFiles.length > 0
         ? `\n[File disinkronkan ke proyek: ${res.syncedFiles.join(', ')}]`
         : '';
-    const formatted = formatSandboxIsolationNotice(cmd, scrubSecrets(res.output, activeSecrets), res.isolationDriver);
+    const scrubbed = scrubSecrets(res.output, activeSecrets);
+    const formatted = res.ok
+      ? scrubbed
+      : formatSandboxIsolationNotice(cmd, scrubbed, res.isolationDriver);
+    const statusLabel = res.timedOut ? 'timeout' : res.killed ? 'stopped' : res.ok ? 'ok' : 'failed';
+    const statusNote =
+      !res.ok || res.timedOut || res.killed
+        ? `\n[status=${statusLabel}, exitCode=${res.exitCode}]`
+        : '';
+    const errorClass = !res.ok
+      ? res.timedOut
+        ? ('transient' as const)
+        : res.killed
+          ? ('cancelled' as const)
+          : undefined
+      : undefined;
     return {
       ok: res.ok,
       target: cmd,
-      result: `${formatted.slice(0, 7800)}${syncedNote}`,
+      result: `${formatted.slice(0, 7800)}${syncedNote}${statusNote}`,
       mutated: Boolean(res.syncedFiles && res.syncedFiles.length > 0),
       isVerificationCmd: true,
+      ...(errorClass ? { errorClass } : {}),
     };
   }
 
@@ -638,9 +654,9 @@ export async function executeTool(
     if (schemaFile) {
       const sync = await projectRuntime.syncSchemaAsync(projectId);
       if (!sync.ok) {
-        issues.push(`schema.sql error: ${sync.error || 'gagal sinkronisasi SQLite'}`);
+        issues.push(`schema.sql error: ${sync.error || 'gagal sinkronisasi PostgreSQL'}`);
       } else {
-        checks.push('schema.sql sinkron dengan SQLite');
+        checks.push('schema.sql sinkron dengan PostgreSQL');
       }
     }
 
@@ -822,7 +838,7 @@ export async function executeTool(
     const report = [
       `Preview entry: ${previewDetail}`,
       `Backend kustom: ${hasBackend ? `${backendStatus.status} (healthy=${backendStatus.healthy}, entry=${backendStatus.entryPoint || 'n/a'})` : 'tidak ada'}`,
-      `Tabel SQLite aktif (${tables.length}): ${tables.length > 0 ? tables.map((t) => `${t.name}(${t.rows.length})`).join(', ') : '(kosong)'}`,
+      `Tabel PostgreSQL aktif (${tables.length}): ${tables.length > 0 ? tables.map((t) => `${t.name}(${t.rows.length})`).join(', ') : '(kosong)'}`,
       `Error runtime terakhir: ${lastError ? scrubSecrets(lastError, activeSecrets) : 'tidak ada'}`,
     ].join('\n');
     return { ok: Boolean(entryHealth.ok && !lastError), target: 'runtime', result: report, mutated: false };
@@ -844,6 +860,7 @@ export async function executeTool(
       result: formatted,
       mutated: false,
       isVerificationCmd: true,
+      ...(report.status === 'BLOCKED' ? { errorClass: 'transient' as const } : {}),
     };
   }
 
