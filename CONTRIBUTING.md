@@ -16,8 +16,8 @@ For full Docker or self-hosted installation details, refer to [`INSTALLATION.md`
 
 ### Quick Local Dev Setup
 ```bash
-git clone https://github.com/randyponampi73-cpu/CARMEN-0.1.git
-cd CARMEN-0.1
+git clone https://github.com/randyponampi73-cpu/CARMEN.git
+cd CARMEN
 npm install
 npm run setup   # Generates .env with random secrets, bootstraps PostgreSQL, applies migrations
 npm run dev     # Starts CARMEN in development mode at http://localhost:3000
@@ -29,7 +29,7 @@ Never commit real `.env` files, API keys, private keys (`*.key`, `*.pem`), or da
 
 ## 2. Running Tests & Quality Checks
 
-CARMEN's test suites run against a live PostgreSQL 16 database. You can spin up an isolated Docker PostgreSQL container automatically with `npm run db:test:up` (which saves `TEST_POSTGRES_URL` into gitignored `.env.test.local`):
+CARMEN's test suites run against a live PostgreSQL 16 database. You can spin up an isolated Docker PostgreSQL container automatically with `npm run db:test:up` (which saves `TEST_POSTGRES_URL` into gitignored `.env.test.local`; supports optional `CARMEN_TEST_PG_PORT` default `5432` and `CARMEN_TEST_PG_IMAGE` default `postgres:16-alpine` overrides for port conflicts or registry mirrors):
 
 ```bash
 # 1. Start local PostgreSQL 16 test database

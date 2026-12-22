@@ -31,11 +31,11 @@ Docker automatically installs and runs everything CARMEN needs: the web applicat
 Open **PowerShell** (Start Menu → type `PowerShell` → open **Windows PowerShell**) and run:
 
 ```powershell
-git clone https://github.com/randyponampi73-cpu/CARMEN-0.1.git
-cd CARMEN-0.1
+git clone https://github.com/randyponampi73-cpu/CARMEN.git
+cd CARMEN
 ```
 
-> **No Git installed?** Click **Code → Download ZIP** on GitHub, extract the folder, open PowerShell, and run `cd path\to\CARMEN-0.1`.
+> **No Git installed?** Click **Code → Download ZIP** on GitHub, extract the folder, open PowerShell, and run `cd path\to\CARMEN`.
 
 ### Step 3 — Run the Automated Installer
 
@@ -93,8 +93,8 @@ docker compose version
 ### Step 2 — Download CARMEN
 
 ```bash
-git clone https://github.com/randyponampi73-cpu/CARMEN-0.1.git
-cd CARMEN-0.1
+git clone https://github.com/randyponampi73-cpu/CARMEN.git
+cd CARMEN
 ```
 
 ### Step 3 — Run the Automated Installer

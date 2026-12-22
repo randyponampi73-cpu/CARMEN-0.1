@@ -87,11 +87,11 @@ Restoring replaces the live PostgreSQL database and `carmen_data` volume with th
 Back up daily at 03:00 UTC:
 
 ```cron
-0 3 * * * cd /path/to/CARMEN-0.1 && ./carmen.sh backup --label daily >> /var/log/carmen-backup.log 2>&1
+0 3 * * * cd /path/to/CARMEN && ./carmen.sh backup --label daily >> /var/log/carmen-backup.log 2>&1
 ```
 
 ### Windows (Task Scheduler)
 
 Create a daily Basic Task running:
 - **Program:** `powershell.exe`
-- **Arguments:** `-NoProfile -ExecutionPolicy Bypass -File "C:\path\to\CARMEN-0.1\carmen.ps1" backup -Label daily`
+- **Arguments:** `-NoProfile -ExecutionPolicy Bypass -File "C:\path\to\CARMEN\carmen.ps1" backup -Label daily`

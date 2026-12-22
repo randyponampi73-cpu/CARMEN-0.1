@@ -4,7 +4,7 @@
 
 **Self-hosted AI full-stack web app builder untuk developer dan tim yang ingin membangun aplikasi web dari prompt sambil memegang kendali penuh atas kode, API key, dan infrastruktur sendiri.**
 
-[![CI](https://github.com/randyponampi73-cpu/CARMEN-0.1/actions/workflows/ci.yml/badge.svg)](https://github.com/randyponampi73-cpu/CARMEN-0.1/actions/workflows/ci.yml)
+[![CI](https://github.com/randyponampi73-cpu/CARMEN/actions/workflows/ci.yml/badge.svg)](https://github.com/randyponampi73-cpu/CARMEN/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-8F1D36.svg)](LICENSE)
 ![Version 0.1.0](https://img.shields.io/badge/Version-0.1.0-1e293b)
 ![Node.js >=22](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=node.js&logoColor=white)
@@ -12,7 +12,7 @@
 
 <br />
 
-<img src="docs/assets/dashboard.png" alt="Dashboard Beranda CARMEN menampilkan prompt composer, proyek terakhir, grafik aktivitas, dan template starter" width="100%" />
+<img src="docs/assets/dashboard-home.png" alt="Dashboard Beranda CARMEN terbaru menampilkan prompt composer, proyek terakhir, grafik aktivitas, dan template starter" width="100%" />
 
 </div>
 
@@ -34,8 +34,8 @@ Prasyarat: **Docker + Docker Compose v2** (Docker Desktop di Windows/macOS atau 
 
 1. **Clone repositori:**
    ```bash
-   git clone https://github.com/randyponampi73-cpu/CARMEN-0.1.git
-   cd CARMEN-0.1
+   git clone https://github.com/randyponampi73-cpu/CARMEN.git
+   cd CARMEN
    ```
 2. **Jalankan installer otomatis:**
    - **Linux / macOS:** `./install.sh`

@@ -42,9 +42,10 @@ Seluruh 5 preset aksen (`crimson`, `cobalt`, `emerald`, `amber`, `indigo`) secar
 
 - `.carmen-glass` — Primary frosted glass container (`backdrop-filter: blur(var(--glass-blur)) saturate(125%)`).
 - `.carmen-glass-bar` — Elevated sticky headers, tab bars, and toolbars.
-- `.carmen-glass-silver` — Secondary metallic silver glass pills, controls, stat tiles, and template cards.
+- `.carmen-glass-silver` — Secondary metallic silver glass pills, controls, and template cards.
 - `.carmen-grain` — Lightweight inline SVG `feTurbulence` noise overlay pinned strictly behind content (`z-index: -1` inside `isolation: isolate`), automatically disabled under `@media (forced-colors: active)`.
-- `.carmen-bento-grid` — Asymmetric CSS Grid (`grid-template-areas`) for `HomeView` dashboard across desktop (`>= 1024px`), tablet (`>= 768px`), and single-column mobile (`< 768px`).
+- `.carmen-bento-grid` — Asymmetric CSS Grid (`grid-template-areas`) for `HomeView` dashboard where `prompt` spans all 12 columns on desktop & tablet (`>= 768px`) without stat tiles, stacking cleanly to a single column on mobile (`< 768px`).
+- **Portaled Overlays & Responsive Tables** — `CustomSelect` popovers render via React portal to `document.body` (`position: fixed`, viewport-clamped, auto-flip top/bottom) so `.carmen-glass*` stacking contexts and `overflow` containers never clip menus; dense data tables (`ModelsTab`, Home Activity Log) provide dedicated `sm:hidden` mobile card layouts.
 
 ### 2.4 Typography & Text Tokens
 
