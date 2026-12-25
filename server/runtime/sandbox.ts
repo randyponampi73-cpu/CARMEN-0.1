@@ -14,6 +14,7 @@ import {
   isMasterKeyConfigured,
   isSensitiveHostResourcePath,
   normalizeProjectPath,
+  SANDBOX_AND_CHAIN_BLOCKED_REASON,
   scrubSecrets,
   splitSafeAndChain,
   validateSandboxCommand,
@@ -31,8 +32,14 @@ import {
   stripContainerPullProgressLines,
   type SandboxIsolationCapabilities,
   type SandboxIsolationDriver,
+  type SandboxReadOnlyMount,
   type TrackedProcessInfo,
 } from './isolation';
+import {
+  freeContainerManager,
+  resolveEffectiveFreeSandboxStatusAsync,
+} from './freeContainer';
+import { hostSandboxManager } from './hostSandbox';
 import {
   getAllowedNpmRegistryHosts,
   resolveContainerEgressBindHost,
@@ -305,6 +312,8 @@ export interface CommandExecutionResult {
   killed?: boolean;
   isolationDriver?: SandboxIsolationDriver;
   syncedFiles?: string[];
+  deletedFiles?: string[];
+  syncWarnings?: string[];
 }
 
 export interface SandboxDatabaseIsolationStatus {
@@ -358,7 +367,190 @@ export interface ProjectRuntime {
 }
 
 const sandboxLogs = new Map<string, TerminalLogEntry[]>();
+const projectLogListeners = new Map<string, Set<(entry: TerminalLogEntry) => void>>();
+const lastSyncedDiskHashes = new Map<string, Map<string, string>>();
 const lastRuntimeErrors = new Map<string, string | null>();
+
+function sha256Hex(content: string): string {
+  return crypto.createHash('sha256').update(content).digest('hex');
+}
+
+function resolveMaxProjectFileBytes(): number {
+  const rawMaxBytes = Number(process.env.CARMEN_MAX_FILE_BYTES || 512 * 1024);
+  return Number.isFinite(rawMaxBytes) && rawMaxBytes >= 16 * 1024 && rawMaxBytes <= 5 * 1024 * 1024
+    ? Math.floor(rawMaxBytes)
+    : 512 * 1024;
+}
+
+function resolveMaxProjectFiles(): number {
+  const rawMaxFiles = Number(process.env.CARMEN_MAX_PROJECT_FILES || 500);
+  return Number.isFinite(rawMaxFiles) && rawMaxFiles >= 20 && rawMaxFiles <= 5000
+    ? Math.floor(rawMaxFiles)
+    : 500;
+}
+
+function parseLockedPaths(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.filter((v): v is string => typeof v === 'string');
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((v): v is string => typeof v === 'string');
+      }
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function matchLockedPath(targetPath: string, lockedPaths: string[]): string | null {
+  for (const lp of lockedPaths) {
+    const clean = lp.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
+    if (!clean) continue;
+    if (targetPath === clean || targetPath.startsWith(`${clean}/`)) {
+      return clean;
+    }
+  }
+  return null;
+}
+
+async function readProjectLockedPathsAsync(projectId: string): Promise<string[]> {
+  try {
+    const row = await asyncDb.get<{ locked_paths_json?: unknown }>(
+      'SELECT locked_paths_json FROM projects WHERE id = ?',
+      projectId
+    );
+    return parseLockedPaths(row?.locked_paths_json);
+  } catch {
+    return [];
+  }
+}
+
+function isExcludedFreeSyncSegment(name: string): boolean {
+  return name.startsWith('.') || name === 'node_modules' || name === 'dist';
+}
+
+interface ScannedFreeDiskFile {
+  relPath: string;
+  fullPath: string;
+  content: string;
+  hash: string;
+}
+
+interface ScannedFreeWorkspace {
+  textFiles: Map<string, ScannedFreeDiskFile>;
+  skippedExistingPaths: Set<string>;
+  allPresentPaths: Set<string>;
+  warnings: string[];
+}
+
+function snapshotFreeWorkspacePaths(workspaceDir: string): Set<string> {
+  const present = new Set<string>();
+  const resolvedBase = path.resolve(workspaceDir);
+  const walk = (dir: string, relPrefix: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink() || isExcludedFreeSyncSegment(ent.name)) continue;
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, rel);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      const norm = normalizeProjectPath(rel);
+      if (!norm) continue;
+      const check = validateTenantWorkspacePath(resolvedBase, norm, SANDBOX_DIR);
+      if (!check.valid || !check.resolvedPath) continue;
+      try {
+        const stat = fs.lstatSync(check.resolvedPath);
+        if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      } catch {
+        continue;
+      }
+      present.add(norm);
+    }
+  };
+  walk(resolvedBase, '');
+  return present;
+}
+
+function scanFreeWorkspaceDisk(workspaceDir: string, maxFileBytes: number): ScannedFreeWorkspace {
+  const resolvedBase = path.resolve(workspaceDir);
+  const textFiles = new Map<string, ScannedFreeDiskFile>();
+  const skippedExistingPaths = new Set<string>();
+  const allPresentPaths = new Set<string>();
+  const warnings: string[] = [];
+
+  const walk = (dir: string, relPrefix: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink() || isExcludedFreeSyncSegment(ent.name)) continue;
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, rel);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      const norm = normalizeProjectPath(rel);
+      if (!norm) continue;
+      const check = validateTenantWorkspacePath(resolvedBase, norm, SANDBOX_DIR);
+      if (!check.valid || !check.resolvedPath) continue;
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(check.resolvedPath);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      allPresentPaths.add(norm);
+      if (stat.size > maxFileBytes) {
+        skippedExistingPaths.add(norm);
+        warnings.push(
+          `Peringatan sinkron: file "${norm}" melebihi batas ukuran (${Math.round(maxFileBytes / 1024)} KB) dan tetap dipertahankan di disk tanpa disalin ke database.`
+        );
+        continue;
+      }
+      let buf: Buffer;
+      try {
+        buf = fs.readFileSync(check.resolvedPath);
+      } catch {
+        skippedExistingPaths.add(norm);
+        continue;
+      }
+      if (buf.includes(0)) {
+        skippedExistingPaths.add(norm);
+        warnings.push(
+          `Peringatan sinkron: file biner "${norm}" tidak disalin ke database teks dan tetap dipertahankan di disk.`
+        );
+        continue;
+      }
+      const content = buf.toString('utf8');
+      textFiles.set(norm, {
+        relPath: norm,
+        fullPath: check.resolvedPath,
+        content,
+        hash: sha256Hex(content),
+      });
+    }
+  };
+  walk(resolvedBase, '');
+  return { textFiles, skippedExistingPaths, allPresentPaths, warnings };
+}
 const lastSyncedSchemaHash = new Map<string, string>();
 const announcedReadyProjects = new Set<string>();
 
@@ -464,18 +656,103 @@ export function formatNpmInstallDiagnostics(
       return true;
     });
 
-  const errorLines = lines.filter((l) =>
-    /^(?:npm\s+(?:error|ERR!)|error:|ERR_)|(?:\bENOSPC\b|\bERESOLVE\b|\bETIMEDOUT\b|\bE403\b|\bE404\b|\bEAI_AGAIN\b|\bENOTFOUND\b|\bECONNREFUSED\b|\bECONNRESET\b|\bEACCES\b|\bEEXIST\b|no space left on device|peer dep|Could not resolve dependency|SANDBOX_|Kuota |Timeout:)/i.test(
-      l
-    )
-  );
+  const timeoutPattern = /^\[?Timeout:/i;
+  const rootCausePattern =
+    /^(?:npm\s+(?:error|ERR!)|error:|ERR_)|^npm warn\b.*(?:retry|error|failed|self[- ]signed|certificate|\bcert\b|\btls\b|\bssl\b|etimedout|econn|enotfound|eai_again|e403|e404|eproto)|(?:\bENOSPC\b|\bERESOLVE\b|\bETIMEDOUT\b|\bE403\b|\bE404\b|\bEAI_AGAIN\b|\bENOTFOUND\b|\bECONNREFUSED\b|\bECONNRESET\b|\bEACCES\b|\bEEXIST\b|\bEPROTO\b|\bSELF_SIGNED_CERT_IN_CHAIN\b|\bDEPTH_ZERO_SELF_SIGNED_CERT\b|\bUNABLE_TO_VERIFY_LEAF_SIGNATURE\b|\bUNABLE_TO_GET_ISSUER_CERT_LOCALLY\b|\bCERT_HAS_EXPIRED\b|\bCERT_NOT_YET_VALID\b|\bERR_TLS_CERT_ALTNAME_INVALID\b|\bERR_TLS_\w*|\bERR_SSL_\w*|self[- ]signed certificate|unable to verify the first certificate|unable to get local issuer certificate|certificate has expired|FetchError|fetch failed|no space left on device|peer dep|Could not resolve dependency|SANDBOX_|Kuota )/i;
 
-  const selected = errorLines.length > 0 ? errorLines : lines.slice(-12);
+  const rootCauseLines = lines.filter((l) => !timeoutPattern.test(l) && rootCausePattern.test(l));
+  const timeoutLines = lines.filter((l) => timeoutPattern.test(l));
+
+  let selected: string[];
+  if (rootCauseLines.length > 0) {
+    selected = [...rootCauseLines, ...timeoutLines];
+  } else if (timeoutLines.length > 0) {
+    const contextLines = lines.filter((l) => !timeoutPattern.test(l)).slice(-8);
+    selected = [...contextLines, ...timeoutLines];
+  } else {
+    selected = lines.slice(-12);
+  }
+
   const summary = selected.slice(0, 20).join('\n').trim();
   if (summary) return summary;
   return typeof exitCode === 'number'
     ? `Instalasi paket gagal (exit ${exitCode}) tanpa pesan error tambahan di stderr.`
     : 'Instalasi paket gagal tanpa pesan error tambahan di stderr.';
+}
+
+function resolveValidReadableCaFile(rawPath?: string): string | null {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed || /[\0\r\n]/.test(trimmed) || !path.isAbsolute(trimmed)) return null;
+  try {
+    const real = fs.realpathSync(trimmed);
+    const stat = fs.statSync(real);
+    if (!stat.isFile() || stat.size <= 0) return null;
+    fs.accessSync(real, fs.constants.R_OK);
+    return real;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves host custom CA certificate bundles (NODE_EXTRA_CA_CERTS, npm_config_cafile,
+ * NPM_CONFIG_CAFILE, SSL_CERT_FILE) into read-only sandbox mounts and matching child env vars.
+ * Keeps TLS verification strictly enabled (never sets strict-ssl=false).
+ */
+export function resolveSandboxInstallCaConfig(
+  driver: SandboxIsolationDriver,
+  env: NodeJS.ProcessEnv = process.env
+): { mounts: SandboxReadOnlyMount[]; env: Record<string, string> } {
+  const targetDir = driver === 'docker' || driver === 'podman' ? '/etc/carmen-ca' : '/tmp/.carmen-ca';
+  const mounts: SandboxReadOnlyMount[] = [];
+  const mountByHostPath = new Map<string, string>();
+  const outEnv: Record<string, string> = {};
+
+  const ensureMount = (hostPath: string, filename: string): string => {
+    const existing = mountByHostPath.get(hostPath);
+    if (existing) return existing;
+    const containerPath = path.posix.join(targetDir, filename);
+    mountByHostPath.set(hostPath, containerPath);
+    mounts.push({ hostPath, containerPath });
+    return containerPath;
+  };
+
+  const extraCa = resolveValidReadableCaFile(env.NODE_EXTRA_CA_CERTS);
+  if (extraCa) {
+    outEnv.NODE_EXTRA_CA_CERTS = ensureMount(extraCa, 'extra-ca.pem');
+  }
+
+  const npmCa = resolveValidReadableCaFile(env.npm_config_cafile || env.NPM_CONFIG_CAFILE);
+  if (npmCa) {
+    const target = ensureMount(npmCa, 'npm-ca.pem');
+    outEnv.npm_config_cafile = target;
+    if (!outEnv.NODE_EXTRA_CA_CERTS) {
+      outEnv.NODE_EXTRA_CA_CERTS = target;
+    }
+  }
+
+  const sslCa = resolveValidReadableCaFile(env.SSL_CERT_FILE);
+  if (sslCa) {
+    const target = ensureMount(sslCa, 'ssl-ca.pem');
+    outEnv.SSL_CERT_FILE = target;
+    if (!outEnv.NODE_EXTRA_CA_CERTS) {
+      outEnv.NODE_EXTRA_CA_CERTS = target;
+    }
+  }
+
+  return { mounts, env: outEnv };
+}
+
+/**
+ * Returns true ONLY for a plain single package-install command (`npm install`, `npm i`, `npm ci`,
+ * `bun install`) without any shell metacharacters, so free container mode still routes plain installs
+ * through the hardened install path while allowing arbitrary compound/multi-line commands in bash.
+ */
+export function isPlainPackageInstallCommand(cmd: string): boolean {
+  const trimmed = String(cmd || '').trim();
+  if (!trimmed) return false;
+  if (/[;&|<>`$\r\n\0]/.test(trimmed)) return false;
+  return /^(?:npm\s+(?:install|i|ci)|bun\s+install)(?:\s|$)/i.test(trimmed);
 }
 
 function getSafeProjectId(projectId: string): string {
@@ -914,16 +1191,52 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     level: 'info' | 'warn' | 'error' | 'success',
     message: string
   ): void {
-    const logs = sandboxLogs.get(projectId) ?? [];
-    logs.push({
+    const entry: TerminalLogEntry = {
       id: crypto.randomUUID(),
       process: processName,
       timestamp: new Date().toISOString().slice(11, 19),
       level,
       message,
-    });
+    };
+    const logs = sandboxLogs.get(projectId) ?? [];
+    logs.push(entry);
     if (logs.length > 300) logs.splice(0, logs.length - 300);
     sandboxLogs.set(projectId, logs);
+    const listeners = projectLogListeners.get(projectId);
+    if (listeners) {
+      for (const listener of listeners) {
+        try {
+          listener(entry);
+        } catch {
+          // Never break runtime logging on subscriber errors
+        }
+      }
+    }
+  }
+
+  subscribeLogs(projectId: string, listener: (entry: TerminalLogEntry) => void): () => void {
+    let set = projectLogListeners.get(projectId);
+    if (!set) {
+      set = new Set();
+      projectLogListeners.set(projectId, set);
+    }
+    set.add(listener);
+    return () => {
+      const cur = projectLogListeners.get(projectId);
+      if (!cur) return;
+      cur.delete(listener);
+      if (cur.size === 0) {
+        projectLogListeners.delete(projectId);
+      }
+    };
+  }
+
+  isCommandRunning(projectId: string): boolean {
+    return (
+      activeProjectCommands.has(projectId) ||
+      hostSandboxManager.isSessionBusy(projectId) ||
+      freeContainerManager.isSessionBusy(projectId)
+    );
   }
 
   getLogs(projectId: string): TerminalLogEntry[] {
@@ -954,7 +1267,8 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
 
   private writeRowsToWorkspaceDisk(
     projectId: string,
-    rows: Array<{ path: string; content: string }>
+    rows: Array<{ path: string; content: string }>,
+    options?: { preserveExtraPaths?: ReadonlySet<string>; preserveUnmanagedBinaryAndOversized?: boolean }
   ): string {
     const { workspaceDir, tmpDir, npmCacheDir } = getWorkspacePaths(projectId);
     fs.mkdirSync(workspaceDir, { recursive: true });
@@ -962,7 +1276,9 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     fs.mkdirSync(npmCacheDir, { recursive: true });
 
     const expectedPaths = new Set<string>();
+    const nextHashes = new Map<string, string>();
     const resolvedBase = path.resolve(workspaceDir);
+    const maxFileBytes = resolveMaxProjectFileBytes();
     let mutated = false;
 
     for (const row of rows) {
@@ -974,6 +1290,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
       if (!tenantCheck.valid || !tenantCheck.resolvedPath) continue;
       const target = tenantCheck.resolvedPath;
       expectedPaths.add(norm);
+      nextHashes.set(norm, sha256Hex(row.content));
       fs.mkdirSync(path.dirname(target), { recursive: true });
       let unchanged = false;
       try {
@@ -1017,6 +1334,9 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
           continue;
         }
         const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+        if (options?.preserveUnmanagedBinaryAndOversized && ent.name.startsWith('.')) {
+          continue;
+        }
         if (ent.isDirectory()) {
           pruneDir(full, rel);
           try {
@@ -1025,6 +1345,9 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
             // Ignore non-empty dir
           }
         } else if (!expectedPaths.has(rel)) {
+          if (options?.preserveExtraPaths?.has(rel)) {
+            continue;
+          }
           if (
             BINARY_DISK_ASSET_EXTS.has(path.extname(ent.name).toLowerCase()) ||
             rel.startsWith('data/') ||
@@ -1033,6 +1356,16 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
             rel === 'bun.lock'
           ) {
             continue;
+          }
+          if (options?.preserveUnmanagedBinaryAndOversized) {
+            try {
+              const st = fs.lstatSync(full);
+              if (st.size > maxFileBytes) continue;
+              const buf = fs.readFileSync(full);
+              if (buf.includes(0)) continue;
+            } catch {
+              continue;
+            }
           }
           try {
             fs.unlinkSync(full);
@@ -1045,6 +1378,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     };
     pruneDir(resolvedBase, '');
 
+    lastSyncedDiskHashes.set(projectId, nextHashes);
     if (mutated) {
       invalidatePreviewCache(projectId);
     }
@@ -1057,6 +1391,24 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
    * so real child processes (node, npm, npx) operate on the actual project files.
    */
   async syncWorkspaceToDiskAsync(projectId: string): Promise<string> {
+    const freeCfg = await resolveEffectiveFreeSandboxStatusAsync();
+    if (freeCfg.active && (freeCfg.mode === 'container' || freeCfg.mode === 'host')) {
+      const { workspaceDir } = getWorkspacePaths(projectId);
+      if (fs.existsSync(workspaceDir)) {
+        const preSync = await this.syncFreeWorkspaceFromDiskAsync(projectId, workspaceDir, {
+          allowDeletes: false,
+          onlyDiskChangedSinceLastSync: true,
+        });
+        const rows = await asyncDb.all<{ path: string; content: string }>(
+          'SELECT path, content FROM project_files WHERE project_id = ?',
+          projectId
+        );
+        return this.writeRowsToWorkspaceDisk(projectId, rows, {
+          preserveExtraPaths: preSync.preserveDiskPaths,
+          preserveUnmanagedBinaryAndOversized: true,
+        });
+      }
+    }
     const rows = await asyncDb.all<{ path: string; content: string }>(
       'SELECT path, content FROM project_files WHERE project_id = ?',
       projectId
@@ -1284,17 +1636,30 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
       }
     }
     const killedCount = stopProjectContainers(projectId);
-    if (killedCount === 0 && !backendStopped) return false;
+    const hostStoppedCount = hostSandboxManager.stopProjectProcesses(projectId);
+    const freeCmdStopped = freeContainerManager.stopActiveCommand(projectId) ? 1 : 0;
+    if (killedCount === 0 && hostStoppedCount === 0 && freeCmdStopped === 0 && !backendStopped) return false;
     this.appendLog(
       projectId,
       'build',
       'warn',
-      `Menghentikan ${Math.max(killedCount, backendStopped ? 1 : 0)} proses/kontainer aktif beserta seluruh sub-prosesnya.`
+      `Menghentikan ${Math.max(killedCount + hostStoppedCount + freeCmdStopped, backendStopped ? 1 : 0)} proses/kontainer aktif beserta seluruh sub-prosesnya.`
     );
     return true;
   }
 
+  async resetTerminalSessionAsync(projectId: string): Promise<boolean> {
+    const hostReset = hostSandboxManager.resetProjectSession(projectId);
+    const containerReset = await freeContainerManager.resetProjectSessionAsync(projectId);
+    const normalStopped = this.stopRunningProcess(projectId);
+    lastRuntimeErrors.set(projectId, null);
+    this.appendLog(projectId, 'build', 'info', 'Sesi terminal telah direset.');
+    return hostReset || containerReset || normalStopped;
+  }
+
   stopAllProcesses(): void {
+    hostSandboxManager.stopAllProcesses();
+    void freeContainerManager.stopAllContainersAsync().catch(() => {});
     for (const listener of backendStopListeners) {
       try {
         listener.stopAll();
@@ -1307,7 +1672,11 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
 
   cleanupProjectSandbox(projectId: string): void {
     this.stopRunningProcess(projectId);
+    hostSandboxManager.resetProjectSession(projectId);
+    void freeContainerManager.stopProjectContainerAsync(projectId).catch(() => {});
     sandboxLogs.delete(projectId);
+    projectLogListeners.delete(projectId);
+    lastSyncedDiskHashes.delete(projectId);
     lastRuntimeErrors.delete(projectId);
     lastSyncedSchemaHash.delete(projectId);
     announcedReadyProjects.delete(projectId);
@@ -1388,6 +1757,286 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     options: { signal?: AbortSignal; timeoutMs?: number; caller?: string } = {}
   ): Promise<CommandExecutionResult> {
     const start = Date.now();
+    const freeCfg = await resolveEffectiveFreeSandboxStatusAsync(undefined, undefined, {
+      trigger: 'command',
+    });
+    if (freeCfg.requested === '1' && !freeCfg.active && freeCfg.reason) {
+      freeContainerManager.warnFallbackOnce(freeCfg.reason);
+    }
+    if (freeCfg.requested === 'host' && !freeCfg.active && freeCfg.reason) {
+      hostSandboxManager.warnRejectionOnce(freeCfg.reason);
+    }
+    const createLiveStreamer = (pid: string) => {
+      const buf: { stdout: string; stderr: string } = { stdout: '', stderr: '' };
+      let emitted = false;
+      const emitLine = (stream: 'stdout' | 'stderr', line: string) => {
+        if (!line) return;
+        emitted = true;
+        this.appendLog(pid, 'build', stream === 'stderr' ? 'error' : 'info', line);
+      };
+      return {
+        onChunk: (stream: 'stdout' | 'stderr', text: string) => {
+          buf[stream] += text;
+          const parts = buf[stream].split('\n');
+          buf[stream] = parts.pop() ?? '';
+          for (const line of parts) {
+            emitLine(stream, line);
+          }
+        },
+        flush: () => {
+          if (buf.stdout) {
+            emitLine('stdout', buf.stdout);
+            buf.stdout = '';
+          }
+          if (buf.stderr) {
+            emitLine('stderr', buf.stderr);
+            buf.stderr = '';
+          }
+        },
+        didEmit: () => emitted,
+      };
+    };
+
+    if (freeCfg.active && freeCfg.mode === 'host') {
+      const workspaceDir = await this.syncWorkspaceToDiskAsync(projectId);
+      let preCommandPaths = snapshotFreeWorkspacePaths(workspaceDir);
+      const { tmpDir, npmCacheDir } = getWorkspacePaths(projectId);
+      const { env, secretValues } = await buildSanitizedChildEnvAsync(projectId, workspaceDir, tmpDir, npmCacheDir);
+      const timeoutMs = options.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS;
+      const callerLabel = (options.caller === 'terminal' || options.caller === 'deploy' || options.caller === 'install'
+        ? options.caller
+        : 'agent') as 'agent' | 'terminal' | 'deploy' | 'install';
+      activeProjectCommands.set(projectId, { caller: callerLabel, command: cmd, startedAt: Date.now() });
+      const streamer = createLiveStreamer(projectId);
+      this.appendLog(projectId, 'build', 'info', scrubSecrets(`[${callerLabel}] $ ${cmd}`, secretValues));
+      let res;
+      try {
+        res = await hostSandboxManager.execCommandAsync({
+          projectId,
+          cmd,
+          workspaceDir,
+          env,
+          secretValues,
+          timeoutMs,
+          signal: options.signal,
+          caller: callerLabel,
+          onChunk: streamer.onChunk,
+          beforeRun: () => {
+            preCommandPaths = snapshotFreeWorkspacePaths(workspaceDir);
+          },
+        });
+      } catch (err) {
+        let syncedFiles: string[] = [];
+        let deletedFiles: string[] = [];
+        let syncWarnings: string[] = [];
+        try {
+          const syncRes = await this.syncFreeWorkspaceFromDiskAsync(projectId, workspaceDir, {
+            preCommandPaths,
+            allowDeletes: true,
+          });
+          syncedFiles = syncRes.syncedFiles;
+          deletedFiles = syncRes.deletedFiles;
+          syncWarnings = syncRes.warnings;
+        } catch {
+          // Best effort sync
+        }
+        const errMsg = scrubSecrets(err instanceof Error ? err.message : String(err), secretValues);
+        this.appendLog(projectId, 'build', 'error', errMsg);
+        return {
+          ok: false,
+          output: errMsg,
+          stdout: '',
+          stderr: errMsg,
+          exitCode: 125,
+          durationMs: Date.now() - start,
+          ...(syncedFiles.length > 0 ? { syncedFiles } : {}),
+          ...(deletedFiles.length > 0 ? { deletedFiles } : {}),
+          ...(syncWarnings.length > 0 ? { syncWarnings } : {}),
+        };
+      } finally {
+        streamer.flush();
+        if (!hostSandboxManager.isSessionBusy(projectId)) {
+          activeProjectCommands.delete(projectId);
+        }
+      }
+
+      if (!res.rejectedByGate) {
+        let syncedFiles: string[] = [];
+        let deletedFiles: string[] = [];
+        let syncWarnings: string[] = [];
+        try {
+          const syncRes = await this.syncFreeWorkspaceFromDiskAsync(projectId, workspaceDir, {
+            preCommandPaths,
+            allowDeletes: true,
+          });
+          syncedFiles = syncRes.syncedFiles;
+          deletedFiles = syncRes.deletedFiles;
+          syncWarnings = syncRes.warnings;
+        } catch {
+          // Best effort sync
+        }
+
+        const logTag = `[exit ${res.exitCode} · ${res.durationMs}ms · host-free]`;
+        const summary = res.timedOut
+          ? `[Timeout: perintah dihentikan setelah ${timeoutMs}ms]\n${logTag}`
+          : res.killed
+            ? `[Proses dihentikan]\n${logTag}`
+            : streamer.didEmit() || !res.output
+              ? logTag
+              : `${res.output}\n${logTag}`;
+        if (res.ok) {
+          lastRuntimeErrors.set(projectId, null);
+          this.appendLog(projectId, 'build', 'success', summary);
+        } else {
+          lastRuntimeErrors.set(projectId, `Command failed (exit ${res.exitCode}): ${res.output}`.slice(0, 1200));
+          this.appendLog(projectId, 'build', 'error', summary);
+        }
+        return {
+          ok: res.ok,
+          output: res.output,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          exitCode: res.exitCode,
+          durationMs: res.durationMs,
+          timedOut: res.timedOut,
+          killed: res.killed,
+          syncedFiles,
+          ...(deletedFiles.length > 0 ? { deletedFiles } : {}),
+          ...(syncWarnings.length > 0 ? { syncWarnings } : {}),
+        };
+      }
+      // Race condition: gate rejected right before spawn — fall through to normal sandbox
+      if (res.rejectedReason) {
+        hostSandboxManager.warnRejectionOnce(res.rejectedReason);
+      }
+    }
+    if (freeCfg.active && freeCfg.mode === 'container' && !isPlainPackageInstallCommand(cmd)) {
+      const workspaceDir = await this.syncWorkspaceToDiskAsync(projectId);
+      let preCommandPaths = snapshotFreeWorkspacePaths(workspaceDir);
+      const { tmpDir, npmCacheDir } = getWorkspacePaths(projectId);
+      const { env, secretValues } = await buildSanitizedChildEnvAsync(projectId, workspaceDir, tmpDir, npmCacheDir);
+      let projectNetworkEnabled: boolean;
+      try {
+        const projRow = await asyncDb.get<{ sandbox_network_enabled?: unknown }>(
+          'SELECT sandbox_network_enabled FROM projects WHERE id = ?',
+          projectId
+        );
+        projectNetworkEnabled = Boolean(
+          projRow && (projRow.sandbox_network_enabled === true || projRow.sandbox_network_enabled === 1)
+        );
+      } catch {
+        projectNetworkEnabled = false;
+      }
+
+      const timeoutMs = options.timeoutMs ?? DEFAULT_CMD_TIMEOUT_MS;
+      const callerLabel = (options.caller === 'terminal' || options.caller === 'deploy' || options.caller === 'install'
+        ? options.caller
+        : 'agent') as 'agent' | 'terminal' | 'deploy' | 'install';
+      activeProjectCommands.set(projectId, { caller: callerLabel, command: cmd, startedAt: Date.now() });
+      const streamer = createLiveStreamer(projectId);
+      this.appendLog(projectId, 'build', 'info', scrubSecrets(`[${callerLabel}] $ ${cmd}`, secretValues));
+      let res;
+      try {
+        res = await freeContainerManager.execCommandAsync({
+          projectId,
+          cmd,
+          workspaceDir,
+          projectNetworkEnabled,
+          env,
+          secretValues,
+          timeoutMs,
+          signal: options.signal,
+          onChunk: streamer.onChunk,
+          beforeRun: () => {
+            preCommandPaths = snapshotFreeWorkspacePaths(workspaceDir);
+          },
+          onLog: (level, msg) => this.appendLog(projectId, 'build', level, msg),
+        });
+      } catch (err) {
+        let syncedFiles: string[] = [];
+        let deletedFiles: string[] = [];
+        let syncWarnings: string[] = [];
+        try {
+          const syncRes = await this.syncFreeWorkspaceFromDiskAsync(projectId, workspaceDir, {
+            preCommandPaths,
+            allowDeletes: true,
+          });
+          syncedFiles = syncRes.syncedFiles;
+          deletedFiles = syncRes.deletedFiles;
+          syncWarnings = syncRes.warnings;
+        } catch {
+          // Best effort sync
+        }
+        const errMsg = scrubSecrets(err instanceof Error ? err.message : String(err), secretValues);
+        this.appendLog(projectId, 'build', 'error', errMsg);
+        return {
+          ok: false,
+          output: errMsg,
+          stdout: '',
+          stderr: errMsg,
+          exitCode: 125,
+          durationMs: Date.now() - start,
+          ...(syncedFiles.length > 0 ? { syncedFiles } : {}),
+          ...(deletedFiles.length > 0 ? { deletedFiles } : {}),
+          ...(syncWarnings.length > 0 ? { syncWarnings } : {}),
+        };
+      } finally {
+        streamer.flush();
+        if (!freeContainerManager.isSessionBusy(projectId)) {
+          activeProjectCommands.delete(projectId);
+        }
+      }
+
+      let syncedFiles: string[] = [];
+      let deletedFiles: string[] = [];
+      let syncWarnings: string[] = [];
+      try {
+        const syncRes = await this.syncFreeWorkspaceFromDiskAsync(projectId, workspaceDir, {
+          preCommandPaths,
+          allowDeletes: true,
+        });
+        syncedFiles = syncRes.syncedFiles;
+        deletedFiles = syncRes.deletedFiles;
+        syncWarnings = syncRes.warnings;
+      } catch {
+        // Best effort sync
+      }
+
+      const logTag = res.oomKilled
+        ? `[OOM · exit ${res.exitCode} · ${res.durationMs}ms · ${res.driver}-free]`
+        : `[exit ${res.exitCode} · ${res.durationMs}ms · ${res.driver}-free]`;
+      const summary = res.oomKilled
+        ? `[OOM: proses dihentikan otomatis]\n${logTag}`
+        : res.timedOut
+          ? `[Timeout: proses dihentikan setelah ${Math.round(timeoutMs / 1000)} detik]\n${logTag}`
+          : res.killed
+            ? `[Proses dihentikan]\n${logTag}`
+            : streamer.didEmit() || !res.output
+              ? logTag
+              : `${res.output}\n${logTag}`;
+      if (res.ok) {
+        lastRuntimeErrors.set(projectId, null);
+        this.appendLog(projectId, 'build', 'success', summary);
+      } else {
+        lastRuntimeErrors.set(projectId, `Command failed (exit ${res.exitCode}): ${res.output}`.slice(0, 1200));
+        this.appendLog(projectId, 'build', 'error', summary);
+      }
+      return {
+        ok: res.ok,
+        output: res.output,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        exitCode: res.exitCode,
+        durationMs: res.durationMs,
+        timedOut: res.timedOut,
+        killed: res.killed,
+        syncedFiles,
+        ...(deletedFiles.length > 0 ? { deletedFiles } : {}),
+        ...(syncWarnings.length > 0 ? { syncWarnings } : {}),
+        isolationDriver: res.driver,
+      };
+    }
+
     const check = validateSandboxCommand(cmd);
     if (!check.allowed) {
       const reason = check.reason || 'Perintah ditolak.';
@@ -1399,7 +2048,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     if (trimmed.includes('&')) {
       const segments = splitSafeAndChain(trimmed);
       if (!segments || segments.length === 0) {
-        const reason = 'Perintah diblokir oleh kebijakan keamanan sandbox CARMEN.';
+        const reason = SANDBOX_AND_CHAIN_BLOCKED_REASON;
         this.appendLog(projectId, 'build', 'error', `$ ${cmd} -> ${reason}`);
         return { ok: false, output: reason, stdout: '', stderr: reason, exitCode: 126, durationMs: 0 };
       }
@@ -1698,13 +2347,21 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     const forcedRegistry = 'https://registry.npmjs.org/';
     let egressProxy: RegistryEgressProxyHandle | null = null;
     const effectiveEnv: NodeJS.ProcessEnv = { ...env };
+    const activeIsolation = detectSandboxIsolation();
+    let installReadOnlyMounts: SandboxReadOnlyMount[] = [];
 
     if (isPkgInstall) {
       effectiveEnv.npm_config_registry = forcedRegistry;
       effectiveEnv.npm_config_userconfig = '/dev/null';
       effectiveEnv.npm_config_strict_ssl = 'true';
+      delete effectiveEnv.NODE_TLS_REJECT_UNAUTHORIZED;
       effectiveEnv.npm_config_noproxy = '';
       effectiveEnv.npm_config_ignore_scripts = process.env.CARMEN_SANDBOX_ALLOW_NPM_SCRIPTS === '1' ? 'false' : 'true';
+      const caConfig = resolveSandboxInstallCaConfig(activeIsolation.driver);
+      if (caConfig.mounts.length > 0) {
+        installReadOnlyMounts = caConfig.mounts;
+        Object.assign(effectiveEnv, caConfig.env);
+      }
       if (isNpmInstall) {
         if (!finalArgs.some((a) => a.startsWith('--userconfig'))) {
           finalArgs.splice(1, 0, '--userconfig=/dev/null');
@@ -1719,7 +2376,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
         }
       }
       if (allowNetwork) {
-        const isolationDriver = detectSandboxIsolation().driver;
+        const isolationDriver = activeIsolation.driver;
         const isContainerSandbox = isolationDriver === 'docker' || isolationDriver === 'podman';
         try {
           egressProxy = await startRegistryEgressProxy(
@@ -1756,7 +2413,6 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
     const timeoutMs =
       options.timeoutMs ?? (processName === 'install' ? INSTALL_CMD_TIMEOUT_MS : DEFAULT_CMD_TIMEOUT_MS);
 
-    const activeIsolation = detectSandboxIsolation();
     if (activeIsolation.driver === 'docker' || activeIsolation.driver === 'podman') {
       let imageReady: Awaited<ReturnType<typeof ensureContainerImageReadyAsync>>;
       try {
@@ -1827,6 +2483,7 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
           env: effectiveEnv,
           timeoutMs,
           allowNetwork,
+          ...(installReadOnlyMounts.length > 0 ? { readOnlyMounts: installReadOnlyMounts } : {}),
           tmpfsSizeMb: getSandboxTmpfsSizeMb(process.env, isPkgInstall),
           ...(isPkgInstall ? { memoryLimitMb: getSandboxInstallMemoryLimitMb() } : {}),
           label: trimmed,
@@ -2065,6 +2722,170 @@ class IsolatedSandboxRuntime implements ProjectRuntime {
       await asyncDb.run(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`, projectId);
     }
     return changed;
+  }
+
+  async syncFreeWorkspaceFromDiskAsync(
+    projectId: string,
+    workspaceDirArg?: string,
+    options: {
+      preCommandPaths?: ReadonlySet<string>;
+      allowDeletes: boolean;
+      onlyDiskChangedSinceLastSync?: boolean;
+    } = { allowDeletes: false }
+  ): Promise<{
+    syncedFiles: string[];
+    deletedFiles: string[];
+    warnings: string[];
+    preserveDiskPaths: Set<string>;
+  }> {
+    const workspaceDir = workspaceDirArg || getWorkspacePaths(projectId).workspaceDir;
+    const resolvedBase = path.resolve(workspaceDir);
+    const maxFileBytes = resolveMaxProjectFileBytes();
+    const maxFiles = resolveMaxProjectFiles();
+
+    const lockedPaths = await readProjectLockedPathsAsync(projectId);
+    const dbRows = await asyncDb.all<{ id: string; path: string; content: string; hash: string }>(
+      'SELECT id, path, content, hash FROM project_files WHERE project_id = ?',
+      projectId
+    );
+    const dbMap = new Map<string, { id: string; path: string; content: string; hash: string }>();
+    for (const row of dbRows) {
+      dbMap.set(row.path, { ...row });
+    }
+
+    const scan = scanFreeWorkspaceDisk(resolvedBase, maxFileBytes);
+    const syncedFiles: string[] = [];
+    const deletedFiles: string[] = [];
+    const warnings: string[] = [...scan.warnings];
+    const preserveDiskPaths = new Set<string>(scan.skippedExistingPaths);
+
+    // Step A: Protect locked paths (restore from DB if modified/deleted/overwritten; remove unauthorized new files)
+    if (lockedPaths.length > 0) {
+      for (const row of dbMap.values()) {
+        if (!matchLockedPath(row.path, lockedPaths)) continue;
+        const diskText = scan.textFiles.get(row.path);
+        const isSkipped = scan.skippedExistingPaths.has(row.path);
+        const isPresent = scan.allPresentPaths.has(row.path);
+        if (!isPresent || isSkipped || (diskText && diskText.hash !== row.hash)) {
+          const check = validateTenantWorkspacePath(resolvedBase, row.path, SANDBOX_DIR);
+          if (check.valid && check.resolvedPath) {
+            try {
+              fs.mkdirSync(path.dirname(check.resolvedPath), { recursive: true });
+              fs.writeFileSync(check.resolvedPath, row.content, 'utf8');
+            } catch {
+              // Best effort restore
+            }
+          }
+          scan.skippedExistingPaths.delete(row.path);
+          preserveDiskPaths.delete(row.path);
+          scan.allPresentPaths.add(row.path);
+          scan.textFiles.set(row.path, {
+            relPath: row.path,
+            fullPath: check.resolvedPath || path.join(resolvedBase, row.path),
+            content: row.content,
+            hash: row.hash,
+          });
+          warnings.push(
+            `Peringatan sinkron: file terkunci "${row.path}" tidak boleh diubah atau dihapus; isi di disk dipulihkan dari database.`
+          );
+        }
+      }
+
+      for (const p of Array.from(scan.allPresentPaths)) {
+        if (dbMap.has(p)) continue;
+        if (!matchLockedPath(p, lockedPaths)) continue;
+        const check = validateTenantWorkspacePath(resolvedBase, p, SANDBOX_DIR);
+        if (check.valid && check.resolvedPath) {
+          try {
+            fs.rmSync(check.resolvedPath, { force: true });
+          } catch {
+            // Best effort remove
+          }
+        }
+        scan.textFiles.delete(p);
+        scan.skippedExistingPaths.delete(p);
+        preserveDiskPaths.delete(p);
+        scan.allPresentPaths.delete(p);
+        warnings.push(
+          `Peringatan sinkron: path terkunci "${p}" tidak boleh dibuat; perubahan di disk dibatalkan.`
+        );
+      }
+    }
+
+    // Step B: Sync deletions (only paths existing before command and missing after)
+    if (options.allowDeletes && options.preCommandPaths) {
+      for (const p of options.preCommandPaths) {
+        if (scan.allPresentPaths.has(p)) continue;
+        if (matchLockedPath(p, lockedPaths)) continue;
+        const dbRow = dbMap.get(p);
+        if (!dbRow) continue;
+        await asyncDb.run('DELETE FROM project_files WHERE id = ?', dbRow.id);
+        dbMap.delete(p);
+        deletedFiles.push(p);
+      }
+    }
+
+    // Step C: Sync new and modified text files
+    const prevHashes = lastSyncedDiskHashes.get(projectId);
+    for (const [relPath, item] of scan.textFiles.entries()) {
+      if (matchLockedPath(relPath, lockedPaths)) continue;
+      if (options.onlyDiskChangedSinceLastSync && prevHashes) {
+        const prevHash = prevHashes.get(relPath);
+        if (prevHash !== undefined && prevHash === item.hash) {
+          continue;
+        }
+      }
+
+      const existing = dbMap.get(relPath);
+      if (existing) {
+        if (existing.hash === item.hash) continue;
+        await asyncDb.run(
+          `UPDATE project_files SET content = ?, hash = ?, updated_at = datetime('now') WHERE id = ?`,
+          item.content,
+          item.hash,
+          existing.id
+        );
+        existing.content = item.content;
+        existing.hash = item.hash;
+        syncedFiles.push(relPath);
+      } else {
+        if (dbMap.size >= maxFiles) {
+          preserveDiskPaths.add(relPath);
+          warnings.push(
+            `Peringatan sinkron: batas jumlah file proyek (${maxFiles}) tercapai; file "${relPath}" tidak disalin ke database dan tetap dipertahankan di disk.`
+          );
+          continue;
+        }
+        const newId = crypto.randomUUID();
+        await asyncDb.run(
+          `INSERT INTO project_files (id, project_id, path, content, hash) VALUES (?, ?, ?, ?, ?)`,
+          newId,
+          projectId,
+          relPath,
+          item.content,
+          item.hash
+        );
+        dbMap.set(relPath, { id: newId, path: relPath, content: item.content, hash: item.hash });
+        syncedFiles.push(relPath);
+      }
+    }
+
+    // Step D: Record latest synced disk hashes, log warnings, bump updated_at & preview cache
+    const nextHashes = new Map<string, string>();
+    for (const row of dbMap.values()) {
+      nextHashes.set(row.path, row.hash);
+    }
+    lastSyncedDiskHashes.set(projectId, nextHashes);
+
+    for (const w of warnings) {
+      this.appendLog(projectId, 'build', 'warn', w);
+    }
+    if (syncedFiles.length > 0 || deletedFiles.length > 0) {
+      await asyncDb.run(`UPDATE projects SET updated_at = datetime('now') WHERE id = ?`, projectId);
+      invalidatePreviewCache(projectId);
+    }
+
+    return { syncedFiles, deletedFiles, warnings, preserveDiskPaths };
   }
 
   private async getTenantTableColumnsAsync(

@@ -6,6 +6,7 @@ import {
   validateCustomBaseUrl,
 } from '../security';
 import { isNonChatModel, resolveModelTier } from './catalog';
+import { getFallbackMaxOutputTokens, resolveMaxOutputTokens } from './maxTokens';
 import {
   getSecretsToScrub,
   normalizeProviderError,
@@ -470,15 +471,12 @@ export class CoarenaAdapter implements ProviderAdapter {
       }),
     ];
 
-    const resolvedMaxTokens =
-      typeof caps.maxOutput === 'number' && Number.isFinite(caps.maxOutput) && caps.maxOutput > 0
-        ? Math.max(1024, Math.min(32_768, Math.floor(caps.maxOutput)))
-        : 8192;
+    let currentMaxTokens = resolveMaxOutputTokens(caps.maxOutput);
 
     const payload: Record<string, unknown> = {
       model: modelId,
       stream: true,
-      max_tokens: resolvedMaxTokens,
+      max_tokens: currentMaxTokens,
       stream_options: { include_usage: true },
       messages: mappedMessages,
     };
@@ -495,10 +493,13 @@ export class CoarenaAdapter implements ProviderAdapter {
     }
 
     const isCustomOverride = baseUrl !== COARENA_DEFAULT_BASE_URL;
-    let res: Response | null = null;
-    const maxAttempts = 2;
+    let res: Response;
+    const maxTransientAttempts = 2;
+    let transientAttempt = 1;
+    let maxTokensRetried = false;
+    let prefetchedErrorBody: string | null = null;
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    while (true) {
       try {
         res = await this.fetchFn(
           `${baseUrl}/chat/completions`,
@@ -527,7 +528,7 @@ export class CoarenaAdapter implements ProviderAdapter {
 
       const shouldRetryHeader = (res.headers.get('x-should-retry') || '').toLowerCase();
       const retryableStatus = res.status === 429 || res.status === 503 || res.status === 502;
-      if (attempt < maxAttempts && retryableStatus && shouldRetryHeader !== 'false') {
+      if (transientAttempt < maxTransientAttempts && retryableStatus && shouldRetryHeader !== 'false') {
         const retryAfterMs = parseRetryAfterMs(res.headers);
         const waitMs = retryAfterMs !== null ? retryAfterMs : 600;
         if (waitMs <= MAX_TRANSIENT_RETRY_WAIT_MS) {
@@ -535,6 +536,7 @@ export class CoarenaAdapter implements ProviderAdapter {
           await res.body?.cancel().catch(() => {});
           try {
             await sleepWithAbort(waitMs, signal);
+            transientAttempt += 1;
             continue;
           } catch {
             yield { type: 'done' };
@@ -542,13 +544,35 @@ export class CoarenaAdapter implements ProviderAdapter {
           }
         }
       }
+
+      if (!res.ok && !maxTokensRetried && (res.status === 400 || res.status === 402 || res.status === 422)) {
+        const errBody = await readResponseTextWithLimit(res, 512 * 1024).catch(() => '');
+        const fallbackMax = getFallbackMaxOutputTokens({
+          status: res.status,
+          bodyText: errBody,
+          currentMaxTokens,
+          alreadyRetried: maxTokensRetried,
+        });
+        if (fallbackMax !== null) {
+          maxTokensRetried = true;
+          currentMaxTokens = fallbackMax;
+          payload.max_tokens = fallbackMax;
+          continue;
+        }
+        prefetchedErrorBody = errBody;
+      }
       break;
     }
 
     if (!res || !res.ok || !res.body) {
       const status = res?.status ?? 503;
       const retryAfterMs = parseRetryAfterMs(res?.headers);
-      const rawBody = res ? await readResponseTextWithLimit(res, 512 * 1024).catch(() => '') : '';
+      const rawBody =
+        prefetchedErrorBody !== null
+          ? prefetchedErrorBody
+          : res
+            ? await readResponseTextWithLimit(res, 512 * 1024).catch(() => '')
+            : '';
       const detail = extractErrorDetail(rawBody, getSecretsToScrub(config));
       const norm = normalizeProviderError(status, scrubSecrets(detail || rawBody, getSecretsToScrub(config)), retryAfterMs);
       yield { type: 'error', code: norm.code, message: norm.message };

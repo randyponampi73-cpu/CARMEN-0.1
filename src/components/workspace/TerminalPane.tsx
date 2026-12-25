@@ -19,6 +19,9 @@ interface TerminalPaneProps {
   missingPackages?: string[];
   onRunCommand: (cmd: string) => Promise<{ ok?: boolean; exitCode?: number; timedOut?: boolean; killed?: boolean } | void>;
   onStopProcess?: () => Promise<void>;
+  onResetTerminal?: () => Promise<void>;
+  sharedRunning?: boolean;
+  freeSandboxActive?: boolean;
   onStartBackend?: () => Promise<void>;
   onRestartBackend?: () => Promise<void>;
   onStopBackend?: () => Promise<void>;
@@ -46,6 +49,9 @@ export function TerminalPane({
   missingPackages = [],
   onRunCommand,
   onStopProcess,
+  onResetTerminal,
+  sharedRunning = false,
+  freeSandboxActive = false,
   onStartBackend,
   onRestartBackend,
   onStopBackend,
@@ -60,6 +66,7 @@ export function TerminalPane({
   const [cmd, setCmd] = useState('');
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [running, setRunning] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const [backendBusy, setBackendBusy] = useState<'start' | 'restart' | 'stop' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const logsEndRef = useRef<HTMLDivElement>(null);
@@ -156,6 +163,20 @@ export function TerminalPane({
       await onStopProcess();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : t.terminalStopFail);
+    }
+  }
+
+  async function handleResetTerminal() {
+    if (!onResetTerminal || resetting) return;
+    setErrorMsg(null);
+    setResetting(true);
+    try {
+      await onResetTerminal();
+      updateActiveSession((s) => ({ ...s, lastExitCode: null, lastStatus: null }));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : t.terminalResetFail);
+    } finally {
+      setResetting(false);
     }
   }
 
@@ -260,6 +281,14 @@ export function TerminalPane({
           )}
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
+          {freeSandboxActive && (
+            <span
+              data-testid="terminal-shared-session-badge"
+              className="px-1.5 py-0.5 rounded-[5px] border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[11px] font-mono text-[var(--accent-text)]"
+            >
+              {t.terminalLiveBadge}
+            </span>
+          )}
           {activeAdapterLabel && (
             <span
               title={runtimeOverview?.capabilities?.displayName || activeAdapterLabel}
@@ -267,6 +296,20 @@ export function TerminalPane({
             >
               {activeAdapterLabel}
             </span>
+          )}
+          {onResetTerminal && (
+            <button
+              type="button"
+              data-testid="terminal-reset-btn"
+              disabled={resetting}
+              onClick={() => void handleResetTerminal()}
+              title={t.terminalResetTitle}
+              aria-label={t.terminalResetTitle}
+              className="h-6 px-2 rounded-[5px] border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--warning)] text-[11px] text-[var(--text-muted)] hover:text-[var(--warning-text)] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <RotateCw className={`w-3 h-3 ${resetting ? 'animate-spin' : ''}`} strokeWidth={1.6} />
+              <span className="hidden sm:inline">{t.terminalReset}</span>
+            </button>
           )}
           <button
             type="button"
@@ -485,7 +528,7 @@ export function TerminalPane({
           aria-label={t.terminalInputAria}
           className="flex-1 h-9 sm:h-7 bg-transparent font-mono text-[16px] sm:text-[12px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none read-only:opacity-55"
         />
-        {running && onStopProcess ? (
+        {(running || sharedRunning) && onStopProcess ? (
           <button
             type="button"
             onClick={() => void handleStop()}

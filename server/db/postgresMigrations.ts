@@ -520,6 +520,26 @@ export const POSTGRES_MIGRATIONS: DbMigration[] = [
       DROP TABLE IF EXISTS user_deploy_tokens;
     `,
   },
+  {
+    version: '019_sandbox_free_network',
+    name: 'Add projects.sandbox_network_enabled toggle for free container mode network access',
+    upSql: `
+      ALTER TABLE projects ADD COLUMN IF NOT EXISTS sandbox_network_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+    `,
+    downSql: `
+      ALTER TABLE projects DROP COLUMN IF EXISTS sandbox_network_enabled;
+    `,
+  },
+  {
+    version: '020_permission_mode',
+    name: 'Add projects.permission_mode for per-project agent permission mode (ask/auto/default)',
+    upSql: `
+      ALTER TABLE projects ADD COLUMN IF NOT EXISTS permission_mode TEXT NULL;
+    `,
+    downSql: `
+      ALTER TABLE projects DROP COLUMN IF EXISTS permission_mode;
+    `,
+  },
 ];
 
 export async function runPostgresMigrations(

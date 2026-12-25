@@ -10,6 +10,7 @@ import {
   type AdapterMessage,
   type ProviderAdapterConfig,
 } from '../providers';
+import { resolveEffectiveFreeSandboxStatusAsync } from '../runtime/freeContainer';
 import { getWorkspacePaths, inspectMissingDependencies, projectRuntime } from '../runtime/sandbox';
 import { scrubSecrets } from '../security';
 import {
@@ -31,7 +32,7 @@ import {
   type RouteCandidate,
 } from './router';
 import { diagnoseFailure, formatDiagnosisForPrompt } from './selfHealing';
-import { isParallelReadOnlyTool } from './toolRegistry';
+import { getAgentToolsForSandbox, isParallelReadOnlyTool } from './toolRegistry';
 import { createWebCallBudget, DEFAULT_MAX_WEB_CALLS_PER_RUN } from './webTools';
 import type {
   SkillInvocationMode,
@@ -40,8 +41,9 @@ import type {
   SkillPreflightOutcome,
 } from '../skills';
 import {
-  AGENT_TOOLS,
   classifyAgentToolError,
+  INSPECTION_LIMIT_NUDGE,
+  MAX_CONSECUTIVE_INSPECTION_CALLS,
   MAX_IDENTICAL_FAILING_CALLS,
   MAX_TOOL_ARGS_TRUNCATED_RETRIES,
   resolveProviderAgentPolicy,
@@ -66,7 +68,14 @@ import {
   optimizeLoopMessagesForTokens,
   StructuredActionStreamFilter,
 } from './contextCompaction';
-import { executeTool, userPromptRequestsFullRewrite } from './toolExecutor';
+import { executeTool, findProjectLockedPathAsync, userPromptRequestsFullRewrite } from './toolExecutor';
+import {
+  evaluateToolPermissionRequirement,
+  normalizeStoredPermissionMode,
+  resolveEffectivePermissionMode,
+  type SandboxModeKind,
+} from './permissionPolicy';
+import { requestToolApproval } from './permissionGate';
 import { buildOrchestratorContextAppendixAsync, runSkillPreflightWithEventsAsync } from './orchestratorContext';
 import { finalizeAgentTurnAsync } from './orchestratorFinalize';
 
@@ -167,8 +176,17 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     ...(explicitRequestTimeoutMs !== undefined ? { requestTimeoutMs: explicitRequestTimeoutMs } : {}),
   };
 
-  const project = await asyncDb.get<{ id: string; user_id: string; name: string; type: ProjectType; stack: string; rules: string }>(
-    'SELECT id, user_id, name, type, stack, rules FROM projects WHERE id = ?',
+  const project = await asyncDb.get<{
+    id: string;
+    user_id: string;
+    name: string;
+    type: ProjectType;
+    stack: string;
+    rules: string;
+    sandbox_network_enabled?: unknown;
+    permission_mode?: string | null;
+  }>(
+    'SELECT id, user_id, name, type, stack, rules, sandbox_network_enabled, permission_mode FROM projects WHERE id = ?',
     projectId
   );
 
@@ -441,19 +459,58 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     const planStepsSig = executionPlan.requiresHeavyPlanning
       ? executionPlan.steps.map((s) => `${s.id}:${s.status}`).join('|')
       : '';
-    const promptCacheSig = `${routeKey}::${effectiveToolCalling}::${effectiveMaxContext}::${useStructuredFallback ? 1 : 0}::${lastMutationEventIdx}::${currentLastError || ''}::${planStepsSig}`;
+    const freeSandboxCfg = await resolveEffectiveFreeSandboxStatusAsync();
+    const projectNetworkEnabled = Boolean(
+      project.sandbox_network_enabled === true || project.sandbox_network_enabled === 1
+    );
+    const sandboxMode =
+      freeSandboxCfg.active && freeSandboxCfg.mode === 'host'
+        ? {
+            freeContainer: false,
+            freeHost: true,
+            networkEnabled: true,
+            offlineOnly: false,
+          }
+        : freeSandboxCfg.active && freeSandboxCfg.mode === 'container'
+          ? {
+              freeContainer: true,
+              freeHost: false,
+              networkEnabled: projectNetworkEnabled,
+              offlineOnly: freeSandboxCfg.offlineOnly,
+              networkAllowlist: freeSandboxCfg.networkAllowlist,
+              cpuLimit: freeSandboxCfg.limits.cpuLimit,
+              memoryLimitMb: freeSandboxCfg.limits.memoryLimitMb,
+              diskLimit: freeSandboxCfg.limits.diskLimit,
+            }
+          : undefined;
+    const sandboxSig = sandboxMode?.freeHost
+      ? 'free-host'
+      : sandboxMode
+        ? `free:${sandboxMode.networkEnabled ? 1 : 0}:${sandboxMode.offlineOnly ? 1 : 0}:${(sandboxMode.networkAllowlist || []).join(',')}`
+        : 'normal';
+    const promptCacheSig = `${routeKey}::${effectiveToolCalling}::${effectiveMaxContext}::${useStructuredFallback ? 1 : 0}::${lastMutationEventIdx}::${currentLastError || ''}::${planStepsSig}::${sandboxSig}`;
     if (cachedSystemPromptResult && cachedSystemPromptSig === promptCacheSig) {
       return cachedSystemPromptResult;
     }
     const currentFilePaths = (
       await asyncDb.all<{ path: string }>('SELECT path FROM project_files WHERE project_id = ? ORDER BY path', projectId)
     ).map((r) => r.path);
+    const carmenMdRow = currentFilePaths.includes('CARMEN.md')
+      ? await asyncDb.get<{ content: string }>(
+          `SELECT content FROM project_files WHERE project_id = ? AND path = 'CARMEN.md' LIMIT 1`,
+          projectId
+        )
+      : undefined;
+    const carmenMdContent = carmenMdRow?.content
+      ? scrubSecrets(carmenMdRow.content, Array.from(activeSecrets))
+      : undefined;
     const basePrompt = buildAgentSystemPrompt({
       projectName: project.name,
       projectType: project.type,
       stack: project.stack,
       filePaths: currentFilePaths,
       rules: project.rules || '',
+      carmenMd: carmenMdContent,
       lastError: currentLastError,
       mode,
       useStructuredFallback,
@@ -461,6 +518,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       projectHandoff: await getProjectHandoffAsync(projectId),
       skillInstructions: skillPreflight.promptInstructions,
       maxAutoFixCycles: Number.isFinite(routePolicy.maxAutoFixCycles) ? routePolicy.maxAutoFixCycles : undefined,
+      sandboxMode,
     });
     const memoryIsFresh = cachedEngMemory !== null && cachedEngMemoryMutationIdx === lastMutationEventIdx;
     const contextResult = await buildOrchestratorContextAppendixAsync({
@@ -516,6 +574,18 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
   let lastStreamError: { code: ProviderErrorCode; message: string } | null = null;
   let stepCount = 0;
   let failedVerificationCycles = 0;
+  let consecutiveInspectionCalls = 0;
+  let inspectionNudgeInjected = false;
+  const INSPECTION_TOOL_NAMES = new Set([
+    'list_files',
+    'read_file',
+    'search_files',
+    'query_code_index',
+    'workspace_diff',
+    'read_logs',
+    'inspect_runtime',
+    'inspect_dependencies',
+  ]);
   let toolArgsTruncatedRetries = 0;
   const failedCallCounts = new Map<string, number>();
   let loopBrokenReason: string | null = null;
@@ -688,6 +758,83 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       };
     }
     try {
+      const latestPermRow = await asyncDb.get<{ permission_mode?: string | null }>(
+        'SELECT permission_mode FROM projects WHERE id = ?',
+        projectId
+      );
+      const storedPermMode = normalizeStoredPermissionMode(
+        latestPermRow ? latestPermRow.permission_mode : project.permission_mode
+      );
+      const freeCfgForPerm = await resolveEffectiveFreeSandboxStatusAsync();
+      const activeSandboxMode: SandboxModeKind =
+        freeCfgForPerm.active && freeCfgForPerm.mode === 'host'
+          ? 'host'
+          : freeCfgForPerm.active && freeCfgForPerm.mode === 'container'
+            ? 'container'
+            : 'normal';
+      const effectivePermMode = resolveEffectivePermissionMode(storedPermMode, activeSandboxMode);
+      const permCheck = evaluateToolPermissionRequirement({
+        toolName: tc.name,
+        args: tc.arguments,
+        effectiveMode: effectivePermMode,
+        sandboxMode: activeSandboxMode,
+      });
+      if (permCheck.requiresApproval) {
+        if (tc.name === 'delete_file') {
+          const matchedLock = await findProjectLockedPathAsync(projectId, String(tc.arguments.path || ''));
+          if (matchedLock) {
+            return {
+              tc,
+              targetLabel,
+              actionEvent,
+              execRes: {
+                ok: false,
+                target: targetLabel,
+                result: `FILE_LOCKED: Path "${targetLabel}" dilindungi oleh kunci pengguna ("${matchedLock}") dan tidak boleh dihapus oleh AI.`,
+                mutated: false,
+              },
+            };
+          }
+        }
+        emit('status', { stage: 'awaiting_approval', target: targetLabel });
+        const approvalRes = await requestToolApproval({
+          projectId,
+          userId: effectiveUserId,
+          tool: tc.name,
+          target: targetLabel,
+          command: permCheck.command ? scrubSecrets(permCheck.command, secretList) : undefined,
+          reason: permCheck.reason,
+          riskCategories: permCheck.riskCategories,
+          sandboxMode: activeSandboxMode,
+          signal: abortController.signal,
+          onCreated: (ev) => emit('permission_request', ev),
+        });
+        emit('permission_resolved', {
+          approvalId: approvalRes.approvalId,
+          decision: approvalRes.decision,
+        });
+        if (approvalRes.decision !== 'allow') {
+          const deniedMsg =
+            approvalRes.decision === 'deny'
+              ? 'Eksekusi ditolak oleh pengguna (Mode Izin: Tanya dulu).'
+              : approvalRes.decision === 'timeout'
+                ? 'Permintaan izin kedaluwarsa tanpa persetujuan pengguna.'
+                : 'Permintaan izin dibatalkan.';
+          return {
+            tc,
+            targetLabel,
+            actionEvent,
+            execRes: {
+              ok: false,
+              target: targetLabel,
+              result: deniedMsg,
+              mutated: false,
+              errorClass: approvalRes.decision === 'cancelled' ? 'cancelled' : 'permission',
+            },
+          };
+        }
+      }
+
       const effectiveRoleContext: RoleExecutionGuardContext | undefined = roleContext
         ? {
             ...roleContext,
@@ -734,10 +881,20 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     actionEvent.detail = execRes.result;
     if (execRes.mutated) {
       filesMutated = true;
+      consecutiveInspectionCalls = 0;
       lastMutationEventIdx = toolEvents.indexOf(actionEvent);
       readCache.clear();
       repeatedReadCounts.clear();
       failedCallCounts.clear();
+      if (tc.name === 'run_command') {
+        hasSuccessfulWriteOrEdit = true;
+      }
+    } else if (mode === 'build' && !filesMutated) {
+      if (INSPECTION_TOOL_NAMES.has(tc.name) || tc.name === 'run_command') {
+        consecutiveInspectionCalls += 1;
+      } else {
+        consecutiveInspectionCalls = 0;
+      }
     }
     if (execRes.ok && (tc.name === 'write_file' || tc.name === 'edit_file')) {
       hasSuccessfulWriteOrEdit = true;
@@ -1122,6 +1279,22 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
     }
     const stepStartMs = Date.now();
     modelCallCount += 1;
+    const toolsForStep =
+      mode === 'build' && !useStructuredFallback
+        ? await (async () => {
+            const freeCfgForTools = await resolveEffectiveFreeSandboxStatusAsync();
+            const projNetForTools = Boolean(
+              project.sandbox_network_enabled === true || project.sandbox_network_enabled === 1
+            );
+            return getAgentToolsForSandbox({
+              freeContainer: freeCfgForTools.active && freeCfgForTools.mode === 'container',
+              freeHost: freeCfgForTools.active && freeCfgForTools.mode === 'host',
+              networkEnabled: projNetForTools,
+              offlineOnly: freeCfgForTools.offlineOnly,
+              networkAllowlist: freeCfgForTools.networkAllowlist,
+            });
+          })()
+        : undefined;
 
     try {
       for await (const evt of currentAdapter.chatStream({
@@ -1129,7 +1302,7 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         modelId: activeRoute.modelId,
         systemPrompt,
         messages: preparedMessages,
-        tools: mode === 'build' && !useStructuredFallback ? AGENT_TOOLS : undefined,
+        tools: toolsForStep,
         ollamaOptions: activeRoute.adapterConfig.ollamaOptions,
         signal: stepAbort.signal,
       })) {
@@ -1387,9 +1560,20 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
             `[Menjalankan aksi terstruktur: ${parsed.actions.map((a) => a.tool).join(', ')}]`,
         });
         if (actionResultLines.length > 0) {
+          let userContent = `${actionResultLines.join('\n\n')}\n\nLanjutkan langkah berikutnya atau berikan ringkasan akhir tanpa blok <carmen_action> jika semua sudah selesai.`;
+          if (
+            !loopBrokenReason &&
+            mode === 'build' &&
+            !filesMutated &&
+            !inspectionNudgeInjected &&
+            consecutiveInspectionCalls > MAX_CONSECUTIVE_INSPECTION_CALLS
+          ) {
+            inspectionNudgeInjected = true;
+            userContent += `\n\n${INSPECTION_LIMIT_NUDGE}`;
+          }
           loopMessages.push({
             role: 'user',
-            content: `${actionResultLines.join('\n\n')}\n\nLanjutkan langkah berikutnya atau berikan ringkasan akhir tanpa blok <carmen_action> jika semua sudah selesai.`,
+            content: userContent,
           });
         }
 
@@ -1419,7 +1603,8 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         loopMessages.push({
           role: 'user',
           content:
-            'Respons sebelumnya terpotong oleh batas output token. Lanjutkan blok aksi atau bagian yang terpotong tanpa mengulang yang sudah selesai.',
+            'Respons sebelumnya terpotong oleh batas output token. Lanjutkan blok aksi atau bagian yang terpotong tanpa mengulang yang sudah selesai. ' +
+            'Pecah file besar menjadi beberapa modul lebih kecil (~150-300 baris), tulis satu file per langkah, dan persingkat penalaran agar seluruh aksi muat dalam batas output token.',
         });
         continue;
       }
@@ -1469,7 +1654,8 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
         loopMessages.push({
           role: 'user',
           content:
-            'Respons sebelumnya terpotong oleh batas output token. Lanjutkan bagian yang belum selesai tanpa mengulang yang sudah selesai.',
+            'Respons sebelumnya terpotong oleh batas output token. Lanjutkan bagian yang belum selesai tanpa mengulang yang sudah selesai. ' +
+            'Jika sedang menulis kode, pecah file besar menjadi beberapa modul lebih kecil (~150-300 baris), tulis satu file per langkah, dan persingkat penalaran agar respons muat dalam batas output token.',
         });
         continue;
       }
@@ -1528,6 +1714,18 @@ export async function runAgentTurn(params: RunAgentTurnParams): Promise<ChatMess
       const out = await prepareAndExecuteToolCall(stepToolCalls[tcIdx], secretList);
       tcIdx += 1;
       if (!recordUnifiedToolOutcome(out, { appendNativeToolMessage: true })) break;
+    }
+
+    if (
+      !loopBrokenReason &&
+      !abortController.signal.aborted &&
+      mode === 'build' &&
+      !filesMutated &&
+      !inspectionNudgeInjected &&
+      consecutiveInspectionCalls > MAX_CONSECUTIVE_INSPECTION_CALLS
+    ) {
+      inspectionNudgeInjected = true;
+      loopMessages.push({ role: 'user', content: INSPECTION_LIMIT_NUDGE });
     }
 
     if (loopBrokenReason) {

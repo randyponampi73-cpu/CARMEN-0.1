@@ -17,6 +17,7 @@ import {
   type IsolatedSpawnOptions,
 } from './isolation';
 import { computeRuntimeResourceBudget, readContainerCgroupLimits } from './resourceBudget';
+import { formatNpmInstallDiagnostics, resolveSandboxInstallCaConfig } from './sandbox';
 
 function getOsIsolationSkipReason(): string | null {
   const caps = detectSandboxIsolation(true);
@@ -1578,5 +1579,134 @@ test('Two parallel tenants in linux-namespace cannot observe or read each other 
     fs.rmSync(tmpB, { recursive: true, force: true });
   }
 });
+
+test('Stage 3: custom CA cert forwarding stays read-only with strict TLS and surfaces real npm/TLS errors before Timeout', async (t) => {
+  const caDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-ca-test-'));
+  const caFile = path.join(caDir, 'corp-ca.pem');
+  const caContent = '-----BEGIN CERTIFICATE-----\nMIIBTESTCERT\n-----END CERTIFICATE-----\n';
+  fs.writeFileSync(caFile, caContent, { mode: 0o644 });
+  const emptyFile = path.join(caDir, 'empty.pem');
+  fs.writeFileSync(emptyFile, '', { mode: 0o644 });
+
+  try {
+    // 1) NODE_EXTRA_CA_CERTS forwarded read-only without overriding npm_config_cafile
+    const dockerCa = resolveSandboxInstallCaConfig('docker', { NODE_EXTRA_CA_CERTS: caFile });
+    assert.deepEqual(dockerCa.mounts, [{ hostPath: fs.realpathSync(caFile), containerPath: '/etc/carmen-ca/extra-ca.pem' }]);
+    assert.equal(dockerCa.env.NODE_EXTRA_CA_CERTS, '/etc/carmen-ca/extra-ca.pem');
+    assert.equal(dockerCa.env.npm_config_cafile, undefined);
+
+    // 2) linux-namespace uses /tmp/.carmen-ca and deduplicates identical realpaths
+    const nsCa = resolveSandboxInstallCaConfig('linux-namespace', {
+      NODE_EXTRA_CA_CERTS: caFile,
+      npm_config_cafile: caFile,
+    });
+    assert.equal(nsCa.mounts.length, 1);
+    assert.equal(nsCa.mounts[0]?.containerPath, '/tmp/.carmen-ca/extra-ca.pem');
+    assert.equal(nsCa.env.NODE_EXTRA_CA_CERTS, '/tmp/.carmen-ca/extra-ca.pem');
+    assert.equal(nsCa.env.npm_config_cafile, '/tmp/.carmen-ca/extra-ca.pem');
+
+    // 3) npm_config_cafile alone sets both npm_config_cafile and NODE_EXTRA_CA_CERTS
+    const npmOnly = resolveSandboxInstallCaConfig('docker', { NPM_CONFIG_CAFILE: caFile });
+    assert.equal(npmOnly.env.npm_config_cafile, '/etc/carmen-ca/npm-ca.pem');
+    assert.equal(npmOnly.env.NODE_EXTRA_CA_CERTS, '/etc/carmen-ca/npm-ca.pem');
+
+    // 4) Invalid/empty/directory paths ignored safely
+    const invalid = resolveSandboxInstallCaConfig('docker', {
+      NODE_EXTRA_CA_CERTS: path.join(caDir, 'missing.pem'),
+      npm_config_cafile: caDir,
+      SSL_CERT_FILE: emptyFile,
+    });
+    assert.deepEqual(invalid.mounts, []);
+    assert.deepEqual(invalid.env, {});
+
+    // 5) buildContainerRunArgs mounts CA :ro and preserves read-only / cap-drop / strict-ssl
+    const args = buildContainerRunArgs({
+      containerName: 'carmen-test-ca',
+      projectId: 'prj_ca',
+      workspaceDir: caDir,
+      image: 'node:22-alpine',
+      bin: 'npm',
+      args: ['install'],
+      env: { ...dockerCa.env, npm_config_strict_ssl: 'true' },
+      allowNetwork: true,
+      readOnlyMounts: dockerCa.mounts,
+    });
+    const mountIdx = args.indexOf(`${fs.realpathSync(caFile)}:/etc/carmen-ca/extra-ca.pem:ro`);
+    assert.ok(mountIdx > 0 && args[mountIdx - 1] === '-v', `Expected :ro CA mount in args: ${args.join(' ')}`);
+    assert.ok(args.includes('--read-only'));
+    assert.ok(args.includes('--cap-drop=ALL'));
+    assert.equal(args.some((a) => /strict-ssl=false/i.test(a)), false);
+
+    // 6) formatNpmInstallDiagnostics surfaces SELF_SIGNED_CERT_IN_CHAIN before Timeout
+    const tlsWithTimeout = formatNpmInstallDiagnostics(
+      [
+        'npm warn retry will retry, error on last attempt: Error: self-signed certificate in certificate chain (SELF_SIGNED_CERT_IN_CHAIN)',
+        'npm error code SELF_SIGNED_CERT_IN_CHAIN',
+        'npm error request to https://registry.npmjs.org/express failed, reason: self-signed certificate in certificate chain',
+        'npm error A complete log of this run can be found in: /tmp/.npm/_logs/debug-0.log',
+      ].join('\n'),
+      '[Timeout: proses dihentikan setelah 120 detik]',
+      124
+    );
+    const certIdx = tlsWithTimeout.indexOf('SELF_SIGNED_CERT_IN_CHAIN');
+    const timeoutIdx = tlsWithTimeout.indexOf('Timeout:');
+    assert.ok(certIdx >= 0, `Expected SELF_SIGNED_CERT_IN_CHAIN in diagnostics, got:\n${tlsWithTimeout}`);
+    assert.ok(timeoutIdx > certIdx, `Expected TLS root cause BEFORE Timeout line, got:\n${tlsWithTimeout}`);
+    assert.equal(tlsWithTimeout.includes('debug-0.log'), false);
+
+    const leafErr = formatNpmInstallDiagnostics(
+      'npm warn fetch failed UNABLE_TO_VERIFY_LEAF_SIGNATURE\n[Timeout: proses dihentikan setelah 120 detik]',
+      '',
+      124
+    );
+    assert.match(leafErr, /UNABLE_TO_VERIFY_LEAF_SIGNATURE/);
+
+    const depthErr = formatNpmInstallDiagnostics('Error: DEPTH_ZERO_SELF_SIGNED_CERT', '', 1);
+    assert.match(depthErr, /DEPTH_ZERO_SELF_SIGNED_CERT/);
+
+    // 7) Live linux-namespace test: CA file is readable AND strictly read-only inside namespace
+    const prevDriver = process.env.CARMEN_SANDBOX_DRIVER;
+    process.env.CARMEN_SANDBOX_DRIVER = 'linux-namespace';
+    try {
+      const caps = detectSandboxIsolation(true);
+      if (caps.driver === 'linux-namespace' && caps.osLevelIsolation) {
+        const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-ca-ws-'));
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-ca-tmp-'));
+        try {
+          const probe = await runIsolated({
+            projectId: 'prj_ca_ns',
+            bin: process.execPath,
+            args: [
+              '-e',
+              `const fs=require('fs'); const p='/tmp/.carmen-ca/extra-ca.pem'; const content=fs.readFileSync(p,'utf8'); let writeErr=null; try { fs.writeFileSync(p,'tamper'); } catch (e) { writeErr=e.code; } console.log(JSON.stringify({ ok: content.includes('MIIBTESTCERT'), writeErr }));`,
+            ],
+            workspaceDir: ws,
+            tmpDir: tmp,
+            env: { PATH: process.env.PATH || '/usr/bin:/bin', NODE_EXTRA_CA_CERTS: '/tmp/.carmen-ca/extra-ca.pem' },
+            allowNetwork: false,
+            readOnlyMounts: nsCa.mounts,
+            timeoutMs: 10_000,
+          });
+          assert.equal(probe.exitCode, 0, `linux-namespace CA probe failed: ${probe.stderr}`);
+          const parsed = JSON.parse(probe.stdout.trim()) as { ok: boolean; writeErr: string | null };
+          assert.equal(parsed.ok, true, 'Mounted CA file must be readable inside linux-namespace');
+          assert.ok(parsed.writeErr === 'EROFS' || parsed.writeErr === 'EACCES', `Expected read-only write failure, got ${parsed.writeErr}`);
+        } finally {
+          fs.rmSync(ws, { recursive: true, force: true });
+          fs.rmSync(tmp, { recursive: true, force: true });
+        }
+      } else {
+        t.diagnostic(`Skipping live linux-namespace CA mount check (driver=${caps.driver})`);
+      }
+    } finally {
+      if (prevDriver === undefined) delete process.env.CARMEN_SANDBOX_DRIVER;
+      else process.env.CARMEN_SANDBOX_DRIVER = prevDriver;
+      detectSandboxIsolation(true);
+    }
+  } finally {
+    fs.rmSync(caDir, { recursive: true, force: true });
+  }
+});
+
 
 

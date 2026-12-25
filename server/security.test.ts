@@ -954,6 +954,35 @@ test('SSRF IPv6/Alibaba/chatPath, redaction PEM/JWT/URI, vault bounds, paths san
   assert.equal(validateSafeLogoUrl('https://cdn.example.com/logo.png'), 'https://cdn.example.com/logo.png');
 });
 
+test('Stage 2A: compound command block messages explain shell operator and && chain rules with examples', () => {
+  const rejectedShellOps = ['ls; pwd', 'ls || pwd', 'ls | cat', 'ls > out.txt', 'node -v $(id)'];
+  for (const cmd of rejectedShellOps) {
+    const res = validateSandboxCommand(cmd);
+    assert.equal(res.allowed, false, `Expected ${cmd} to be rejected`);
+    const reason = res.reason || '';
+    assert.match(reason, /Perintah diblokir oleh kebijakan keamanan sandbox CARMEN/i);
+    assert.match(reason, /&&/);
+    assert.match(reason, /satu perintah per panggilan/i);
+    assert.match(reason, /run_command\(/);
+  }
+
+  const sixSegs = 'ls && pwd && ls && pwd && ls && pwd';
+  for (const cmd of ['ls & pwd', 'ls &&', sixSegs]) {
+    const res = validateSandboxCommand(cmd);
+    assert.equal(res.allowed, false, `Expected ${cmd} to be rejected`);
+    const reason = res.reason || '';
+    assert.match(reason, /Perintah diblokir oleh kebijakan keamanan sandbox CARMEN/i);
+    assert.match(reason, /5 segmen/i);
+    assert.match(reason, /satu perintah per panggilan/i);
+    assert.match(reason, /run_command\(/);
+  }
+
+  // Safe && chain up to 5 valid segments remains allowed
+  assert.equal(validateSandboxCommand('ls -la && cat package.json').allowed, true);
+  assert.equal(validateSandboxCommand('ls && pwd && ls && pwd && ls').allowed, true);
+});
+
+
 
 
 

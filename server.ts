@@ -41,6 +41,7 @@ import { ensureBuiltinSkillsSyncedAsync, registerSkillRoutes } from './server/ro
 import { registerSystemRoutes } from './server/routes/systemRoutes';
 import { registerWorkflowRoutes } from './server/routes/workflowRoutes';
 import { registerWorkspaceRoutes } from './server/routes/workspaceRoutes';
+import { hostSandboxManager } from './server/runtime/hostSandbox';
 import { ensureContainerImageReadyAsync } from './server/runtime/isolation';
 import { previewLifecycleManager } from './server/runtime/preview';
 import { closeAllSandboxDbs, projectRuntime } from './server/runtime/sandbox';
@@ -267,6 +268,11 @@ async function startServer() {
     process.exit(1);
   }
   await initDatabaseAsync();
+  hostSandboxManager.registerShutdownListener(() => {
+    stopAllAgentSessions();
+    projectRuntime.stopAllProcesses();
+  });
+  await hostSandboxManager.evaluateStartupGateAsync();
   await ensureBuiltinSkillsSyncedAsync();
   const { port: PORT, host: HOST } = resolveServerListenOptions();
   const httpServer = http.createServer(app);

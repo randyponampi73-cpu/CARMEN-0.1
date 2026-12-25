@@ -6,6 +6,7 @@ import {
   validateCustomBaseUrl,
 } from '../security';
 import { findCatalogEntry, isNonChatModel, resolveModelTier } from './catalog';
+import { getFallbackMaxOutputTokens, resolveMaxOutputTokens } from './maxTokens';
 import {
   getSecretsToScrub,
   normalizeProviderError,
@@ -446,18 +447,14 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       }),
     ];
 
-    const resolvedMaxTokens =
-      typeof modelCaps.maxOutput === 'number' && Number.isFinite(modelCaps.maxOutput) && modelCaps.maxOutput > 0
-        ? Math.max(1024, Math.min(32_768, Math.floor(modelCaps.maxOutput)))
-        : 8192;
+    let currentMaxTokens = resolveMaxOutputTokens(modelCaps.maxOutput);
     const useMaxCompletionTokens = config.provider === 'openai' && /^(?:o[134]|gpt-5)(?:-|$)/i.test(modelId.trim());
+    const maxTokensField = useMaxCompletionTokens ? 'max_completion_tokens' : 'max_tokens';
 
     const payload: Record<string, unknown> = {
       model: modelId,
       stream: true,
-      ...(useMaxCompletionTokens
-        ? { max_completion_tokens: resolvedMaxTokens }
-        : { max_tokens: resolvedMaxTokens }),
+      [maxTokensField]: currentMaxTokens,
       ...(config.provider !== 'custom' ? { stream_options: { include_usage: true } } : {}),
       messages: mappedMessages,
     };
@@ -473,8 +470,12 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       }));
     }
 
-    let res: Response | null = null;
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
+    let res: Response;
+    let transientAttempt = 1;
+    let maxTokensRetried = false;
+    let prefetchedErrorBody: string | null = null;
+
+    while (true) {
       try {
         res = await this.providerFetch(
           config.provider,
@@ -498,13 +499,14 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         return;
       }
 
-      if (attempt < 3 && (res.status === 429 || res.status === 503)) {
+      if (transientAttempt < 3 && (res.status === 429 || res.status === 503)) {
         const retryMs = parseRetryAfterMs(res.headers);
-        const waitMs = retryMs !== null ? retryMs : Math.min(3_000, 400 * Math.pow(2, attempt - 1));
+        const waitMs = retryMs !== null ? retryMs : Math.min(3_000, 400 * Math.pow(2, transientAttempt - 1));
         if (waitMs <= 3_000) {
           await res.body?.cancel().catch(() => {});
           try {
             await sleepAbortable(waitMs, signal);
+            transientAttempt += 1;
             continue;
           } catch {
             yield { type: 'done' };
@@ -512,13 +514,36 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           }
         }
       }
+
+      if (!res.ok && !maxTokensRetried && (res.status === 400 || res.status === 402 || res.status === 422)) {
+        const errBody = await readResponseTextWithLimit(res, 512 * 1024).catch(() => '');
+        const fallbackMax = getFallbackMaxOutputTokens({
+          status: res.status,
+          bodyText: errBody,
+          currentMaxTokens,
+          alreadyRetried: maxTokensRetried,
+        });
+        if (fallbackMax !== null) {
+          maxTokensRetried = true;
+          currentMaxTokens = fallbackMax;
+          payload[maxTokensField] = fallbackMax;
+          continue;
+        }
+        prefetchedErrorBody = errBody;
+      }
       break;
     }
 
     if (!res || !res.ok || !res.body) {
       const status = res?.status ?? 503;
       const retryMs = parseRetryAfterMs(res?.headers);
-      const body = res ? scrubSecrets(await readResponseTextWithLimit(res, 512 * 1024).catch(() => ''), getSecretsToScrub(config)) : '';
+      const rawBody =
+        prefetchedErrorBody !== null
+          ? prefetchedErrorBody
+          : res
+            ? await readResponseTextWithLimit(res, 512 * 1024).catch(() => '')
+            : '';
+      const body = scrubSecrets(rawBody, getSecretsToScrub(config));
       const norm = normalizeProviderError(status, body, retryMs);
       yield { type: 'error', code: norm.code, message: norm.message };
       return;

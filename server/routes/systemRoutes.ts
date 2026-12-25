@@ -4,6 +4,7 @@ import { getDatabaseDriverStatus } from '../db/postgres';
 import { validateEnvironmentConfig } from '../config/envConfig';
 import { getActiveSessionCount } from '../agent/orchestrator';
 import { providerHealthMonitor } from '../agent/router';
+import { resolveEffectiveFreeSandboxStatusAsync } from '../runtime/freeContainer';
 import { inspectRuntimeCapacitySnapshot } from '../runtime/resourceBudget';
 import { runtimeAdapterRegistry } from '../runtime/runtimeAdapter';
 import { projectRuntime } from '../runtime/sandbox';
@@ -102,11 +103,12 @@ export function registerSystemRoutes(app: Express, deps: SystemRoutesDeps): void
     return res.json({ health: providerHealthMonitor.snapshot() });
   });
 
-  app.get('/api/system/sandbox-status', requireAuth, (_req, res) => {
+  app.get('/api/system/sandbox-status', requireAuth, asyncHandler(async (_req, res) => {
     return res.json({
       sandbox: projectRuntime.getIsolationCapabilities(),
+      freeSandbox: await resolveEffectiveFreeSandboxStatusAsync(),
       resources: inspectRuntimeCapacitySnapshot(getActiveSessionCount()),
       runtime: runtimeAdapterRegistry.getOverview(),
     });
-  });
+  }));
 }

@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS projects (
   rules TEXT NOT NULL DEFAULT '',
   apk_config_json JSONB NOT NULL,
   locked_paths_json TEXT NOT NULL DEFAULT '[]',
+  sandbox_network_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  permission_mode TEXT NULL,
   archived BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

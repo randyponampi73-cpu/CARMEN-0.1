@@ -23,6 +23,7 @@ import type {
   AccentColorId,
   ActivityLogEntry,
   DashboardActivityItem,
+  FreeSandboxStatusInfo,
   Locale,
   ProjectSummary,
   ProjectType,
@@ -116,6 +117,7 @@ export default function App() {
   const [activityLoading, setActivityLoading] = useState(false);
   const [templates, setTemplates] = useState<TemplateItem[]>([]);
   const [toasts, setToasts] = useState<ToastNotification[]>([]);
+  const [freeSandboxStatus, setFreeSandboxStatus] = useState<FreeSandboxStatusInfo | null>(null);
 
   const userRef = useRef<UserProfile | null>(null);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
@@ -179,8 +181,27 @@ export default function App() {
     setProjects([]);
     setRecentActivity([]);
     setActivityLog([]);
+    setFreeSandboxStatus(null);
     clearAllToasts();
   }, [clearAllToasts]);
+
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    api
+      .getSandboxStatus()
+      .then((res) => {
+        if (!cancelled && res.freeSandbox) {
+          setFreeSandboxStatus(res.freeSandbox);
+        }
+      })
+      .catch(() => {
+        // Non-blocking status check
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user, route]);
 
   // Keep unauthorized messages aligned with active locale
   useEffect(() => {
@@ -755,6 +776,7 @@ export default function App() {
               models={models}
               modelWarnings={modelWarnings}
               accentColor={accentColor}
+              freeSandboxStatus={freeSandboxStatus}
               onSelectAccentColor={setAccentColor}
               onRefreshKeysAndModels={(refresh) => loadKeysAndModels(refresh)}
               onUpdateProfile={handleUpdateProfile}
@@ -775,7 +797,11 @@ export default function App() {
               </div>
             }
           >
-            <AdminView user={user} onPlatformKeysChanged={() => void loadKeysAndModels(true)} />
+            <AdminView
+              user={user}
+              freeSandboxStatus={freeSandboxStatus}
+              onPlatformKeysChanged={() => void loadKeysAndModels(true)}
+            />
           </Suspense>
         </ErrorBoundary>
       )}

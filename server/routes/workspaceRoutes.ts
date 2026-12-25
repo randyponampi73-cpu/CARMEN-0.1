@@ -11,6 +11,11 @@ import {
   MAX_PROJECT_FILE_BYTES,
   MAX_PROJECT_FILES,
 } from '../agent/orchestrator';
+import {
+  normalizeStoredPermissionMode,
+  resolveEffectivePermissionMode,
+  type SandboxModeKind,
+} from '../agent/permissionPolicy';
 import { asyncDb } from '../db';
 import { parseJsonColumn, toBooleanFlag, toIsoTimestamp } from '../db/dialect';
 import { getTenantSchemaName } from '../db/postgres';
@@ -21,6 +26,7 @@ import { asyncHandler } from '../middleware/httpHelpers';
 import { mcpRateLimiter } from '../middleware/rateLimiter';
 import { backendRuntimeManager } from '../runtime/backendRuntime';
 import { verifyProjectInBrowserAsync } from '../runtime/browserVerifier';
+import { resolveEffectiveFreeSandboxStatusAsync } from '../runtime/freeContainer';
 import {
   detectProjectArchitectureAsync,
   getPreviewIdleTimeoutMs,
@@ -94,6 +100,15 @@ export function registerWorkspaceRoutes(app: Express, deps: WorkspaceRoutesDeps)
       req.params.id
     );
 
+    const freeSandboxCfg = await resolveEffectiveFreeSandboxStatusAsync();
+    const sandboxMode: SandboxModeKind =
+      freeSandboxCfg.active && freeSandboxCfg.mode === 'host'
+        ? 'host'
+        : freeSandboxCfg.active && freeSandboxCfg.mode === 'container'
+          ? 'container'
+          : 'normal';
+    const storedPermissionMode = normalizeStoredPermissionMode(proj.permission_mode);
+
     return res.json({
       project: {
         id: String(proj.id),
@@ -105,6 +120,9 @@ export function registerWorkspaceRoutes(app: Express, deps: WorkspaceRoutesDeps)
         fileCount: files.length,
         versionCount: versions.length,
         lockedPaths: parseJsonColumn<string[]>(proj.locked_paths_json, []),
+        sandboxNetworkEnabled: toBooleanFlag(proj.sandbox_network_enabled),
+        permissionMode: storedPermissionMode,
+        effectivePermissionMode: resolveEffectivePermissionMode(storedPermissionMode, sandboxMode),
         createdAt: toIsoTimestamp(proj.created_at),
         updatedAt: toIsoTimestamp(proj.updated_at),
       },
@@ -456,6 +474,60 @@ export function registerWorkspaceRoutes(app: Express, deps: WorkspaceRoutesDeps)
       runtimeAdapterId: runtimeManager.getActiveAdapter().id,
       logs: await runtimeManager.getLogsAsync(req.params.id),
     });
+  }));
+
+  app.post('/api/projects/:id/terminal/reset', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+    const stopped = await runtimeManager.resetTerminalSessionAsync(req.params.id);
+    return res.json({
+      ok: true,
+      reset: true,
+      stopped,
+      runtimeAdapterId: runtimeManager.getActiveAdapter().id,
+      logs: await runtimeManager.getLogsAsync(req.params.id),
+    });
+  }));
+
+  app.get('/api/projects/:id/terminal/stream', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
+    const projectId = req.params.id;
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeEvent = (event: string, data: unknown) => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const initialLogs = await runtimeManager.getLogsAsync(projectId);
+    writeEvent('init', {
+      logs: initialLogs,
+      running: projectRuntime.isCommandRunning(projectId),
+    });
+
+    const unsubscribe = projectRuntime.subscribeLogs(projectId, (entry) => {
+      writeEvent('log', {
+        entry,
+        running: projectRuntime.isCommandRunning(projectId),
+      });
+    });
+
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(': ping\n\n');
+    }, 20_000);
+    heartbeat.unref?.();
+
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+      if (!res.writableEnded) {
+        res.end();
+      }
+    };
+    req.once('close', cleanup);
+    res.once('close', cleanup);
   }));
 
   app.get('/api/projects/:id/backend/status', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {

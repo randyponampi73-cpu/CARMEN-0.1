@@ -43,6 +43,8 @@ const {
   formatProjectMemoryForPrompt,
   MAX_PROJECT_MEMORY_CHARS,
 } = await import('./projectMemory');
+const { INSPECTION_LIMIT_NUDGE } = await import('./orchestratorPolicy');
+const { isBuildOrTestVerificationCommand } = await import('./toolExecutor');
 const { buildAgentSystemPrompt } = await import('./parser');
 const { buildExecutionPlan, isContinuationPrompt } = await import('./planner');
 
@@ -2746,3 +2748,269 @@ test('REV-02/REV-05: browser_unavailable infra classification, run_command statu
   );
   assert.ok(step <= 4, `Expected anti-loop guard to stop early before exhausting MAX_AUTO_FIX_CYCLES, ran ${step} steps`);
 });
+
+test('Truncation continuation prompts instruct splitting large files, one file per step, and concise reasoning in both branches', async () => {
+  const scenarios: Array<{ name: string; toolCalling: 'no' | 'yes' }> = [
+    { name: 'structured fallback branch', toolCalling: 'no' },
+    { name: 'native tool-calling branch', toolCalling: 'yes' },
+  ];
+
+  for (const scenario of scenarios) {
+    const { projectId } = await seedTestProject(`Trunc Prompt ${scenario.name}`);
+    let step = 0;
+    let continuationPrompt = '';
+    const adapter: ProviderAdapter = {
+      id: 'openai',
+      capabilities: () => ({
+        toolCalling: scenario.toolCalling,
+        vision: 'no',
+        maxContext: 64_000,
+        maxOutput: 32_768,
+      }),
+      async testConnection() {
+        return { ok: true, message: 'ok' };
+      },
+      async listModels() {
+        return [];
+      },
+      async *chatStream({ messages }): AsyncIterable<StreamEvent> {
+        step += 1;
+        if (step === 1) {
+          yield { type: 'text_delta', text: 'Mulai menulis kode...' };
+          yield { type: 'truncated', reason: 'length' };
+          yield { type: 'done' };
+          return;
+        }
+        const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+        continuationPrompt = String(lastUser?.content || '');
+        yield { type: 'text_delta', text: 'Selesai.' };
+        yield { type: 'done' };
+      },
+    };
+
+    await runAgentTurn({
+      projectId,
+      prompt: 'Buat aplikasi modular',
+      mode: 'build',
+      adapterConfig: {
+        ...mockAdapterConfig,
+        provider: 'openai',
+        label: 'OpenAI Test',
+        supportsTools: scenario.toolCalling,
+      },
+      modelId: scenario.toolCalling === 'no' ? 'unknown-non-tool-model' : 'gpt-4o-mini',
+      adapterOverride: adapter,
+      emit() {},
+    });
+
+    assert.equal(step, 2, `${scenario.name}: expected auto-continuation step`);
+    assert.match(continuationPrompt, /pecah file besar/i, `${scenario.name}: must instruct splitting large files`);
+    assert.match(continuationPrompt, /satu file per langkah/i, `${scenario.name}: must instruct one file per step`);
+    assert.match(continuationPrompt, /persingkat penalaran/i, `${scenario.name}: must instruct concise reasoning`);
+  }
+});
+
+test('Stage 2A/2B: 3 rejected compound commands show clarified message, >12 inspections trigger nudge, and compliant model writes a file', async () => {
+  const { projectId } = await seedTestProject('Stage 2 Flow Test');
+  const nowIso = new Date().toISOString();
+  await asyncDb.run(
+    `INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+    `pf_${crypto.randomUUID()}`,
+    projectId,
+    'README.md',
+    '# Demo\n',
+    'readme_hash',
+    nowIso
+  );
+  await asyncDb.run(
+    `INSERT INTO project_files (id, project_id, path, content, hash, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+    `pf_${crypto.randomUUID()}`,
+    projectId,
+    'notes.txt',
+    'notes\n',
+    'notes_hash',
+    nowIso
+  );
+
+  // 13 consecutive inspection calls (includes 3 distinct rejected compound commands with free mode OFF)
+  const inspectionPlan: Array<{ name: string; args: Record<string, unknown> }> = [
+    { name: 'list_files', args: {} },
+    { name: 'run_command', args: { cmd: 'ls; pwd' } },
+    { name: 'read_file', args: { path: 'index.html' } },
+    { name: 'run_command', args: { cmd: 'ls || pwd' } },
+    { name: 'read_file', args: { path: 'README.md' } },
+    { name: 'run_command', args: { cmd: 'ls | cat' } },
+    { name: 'inspect_dependencies', args: {} },
+    { name: 'inspect_runtime', args: {} },
+    { name: 'read_file', args: { path: 'notes.txt' } },
+    { name: 'run_command', args: { cmd: 'pwd' } },
+    { name: 'run_command', args: { cmd: 'ls' } },
+    { name: 'run_command', args: { cmd: 'ls -l' } },
+    { name: 'run_command', args: { cmd: 'ls -a' } },
+  ];
+
+  let step = 0;
+  let sawNudgeBeforeWrite = false;
+  let sawNudgeAtStep = 0;
+  const rejectedCompoundOutputs: string[] = [];
+  const warnings: string[] = [];
+  const prevFree = process.env.CARMEN_SANDBOX_FREE;
+  delete process.env.CARMEN_SANDBOX_FREE;
+
+  try {
+    const adapter: ProviderAdapter = {
+      id: 'openai',
+      capabilities: () => ({ toolCalling: 'yes', vision: 'no', maxContext: 128_000, maxOutput: 32_768 }),
+      async testConnection() {
+        return { ok: true, message: 'ok' };
+      },
+      async listModels() {
+        return [];
+      },
+      async *chatStream({ messages }): AsyncIterable<StreamEvent> {
+        step += 1;
+        const hasNudge = messages.some((m) => m.role === 'user' && String(m.content || '').includes(INSPECTION_LIMIT_NUDGE));
+        if (hasNudge && !sawNudgeBeforeWrite) {
+          sawNudgeBeforeWrite = true;
+          sawNudgeAtStep = step;
+        }
+        // Capture tool outputs for the 3 rejected compound commands
+        if (step === 3 || step === 5 || step === 7) {
+          const lastTool = [...messages].reverse().find((m) => m.role === 'tool');
+          rejectedCompoundOutputs.push(String(lastTool?.content || ''));
+        }
+        if (step <= inspectionPlan.length) {
+          const planned = inspectionPlan[step - 1];
+          yield {
+            type: 'tool_call',
+            id: `tc_insp_${step}`,
+            name: planned.name,
+            arguments: planned.args,
+          };
+          yield { type: 'done' };
+          return;
+        }
+        if (step === inspectionPlan.length + 1) {
+          assert.equal(hasNudge, true, 'Expected Stage 2B nudge after exceeding 12 consecutive inspection calls');
+          yield {
+            type: 'tool_call',
+            id: 'tc_write_app',
+            name: 'write_file',
+            arguments: { path: 'app.js', content: 'console.log("built after nudge");\n' },
+          };
+          yield { type: 'done' };
+          return;
+        }
+        yield { type: 'text_delta', text: 'Kode aplikasi sudah ditulis.' };
+        yield { type: 'done' };
+      },
+    };
+
+    const msg = await runAgentTurn({
+      projectId,
+      prompt: 'Bangun skrip app.js',
+      mode: 'build',
+      adapterConfig: { ...mockAdapterConfig, provider: 'openai', label: 'OpenAI Stage 2' },
+      modelId: 'gpt-4o-mini',
+      adapterOverride: adapter,
+      autoVerifyAfterMutation: false,
+      emit(ev, payload) {
+        if (ev === 'status' && payload && typeof payload === 'object' && 'warning' in payload) {
+          warnings.push(String((payload as { warning: unknown }).warning));
+        }
+      },
+    });
+
+    assert.equal(rejectedCompoundOutputs.length, 3);
+    for (const out of rejectedCompoundOutputs) {
+      assert.match(out, /Perintah diblokir oleh kebijakan keamanan sandbox CARMEN/i);
+      assert.match(out, /&&/);
+      assert.match(out, /satu perintah per panggilan/i);
+    }
+    assert.equal(sawNudgeBeforeWrite, true, 'Expected Stage 2B nudge to trigger');
+    assert.equal(sawNudgeAtStep, 14, 'Expected nudge strictly after >12 (i.e. 13) consecutive inspection calls');
+    assert.ok(
+      warnings.every((w) => !/Batas maksimal perbaikan otomatis/i.test(w)),
+      `Rejected compound commands (exitCode 126) must not consume repair cycles: ${JSON.stringify(warnings)}`
+    );
+    const written = await asyncDb.get<{ content: string }>(
+      'SELECT content FROM project_files WHERE project_id = ? AND path = ?',
+      projectId,
+      'app.js'
+    );
+    assert.ok(written && written.content.includes('built after nudge'), 'Expected at least 1 write_file to persist app.js');
+    assert.ok(msg.content.includes('Kode aplikasi sudah ditulis'));
+  } finally {
+    if (prevFree === undefined) delete process.env.CARMEN_SANDBOX_FREE;
+    else process.env.CARMEN_SANDBOX_FREE = prevFree;
+  }
+});
+
+test('Stage 2C: run_command verification cycle classification and BLOCKED verify_browser exclusion', async () => {
+  // Positive build/test/lint/typecheck commands
+  for (const cmd of [
+    'npm run build',
+    'npm test',
+    'npm t',
+    'npm run lint',
+    'npm run typecheck',
+    'npx tsc --noEmit',
+    'node --test foo.test.ts',
+    'bun test',
+    'bun run build',
+    'ls && npm run build',
+  ]) {
+    assert.equal(isBuildOrTestVerificationCommand(cmd), true, `Expected verification cmd: ${cmd}`);
+  }
+
+  // Negative non-verification commands
+  for (const cmd of ['ls', 'ls -la', 'cat package.json', 'pwd', 'npm install', 'npm ci', 'git status', 'node index.js', '']) {
+    assert.equal(isBuildOrTestVerificationCommand(cmd), false, `Expected non-verification cmd: ${cmd}`);
+  }
+
+  const { projectId } = await seedTestProject('Stage 2C Verification Filter');
+
+  // exitCode 126 rejected command must never count as verification cycle (even if containing npm run build)
+  const rejectedRes = await executeTool(projectId, 'run_command', { cmd: 'npm run build; echo hi' }, []);
+  assert.equal(rejectedRes.ok, false);
+  assert.equal(rejectedRes.isVerificationCmd, false);
+
+  const rejectedCompound = await executeTool(projectId, 'run_command', { cmd: 'ls; pwd' }, []);
+  assert.equal(rejectedCompound.ok, false);
+  assert.equal(rejectedCompound.isVerificationCmd, false);
+
+  // Non-verification command must never count as verification cycle
+  const lsRes = await executeTool(projectId, 'run_command', { cmd: 'ls -la' }, []);
+  assert.equal(lsRes.isVerificationCmd, false);
+
+  // verify_browser returning BLOCKED must not count as verification cycle
+  const fakeChrome = path.join(tempDir, 'fake-broken-chromium.sh');
+  fs.writeFileSync(fakeChrome, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const prevChrome = process.env.CHROMIUM_PATH;
+  process.env.CHROMIUM_PATH = fakeChrome;
+  try {
+    const vbRes = await executeTool(projectId, 'verify_browser', { route_path: '/' }, []);
+    assert.equal(vbRes.ok, false);
+    assert.match(vbRes.result, /BLOCKED/);
+    assert.equal(vbRes.isVerificationCmd, false, 'BLOCKED verify_browser must not increment verification cycles');
+  } finally {
+    if (prevChrome === undefined) delete process.env.CHROMIUM_PATH;
+    else process.env.CHROMIUM_PATH = prevChrome;
+    fs.rmSync(fakeChrome, { force: true });
+  }
+});
+
+test('sanitizeToolEventsForStorage preserves trailing status/exitCode tag when truncating long run_command output', async () => {
+  const { sanitizeToolEventsForStorage } = await import('./versionSnapshots');
+  const { MAX_TOOL_EVENT_DETAIL_CHARS } = await import('./orchestratorPolicy');
+  const longDetail = `${'x'.repeat(1500)}\n[status=failed, exitCode=2]`;
+  const [sanitized] = sanitizeToolEventsForStorage([
+    { id: 'rc_1', tool: 'run_command', target: 'npm test', status: 'error', detail: longDetail },
+  ]);
+  assert.ok(sanitized.detail);
+  assert.ok(sanitized.detail!.length <= MAX_TOOL_EVENT_DETAIL_CHARS);
+  assert.ok(sanitized.detail!.includes('[dipotong]'));
+  assert.ok(sanitized.detail!.endsWith('[status=failed, exitCode=2]'));
+});
+
+

@@ -65,6 +65,7 @@ export interface RuntimeAdapter extends ProjectRuntime {
   getCapabilities(): RuntimeAdapterCapabilities;
   healthCheck(): Promise<RuntimeAdapterHealth>;
   stopRunningProcessAsync(projectId: string): Promise<boolean>;
+  resetTerminalSessionAsync?(projectId: string): Promise<boolean>;
 }
 
 /**
@@ -140,6 +141,13 @@ export class IsolatedSandboxRuntimeAdapter implements RuntimeAdapter {
     return this.inner.stopRunningProcess(projectId);
   }
   async stopRunningProcessAsync(projectId: string): Promise<boolean> {
+    return this.inner.stopRunningProcess(projectId);
+  }
+  async resetTerminalSessionAsync(projectId: string): Promise<boolean> {
+    const maybeReset = (this.inner as { resetTerminalSessionAsync?: (id: string) => Promise<boolean> }).resetTerminalSessionAsync;
+    if (typeof maybeReset === 'function') {
+      return await maybeReset.call(this.inner, projectId);
+    }
     return this.inner.stopRunningProcess(projectId);
   }
   stopAllProcesses() {
@@ -654,6 +662,14 @@ export class RuntimeManager {
 
   async stopRunningProcessAsync(projectId: string, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
     return await this.getActiveAdapter(env).stopRunningProcessAsync(projectId);
+  }
+
+  async resetTerminalSessionAsync(projectId: string, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+    const adapter = this.getActiveAdapter(env);
+    if (typeof adapter.resetTerminalSessionAsync === 'function') {
+      return await adapter.resetTerminalSessionAsync(projectId);
+    }
+    return await adapter.stopRunningProcessAsync(projectId);
   }
 
   async getLogsAsync(projectId: string, env: NodeJS.ProcessEnv = process.env): Promise<TerminalLogEntry[]> {

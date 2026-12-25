@@ -104,6 +104,8 @@ export function createRepositories(client: AsyncDbClient) {
             safeTheme
           );
           const created = await client.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', id);
+          const { hostSandboxManager } = await import('../runtime/hostSandbox');
+          await hostSandboxManager.onUserCreatedAsync();
           return { user: created ? mapUser(created) : undefined };
         } catch (err) {
           if (isUniqueConstraintError(err)) {

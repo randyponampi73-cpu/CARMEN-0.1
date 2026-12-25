@@ -16,6 +16,14 @@ const ALLOWED_SANDBOX_BINARIES = new Set([
 
 const MAX_CHAIN_SEGMENTS = 5;
 
+const SHELL_OPERATOR_DENY_PATTERN = /[;`|<>]|\|\||\$\(/;
+
+export const SANDBOX_SHELL_OPERATOR_BLOCKED_REASON =
+  'Perintah diblokir oleh kebijakan keamanan sandbox CARMEN: operator gabungan/shell seperti ";", "||", "|", redirection ("<", ">"), atau subshell tidak diizinkan pada mode sandbox normal (rantai "&&" hanya diizinkan hingga 5 segmen jika setiap segmen memakai binari yang diizinkan tanpa operator terlarang). Jalankan satu perintah per panggilan, contoh: panggil run_command("ls -la") lalu run_command("cat package.json").';
+
+export const SANDBOX_AND_CHAIN_BLOCKED_REASON =
+  'Perintah diblokir oleh kebijakan keamanan sandbox CARMEN: penggunaan "&" tunggal atau rantai "&&" yang tidak valid (segmen kosong, tanda kutip tidak seimbang, atau melebihi 5 segmen) tidak diizinkan pada mode sandbox normal. Rantai "&&" hanya diizinkan hingga 5 segmen jika seluruh segmen valid dan memakai binari yang diizinkan. Jalankan satu perintah per panggilan, contoh: panggil run_command("ls -la") lalu run_command("npm test").';
+
 const COMMAND_DENYLIST: RegExp[] = [
   /\brm\s+-[a-z]*r[a-z]*f?\s+\//i,
   /\bsudo\b/i,
@@ -30,7 +38,7 @@ const COMMAND_DENYLIST: RegExp[] = [
   /\/etc\/|\/proc\/|\/sys\/|\/app\/|\/var\/run\/|docker\.sock|carmen\.db/i,
   /(?:^|[\s/'"])\.env(?!\.example\b)(?:\.[a-z0-9_-]+)?(?=$|[\s'"])/i,
   /\.\.\//,
-  /[;`|<>]|\|\||\$\(/,
+  SHELL_OPERATOR_DENY_PATTERN,
   /^node\s+(?:.*\s)?(?:-(?:e|p|r)\b|--(?:eval|print|require|import|loader|experimental-loader|inspect|env-file)\b)/i,
 ];
 
@@ -118,7 +126,10 @@ function validateSingleSegment(segment: string): { allowed: boolean; reason?: st
     if (pattern.test(segment)) {
       return {
         allowed: false,
-        reason: 'Perintah diblokir oleh kebijakan keamanan sandbox CARMEN.',
+        reason:
+          pattern === SHELL_OPERATOR_DENY_PATTERN
+            ? SANDBOX_SHELL_OPERATOR_BLOCKED_REASON
+            : 'Perintah diblokir oleh kebijakan keamanan sandbox CARMEN.',
       };
     }
   }
@@ -202,7 +213,7 @@ export function validateSandboxCommand(cmd: string): { allowed: boolean; reason?
     if (!segments) {
       return {
         allowed: false,
-        reason: 'Perintah diblokir oleh kebijakan keamanan sandbox CARMEN.',
+        reason: SANDBOX_AND_CHAIN_BLOCKED_REASON,
       };
     }
     for (const seg of segments) {

@@ -109,6 +109,58 @@ export interface WebToolExecutionOptions {
   writeGuardMode?: 'warn' | 'enforce';
 }
 
+const VERIFICATION_SEGMENT_PATTERNS: RegExp[] = [
+  /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:build|test|lint|typecheck|type-check|check|tsc|vitest|jest|eslint|biome|playwright|verify)(?:[:\s-]|$)/i,
+  /^(?:npm|pnpm|yarn)\s+t(?:\s|$)/i,
+  /^(?:npx|bunx|pnpm\s+exec|yarn)\s+(?:--no-install\s+|-y\s+)?(?:tsc|vitest|jest|eslint|biome|playwright|svelte-check|vue-tsc|vite\s+build|next\s+build|astro\s+build|nuxt\s+build|tsx\s+--test)(?:\s|$)/i,
+  /^(?:node|tsx)\s+.*--test(?:\s|$)/i,
+  /^(?:tsc|eslint|vitest|jest|biome|pytest|mypy|ruff|flake8|svelte-check|vue-tsc)(?:\s|$)/i,
+  /^(?:vite|next|astro|nuxt|webpack|rollup|esbuild)\s+build(?:\s|$)/i,
+  /^(?:cargo\s+(?:test|build|check|clippy)|go\s+(?:test|build|vet)|make\s+(?:test|build|check|lint))(?:\s|$)/i,
+];
+
+export function isBuildOrTestVerificationCommand(cmd: string): boolean {
+  const trimmed = String(cmd || '').trim();
+  if (!trimmed) return false;
+  return trimmed
+    .split(/\s*(?:&&|\|\||;|\r?\n)\s*/)
+    .some((seg) => {
+      const s = seg.trim();
+      return s.length > 0 && VERIFICATION_SEGMENT_PATTERNS.some((re) => re.test(s));
+    });
+}
+
+export async function findProjectLockedPathAsync(projectId: string, rawTargetPath: string): Promise<string | null> {
+  const targetPath = normalizeProjectPath(rawTargetPath);
+  if (!targetPath) return null;
+  const row = await asyncDb.get<{ locked_paths_json?: unknown }>(
+    'SELECT locked_paths_json FROM projects WHERE id = ?',
+    projectId
+  );
+  const raw = row?.locked_paths_json;
+  let locked: string[] = [];
+  if (Array.isArray(raw)) {
+    locked = raw.filter((v): v is string => typeof v === 'string');
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        locked = parsed.filter((v): v is string => typeof v === 'string');
+      }
+    } catch {
+      locked = [];
+    }
+  }
+  for (const lp of locked) {
+    const clean = lp.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
+    if (!clean) continue;
+    if (targetPath === clean || targetPath.startsWith(`${clean}/`)) {
+      return clean;
+    }
+  }
+  return null;
+}
+
 export async function executeTool(
   projectId: string,
   name: string,
@@ -226,34 +278,8 @@ export async function executeTool(
     };
   }
 
-  const checkProjectPathLockedAsync = async (targetPath: string): Promise<string | null> => {
-    const row = await asyncDb.get<{ locked_paths_json?: unknown }>(
-      'SELECT locked_paths_json FROM projects WHERE id = ?',
-      projectId
-    );
-    const raw = row?.locked_paths_json;
-    let locked: string[] = [];
-    if (Array.isArray(raw)) {
-      locked = raw.filter((v): v is string => typeof v === 'string');
-    } else if (typeof raw === 'string' && raw.trim()) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          locked = parsed.filter((v): v is string => typeof v === 'string');
-        }
-      } catch {
-        locked = [];
-      }
-    }
-    for (const lp of locked) {
-      const clean = lp.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
-      if (!clean) continue;
-      if (targetPath === clean || targetPath.startsWith(`${clean}/`)) {
-        return clean;
-      }
-    }
-    return null;
-  };
+  const checkProjectPathLockedAsync = async (targetPath: string): Promise<string | null> =>
+    findProjectLockedPathAsync(projectId, targetPath);
 
   if (name === 'create_directory') {
     const norm = normalizeProjectPath(String(safeArgs.path || '').replace(/\/+$/, ''));
@@ -540,6 +566,14 @@ export async function executeTool(
       res.syncedFiles && res.syncedFiles.length > 0
         ? `\n[File disinkronkan ke proyek: ${res.syncedFiles.join(', ')}]`
         : '';
+    const deletedNote =
+      res.deletedFiles && res.deletedFiles.length > 0
+        ? `\n[File dihapus dari proyek: ${res.deletedFiles.join(', ')}]`
+        : '';
+    const warningsNote =
+      res.syncWarnings && res.syncWarnings.length > 0
+        ? `\n${res.syncWarnings.join('\n')}`
+        : '';
     const scrubbed = scrubSecrets(res.output, activeSecrets);
     const formatted = res.ok
       ? scrubbed
@@ -559,9 +593,12 @@ export async function executeTool(
     return {
       ok: res.ok,
       target: cmd,
-      result: `${formatted.slice(0, 7800)}${syncedNote}${statusNote}`,
-      mutated: Boolean(res.syncedFiles && res.syncedFiles.length > 0),
-      isVerificationCmd: true,
+      result: `${formatted.slice(0, 7800)}${syncedNote}${deletedNote}${warningsNote}${statusNote}`,
+      mutated: Boolean(
+        (res.syncedFiles && res.syncedFiles.length > 0) ||
+          (res.deletedFiles && res.deletedFiles.length > 0)
+      ),
+      isVerificationCmd: res.exitCode !== 126 && isBuildOrTestVerificationCommand(cmd),
       ...(errorClass ? { errorClass } : {}),
     };
   }
@@ -859,7 +896,7 @@ export async function executeTool(
       target: report.routePath || '/',
       result: formatted,
       mutated: false,
-      isVerificationCmd: true,
+      isVerificationCmd: report.status !== 'BLOCKED',
       ...(report.status === 'BLOCKED' ? { errorClass: 'transient' as const } : {}),
     };
   }

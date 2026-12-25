@@ -100,14 +100,18 @@ export async function hydrateVersionSnapshotAsync(
 }
 
 export function sanitizeToolEventsForStorage(events: ToolActionEvent[]): ToolActionEvent[] {
+  const trailingStatusRe = /\n?\[status=[a-z_]+,\s*exitCode=-?\d+\]\s*$/i;
   return events.map((ev) => {
     if (typeof ev.detail !== 'string' || ev.detail.length <= MAX_TOOL_EVENT_DETAIL_CHARS) {
       return ev;
     }
-    const suffix = '\n...[dipotong]';
+    const statusMatch = ev.detail.match(trailingStatusRe);
+    const preservedTag = statusMatch ? `\n${statusMatch[0].trim()}` : '';
+    const suffix = `\n...[dipotong]${preservedTag}`;
+    const maxHead = Math.max(0, MAX_TOOL_EVENT_DETAIL_CHARS - suffix.length);
     return {
       ...ev,
-      detail: `${ev.detail.slice(0, MAX_TOOL_EVENT_DETAIL_CHARS - suffix.length)}${suffix}`,
+      detail: `${ev.detail.slice(0, maxHead)}${suffix}`,
     };
   });
 }

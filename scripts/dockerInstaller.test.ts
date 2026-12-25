@@ -183,8 +183,39 @@ test('carmen.sh env preparation is idempotent, sets 0600 permissions, preserves 
 
 test('carmen.sh refuses destructive restore and uninstall --purge-data without explicit confirmation', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carmen-guard-unit-'));
+  const fakeBin = path.join(tmpDir, 'bin');
+  const fakeDocker = path.join(fakeBin, 'docker');
   const envPath = path.join(tmpDir, 'test.env');
   const fakeBkp = path.join(tmpDir, 'bkp');
+  fs.mkdirSync(fakeBin, { recursive: true });
+  fs.writeFileSync(
+    fakeDocker,
+    [
+      '#!/usr/bin/env bash',
+      'set -euo pipefail',
+      'case "${1:-}" in',
+      '  info) exit 0 ;;',
+      '  --version) echo "Docker version 27.0.0-mock, build mock"; exit 0 ;;',
+      '  compose)',
+      '    if [ "${2:-}" = "version" ]; then',
+      '      echo "Docker Compose version v2.29.0-mock"',
+      '      exit 0',
+      '    fi',
+      '    echo "MOCK_DOCKER_UNEXPECTED_CALL: $*" >&2',
+      '    exit 99',
+      '    ;;',
+      '  *)',
+      '    echo "MOCK_DOCKER_UNEXPECTED_CALL: $*" >&2',
+      '    exit 99',
+      '    ;;',
+      'esac',
+    ].join('\n') + '\n',
+    { mode: 0o755 }
+  );
+  const testEnv = {
+    ...process.env,
+    PATH: `${fakeBin}:${process.env.PATH || ''}`,
+  };
   fs.mkdirSync(fakeBkp, { recursive: true });
   fs.writeFileSync(path.join(fakeBkp, 'postgres.dump'), 'stub');
   fs.writeFileSync(path.join(fakeBkp, 'carmen_data.tar.gz'), 'stub');
@@ -206,18 +237,24 @@ test('carmen.sh refuses destructive restore and uninstall --purge-data without e
     const restoreRes = spawnSync(
       'bash',
       [path.join(REPO_ROOT, 'carmen.sh'), 'restore', fakeBkp, '--env-file', envPath],
-      { cwd: REPO_ROOT, encoding: 'utf8' }
+      { cwd: REPO_ROOT, encoding: 'utf8', env: testEnv }
     );
+    const restoreCombined = `${restoreRes.stdout}\n${restoreRes.stderr}`;
     assert.notEqual(restoreRes.status, 0, 'restore without --confirm must fail');
-    assert.match(`${restoreRes.stdout}\n${restoreRes.stderr}`, /--confirm/);
+    assert.notEqual(restoreRes.status, 99, 'restore without --confirm must not invoke destructive docker commands');
+    assert.ok(!restoreCombined.includes('MOCK_DOCKER_UNEXPECTED_CALL'), restoreCombined);
+    assert.match(restoreCombined, /--confirm/);
 
     const purgeRes = spawnSync(
       'bash',
       [path.join(REPO_ROOT, 'carmen.sh'), 'uninstall', '--purge-data', '--env-file', envPath],
-      { cwd: REPO_ROOT, encoding: 'utf8', input: '' }
+      { cwd: REPO_ROOT, encoding: 'utf8', input: '', env: testEnv }
     );
+    const purgeCombined = `${purgeRes.stdout}\n${purgeRes.stderr}`;
     assert.notEqual(purgeRes.status, 0, 'non-interactive uninstall --purge-data without --confirm-purge-data must fail');
-    assert.match(`${purgeRes.stdout}\n${purgeRes.stderr}`, /--confirm-purge-data/);
+    assert.notEqual(purgeRes.status, 99, 'uninstall --purge-data without confirmation must not invoke destructive docker commands');
+    assert.ok(!purgeCombined.includes('MOCK_DOCKER_UNEXPECTED_CALL'), purgeCombined);
+    assert.match(purgeCombined, /--confirm-purge-data/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

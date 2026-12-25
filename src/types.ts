@@ -145,6 +145,32 @@ export interface ProviderModel {
   ollamaMetadata?: OllamaModelMetadata;
 }
 
+export type AgentPermissionMode = 'ask' | 'auto';
+export type StoredPermissionMode = AgentPermissionMode | null;
+export type PermissionRiskCategory =
+  | 'delete'
+  | 'outside_project'
+  | 'network'
+  | 'git_push'
+  | 'free_sandbox_command';
+
+export interface PermissionRequestEvent {
+  approvalId: string;
+  projectId: string;
+  tool: string;
+  target: string;
+  command?: string;
+  reason: string;
+  riskCategories: PermissionRiskCategory[];
+  sandboxMode: 'normal' | 'container' | 'host';
+  createdAt: string;
+}
+
+export interface PermissionResolvedEvent {
+  approvalId: string;
+  decision: 'allow' | 'deny' | 'timeout' | 'cancelled';
+}
+
 export interface ProjectSummary {
   id: string;
   name: string;
@@ -155,8 +181,28 @@ export interface ProjectSummary {
   fileCount: number;
   versionCount: number;
   lockedPaths?: string[];
+  sandboxNetworkEnabled?: boolean;
+  permissionMode?: StoredPermissionMode;
+  effectivePermissionMode?: AgentPermissionMode;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface FreeSandboxStatusInfo {
+  mode: 'normal' | 'container' | 'host';
+  requested: string;
+  active: boolean;
+  offlineOnly: boolean;
+  networkAllowlist: string[];
+  image: string;
+  reason: string | null;
+  limits: {
+    cpuLimit: number;
+    memoryLimitMb: number;
+    diskLimit: string;
+    idleMinutes: number;
+    idleTimeoutMs?: number;
+  };
 }
 
 export interface GitHubConnectionStatus {

@@ -17,12 +17,15 @@ import type {
   AdminSettings,
   AdminUserSummary,
   BuiltInProviderId,
+  FreeSandboxStatusInfo,
   UserProfile,
 } from '../types';
+import { HostSandboxBanner } from './HostSandboxBanner';
 import { Alert, Badge, Button, Card } from './ui';
 
 interface AdminViewProps {
   user: UserProfile;
+  freeSandboxStatus?: FreeSandboxStatusInfo | null;
   onPlatformKeysChanged?: () => void;
 }
 
@@ -35,7 +38,7 @@ const PROVIDER_LABELS: Record<BuiltInProviderId, string> = {
   groq: 'Groq',
 };
 
-export function AdminView({ user, onPlatformKeysChanged }: AdminViewProps) {
+export function AdminView({ user, freeSandboxStatus, onPlatformKeysChanged }: AdminViewProps) {
   const isId = user.locale === 'id';
   const isIdRef = useRef(isId);
   const mountedRef = useRef(true);
@@ -222,6 +225,7 @@ export function AdminView({ user, onPlatformKeysChanged }: AdminViewProps) {
   return (
     <main className="flex-1 w-full carmen-hero-glow overflow-y-auto">
       <div className="mx-auto w-full max-w-[1160px] px-4 sm:px-6 py-6 pb-20 sm:pb-10 space-y-6 carmen-fade-in">
+      <HostSandboxBanner freeSandbox={freeSandboxStatus} />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">

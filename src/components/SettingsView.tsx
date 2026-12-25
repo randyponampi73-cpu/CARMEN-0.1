@@ -5,12 +5,14 @@ import { COPY } from '../i18n';
 import { api, removeLocalOnlyKey } from '../lib/api';
 import type {
   AccentColorId,
+  FreeSandboxStatusInfo,
   ProviderKeyRecord,
   ProviderModel,
   UserProfile,
 } from '../types';
 import { ConfirmDialog } from './ConfirmDialog';
 import { isModelNonChat } from './CustomSelect';
+import { HostSandboxBanner } from './HostSandboxBanner';
 import { AccountTab } from './settings/AccountTab';
 import { AppearanceTab } from './settings/AppearanceTab';
 import { ModelsTab } from './settings/ModelsTab';
@@ -26,6 +28,7 @@ interface SettingsViewProps {
   models: ProviderModel[];
   modelWarnings: string[];
   accentColor?: AccentColorId;
+  freeSandboxStatus?: FreeSandboxStatusInfo | null;
   onSelectAccentColor?: (id: AccentColorId) => void;
   onRefreshKeysAndModels: (forceRefresh?: boolean) => Promise<void>;
   onUpdateProfile: (patch: Partial<UserProfile>) => Promise<void>;
@@ -43,6 +46,7 @@ export function SettingsView({
   models,
   modelWarnings,
   accentColor = 'crimson',
+  freeSandboxStatus,
   onSelectAccentColor,
   onRefreshKeysAndModels,
   onUpdateProfile,
@@ -156,6 +160,7 @@ export function SettingsView({
   return (
     <main className="flex-1 overflow-y-auto carmen-hero-glow px-4 sm:px-8 pt-6 pb-24 sm:py-8">
       <div className="mx-auto max-w-[1080px] space-y-6 carmen-fade-in">
+        <HostSandboxBanner freeSandbox={freeSandboxStatus} />
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text)]">{t.settingsTitle}</h1>
           <div

@@ -105,6 +105,8 @@ export async function ensureBootstrapAdminAsync(env: NodeJS.ProcessEnv = process
     passwordHash,
     displayName
   );
+  const { hostSandboxManager } = await import('../runtime/hostSandbox');
+  await hostSandboxManager.onUserCreatedAsync();
   return true;
 }
 

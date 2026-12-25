@@ -102,6 +102,9 @@ export const DEFAULT_MAX_AGENT_STEPS = readIntEnv('CARMEN_MAX_AGENT_STEPS', 100,
 export const MAX_TURN_TOKENS = readIntEnv('CARMEN_MAX_TURN_TOKENS', 1_000_000, 1_000, 2_000_000);
 export const MAX_TURN_DURATION_MS = readIntEnv('CARMEN_MAX_TURN_DURATION_MS', 600_000, 10_000, 3_600_000);
 export const MAX_IDENTICAL_FAILING_CALLS = 3;
+export const MAX_CONSECUTIVE_INSPECTION_CALLS = 12;
+export const INSPECTION_LIMIT_NUDGE =
+  'Kamu sudah banyak melakukan inspeksi tanpa menulis kode. Mulai tulis kode aplikasi sekarang, jangan inspeksi tambahan kecuali benar-benar diperlukan.';
 export const MAX_TOOL_ARGS_TRUNCATED_RETRIES = 2;
 export const MAX_TOOL_EVENT_DETAIL_CHARS = 1000;
 export const MAX_PRETURN_CHECKPOINTS = 50;

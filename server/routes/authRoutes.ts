@@ -123,6 +123,8 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
       }
       throw err;
     }
+    const { hostSandboxManager } = await import('../runtime/hostSandbox');
+    await hostSandboxManager.onUserCreatedAsync();
     const sessionToken = await createSession(userId, req, res);
     const userRow = await asyncDb.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', userId);
     const payload: Record<string, unknown> = { user: mapUserRow(userRow!), isNewUser: true };
@@ -149,7 +151,10 @@ export function registerAuthRoutes(app: Express, deps: AuthRoutesDeps): void {
       await recordLoginFailureAsync(req, emailCanonical);
       return res.status(401).json({ error: 'Email atau kata sandi salah.' });
     }
-    if (String(row.id) === 'usr_demo_carmen' && !isDemoLoginEnabled()) {
+    if (
+      (String(row.id) === 'usr_demo_carmen' || normalizeAuthEmail(row.email) === 'dev@carmen.app') &&
+      !isDemoLoginEnabled()
+    ) {
       return res.status(403).json({
         error: 'Masuk dengan akun demo dinonaktifkan pada server ini.',
         code: 'DEMO_LOGIN_DISABLED',

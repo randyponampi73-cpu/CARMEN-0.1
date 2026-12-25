@@ -6,6 +6,7 @@ import {
   runAgentTurn,
   stopAgentSession,
 } from '../agent/orchestrator';
+import { listPendingApprovalsForProject, resolveToolApproval } from '../agent/permissionGate';
 import { type RouteCandidate } from '../agent/router';
 import { asyncDb } from '../db';
 import type { AuthMiddleware, AuthedRequest } from '../middleware/auth';
@@ -494,6 +495,35 @@ export function registerChatRoutes(app: Express, deps: ChatRoutesDeps): void {
   app.post('/api/projects/:id/chat/stop', requireAuth, requireProjectOwner, (req: AuthedRequest, res) => {
     const stopped = stopAgentSession(req.params.id);
     return res.json({ ok: true, stopped });
+  });
+
+  app.get('/api/projects/:id/chat/approvals', requireAuth, requireProjectOwner, (req: AuthedRequest, res) => {
+    const approvals = listPendingApprovalsForProject(req.params.id, req.user!.id);
+    return res.json({ approvals });
+  });
+
+  app.post('/api/projects/:id/chat/approval', requireAuth, requireProjectOwner, (req: AuthedRequest, res) => {
+    const { approvalId, decision } = (req.body || {}) as {
+      approvalId?: unknown;
+      decision?: unknown;
+    };
+    if (typeof approvalId !== 'string' || !approvalId.trim()) {
+      return res.status(400).json({ error: 'approvalId wajib berupa teks dan tidak boleh kosong.' });
+    }
+    if (decision !== 'allow' && decision !== 'deny') {
+      return res.status(400).json({ error: 'decision wajib berupa "allow" atau "deny".' });
+    }
+    const result = resolveToolApproval({
+      approvalId: approvalId.trim(),
+      projectId: req.params.id,
+      userId: req.user!.id,
+      decision,
+    });
+    if (!result.ok) {
+      const status = result.code === 'APPROVAL_FORBIDDEN' ? 403 : 404;
+      return res.status(status).json({ error: result.error, code: result.code });
+    }
+    return res.json({ ok: true, approvalId: approvalId.trim(), decision });
   });
 
 }

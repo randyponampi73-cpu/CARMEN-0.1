@@ -3,6 +3,7 @@ import { backendRuntimeManager } from '../runtime/backendRuntime';
 import { projectRuntime } from '../runtime/sandbox';
 import { normalizeProjectPath, sha256 } from '../security';
 import { MAX_PRETURN_CHECKPOINTS, PRETURN_CHECKPOINT_TTL_MS } from './orchestratorPolicy';
+import { cancelPendingApprovalsForProject } from './permissionGate';
 
 export interface ActiveSessionRecord {
   sessionId: string;
@@ -77,6 +78,7 @@ export function stopAgentSession(projectId: string, expectedSessionId?: string):
   const existing = activeSessions.get(projectId);
   if (!existing) {
     if (!expectedSessionId) {
+      cancelPendingApprovalsForProject(projectId);
       projectRuntime.stopRunningProcess(projectId);
     }
     return false;
@@ -84,6 +86,7 @@ export function stopAgentSession(projectId: string, expectedSessionId?: string):
   if (expectedSessionId && existing.sessionId !== expectedSessionId) {
     return false;
   }
+  cancelPendingApprovalsForProject(projectId);
   projectRuntime.stopRunningProcess(projectId);
   existing.controller.abort();
   activeSessions.delete(projectId);
@@ -93,6 +96,7 @@ export function stopAgentSession(projectId: string, expectedSessionId?: string):
 export function stopAllAgentSessions(): number {
   let count = 0;
   for (const [projectId, rec] of Array.from(activeSessions.entries())) {
+    cancelPendingApprovalsForProject(projectId);
     try {
       rec.controller.abort();
     } catch {

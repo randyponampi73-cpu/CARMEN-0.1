@@ -14,6 +14,11 @@ import {
   pruneOrphanedVersionBlobsAsync,
   stopAgentSession,
 } from '../agent/orchestrator';
+import {
+  normalizeStoredPermissionMode,
+  resolveEffectivePermissionMode,
+  type SandboxModeKind,
+} from '../agent/permissionPolicy';
 import { asyncDb } from '../db';
 import { dbBool, parseJsonColumn, toBooleanFlag, toIsoTimestamp } from '../db/dialect';
 import { exportProjectZip, isExcludedFromExport } from '../export/zipExporter';
@@ -23,6 +28,10 @@ import {
   type AuthedRequest,
 } from '../middleware/auth';
 import { asyncHandler, importZipJsonParser, normalizeJsonBody } from '../middleware/httpHelpers';
+import {
+  freeContainerManager,
+  resolveEffectiveFreeSandboxStatusAsync,
+} from '../runtime/freeContainer';
 import { importRateLimiter } from '../middleware/rateLimiter';
 import { backendRuntimeManager } from '../runtime/backendRuntime';
 import { previewLifecycleManager } from '../runtime/preview';
@@ -79,18 +88,32 @@ export function registerProjectRoutes(app: Express, deps: ProjectRoutesDeps): vo
       req.user!.id
     );
 
-    const projects = rows.map((r) => ({
-      id: String(r.id),
-      name: String(r.name),
-      type: 'web' as ProjectType,
-      stack: String(r.stack),
-      archived: toBooleanFlag(r.archived),
-      rules: String(r.rules || ''),
-      fileCount: Number(r.file_count || 0),
-      versionCount: Number(r.version_count || 0),
-      createdAt: toIsoTimestamp(r.created_at),
-      updatedAt: toIsoTimestamp(r.updated_at),
-    }));
+    const freeSandboxCfg = await resolveEffectiveFreeSandboxStatusAsync();
+    const sandboxMode: SandboxModeKind =
+      freeSandboxCfg.active && freeSandboxCfg.mode === 'host'
+        ? 'host'
+        : freeSandboxCfg.active && freeSandboxCfg.mode === 'container'
+          ? 'container'
+          : 'normal';
+
+    const projects = rows.map((r) => {
+      const permissionMode = normalizeStoredPermissionMode(r.permission_mode);
+      return {
+        id: String(r.id),
+        name: String(r.name),
+        type: 'web' as ProjectType,
+        stack: String(r.stack),
+        archived: toBooleanFlag(r.archived),
+        rules: String(r.rules || ''),
+        fileCount: Number(r.file_count || 0),
+        versionCount: Number(r.version_count || 0),
+        sandboxNetworkEnabled: toBooleanFlag(r.sandbox_network_enabled),
+        permissionMode,
+        effectivePermissionMode: resolveEffectivePermissionMode(permissionMode, sandboxMode),
+        createdAt: toIsoTimestamp(r.created_at),
+        updatedAt: toIsoTimestamp(r.updated_at),
+      };
+    });
     return res.json({ projects });
   }));
 
@@ -607,11 +630,22 @@ export function registerProjectRoutes(app: Express, deps: ProjectRoutesDeps): vo
 
   app.patch('/api/projects/:id', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {
     const existing = req.project!;
-    const { name, archived, rules, lockedPaths } = req.body as {
+    const {
+      name,
+      archived,
+      rules,
+      lockedPaths,
+      sandboxNetworkEnabled,
+      confirmedNetworkEnable,
+      permissionMode,
+    } = req.body as {
       name?: string;
       archived?: unknown;
       rules?: unknown;
       lockedPaths?: unknown;
+      sandboxNetworkEnabled?: unknown;
+      confirmedNetworkEnable?: unknown;
+      permissionMode?: unknown;
     };
     if (archived !== undefined && typeof archived !== 'boolean') {
       return res.status(400).json({ error: 'Field archived wajib berupa boolean (true/false).' });
@@ -619,6 +653,38 @@ export function registerProjectRoutes(app: Express, deps: ProjectRoutesDeps): vo
     if (rules !== undefined && typeof rules !== 'string') {
       return res.status(400).json({ error: 'Field rules wajib berupa teks.' });
     }
+    if (sandboxNetworkEnabled !== undefined && typeof sandboxNetworkEnabled !== 'boolean') {
+      return res.status(400).json({ error: 'Field sandboxNetworkEnabled wajib berupa boolean (true/false).' });
+    }
+    if (
+      permissionMode !== undefined &&
+      permissionMode !== null &&
+      permissionMode !== 'ask' &&
+      permissionMode !== 'auto' &&
+      permissionMode !== 'default'
+    ) {
+      return res.status(400).json({ error: 'Field permissionMode wajib berupa "ask", "auto", "default", atau null.' });
+    }
+
+    const prevNetworkEnabled = toBooleanFlag(existing.sandbox_network_enabled);
+    const nextNetworkEnabled =
+      sandboxNetworkEnabled !== undefined ? sandboxNetworkEnabled : prevNetworkEnabled;
+
+    if (sandboxNetworkEnabled === true && !prevNetworkEnabled && confirmedNetworkEnable !== true) {
+      return res.status(400).json({
+        error:
+          'Mengaktifkan Akses Jaringan dari Nonaktif ke Aktif selalu memerlukan konfirmasi eksplisit (confirmedNetworkEnable: true), berapa pun mode izin proyek.',
+        code: 'NETWORK_ENABLE_CONFIRMATION_REQUIRED',
+      });
+    }
+
+    const prevPermissionMode = normalizeStoredPermissionMode(existing.permission_mode);
+    const nextPermissionMode =
+      permissionMode === undefined
+        ? prevPermissionMode
+        : permissionMode === null || permissionMode === 'default'
+          ? null
+          : permissionMode;
 
     let nextLockedJson = String(existing.locked_paths_json || '[]');
     if (Array.isArray(lockedPaths)) {
@@ -639,16 +705,52 @@ export function registerProjectRoutes(app: Express, deps: ProjectRoutesDeps): vo
         archived = ?,
         rules = ?,
         locked_paths_json = ?,
+        sandbox_network_enabled = ?,
+        permission_mode = ?,
         updated_at = datetime('now')
        WHERE id = ? AND user_id = ?`,
       typeof name === 'string' ? name.trim().slice(0, 80) || String(existing.name) : String(existing.name),
       dbBool(asyncDb.dialect, archived !== undefined ? archived : toBooleanFlag(existing.archived)),
       rules !== undefined ? rules.slice(0, 10_000) : String(existing.rules || ''),
       nextLockedJson,
+      dbBool(asyncDb.dialect, nextNetworkEnabled),
+      nextPermissionMode,
       req.params.id,
       req.user!.id
     );
-    return res.json({ ok: true, lockedPaths: parseJsonColumn<string[]>(nextLockedJson, []) });
+
+    let containerReconfigured = false;
+    if (sandboxNetworkEnabled !== undefined && nextNetworkEnabled !== prevNetworkEnabled) {
+      try {
+        const reconf = await freeContainerManager.reconfigureProjectNetworkAsync(
+          req.params.id,
+          nextNetworkEnabled
+        );
+        containerReconfigured = reconf.restarted;
+      } catch (err) {
+        console.warn(
+          `[sandbox] Gagal me-restart kontainer proyek ${req.params.id} saat toggle jaringan berubah:`,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+
+    const freeSandboxCfg = await resolveEffectiveFreeSandboxStatusAsync();
+    const sandboxMode: SandboxModeKind =
+      freeSandboxCfg.active && freeSandboxCfg.mode === 'host'
+        ? 'host'
+        : freeSandboxCfg.active && freeSandboxCfg.mode === 'container'
+          ? 'container'
+          : 'normal';
+
+    return res.json({
+      ok: true,
+      lockedPaths: parseJsonColumn<string[]>(nextLockedJson, []),
+      sandboxNetworkEnabled: nextNetworkEnabled,
+      permissionMode: nextPermissionMode,
+      effectivePermissionMode: resolveEffectivePermissionMode(nextPermissionMode, sandboxMode),
+      containerReconfigured,
+    });
   }));
 
   app.post('/api/projects/:id/duplicate', requireAuth, requireProjectOwner, asyncHandler(async (req: AuthedRequest, res) => {

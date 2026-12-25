@@ -39,6 +39,11 @@ export interface TrackedProcessInfo {
   timeoutMs: number;
 }
 
+export interface SandboxReadOnlyMount {
+  hostPath: string;
+  containerPath: string;
+}
+
 export interface IsolatedSpawnOptions {
   projectId: string;
   bin: string;
@@ -55,6 +60,7 @@ export interface IsolatedSpawnOptions {
   maxFileSizeBytes?: number;
   maxOpenFiles?: number;
   additionalMaskedPaths?: string[];
+  readOnlyMounts?: SandboxReadOnlyMount[];
   containerImage?: string;
   tmpfsSizeMb?: number;
   stdinPipe?: boolean;
@@ -332,6 +338,8 @@ export interface ContainerRunArgsOptions {
   env: NodeJS.ProcessEnv;
   envFilePath?: string;
   allowNetwork?: boolean;
+  additionalMaskedPaths?: string[];
+  readOnlyMounts?: SandboxReadOnlyMount[];
   hostBridgeDir?: string;
   cpuLimit?: number;
   memoryLimitMb?: number;
@@ -339,6 +347,20 @@ export interface ContainerRunArgsOptions {
   tmpfsSizeMb?: number;
   stdinPipe?: boolean;
   user?: string;
+}
+
+function isValidReadOnlyMount(mount: SandboxReadOnlyMount): boolean {
+  if (!mount || typeof mount.hostPath !== 'string' || typeof mount.containerPath !== 'string') {
+    return false;
+  }
+  const host = mount.hostPath.trim();
+  const target = mount.containerPath.trim();
+  if (!host || !target) return false;
+  if (/[\0\r\n]/.test(host) || /[\0\r\n]/.test(target)) return false;
+  if (!path.isAbsolute(host) || !path.isAbsolute(target)) return false;
+  if (host.split(/[\\/]+/).includes('..') || target.split(/[\\/]+/).includes('..')) return false;
+  if (target === '/' || target.includes(':')) return false;
+  return true;
 }
 
 function resolveNonRootContainerUser(requestedUser?: string): { userSpec: string; uid?: number; gid?: number } {
@@ -376,6 +398,12 @@ export function buildContainerRunArgs(opts: ContainerRunArgsOptions): string[] {
       ? `/tmp:rw,nosuid,uid=${uid},gid=${gid},size=${tmpfsSizeMb}m`
       : `/tmp:rw,nosuid,size=${tmpfsSizeMb}m`;
 
+  const readOnlyMountArgs: string[] = [];
+  for (const mount of opts.readOnlyMounts || []) {
+    if (!isValidReadOnlyMount(mount)) continue;
+    readOnlyMountArgs.push('-v', `${path.resolve(mount.hostPath)}:${mount.containerPath.trim()}:ro`);
+  }
+
   const containerArgs: string[] = [
     'run',
     ...(opts.stdinPipe ? ['-i'] : []),
@@ -398,6 +426,7 @@ export function buildContainerRunArgs(opts: ContainerRunArgsOptions): string[] {
     `--cpus=${cpuLimit}`,
     '--tmpfs',
     tmpfsOpts,
+    ...readOnlyMountArgs,
     ...(opts.hostBridgeDir ? ['-v', `${path.resolve(opts.hostBridgeDir)}:/run/carmen:rw`] : []),
     '-v',
     `${resolvedWorkspace}:/workspace:rw`,
@@ -1141,6 +1170,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
         env: opts.env,
         envFilePath,
         allowNetwork: opts.allowNetwork,
+        readOnlyMounts: opts.readOnlyMounts,
         hostBridgeDir: opts.hostBridgeDir,
         cpuLimit: limits.cpuLimit,
         memoryLimitMb,
@@ -1313,6 +1343,31 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
 
       const stdioConfig: ['pipe' | 'ignore', 'pipe', 'pipe'] = [opts.stdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'];
 
+      const readOnlyMountCommands: string[] = [];
+      const caMounts = (opts.readOnlyMounts || []).filter((m) => {
+        if (!isValidReadOnlyMount(m)) return false;
+        const target = m.containerPath.trim();
+        if (!target.startsWith('/tmp/.carmen-ca/')) return false;
+        const rel = target.slice('/tmp/.carmen-ca/'.length);
+        return Boolean(rel && !rel.includes('/') && !rel.includes('\\') && rel !== '.' && rel !== '..');
+      });
+      if (caMounts.length > 0) {
+        const caStageDir = path.join(stageDir, '.carmen-ca');
+        readOnlyMountCommands.push(
+          `mkdir -p ${sq(caStageDir)}`,
+          `mount -n -t tmpfs -o size=1m,nosuid,nodev,noexec tmpfs ${sq(caStageDir)}`
+        );
+        for (const m of caMounts) {
+          const base = m.containerPath.trim().slice('/tmp/.carmen-ca/'.length);
+          const dest = path.join(caStageDir, base);
+          readOnlyMountCommands.push(
+            `cp ${sq(path.resolve(m.hostPath))} ${sq(dest)}`,
+            `chmod 0444 ${sq(dest)}`
+          );
+        }
+        readOnlyMountCommands.push(`mount -n -o remount,ro,bind,nosuid,nodev,noexec ${sq(caStageDir)}`);
+      }
+
       const buildPrivateTmpMountCommands = (ownerUid?: number): string[] => [
         'mount -n --make-rprivate /',
         `mount -n -t tmpfs -o size=${tmpfsSizeMb}m,mode=1777,nosuid,nodev tmpfs ${sq(stageDir)}`,
@@ -1321,6 +1376,7 @@ export function spawnIsolatedProcess(opts: IsolatedSpawnOptions): IsolatedSpawnH
           ? [`chown -R ${ownerUid}:${ownerUid} ${sq(path.join(stageDir, 'home'))}`]
           : []),
         `mount -n --bind ${sq(resolvedWorkspace)} ${sq(path.join(stageDir, 'workspace'))}`,
+        ...readOnlyMountCommands,
         ...bridgeMountCommands,
         `mount -n --move ${sq(stageDir)} /tmp`,
       ];

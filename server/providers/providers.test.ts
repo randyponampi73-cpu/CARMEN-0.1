@@ -4,6 +4,11 @@ import { AnthropicAdapter } from './anthropic';
 import { CoarenaAdapter, COARENA_DEFAULT_BASE_URL } from './coarena';
 import { GeminiAdapter } from './gemini';
 import { LMStudioAdapter, LocalProviderHealthMonitor, OllamaAdapter } from './localProviders';
+import {
+  getFallbackMaxOutputTokens,
+  isMaxTokensOrCreditRejection,
+  resolveMaxOutputTokens,
+} from './maxTokens';
 import { OpenAICompatibleAdapter } from './openaiCompatible';
 import { getProviderAdapter } from './index';
 import type { ProviderAdapterConfig, StreamEvent } from './types';
@@ -1955,4 +1960,233 @@ test('OpenAI-compatible presets (DeepSeek, Mistral AI, xAI) run on custom adapte
     assert.ok(visited.includes(`${exp.baseUrl}/chat/completions`));
   }
 });
+
+test('maxTokens helper and OpenAI-compatible/Coarena single retry fallback to 8192 on 400/402/422', async () => {
+  // 1) Pure helper checks
+  assert.equal(resolveMaxOutputTokens('unknown'), 32_768);
+  assert.equal(resolveMaxOutputTokens(null), 32_768);
+  assert.equal(resolveMaxOutputTokens(undefined), 32_768);
+  assert.equal(resolveMaxOutputTokens(0), 32_768);
+  assert.equal(resolveMaxOutputTokens(512), 1_024);
+  assert.equal(resolveMaxOutputTokens(16_384), 16_384);
+  assert.equal(resolveMaxOutputTokens(64_000), 32_768);
+
+  assert.equal(isMaxTokensOrCreditRejection(400, 'max_tokens exceeds model limit'), true);
+  assert.equal(isMaxTokensOrCreditRejection(400, 'max_completion_tokens is too large'), true);
+  assert.equal(isMaxTokensOrCreditRejection(402, 'Payment Required'), true);
+  assert.equal(isMaxTokensOrCreditRejection(422, 'Output token limit exceeded; reduce max_output_tokens'), true);
+  assert.equal(isMaxTokensOrCreditRejection(400, 'Insufficient credits for requested tokens'), true);
+  assert.equal(isMaxTokensOrCreditRejection(400, 'tools are not supported by this model'), false);
+  assert.equal(isMaxTokensOrCreditRejection(422, 'model not found'), false);
+  assert.equal(isMaxTokensOrCreditRejection(400, 'prompt is too long'), false);
+  assert.equal(isMaxTokensOrCreditRejection(500, 'max_tokens error'), false);
+
+  assert.equal(
+    getFallbackMaxOutputTokens({
+      status: 402,
+      bodyText: 'Need more credits',
+      currentMaxTokens: 32_768,
+      alreadyRetried: false,
+    }),
+    8_192
+  );
+  assert.equal(
+    getFallbackMaxOutputTokens({
+      status: 402,
+      bodyText: 'Need more credits',
+      currentMaxTokens: 32_768,
+      alreadyRetried: true,
+    }),
+    null
+  );
+  assert.equal(
+    getFallbackMaxOutputTokens({
+      status: 400,
+      bodyText: 'max_tokens too high',
+      currentMaxTokens: 8_192,
+      alreadyRetried: false,
+    }),
+    null
+  );
+
+  // 2) OpenAICompatibleAdapter: unknown metadata defaults to 32768, catalog values stay clamped
+  const oaiSent: Array<Record<string, unknown>> = [];
+  const oai = new OpenAICompatibleAdapter('openai', async (_url, init) => {
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    oaiSent.push(body);
+    return makeSseResponse([
+      `data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' } }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ]);
+  });
+  await collectEvents(
+    oai.chatStream({
+      config: { providerKeyId: 'k_mt_u', provider: 'openai', label: 'OpenAI', apiKey: 'sk-test-mt-1234', tierDeclared: 'paid' },
+      modelId: 'unknown-openai-model',
+      systemPrompt: 'Sys',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+  );
+  await collectEvents(
+    oai.chatStream({
+      config: { providerKeyId: 'k_mt_16k', provider: 'openai', label: 'OpenAI', apiKey: 'sk-test-mt-1234', tierDeclared: 'paid' },
+      modelId: 'gpt-4o-mini',
+      systemPrompt: 'Sys',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+  );
+  assert.equal(oaiSent[0]?.max_tokens, 32_768, 'Unknown model metadata must default to 32768');
+  assert.equal(oaiSent[1]?.max_tokens, 16_384, 'Catalog maxOutput 16384 must be preserved');
+
+  // OpenRouter catalog model with maxOutput 64000 must clamp to 32768
+  const orSent: Array<Record<string, unknown>> = [];
+  const openrouter = new OpenAICompatibleAdapter('openrouter', async (_url, init) => {
+    orSent.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+    if (orSent.length === 1) {
+      return makeJsonResponse(
+        { error: { message: 'This request requires more credits, or fewer max_tokens.' } },
+        402
+      );
+    }
+    return makeSseResponse([
+      `data: ${JSON.stringify({ choices: [{ delta: { content: 'retried-ok' } }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ]);
+  });
+  const orEvents = await collectEvents(
+    openrouter.chatStream({
+      config: { providerKeyId: 'k_mt_or', provider: 'openrouter', label: 'OpenRouter', apiKey: 'sk-or-mt-1234', tierDeclared: 'paid' },
+      modelId: 'anthropic/claude-sonnet-4.5',
+      systemPrompt: 'Sys',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+  );
+  assert.deepEqual(orSent.map((b) => b.max_tokens), [32_768, 8_192]);
+  assert.ok(orEvents.some((e) => e.type === 'text_delta' && e.text === 'retried-ok'));
+
+  // 3) OpenAI reasoning model (o3-mini) retries ONCE updating max_completion_tokens (never max_tokens)
+  const o3Sent: Array<Record<string, unknown>> = [];
+  const o3Adapter = new OpenAICompatibleAdapter('openai', async (_url, init) => {
+    o3Sent.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+    if (o3Sent.length === 1) {
+      return makeJsonResponse({ error: { message: 'max_completion_tokens exceeds limit' } }, 400);
+    }
+    return makeSseResponse([
+      `data: ${JSON.stringify({ choices: [{ delta: { content: 'o3-ok' } }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ]);
+  });
+  const o3Events = await collectEvents(
+    o3Adapter.chatStream({
+      config: { providerKeyId: 'k_mt_o3', provider: 'openai', label: 'OpenAI', apiKey: 'sk-test-o3-1234', tierDeclared: 'paid' },
+      modelId: 'o3-mini',
+      systemPrompt: 'Sys',
+      messages: [{ role: 'user', content: 'think' }],
+    })
+  );
+  assert.deepEqual(o3Sent.map((b) => b.max_completion_tokens), [32_768, 8_192]);
+  assert.ok(o3Sent.every((b) => b.max_tokens === undefined));
+  assert.ok(o3Events.some((e) => e.type === 'text_delta' && e.text === 'o3-ok'));
+
+  // 4) Second rejection after retry to 8192 must NOT retry a third time
+  const doubleFailSent: number[] = [];
+  const doubleFailAdapter = new OpenAICompatibleAdapter('openai', async (_url, init) => {
+    const body = JSON.parse(String(init?.body || '{}')) as { max_tokens: number };
+    doubleFailSent.push(body.max_tokens);
+    return makeJsonResponse({ error: { message: 'max_tokens still too high' } }, 422);
+  });
+  const doubleFailEvents = await collectEvents(
+    doubleFailAdapter.chatStream({
+      config: { providerKeyId: 'k_mt_df', provider: 'openai', label: 'OpenAI', apiKey: 'sk-test-df-1234', tierDeclared: 'paid' },
+      modelId: 'unknown-df-model',
+      systemPrompt: 'Sys',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+  );
+  assert.deepEqual(doubleFailSent, [32_768, 8_192]);
+  const dfErr = doubleFailEvents.find((e) => e.type === 'error');
+  assert.ok(dfErr && dfErr.type === 'error');
+  assert.match(dfErr.message, /max_tokens still too high/i);
+
+  // 5) Groq model with maxOutput <= 8192 must NOT retry on 402
+  const groqSent: number[] = [];
+  const groq = new OpenAICompatibleAdapter('groq', async (_url, init) => {
+    const body = JSON.parse(String(init?.body || '{}')) as { max_tokens: number };
+    groqSent.push(body.max_tokens);
+    return makeJsonResponse({ error: { message: 'More credits required' } }, 402);
+  });
+  const groqEvents = await collectEvents(
+    groq.chatStream({
+      config: { providerKeyId: 'k_mt_gq', provider: 'groq', label: 'Groq', apiKey: 'gsk-test-1234', tierDeclared: 'free' },
+      modelId: 'llama-3.1-8b-instant',
+      systemPrompt: 'Sys',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+  );
+  assert.deepEqual(groqSent, [8_192]);
+  const groqErr = groqEvents.find((e) => e.type === 'error');
+  assert.ok(groqErr && groqErr.type === 'error' && groqErr.code === 'QUOTA_EXCEEDED');
+
+  // 6) Unrelated HTTP 400 must NOT retry and must preserve the original error detail (no double-read empty body)
+  let unrelatedCalls = 0;
+  const unrelatedAdapter = new OpenAICompatibleAdapter('openai', async () => {
+    unrelatedCalls += 1;
+    return makeJsonResponse({ error: { message: 'tools are not supported by this model' } }, 400);
+  });
+  const unrelatedEvents = await collectEvents(
+    unrelatedAdapter.chatStream({
+      config: { providerKeyId: 'k_mt_un', provider: 'openai', label: 'OpenAI', apiKey: 'sk-test-un-1234', tierDeclared: 'paid' },
+      modelId: 'unknown-un-model',
+      systemPrompt: 'Sys',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+  );
+  assert.equal(unrelatedCalls, 1);
+  const unrelatedErr = unrelatedEvents.find((e) => e.type === 'error');
+  assert.ok(unrelatedErr && unrelatedErr.type === 'error');
+  assert.match(unrelatedErr.message, /tools are not supported by this model/i);
+
+  // 7) CoarenaAdapter: unknown defaults to 32768, retries ONCE on 422 max_tokens/credit, no retry on unrelated 400
+  const caSent: number[] = [];
+  const coarena = new CoarenaAdapter(async (_url, init) => {
+    const body = JSON.parse(String(init?.body || '{}')) as { max_tokens: number };
+    caSent.push(body.max_tokens);
+    if (caSent.length === 1) {
+      return makeJsonResponse({ error: { message: 'max_tokens exceeds available credits' } }, 422);
+    }
+    return makeSseResponse([
+      `data: ${JSON.stringify({ choices: [{ delta: { content: 'coarena-retried' } }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ]);
+  });
+  const caEvents = await collectEvents(
+    coarena.chatStream({
+      config: { providerKeyId: 'k_mt_ca', provider: 'coarena', label: 'Coarena', apiKey: 'coa-test-123456', tierDeclared: 'paid' },
+      modelId: 'unknown-coarena-model',
+      systemPrompt: 'Sys',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+  );
+  assert.deepEqual(caSent, [32_768, 8_192]);
+  assert.ok(caEvents.some((e) => e.type === 'text_delta' && e.text === 'coarena-retried'));
+
+  let caUnrelatedCalls = 0;
+  const coarenaUnrelated = new CoarenaAdapter(async () => {
+    caUnrelatedCalls += 1;
+    return makeJsonResponse({ error: { message: 'tools are not supported on this endpoint' } }, 400);
+  });
+  const caUnrelatedEvents = await collectEvents(
+    coarenaUnrelated.chatStream({
+      config: { providerKeyId: 'k_mt_cau', provider: 'coarena', label: 'Coarena', apiKey: 'coa-test-123456', tierDeclared: 'paid' },
+      modelId: 'unknown-coarena-un',
+      systemPrompt: 'Sys',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+  );
+  assert.equal(caUnrelatedCalls, 1);
+  const caUnrelatedErr = caUnrelatedEvents.find((e) => e.type === 'error');
+  assert.ok(caUnrelatedErr && caUnrelatedErr.type === 'error');
+  assert.match(caUnrelatedErr.message, /tools are not supported on this endpoint/i);
+});
+
 

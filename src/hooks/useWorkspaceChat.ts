@@ -7,6 +7,7 @@ import type {
   AgentTaskState,
   FallbackEvent,
   Locale,
+  PermissionRequestEvent,
   ProviderModel,
   SkillPermission,
   SkillTurnTraceItem,
@@ -86,6 +87,8 @@ export function useWorkspaceChat({
     tokensOut: number;
     estimatedCostUsd?: number;
   } | null>(null);
+  const [pendingApprovals, setPendingApprovals] = useState<PermissionRequestEvent[]>([]);
+  const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Record<string, boolean>>({});
 
   const autoRanRef = useRef(false);
   const chatAbortRef = useRef<AbortController | null>(null);
@@ -93,6 +96,7 @@ export function useWorkspaceChat({
   const userStoppedRef = useRef(false);
   const fileSyncTimerRef = useRef<number | null>(null);
   const previewReloadTimerRef = useRef<number | null>(null);
+  const pendingApprovalCountRef = useRef(0);
 
   const clearDebounceTimers = useCallback(() => {
     if (fileSyncTimerRef.current !== null) {
@@ -145,6 +149,9 @@ export function useWorkspaceChat({
       setStreamingTaskState('planning');
       setStreamingStageTarget(null);
       setLastVerificationGate(null);
+      pendingApprovalCountRef.current = 0;
+      setPendingApprovals([]);
+      setResolvingApprovalIds({});
 
       // Optimistically append user message
       setData((prev) =>
@@ -179,9 +186,10 @@ export function useWorkspaceChat({
       const isUnrestrictedLocalOllama = activeModel.provider === 'ollama';
 
       const resetIdleTimeout = () => {
-        if (isUnrestrictedLocalOllama) return;
         if (idleTimeoutId !== null) window.clearTimeout(idleTimeoutId);
+        if (isUnrestrictedLocalOllama || pendingApprovalCountRef.current > 0) return;
         idleTimeoutId = window.setTimeout(() => {
+          if (pendingApprovalCountRef.current > 0) return;
           timedOut = true;
           abortController.abort();
         }, 120_000);
@@ -530,6 +538,33 @@ export function useWorkspaceChat({
               if (typeof payload.target === 'string' && payload.target.trim()) {
                 setStreamingStageTarget(payload.target.trim());
               }
+            } else if (eventName === 'permission_request' && payload.approvalId) {
+              const reqEv = payload as PermissionRequestEvent;
+              setPendingApprovals((prev) => {
+                if (prev.some((p) => p.approvalId === reqEv.approvalId)) return prev;
+                const next = [...prev, reqEv];
+                pendingApprovalCountRef.current = next.length;
+                return next;
+              });
+              pendingApprovalCountRef.current = Math.max(1, pendingApprovalCountRef.current);
+              if (idleTimeoutId !== null) {
+                window.clearTimeout(idleTimeoutId);
+                idleTimeoutId = null;
+              }
+            } else if (eventName === 'permission_resolved' && payload.approvalId) {
+              const resolvedId = String(payload.approvalId);
+              setPendingApprovals((prev) => {
+                const next = prev.filter((p) => p.approvalId !== resolvedId);
+                pendingApprovalCountRef.current = next.length;
+                return next;
+              });
+              setResolvingApprovalIds((prev) => {
+                if (!(resolvedId in prev)) return prev;
+                const next = { ...prev };
+                delete next[resolvedId];
+                return next;
+              });
+              resetIdleTimeout();
             } else if (eventName === 'error' && payload.message) {
               setStreamError(payload.message);
             } else if (eventName === 'done') {
@@ -627,6 +662,9 @@ export function useWorkspaceChat({
             setStreamingUsage(null);
             setStreamingTaskState('idle');
             setStreamingStageTarget(null);
+            pendingApprovalCountRef.current = 0;
+            setPendingApprovals([]);
+            setResolvingApprovalIds({});
           }
         }
       }
@@ -649,9 +687,48 @@ export function useWorkspaceChat({
     ]
   );
 
+  const handleRespondApproval = useCallback(
+    (approvalId: string, decision: 'allow' | 'deny') => {
+      setResolvingApprovalIds((prev) => ({ ...prev, [approvalId]: true }));
+      void api
+        .respondChatApproval(projectId, approvalId, decision)
+        .then(() => {
+          if (!isMountedRef.current) return;
+          setPendingApprovals((prev) => {
+            const next = prev.filter((p) => p.approvalId !== approvalId);
+            pendingApprovalCountRef.current = next.length;
+            return next;
+          });
+        })
+        .catch((err) => {
+          if (!isMountedRef.current) return;
+          setStreamError(
+            err instanceof Error
+              ? err.message
+              : locale === 'id'
+                ? 'Gagal mengirim keputusan izin.'
+                : 'Failed to submit permission decision.'
+          );
+        })
+        .finally(() => {
+          if (!isMountedRef.current) return;
+          setResolvingApprovalIds((prev) => {
+            if (!(approvalId in prev)) return prev;
+            const next = { ...prev };
+            delete next[approvalId];
+            return next;
+          });
+        });
+    },
+    [projectId, isMountedRef, locale]
+  );
+
   const handleStopStream = useCallback(() => {
     userStoppedRef.current = true;
     const hadActiveClientStream = Boolean(chatAbortRef.current);
+    pendingApprovalCountRef.current = 0;
+    setPendingApprovals([]);
+    setResolvingApprovalIds({});
     chatAbortRef.current?.abort();
     chatAbortRef.current = null;
     void api
@@ -665,6 +742,29 @@ export function useWorkspaceChat({
         }
       });
   }, [projectId, isMountedRef, loadWorkspace]);
+
+  // Recover pending permission approvals after reload/reconnect while an agent turn is still running
+  useEffect(() => {
+    if (streaming || !data?.agentActive) return;
+    let cancelled = false;
+    const syncApprovals = () => {
+      void api
+        .getPendingChatApprovals(projectId)
+        .then((res) => {
+          if (cancelled || !isMountedRef.current) return;
+          const items = Array.isArray(res.approvals) ? res.approvals : [];
+          pendingApprovalCountRef.current = items.length;
+          setPendingApprovals(items);
+        })
+        .catch(() => {});
+    };
+    syncApprovals();
+    const timer = window.setInterval(syncApprovals, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [data?.agentActive, streaming, projectId, isMountedRef]);
 
   // Auto-run prompt if navigated directly from Home prompt box
   useEffect(() => {
@@ -703,6 +803,9 @@ export function useWorkspaceChat({
     streamingStageTarget,
     lastVerificationGate,
     streamingUsage,
+    pendingApprovals: streaming || data?.agentActive ? pendingApprovals : [],
+    resolvingApprovalIds,
+    handleRespondApproval,
     handleSendPrompt,
     handleStopStream,
   };

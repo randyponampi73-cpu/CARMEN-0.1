@@ -584,3 +584,60 @@ export function validateToolArguments(
 
   return { valid: true, normalizedArgs: safeArgs };
 }
+
+export function getAgentToolsForSandbox(options?: {
+  freeContainer?: boolean;
+  freeHost?: boolean;
+  networkEnabled?: boolean;
+  offlineOnly?: boolean;
+  networkAllowlist?: string[];
+}): AdapterToolDefinition[] {
+  if (options?.freeHost) {
+    return CANONICAL_AGENT_TOOLS.map((tool) =>
+      tool.name === 'run_command'
+        ? {
+            ...tool,
+            description:
+              'Menjalankan perintah bash bebas (multi-baris atau digabung dengan &&, ;, ||, |, termasuk npm install dan sqlite) langsung di folder workspace proyek pada server host.',
+            parameters: {
+              ...tool.parameters,
+              properties: {
+                cmd: {
+                  type: 'string',
+                  description: 'Perintah bash lengkap untuk dijalankan di folder workspace proyek.',
+                },
+              },
+            },
+          }
+        : tool
+    );
+  }
+  if (!options?.freeContainer) return CANONICAL_AGENT_TOOLS;
+  const networkNote = options.offlineOnly
+    ? 'Akses jaringan DINONAKTIFKAN oleh server (CARMEN_SANDBOX_OFFLINE_ONLY=1).'
+    : !options.networkEnabled
+      ? 'Akses jaringan NONAKTIF secara default kecuali pengguna mengaktifkan toggle Akses Jaringan proyek.'
+      : options.networkAllowlist && options.networkAllowlist.length > 0
+        ? `Akses jaringan AKTIF namun dibatasi hanya ke domain: ${options.networkAllowlist.join(', ')}.`
+        : 'Akses jaringan AKTIF (sesuai toggle Akses Jaringan proyek).';
+  return CANONICAL_AGENT_TOOLS.map((tool) =>
+    tool.name === 'run_command'
+      ? {
+          ...tool,
+          description:
+            `Menjalankan perintah bash bebas (multi-baris atau digabung dengan &&, ;, ||, |) di dalam kontainer proyek. ` +
+            `Terbatas hanya ke folder /workspace proyek dengan batas sumber daya CPU/RAM/disk kontainer. ${networkNote}`,
+          parameters: {
+            ...tool.parameters,
+            properties: {
+              cmd: {
+                type: 'string',
+                description: 'Perintah bash (boleh multi-baris atau gabungan) di dalam /workspace proyek.',
+              },
+            },
+          },
+        }
+      : tool
+  );
+}
+

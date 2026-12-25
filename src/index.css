@@ -357,3 +357,84 @@
 .carmen-bento-activity { grid-area: activity; min-width: 0; }
 .carmen-bento-templates { grid-area: templates; min-width: 0; }
 
+/* Stage 6: 16px 5-arc "C" SVG loader (translates inward/outward, no rotation, ~1.8s) */
+@keyframes carmenCArcAssemble {
+  0%, 8% {
+    transform: translate(var(--dx, 0px), var(--dy, 0px));
+    opacity: 0;
+  }
+  28%, 62% {
+    transform: translate(0px, 0px);
+    opacity: 1;
+  }
+  84%, 100% {
+    transform: translate(var(--dx, 0px), var(--dy, 0px));
+    opacity: 0;
+  }
+}
+
+.carmen-c-loader {
+  width: 16px;
+  height: 16px;
+  color: var(--accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  overflow: visible;
+}
+
+.carmen-c-arc {
+  animation: carmenCArcAssemble 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.carmen-c-arc-1 { --dx: 4px; --dy: -4px; animation-delay: 0s; }
+.carmen-c-arc-2 { --dx: -1px; --dy: -5.5px; animation-delay: 0.08s; }
+.carmen-c-arc-3 { --dx: -5.5px; --dy: 0px; animation-delay: 0.16s; }
+.carmen-c-arc-4 { --dx: -1px; --dy: 5.5px; animation-delay: 0.24s; }
+.carmen-c-arc-5 { --dx: 4px; --dy: 4px; animation-delay: 0.32s; }
+
+/* Subtle shimmer for active agent status text */
+@keyframes carmenStatusShimmer {
+  0% {
+    background-position: 180% 0;
+  }
+  100% {
+    background-position: -80% 0;
+  }
+}
+
+.carmen-status-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    var(--text-muted) 0%,
+    var(--text-muted) 34%,
+    var(--accent-text) 50%,
+    var(--text-muted) 66%,
+    var(--text-muted) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: carmenStatusShimmer 2.2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .carmen-c-arc {
+    animation: none !important;
+    transform: translate(0px, 0px) !important;
+    opacity: 1 !important;
+  }
+
+  .carmen-status-shimmer {
+    animation: none !important;
+    background: none !important;
+    -webkit-background-clip: border-box !important;
+    background-clip: border-box !important;
+    color: var(--accent-text) !important;
+  }
+}
+
+

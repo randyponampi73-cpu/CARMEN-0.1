@@ -426,8 +426,28 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  updateProject: (id: string, body: Partial<{ name: string; archived: boolean; rules: string; lockedPaths: string[] }>) =>
-    request<{ ok: boolean }>(`/api/projects/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  updateProject: (
+    id: string,
+    body: Partial<{
+      name: string;
+      archived: boolean;
+      rules: string;
+      lockedPaths: string[];
+      sandboxNetworkEnabled: boolean;
+      confirmedNetworkEnable: boolean;
+      permissionMode: import('../types').StoredPermissionMode | 'default';
+    }>
+  ) =>
+    request<{
+      ok: boolean;
+      sandboxNetworkEnabled?: boolean;
+      permissionMode?: import('../types').StoredPermissionMode;
+      effectivePermissionMode?: import('../types').AgentPermissionMode;
+      containerReconfigured?: boolean;
+    }>(`/api/projects/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
   duplicateProject: (id: string) =>
     request<{ id: string; name: string }>(`/api/projects/${id}/duplicate`, { method: 'POST' }),
   deleteProject: (id: string) => request<{ ok: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
@@ -446,6 +466,18 @@ export const api = {
       method: 'DELETE',
     }),
   stopChat: (projectId: string) => request<{ ok: boolean }>(`/api/projects/${projectId}/chat/stop`, { method: 'POST' }),
+  getPendingChatApprovals: (projectId: string) =>
+    request<{ approvals: import('../types').PermissionRequestEvent[] }>(
+      `/api/projects/${projectId}/chat/approvals`
+    ),
+  respondChatApproval: (projectId: string, approvalId: string, decision: 'allow' | 'deny') =>
+    request<{ ok: boolean; approvalId: string; decision: 'allow' | 'deny' }>(
+      `/api/projects/${projectId}/chat/approval`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ approvalId, decision }),
+      }
+    ),
   restoreVersion: (projectId: string, versionId: string) =>
     request<{ ok: boolean }>(`/api/projects/${projectId}/versions/${versionId}/restore`, { method: 'POST' }),
   getVersionDiff: (projectId: string, versionId: string) =>
@@ -480,6 +512,75 @@ export const api = {
     request<{ ok: boolean; stopped: boolean; logs: TerminalLogEntry[] }>(`/api/projects/${projectId}/terminal/stop`, {
       method: 'POST',
     }),
+  resetTerminalSession: (projectId: string) =>
+    request<{ ok: boolean; reset: boolean; logs: TerminalLogEntry[] }>(`/api/projects/${projectId}/terminal/reset`, {
+      method: 'POST',
+    }),
+  subscribeTerminalStream: (
+    projectId: string,
+    callbacks: {
+      onInit?: (logs: TerminalLogEntry[], running: boolean) => void;
+      onLog?: (entry: TerminalLogEntry, running: boolean) => void;
+    }
+  ): (() => void) => {
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/terminal/stream`, {
+          method: 'GET',
+          headers: {
+            Accept: 'text/event-stream',
+            ...getAuthHeaders(),
+          },
+          credentials: 'include',
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) return;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (!controller.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            let eventName = 'message';
+            let dataRaw = '';
+            for (const line of frame.split('\n')) {
+              if (line.startsWith(':')) continue;
+              if (line.startsWith('event:')) {
+                eventName = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataRaw += (dataRaw ? '\n' : '') + line.slice(5).trim();
+              }
+            }
+            if (!dataRaw) continue;
+            try {
+              const payload = JSON.parse(dataRaw) as {
+                logs?: TerminalLogEntry[];
+                entry?: TerminalLogEntry;
+                running?: boolean;
+              };
+              if (eventName === 'init' && Array.isArray(payload.logs)) {
+                callbacks.onInit?.(payload.logs, Boolean(payload.running));
+              } else if (eventName === 'log' && payload.entry) {
+                callbacks.onLog?.(payload.entry, Boolean(payload.running));
+              }
+            } catch {
+              // Ignore malformed SSE payload
+            }
+          }
+        }
+      } catch {
+        // Ignore stream abort or transient disconnect
+      }
+    })();
+    return () => {
+      controller.abort();
+    };
+  },
   getBackendStatus: (projectId: string) =>
     request<{ backend: BackendRuntimeStatus; logs: TerminalLogEntry[] }>(`/api/projects/${projectId}/backend/status`),
   startBackend: (projectId: string) =>
@@ -568,9 +669,11 @@ export const api = {
       '/api/system/provider-health'
     ),
   getSandboxStatus: () =>
-    request<{ sandbox: SandboxIsolationStatus; runtime?: import('../types').RuntimeOverviewSummary }>(
-      '/api/system/sandbox-status'
-    ),
+    request<{
+      sandbox: SandboxIsolationStatus;
+      freeSandbox?: import('../types').FreeSandboxStatusInfo;
+      runtime?: import('../types').RuntimeOverviewSummary;
+    }>('/api/system/sandbox-status'),
 
   // Dynamic Skill Intelligence System
   listSkills: (params?: {

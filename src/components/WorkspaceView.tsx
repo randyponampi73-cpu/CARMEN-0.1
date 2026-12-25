@@ -80,6 +80,8 @@ export function WorkspaceView({
 
   const [data, setData] = useState<WorkspacePayload | null>(null);
   const [sandboxStatus, setSandboxStatus] = useState<SandboxIsolationStatus | null>(null);
+  const [freeSandboxStatus, setFreeSandboxStatus] = useState<import('../types').FreeSandboxStatusInfo | null>(null);
+  const [sharedTerminalRunning, setSharedTerminalRunning] = useState(false);
   const [runtimeOverview, setRuntimeOverview] = useState<RuntimeOverviewSummary | null>(null);
   const [previewHealth, setPreviewHealth] = useState<PreviewHealthReport | null>(null);
   const [loading, setLoading] = useState(true);
@@ -379,6 +381,7 @@ export function WorkspaceView({
         .then((res) => {
           if (!cancelled) {
             setSandboxStatus(res.sandbox);
+            if (res.freeSandbox) setFreeSandboxStatus(res.freeSandbox);
             if (res.runtime) setRuntimeOverview(res.runtime);
           }
         })
@@ -388,6 +391,30 @@ export function WorkspaceView({
       cancelled = true;
     };
   }, [loadWorkspace]);
+
+  // Live shared terminal stream (agent + Terminal tab)
+  useEffect(() => {
+    const unsubscribe = api.subscribeTerminalStream(projectId, {
+      onInit: (logs, running) => {
+        setSharedTerminalRunning(running);
+        setData((prev) => (prev ? { ...prev, logs } : prev));
+      },
+      onLog: (entry, running) => {
+        setSharedTerminalRunning(running);
+        setData((prev) => {
+          if (!prev) return prev;
+          if (prev.logs.some((l) => l.id === entry.id)) return prev;
+          const nextLogs = [...prev.logs, entry];
+          if (nextLogs.length > 300) nextLogs.splice(0, nextLogs.length - 300);
+          return { ...prev, logs: nextLogs };
+        });
+      },
+    });
+    return () => {
+      unsubscribe();
+      setSharedTerminalRunning(false);
+    };
+  }, [projectId]);
 
   // Periodic background preview token renewal (every 10 minutes checks 55 min threshold)
   useEffect(() => {
@@ -546,6 +573,9 @@ export function WorkspaceView({
     streamingStageTarget,
     lastVerificationGate,
     streamingUsage,
+    pendingApprovals,
+    resolvingApprovalIds,
+    handleRespondApproval,
     handleSendPrompt,
     handleStopStream,
   } = useWorkspaceChat({
@@ -785,6 +815,9 @@ export function WorkspaceView({
       lastVerificationGate={lastVerificationGate}
       agentActive={Boolean(data.agentActive)}
       streamingUsage={streamingUsage}
+      pendingApprovals={pendingApprovals}
+      resolvingApprovalIds={resolvingApprovalIds}
+      onRespondApproval={handleRespondApproval}
     />
   );
 
@@ -1010,7 +1043,17 @@ export function WorkspaceView({
       onStopProcess={async () => {
         const res = await api.stopTerminalProcess(projectId);
         setData((prev) => (prev ? { ...prev, logs: res.logs } : prev));
+        setSharedTerminalRunning(false);
       }}
+      onResetTerminal={async () => {
+        const res = await api.resetTerminalSession(projectId);
+        setData((prev) => (prev ? { ...prev, logs: res.logs } : prev));
+        setSharedTerminalRunning(false);
+      }}
+      sharedRunning={sharedTerminalRunning}
+      freeSandboxActive={Boolean(
+        freeSandboxStatus?.active && (freeSandboxStatus.mode === 'container' || freeSandboxStatus.mode === 'host')
+      )}
       onStartBackend={async () => {
         const res = await api.startBackend(projectId);
         setData((prev) => (prev ? { ...prev, logs: res.logs } : prev));
@@ -1149,6 +1192,9 @@ export function WorkspaceView({
           setModal(nextModal);
         }}
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        freeSandboxActive={Boolean(freeSandboxStatus?.active && freeSandboxStatus.mode === 'container')}
+        freeSandboxNetworkEnabled={Boolean(data.project.sandboxNetworkEnabled)}
+        freeSandboxOfflineOnly={Boolean(freeSandboxStatus?.offlineOnly)}
       />
 
       {actionError && (
@@ -1388,6 +1434,10 @@ export function WorkspaceView({
         <ProjectRulesModal
           projectId={projectId}
           initialRules={data.project.rules}
+          initialNetworkEnabled={Boolean(data.project.sandboxNetworkEnabled)}
+          initialPermissionMode={data.project.permissionMode ?? null}
+          effectivePermissionMode={data.project.effectivePermissionMode}
+          freeSandboxStatus={freeSandboxStatus}
           locale={locale}
           onSaved={loadWorkspace}
           onClose={() => setModal('none')}

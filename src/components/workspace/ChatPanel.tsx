@@ -6,23 +6,36 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  FileText,
   GitCompare,
+  Globe,
   History,
   ListChecks,
-  Loader2,
+  Pencil,
   RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
   Square,
+  Terminal,
+  Trash2,
   Wrench,
   X,
 } from 'lucide-react';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { COPY, formatActionVerb } from '../../i18n';
+import {
+  getAgentToolCategory,
+  parseRunCommandPresentation,
+  summarizeAgentSteps,
+} from '../../lib/agentStepsFormat';
 import type {
   AgentPlanSummary,
   AgentTaskState,
   ChatMessage,
   FallbackEvent,
   Locale,
+  PermissionRequestEvent,
+  PermissionRiskCategory,
   ProviderModel,
   SkillMetadataItem,
   SkillTurnTraceItem,
@@ -73,6 +86,9 @@ interface ChatPanelProps {
   lastVerificationGate?: VerificationGateSummary | null;
   agentActive?: boolean;
   streamingUsage?: { tokensIn: number; tokensOut: number; estimatedCostUsd?: number } | null;
+  pendingApprovals?: PermissionRequestEvent[];
+  resolvingApprovalIds?: Record<string, boolean>;
+  onRespondApproval?: (approvalId: string, decision: 'allow' | 'deny') => void;
 }
 
 function renderInlineMarkdown(text: string): React.ReactNode[] {
@@ -176,49 +192,244 @@ function SafeMarkdownContent({ content }: { content: string }) {
   );
 }
 
+function CarmenArcLoader({ label }: { label?: string }) {
+  return (
+    <span
+      className="carmen-c-loader"
+      role={label ? 'status' : undefined}
+      aria-label={label}
+      aria-hidden={label ? undefined : true}
+    >
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 16 16"
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <path
+          className="carmen-c-arc carmen-c-arc-1"
+          d="M 12.36 4.52 A 5.2 5.2 0 0 0 8.68 2.80"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+        />
+        <path
+          className="carmen-c-arc carmen-c-arc-2"
+          d="M 7.60 2.88 A 5.2 5.2 0 0 0 4.19 5.09"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+        />
+        <path
+          className="carmen-c-arc carmen-c-arc-3"
+          d="M 3.71 5.97 A 5.2 5.2 0 0 0 3.71 10.03"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+        />
+        <path
+          className="carmen-c-arc carmen-c-arc-4"
+          d="M 4.19 10.91 A 5.2 5.2 0 0 0 7.60 13.12"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+        />
+        <path
+          className="carmen-c-arc carmen-c-arc-5"
+          d="M 8.68 13.20 A 5.2 5.2 0 0 0 12.36 11.48"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+        />
+      </svg>
+    </span>
+  );
+}
+
+function ToolTypeIcon({ tool }: { tool: string }) {
+  const category = getAgentToolCategory(tool);
+  const cls = 'w-3.5 h-3.5 text-[var(--text-muted)] shrink-0';
+  if (category === 'delete') return <Trash2 className={cls} strokeWidth={1.6} aria-hidden="true" />;
+  if (category === 'edit') return <Pencil className={cls} strokeWidth={1.6} aria-hidden="true" />;
+  if (category === 'web') return <Globe className={cls} strokeWidth={1.6} aria-hidden="true" />;
+  if (category === 'exploration') return <FileText className={cls} strokeWidth={1.6} aria-hidden="true" />;
+  if (category === 'verify') return <ShieldCheck className={cls} strokeWidth={1.6} aria-hidden="true" />;
+  if (category === 'command') return <Terminal className={cls} strokeWidth={1.6} aria-hidden="true" />;
+  return <Wrench className={cls} strokeWidth={1.6} aria-hidden="true" />;
+}
+
 function ActionRow({ action, locale }: { action: ToolActionEvent; locale: Locale }) {
   const t = COPY[locale];
   const [expanded, setExpanded] = useState(false);
+  const isRunCommand = action.tool === 'run_command';
+  const cmdInfo = isRunCommand
+    ? parseRunCommandPresentation(action.target, action.detail, action.status)
+    : null;
+  const canExpand = isRunCommand ? Boolean(action.target || action.detail) : Boolean(action.detail);
+  const chipLabel = cmdInfo
+    ? `${cmdInfo.firstLine}${cmdInfo.isMultiline ? ' …' : ''}`
+    : action.target;
 
   return (
-    <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] text-[12px]">
+    <div className="rounded-[8px] border border-[var(--border)] bg-[var(--surface)]/80 text-[12px] overflow-hidden">
       <button
         type="button"
-        onClick={() => action.detail && setExpanded((e) => !e)}
-        aria-expanded={action.detail ? expanded : undefined}
-        className="w-full px-2.5 py-1.5 flex items-center gap-2 text-left cursor-pointer"
+        onClick={() => canExpand && setExpanded((e) => !e)}
+        aria-expanded={canExpand ? expanded : undefined}
+        className={`w-full px-2.5 py-1.5 flex items-center gap-1.5 text-left ${canExpand ? 'cursor-pointer hover:bg-[var(--surface-hover)]' : 'cursor-default'}`}
       >
         {action.status === 'running' ? (
-          <Loader2
-            aria-label={t.statusRunningAria}
-            className="w-4 h-4 text-[var(--warning-text)] animate-spin shrink-0"
-            strokeWidth={1.5}
-          />
+          <CarmenArcLoader label={t.statusRunningAria} />
         ) : action.status === 'error' ? (
           <AlertCircle
             aria-label={t.statusErrorAria}
-            className="w-4 h-4 text-[var(--error-text)] shrink-0"
-            strokeWidth={1.5}
+            className="w-3.5 h-3.5 text-[var(--error-text)] shrink-0"
+            strokeWidth={1.6}
           />
         ) : (
           <CheckCircle2
             aria-label={t.statusSuccessAria}
-            className="w-4 h-4 text-[var(--success-text)] shrink-0"
-            strokeWidth={1.5}
+            className="w-3.5 h-3.5 text-[var(--success-text)] shrink-0"
+            strokeWidth={1.6}
           />
         )}
-        <span className="text-[var(--text-muted)] shrink-0">{formatActionVerb(action.tool, locale)}</span>
-        <span className="font-mono text-[var(--text)] truncate flex-1">{action.target}</span>
-        {action.detail &&
+        <ToolTypeIcon tool={action.tool} />
+        <span className="text-[var(--text-muted)] shrink-0 text-[11.5px]">
+          {formatActionVerb(action.tool, locale)}
+        </span>
+        <span
+          title={action.target}
+          className="inline-flex items-center px-1.5 py-0.5 rounded-[5px] border border-[var(--border)] bg-[var(--surface-2)] font-mono text-[11px] text-[var(--text)] truncate max-w-[240px] min-w-0"
+        >
+          {chipLabel}
+        </span>
+        <span className="flex-1" />
+        {canExpand &&
           (expanded ? (
             <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" strokeWidth={1.5} />
           ) : (
             <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" strokeWidth={1.5} />
           ))}
       </button>
-      {expanded && action.detail && (
-        <div className="border-t border-[var(--border)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-muted)] whitespace-pre-wrap break-all">
+      {expanded && cmdInfo && (
+        <div className="border-t border-[var(--border)] bg-[var(--bg)]/60 p-2 space-y-2">
+          <div className="space-y-1">
+            <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+              {t.cmdRequestLabel}
+            </div>
+            <pre className="rounded-[6px] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text)] whitespace-pre-wrap break-all max-h-40 overflow-auto">
+              {cmdInfo.fullCommand}
+            </pre>
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10.5px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                {t.cmdResultLabel}
+              </span>
+              {cmdInfo.exitCode !== null && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-[4px] border font-mono text-[10.5px] font-medium ${
+                    cmdInfo.exitCode === 0
+                      ? 'border-[var(--success)] bg-[var(--success-soft)] text-[var(--success-text)]'
+                      : 'border-[var(--error)] bg-[var(--error-soft)] text-[var(--error-text)]'
+                  }`}
+                >
+                  {t.cmdExitCodeLabel}: {cmdInfo.exitCode}
+                </span>
+              )}
+            </div>
+            <pre className="rounded-[6px] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text-muted)] whitespace-pre-wrap break-all max-h-48 overflow-auto">
+              {cmdInfo.output || t.cmdNoOutput}
+            </pre>
+          </div>
+        </div>
+      )}
+      {expanded && !cmdInfo && action.detail && (
+        <div className="border-t border-[var(--border)] bg-[var(--bg)]/60 px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text-muted)] whitespace-pre-wrap break-all max-h-44 overflow-auto">
           {action.detail}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AgentStepsCard({
+  actions,
+  locale,
+  isWorking,
+}: {
+  actions: ToolActionEvent[];
+  locale: Locale;
+  isWorking: boolean;
+}) {
+  const t = COPY[locale];
+  const [expanded, setExpanded] = useState(false);
+  const summary = useMemo(() => summarizeAgentSteps(actions), [actions]);
+
+  if (actions.length === 0) return null;
+
+  const visibleActions = expanded ? actions : isWorking ? actions.slice(-3) : [];
+  const hiddenCount = !expanded && isWorking ? Math.max(0, actions.length - visibleActions.length) : 0;
+
+  return (
+    <div className="rounded-[12px] border border-[var(--border)] bg-[var(--surface-2)]/75 overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setExpanded((e) => !e)}
+        aria-expanded={expanded}
+        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-[var(--surface-hover)]"
+      >
+        <div className="flex items-center gap-2 min-w-0 flex-wrap text-[12px]">
+          {isWorking ? (
+            <CarmenArcLoader label={t.statusRunningAria} />
+          ) : summary.failed > 0 ? (
+            <AlertCircle className="w-3.5 h-3.5 text-[var(--error-text)] shrink-0" strokeWidth={1.6} />
+          ) : (
+            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success-text)] shrink-0" strokeWidth={1.6} />
+          )}
+          <span
+            className={`font-medium tabular-nums ${
+              isWorking ? 'carmen-status-shimmer' : 'text-[var(--text)]'
+            }`}
+          >
+            {summary.total} {t.stepsCountLabel}
+          </span>
+          <span className="text-[11px] text-[var(--text-muted)] tabular-nums truncate">
+            {[
+              summary.exploration > 0 ? `${summary.exploration} ${t.stepsExploreLabel}` : '',
+              summary.edits > 0 ? `${summary.edits} ${t.stepsEditLabel}` : '',
+              summary.commands > 0 ? `${summary.commands} ${t.stepsCommandLabel}` : '',
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </span>
+          {summary.failed > 0 && (
+            <span className="px-1.5 py-0.5 rounded-[5px] border border-[var(--error)] bg-[var(--error-soft)] text-[10.5px] font-medium text-[var(--error-text)] tabular-nums">
+              {summary.failed} {t.stepsFailedLabel}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1 text-[11px] text-[var(--text-muted)] shrink-0">
+          <span className="hidden sm:inline">{expanded ? t.stepsCollapse : t.stepsShowAll}</span>
+          {expanded ? (
+            <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.6} />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.6} />
+          )}
+        </div>
+      </button>
+
+      {visibleActions.length > 0 && (
+        <div className="border-t border-[var(--border)] px-2 py-2 space-y-1.5 max-h-72 overflow-y-auto">
+          {hiddenCount > 0 && (
+            <div className="px-1 text-[11px] text-[var(--text-muted)]">
+              +{hiddenCount} · {t.stepsLatestPreview}
+            </div>
+          )}
+          {visibleActions.map((act) => (
+            <ActionRow key={act.id} action={act} locale={locale} />
+          ))}
         </div>
       )}
     </div>
@@ -262,6 +473,9 @@ export function ChatPanel({
   lastVerificationGate = null,
   agentActive = false,
   streamingUsage = null,
+  pendingApprovals = [],
+  resolvingApprovalIds = {},
+  onRespondApproval,
 }: ChatPanelProps) {
   const t = COPY[locale];
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -461,21 +675,17 @@ export function ChatPanel({
             </div>
 
             {msg.plan && (
-              <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2 text-[12px] text-[var(--text-muted)] whitespace-pre-line">
+              <div className="rounded-[10px] border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-[12px] text-[var(--text-muted)] whitespace-pre-line max-h-48 overflow-y-auto">
                 {msg.plan}
               </div>
             )}
 
             {msg.toolEvents && msg.toolEvents.length > 0 && (
-              <div className="space-y-1.5">
-                {msg.toolEvents.map((act) => (
-                  <ActionRow key={act.id} action={act} locale={locale} />
-                ))}
-              </div>
+              <AgentStepsCard actions={msg.toolEvents} locale={locale} isWorking={false} />
             )}
 
             {msg.role === 'user' ? (
-              <div className="text-[13px] leading-relaxed whitespace-pre-wrap break-words rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 text-[var(--text)]">
+              <div className="text-[13px] leading-relaxed whitespace-pre-wrap break-words rounded-[14px] border border-[var(--border)] bg-[var(--surface-2)] px-3.5 py-2.5 text-[var(--text)]">
                 {msg.content}
               </div>
             ) : (
@@ -582,10 +792,10 @@ export function ChatPanel({
 
         {/* Background active agent state after reconnect/reload */}
         {!streaming && agentActive && (
-          <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2 flex items-center justify-between gap-2 text-[12px] text-[var(--text-muted)]">
+          <div className="rounded-[10px] border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2 flex items-center justify-between gap-2 text-[12px] text-[var(--text-muted)]">
             <div className="flex items-center gap-2 min-w-0">
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)] shrink-0" strokeWidth={1.5} />
-              <span className="truncate">
+              <CarmenArcLoader label={t.statusRunningAria} />
+              <span className="truncate carmen-status-shimmer font-medium">
                 {locale === 'id'
                   ? 'Agen AI masih bekerja di latar belakang...'
                   : 'AI agent is still working in the background...'}
@@ -607,7 +817,7 @@ export function ChatPanel({
           <div className="space-y-2 border-t border-[var(--border)] pt-3">
             <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-muted)]">
               <div className="flex items-center gap-2 min-w-0">
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)] shrink-0" strokeWidth={1.5} />
+                <CarmenArcLoader label={t.statusRunningAria} />
                 <ModelIdentityInline
                   identity={fallbackNotice ? undefined : activeModel?.identity}
                   provider={fallbackNotice ? fallbackNotice.toProvider : activeModel?.provider || 'custom'}
@@ -617,7 +827,7 @@ export function ChatPanel({
                   size={14}
                 />
                 {streamingTaskState !== 'idle' && (
-                  <span className="font-mono text-[11px] text-[var(--accent-text)] shrink-0">
+                  <span className="font-mono text-[11px] font-medium carmen-status-shimmer shrink-0">
                     {streamingTaskState === 'planning'
                       ? t.agentStagePlanning
                       : streamingTaskState === 'executing'
@@ -636,14 +846,6 @@ export function ChatPanel({
                   </span>
                 )}
               </div>
-              {streamingActions.length > 0 && (
-                <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
-                  {streamingActions.filter((a) => a.tool === 'read_file' || a.tool === 'list_files' || a.tool === 'search_files').length}{' '}
-                  {t.agentFilesReadShort} ·{' '}
-                  {streamingActions.filter((a) => (a.tool === 'write_file' || a.tool === 'edit_file') && a.status === 'success').length}{' '}
-                  {t.agentFilesEditedShort}
-                </span>
-              )}
             </div>
             {streamingStageTarget && (
               <div className="font-mono text-[11px] text-[var(--text-muted)] truncate">
@@ -668,18 +870,18 @@ export function ChatPanel({
               </div>
             )}
             {streamingPlan && streamingPlan.steps.length > 0 && (
-              <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2 space-y-1.5">
+              <div className="rounded-[10px] border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-2 space-y-1.5">
                 <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text)]">
                   <ListChecks className="w-3.5 h-3.5 text-[var(--accent-text)]" strokeWidth={1.6} />
                   <span>{t.executionPlan}</span>
                 </div>
-                <div className="space-y-1">
+                <div className="space-y-1 max-h-48 overflow-y-auto pr-0.5">
                   {streamingPlan.steps.map((step) => (
                     <div key={step.id} className="flex items-center gap-2 text-[12px]">
                       {step.status === 'done' ? (
                         <CheckCircle2 className="w-3.5 h-3.5 text-[var(--success-text)] shrink-0" strokeWidth={1.6} />
                       ) : step.status === 'running' ? (
-                        <Loader2 className="w-3.5 h-3.5 text-[var(--accent-text)] animate-spin shrink-0" strokeWidth={1.6} />
+                        <CarmenArcLoader label={t.statusRunningAria} />
                       ) : step.status === 'failed' ? (
                         <AlertCircle className="w-3.5 h-3.5 text-[var(--error-text)] shrink-0" strokeWidth={1.6} />
                       ) : (
@@ -769,13 +971,76 @@ export function ChatPanel({
               </div>
             )}
             {streamingActions.length > 0 && (
-              <div className="space-y-1.5">
-                {streamingActions.map((act) => (
-                  <ActionRow key={act.id} action={act} locale={locale} />
-                ))}
-              </div>
+              <AgentStepsCard actions={streamingActions} locale={locale} isWorking />
             )}
             {streamingText && <SafeMarkdownContent content={streamingText} />}
+          </div>
+        )}
+
+        {pendingApprovals.length > 0 && (
+          <div className="space-y-2">
+            {pendingApprovals.map((req) => {
+              const busy = Boolean(resolvingApprovalIds[req.approvalId]);
+              const riskLabel = (cat: PermissionRiskCategory): string => {
+                if (cat === 'delete') return t.permissionRiskDelete;
+                if (cat === 'outside_project') return t.permissionRiskOutside;
+                if (cat === 'network') return t.permissionRiskNetwork;
+                if (cat === 'git_push') return t.permissionRiskGitPush;
+                return t.permissionRiskFreeCmd;
+              };
+              return (
+                <div
+                  key={req.approvalId}
+                  role="alertdialog"
+                  aria-label={t.permissionApprovalTitle}
+                  className="rounded-[10px] border border-[var(--warning)] bg-[var(--warning-soft,var(--surface-2))] p-3 space-y-2 text-[12px]"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold text-[var(--warning-text)]">
+                      <ShieldAlert className="w-4 h-4 shrink-0" strokeWidth={1.6} />
+                      <span>{t.permissionApprovalTitle}</span>
+                    </div>
+                    <span className="font-mono text-[11px] text-[var(--text-muted)] shrink-0">
+                      {req.tool}
+                    </span>
+                  </div>
+                  <p className="text-[12px] text-[var(--text)] leading-relaxed">{req.reason}</p>
+                  {req.riskCategories.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {req.riskCategories.map((cat) => (
+                        <span
+                          key={cat}
+                          className="px-1.5 py-0.5 rounded-[4px] border border-[var(--warning)] bg-[var(--surface)] text-[10px] font-medium text-[var(--warning-text)]"
+                        >
+                          {riskLabel(cat)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <pre className="rounded-[6px] border border-[var(--border)] bg-[var(--bg)] px-2.5 py-2 font-mono text-[11.5px] text-[var(--text)] whitespace-pre-wrap break-all max-h-36 overflow-auto">
+                    {req.command || req.target}
+                  </pre>
+                  <div className="flex items-center justify-end gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={busy || !onRespondApproval}
+                      onClick={() => onRespondApproval?.(req.approvalId, 'deny')}
+                      className="h-7 px-3 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-[var(--text)] text-[12px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {t.permissionDeny}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !onRespondApproval}
+                      onClick={() => onRespondApproval?.(req.approvalId, 'allow')}
+                      className="h-7 px-3 rounded-[6px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[12px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {t.permissionAllow}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
 
@@ -899,7 +1164,7 @@ export function ChatPanel({
             )}
           </div>
         )}
-        <div className="rounded-[var(--radius-md)] border border-[var(--border-strong)] carmen-glass-silver focus-within:ring-2 focus-within:ring-[var(--accent)] focus-within:border-[var(--accent)]">
+        <div className="rounded-[16px] border border-[var(--border-strong)] carmen-glass-silver focus-within:ring-2 focus-within:ring-[var(--accent)] focus-within:border-[var(--accent)] px-1 pt-0.5">
           <label htmlFor="workspace-chat-input" className="sr-only">
             {t.promptForAiAria}
           </label>

@@ -48,6 +48,9 @@ export interface WorkspaceHeaderProps {
   onExportZip: () => Promise<void>;
   onOpenModal: (modal: WorkspaceModalKind) => void;
   onOpenCommandPalette?: () => void;
+  freeSandboxActive?: boolean;
+  freeSandboxNetworkEnabled?: boolean;
+  freeSandboxOfflineOnly?: boolean;
 }
 
 export function WorkspaceHeader({
@@ -77,8 +80,12 @@ export function WorkspaceHeader({
   onExportZip,
   onOpenModal,
   onOpenCommandPalette,
+  freeSandboxActive = false,
+  freeSandboxNetworkEnabled = false,
+  freeSandboxOfflineOnly = false,
 }: WorkspaceHeaderProps) {
   const t = COPY[locale];
+  const effectiveNetworkEnabled = !freeSandboxOfflineOnly && freeSandboxNetworkEnabled;
 
   return (
     <header className="relative z-30 min-h-11 pt-safe px-2 sm:px-3 border-b border-[var(--border)] carmen-glass-bar flex items-center justify-between gap-1.5 sm:gap-3 shrink-0">
@@ -206,6 +213,25 @@ export function WorkspaceHeader({
             {runtimeLabel}
           </span>
         </div>
+
+        {freeSandboxActive && (
+          <button
+            type="button"
+            onClick={() => onOpenModal('rules')}
+            title={t.sandboxNetworkTitle}
+            className="flex items-center gap-1 h-6 px-2 rounded-full border border-[var(--border-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-[11px] font-medium whitespace-nowrap cursor-pointer shrink-0"
+          >
+            <span className="text-[var(--accent-text)]">{t.sandboxFreeContainerBadge}</span>
+            <span className="text-[var(--text-muted)]">·</span>
+            <span
+              className={
+                effectiveNetworkEnabled ? 'text-[var(--warning-text)]' : 'text-[var(--text-muted)]'
+              }
+            >
+              {effectiveNetworkEnabled ? t.sandboxNetworkOnBadge : t.sandboxNetworkOffBadge}
+            </span>
+          </button>
+        )}
       </div>
 
       {/* Right Actions */}
